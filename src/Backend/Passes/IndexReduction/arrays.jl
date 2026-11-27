@@ -38,6 +38,48 @@
    scalars. =#
 
 """
+    RenamedRows(class, names, values, arrays, indices, dims)
+
+The element equations of a body that is not regular (`LazyBody`) at the iterations that differ only in its naming
+iterators (the iterators it reads as the subscript of a reference alone: the component index of rolled components,
+an element's index): one another with their references renamed. Of the first of them, written: its shape `class`
+and references `names`, the naming iterators' `values` there, and per reference the array it is an element of (none:
+the same reference at every iteration), its indices there and, per naming iterator, the dimensions that iterator
+indexes. Another iteration's references are the elements at the indices with those dimensions at its values
+(`renamedNames`): found from one more written iteration per naming iterator (`RowLearning`). A reference that is no
+element (a record passed whole, `c[i].frame_a.R`): its reference there (`crefs`) and, per naming iterator, the parts
+of it that iterator names (`parts`: the part and the subscript's place, 0 for a member of rolled components).
+"""
+struct RenamedRows
+  class::ShapeClass
+  names::Vector{Symbol}
+  values::Vector{Int}
+  arrays::Vector{Symbol}
+  indices::Vector{Vector{Int}}
+  dims::Vector{Vector{Vector{Int}}}
+  crefs::Vector{Union{Nothing, IR.ComponentRef}}
+  parts::Vector{Vector{Vector{Tuple{Int, Int}}}}
+end
+
+"""
+    RowLearning
+
+`RenamedRows` being found for the iterations of a body that share the other iterators' values: the first of them
+written (`shape`, the naming iterators' `values`, each reference's array and indices) and, per naming iterator, the
+dimensions it indexes once an iteration that differs in it alone was written (`sampled`).
+"""
+struct RowLearning
+  shape::EquationShape
+  values::Vector{Int}
+  arrays::Vector{Symbol}
+  indices::Vector{Vector{Int}}
+  dims::Vector{Vector{Vector{Int}}}
+  crefs::Vector{Union{Nothing, IR.ComponentRef}}
+  parts::Vector{Vector{Vector{Tuple{Int, Int}}}}
+  sampled::BitVector
+end
+
+"""
     LazyBody(body, fixed, arrays, sizes, subscripts)
 
 The scalar equation `body` of a for-equation whose element equations need not be written out (`lazyBody`): every
@@ -48,6 +90,9 @@ Methods for Systems of Array-Based DAEs, 5.1.2), so its shape and its references
 values without the equation. `classes`: by the pattern of equal names among its references at an iteration, the
 shape of the element equations of that pattern and each reference's position among the shape's names (`rowShape!`;
 `nothing`: written out); `iterators`: the iterators around the body, outermost first, once asked (`lazyRow`).
+A body that is not `regular` (a whole record or array passed to a function, a side that is not plain) has `naming`
+iterators instead (`namingIterators`; `others`: the rest, both sorted): its iterations that differ only in those are
+one another renamed (`RenamedRows`, by the others' values in `renamed`; `learning`: being found, `nothing`: written).
 """
 mutable struct LazyBody
   const body::IR.SCALAR_EQUATION
@@ -57,6 +102,11 @@ mutable struct LazyBody
   const subscripts::Vector{Vector{IR.Expression}}
   const classes::Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}
   iterators::Union{Nothing, Vector{Symbol}}
+  const regular::Bool
+  const naming::Vector{Symbol}
+  const others::Vector{Symbol}
+  const renamed::Dict{Vector{Int}, Union{Nothing, RenamedRows}}
+  const learning::Dict{Vector{Int}, RowLearning}
 end
 
 """
@@ -128,14 +178,18 @@ end
 What the element views of one index reduction, or of one solve of the derivatives, share: the elements of each array
 variable (`ArrayElements`) and the element variables made of each variable (`ElementVariables`), by the variable (its
 identity). The views of a reduction differ in the arrays a step changed (an alias substituted, an array split); the
-others' names, references and element variables are taken as made before.
+others' names, references and element variables are taken as made before. `lazy`: the bodies whose element equations
+are not written (`LazyBody`, `Elements.lazy`), by body: a view made of another's element equations finds what that one
+found of a body (the equations a step changes are new ones).
 """
 struct ElementCache
   arrays::IdDict{IR.Variable, ArrayElements}
   variables::IdDict{IR.Variable, ElementVariables}
+  lazy::IdDict{IR.Equation, Union{Nothing, LazyBody}}
 end
 
-ElementCache() = ElementCache(IdDict{IR.Variable, ArrayElements}(), IdDict{IR.Variable, ElementVariables}())
+ElementCache() = ElementCache(IdDict{IR.Variable, ArrayElements}(), IdDict{IR.Variable, ElementVariables}(),
+                              IdDict{IR.Equation, Union{Nothing, LazyBody}}())
 
 """
     Elements
@@ -327,7 +381,8 @@ function elements(variables::IR.VariableSet; passesFollow::Bool = false,
   local E = Elements(Dict{Symbol, Vector{Symbol}}(), Dict{Symbol, Vector{Int}}(), Dict{Symbol, Tuple{Symbol, Vector{Int}}}(),
                      Dict{Symbol, IR.ComponentRef}(), structuralValues(variables), passesFollow,
                      IdDict{Vector{IR.CrefPart}, Symbol}(), IdDict{IR.Equation, Tuple{Bool, Bool}}(), rows,
-                     IdDict{IR.Equation, Union{Nothing, LazyBody}}(), passesFollow ? nothing : shared)
+                     (passesFollow || shared === nothing) ? IdDict{IR.Equation, Union{Nothing, LazyBody}}() : shared.lazy,
+                     passesFollow ? nothing : shared)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   #= the arrays of rolled components first (their elements may be another array's, kept beside them: rollComponents!) =#
   local rolledFirst::Vector{IR.Variable} = IR.Variable[v for v in variables if IR.isRolled(v.cref.parts[1].ty)]
@@ -1328,20 +1383,21 @@ end
 
 function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrigin}, eq::IR.SCALAR_EQUATION,
                           origin::EquationOrigin, values::Dict{Symbol, Int}, E::Elements)::Nothing
-  #= a regular body's element equation is not written (`LazyBody`): its place left unassigned =#
-  if E.rows !== nothing && !isempty(values)
-    local lazy::Union{Nothing, LazyBody} = lazyBody(eq, values, E)
-    if lazy !== nothing && lazyResolves(lazy, values)
-      resize!(out, length(out) + 1)
-      push!(origins, origin)
-      return nothing
-    end
+  #= a regular body's element equation is not written (`LazyBody`): its place left unassigned; nor one of another
+     body that is an iteration written before, renamed (`RenamedRows`) =#
+  local lazy::Union{Nothing, LazyBody} = (E.rows !== nothing && !isempty(values)) ? lazyBody(eq, values, E) : nothing
+  if lazy !== nothing && (lazy.regular ? lazyResolves(lazy, values) : renamedResolves(lazy, values, E))
+    resize!(out, length(out) + 1)
+    push!(origins, origin)
+    return nothing
   end
   local (plainLhs::Bool, plainRhs::Bool) = plainSides(eq, E)
   local lhs::IR.Expression = withoutEmptyTargets(equationExpression(eq.lhs, values, E; plain = plainLhs))
-  push!(out, IR.SCALAR_EQUATION(lhs, equationExpression(eq.rhs, values, E; plain = plainRhs), eq.ty, eq.source,
-                                unlinked(eq.attributes)))
+  local made::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION(lhs, equationExpression(eq.rhs, values, E; plain = plainRhs), eq.ty, eq.source,
+                                                      unlinked(eq.attributes))
+  push!(out, made)
   push!(origins, origin)
+  (lazy !== nothing && !lazy.regular) && learnRenaming!(lazy, made, values, E)
   return nothing
 end
 
@@ -1843,8 +1899,53 @@ record, a slice).
 function lazyBody(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, LazyBody}
   haskey(E.lazy, eq) && return E.lazy[eq]
   local made::Union{Nothing, LazyBody} = regularBody(eq, values, E)
+  made === nothing && (made = renamedBody(eq, values, E))
   E.lazy[eq] = made
   return made
+end
+
+"""
+    renamedBody(eq, values, E) -> Union{Nothing, LazyBody}
+
+The body `eq` of a for-equation that is not regular as one whose iterations are one another renamed (`RenamedRows`):
+a scalar Real equation with naming iterators (`namingIterators`). `nothing` for another.
+"""
+function renamedBody(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, LazyBody}
+  (eq.ty isa IR.T_REAL && !(eq.lhs isa IR.TUPLE) && !E.passesFollow) || return nothing
+  local naming::Vector{Symbol} = namingIterators(eq, values)
+  isempty(naming) && return nothing
+  local others::Vector{Symbol} = sort!(Symbol[n for n in keys(values) if !(n in naming)])
+  return LazyBody(eq, Symbol[], Symbol[], Vector{Int}[], Vector{IR.Expression}[],
+                  Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(), nothing, false, naming, others,
+                  Dict{Vector{Int}, Union{Nothing, RenamedRows}}(), Dict{Vector{Int}, RowLearning}())
+end
+
+"""
+    namingIterators(eq, values) -> Vector{Symbol}
+
+The iterators (of `values`) that the equation `eq` reads only as the subscript of a reference, alone (`x[i]`,
+`c[i].r`; not `x[i + 1]`, not as a value): they name elements, and the scalarization of `eq` at two of their values
+is the same up to those names. Sorted.
+"""
+function namingIterators(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int})::Vector{Symbol}
+  local read::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  local alone::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  local iterator::Function = (@nospecialize(x::IR.Expression)) ->
+    (x isa IR.CREF && length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) ? x.cref.name : nothing
+  local visit::Function = (@nospecialize(x::IR.Expression)) -> begin
+    x isa IR.CREF || return nothing
+    local own::Union{Nothing, Symbol} = iterator(x)
+    own === nothing || (read[own] = get(read, own, 0) + 1)
+    for p::IR.CrefPart in x.cref.parts, sub::IR.Subscript in p.subscripts
+      sub isa IR.INDEX || continue
+      local by::Union{Nothing, Symbol} = iterator(sub.exp)
+      by === nothing || (alone[by] = get(alone, by, 0) + 1)
+    end
+    return nothing
+  end
+  IR.foreachExp(visit, eq.lhs)
+  IR.foreachExp(visit, eq.rhs)
+  return sort!(Symbol[n for (n, k) in alone if get(read, n, 0) == k])
 end
 
 "`lazyBody` of `eq`, made."
@@ -1885,7 +1986,8 @@ function regularBody(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Eleme
   IR.mapExpTopDown(reference, eq.lhs)
   IR.mapExpTopDown(reference, eq.rhs)
   regular[] || return nothing
-  return LazyBody(eq, fixed, arrays, sizes, subscripts, Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(), nothing)
+  return LazyBody(eq, fixed, arrays, sizes, subscripts, Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(), nothing,
+                  true, Symbol[], Symbol[], Dict{Vector{Int}, Union{Nothing, RenamedRows}}(), Dict{Vector{Int}, RowLearning}())
 end
 
 "The position (row-major, from 1) of the element the `t`-th array reference of `lazy` reads at `values`; 0 where a subscript has no value there or is outside its dimension."
@@ -1915,6 +2017,200 @@ function lazyNames(lazy::LazyBody, values::IteratorValues, E::Elements)::Vector{
     push!(names, E.elements[lazy.arrays[t]][lazyElement(lazy, t, values)])
   end
   return names
+end
+
+"The values of the iterators `names` at `values`."
+iteratorValues(names::Vector{Symbol}, values::IteratorValues)::Vector{Int} = Int[iteratorValue(values, n)::Int for n in names]
+
+"""
+    renamedPosition(rows, p, values, E) -> Int
+
+The position (row-major, from 1) in its array of the `p`-th reference of `rows` at the naming iterators' `values`:
+its indices at the first iteration with each naming iterator's dimensions at its value; 0 where one is outside its
+dimension.
+"""
+function renamedPosition(rows::RenamedRows, p::Int, values::Vector{Int}, E::Elements)::Int
+  local sizes::Vector{Int} = E.sizes[rows.arrays[p]]
+  local index::Vector{Int} = rows.indices[p]
+  local k::Int = 0
+  for d::Int in eachindex(index)
+    local i::Int = index[d]
+    for (c::Int, v::Int) in enumerate(values)
+      d in rows.dims[c][p] && (i = v)
+    end
+    (1 <= i <= sizes[d]) || return 0
+    k = k * sizes[d] + (i - 1)
+  end
+  return k + 1
+end
+
+"The array of no reference: one that is the same at every iteration (`RenamedRows.arrays`)."
+const NO_ARRAY = Symbol("")
+
+"Whether the iteration `values` of the body `lazy` (not regular) is one written before, renamed: its place can stay unwritten."
+function renamedResolves(lazy::LazyBody, values::IteratorValues, E::Elements)::Bool
+  local rows::Union{Nothing, RenamedRows} = get(lazy.renamed, iteratorValues(lazy.others, values), nothing)
+  rows === nothing && return false
+  local at::Vector{Int} = iteratorValues(lazy.naming, values)
+  for p::Int in eachindex(rows.names)
+    rows.arrays[p] === NO_ARRAY && continue
+    renamedPosition(rows, p, at, E) == 0 && return false
+  end
+  return true
+end
+
+"The references of the iteration `values` of the body `lazy` (not regular), of its `RenamedRows`."
+function renamedNames(lazy::LazyBody, values::IteratorValues, E::Elements)::Tuple{RenamedRows, Vector{Symbol}}
+  local rows::RenamedRows = lazy.renamed[iteratorValues(lazy.others, values)]::RenamedRows
+  local at::Vector{Int} = iteratorValues(lazy.naming, values)
+  local names::Vector{Symbol} = Vector{Symbol}(undef, length(rows.names))
+  for p::Int in eachindex(names)
+    if rows.arrays[p] !== NO_ARRAY
+      names[p] = E.elements[rows.arrays[p]][renamedPosition(rows, p, at, E)]
+    elseif rows.crefs[p] !== nothing && any(c::Int -> !isempty(rows.parts[c][p]) && at[c] != rows.values[c], eachindex(at))
+      names[p] = renamedReference(rows.crefs[p]::IR.ComponentRef, Vector{Tuple{Int, Int}}[rows.parts[c][p] for c in eachindex(at)], at).name
+    else
+      names[p] = rows.names[p]
+    end
+  end
+  return (rows, names)
+end
+
+"""
+    renamedReference(cref, parts, values) -> IR.ComponentRef
+
+The reference `cref` with, per naming iterator, the parts of it that iterator names (`parts`: a part and a subscript's
+place, 0 for the member of rolled components the part is) at the iterator's value of `values`.
+"""
+function renamedReference(cref::IR.ComponentRef, parts::Vector{Vector{Tuple{Int, Int}}}, values::Vector{Int})::IR.ComponentRef
+  local made::Vector{IR.CrefPart} = copy(cref.parts)
+  for (c::Int, v::Int) in enumerate(values), (k::Int, m::Int) in parts[c]
+    local part::IR.CrefPart = made[k]
+    if m == 0
+      local member::IR.T_MEMBER = part.ty::IR.T_MEMBER
+      made[k] = IR.CrefPart(member.group, IR.Subscript[IR.INDEX(IR.INTEGER(v))], member.components)
+    else
+      local subscripts::Vector{IR.Subscript} = copy(part.subscripts)
+      subscripts[m] = IR.INDEX(IR.INTEGER(v))
+      made[k] = IR.CrefPart(part.name, subscripts, part.ty)
+    end
+  end
+  return IR.ComponentRef(made)
+end
+
+"""
+    namedParts(a, b, from, to) -> Union{Nothing, Vector{Tuple{Int, Int}}}
+
+The parts by which the reference `b` differs from `a`, where they differ only in what an iterator at `from` (in `a`)
+and `to` (in `b`) names: a part that is the member `from` of rolled components in `a` and the member `to` in `b`
+(the part, 0), a literal subscript `from` in `a` and `to` in `b` (the part, its place). `nothing` for another
+difference.
+"""
+function namedParts(a::IR.ComponentRef, b::IR.ComponentRef, from::Int, to::Int)::Union{Nothing, Vector{Tuple{Int, Int}}}
+  length(a.parts) == length(b.parts) || return nothing
+  local changes::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[]
+  for (k::Int, (p::IR.CrefPart, q::IR.CrefPart)) in enumerate(zip(a.parts, b.parts))
+    sameCrefPart(p, q) && continue
+    local (pt::IR.ModelicaType, qt::IR.ModelicaType) = (p.ty, q.ty)
+    if pt isa IR.T_MEMBER && qt isa IR.T_MEMBER
+      (pt.group === qt.group && pt.components == qt.components && pt.index == from && qt.index == to &&
+       isempty(p.subscripts) && isempty(q.subscripts)) || return nothing
+      push!(changes, (k, 0))
+    elseif p.name === q.name && pt == qt && length(p.subscripts) == length(q.subscripts)
+      for (m::Int, (x::IR.Subscript, y::IR.Subscript)) in enumerate(zip(p.subscripts, q.subscripts))
+        x == y && continue
+        (IR.literalIndex(x) == from && IR.literalIndex(y) == to) || return nothing
+        push!(changes, (k, m))
+      end
+    else
+      return nothing
+    end
+  end
+  return changes
+end
+
+"""
+    learnRenaming!(lazy, made, values, E) -> Nothing
+
+The element equation `made` of the body `lazy` (not regular) at the iteration `values`, just written, taken for its
+`RenamedRows`: the first of the iterations with the other iterators' values there; or one that differs from that in
+one naming iterator alone, which tells the dimensions that iterator indexes (the same shape, each reference in the
+same array, its indices changed from the first's value to this one's and nowhere else). With every naming iterator
+told, the later iterations stay unwritten; where one does not fit, they are all written.
+"""
+function learnRenaming!(lazy::LazyBody, made::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Elements)::Nothing
+  local key::Vector{Int} = iteratorValues(lazy.others, values)
+  haskey(lazy.renamed, key) && return nothing
+  local shape::Union{Nothing, EquationShape} = shapeOf!(E.rows::EquationShapes, made)
+  if shape === nothing
+    lazy.renamed[key] = nothing
+    return nothing
+  end
+  local at::Vector{Int} = iteratorValues(lazy.naming, values)
+  local learning::Union{Nothing, RowLearning} = get(lazy.learning, key, nothing)
+  if learning === nothing
+    local arrays::Vector{Symbol} = Symbol[haskey(E.array, n) ? E.array[n][1] : NO_ARRAY for n in shape.names]
+    local indices::Vector{Vector{Int}} = Vector{Int}[haskey(E.array, n) ? E.array[n][2] : Int[] for n in shape.names]
+    #= the references that are no elements, by their nodes in the equation (one node each, else not told) =#
+    local nodes::Union{Nothing, Vector{IR.Expression}} = ownReferences(made, shape.names)
+    local crefs::Vector{Union{Nothing, IR.ComponentRef}} =
+      Union{Nothing, IR.ComponentRef}[(nodes === nothing || arrays[p] !== NO_ARRAY) ? nothing : (nodes[p]::IR.CREF).cref
+                                      for p in eachindex(shape.names)]
+    lazy.learning[key] = RowLearning(shape, at, arrays, indices, Vector{Vector{Int}}[Vector{Int}[] for _ in lazy.naming],
+                                     crefs, Vector{Vector{Tuple{Int, Int}}}[Vector{Tuple{Int, Int}}[] for _ in lazy.naming],
+                                     falses(length(lazy.naming)))
+    return nothing
+  end
+  #= an iteration that differs from the first in one naming iterator alone, not told yet =#
+  local differing::Vector{Int} = Int[c for c in eachindex(at) if at[c] != learning.values[c]]
+  (length(differing) == 1 && !learning.sampled[differing[1]]) || return nothing
+  local c::Int = differing[1]
+  local fits::Bool = shape.class === learning.shape.class && length(shape.names) == length(learning.shape.names)
+  local dims::Vector{Vector{Int}} = Vector{Int}[]
+  local parts::Vector{Vector{Tuple{Int, Int}}} = Vector{Tuple{Int, Int}}[]
+  local sampleNodes::Union{Nothing, Vector{IR.Expression}} = fits ? ownReferences(made, shape.names) : nothing
+  if fits
+    for (p::Int, n::Symbol) in enumerate(shape.names)
+      push!(parts, Tuple{Int, Int}[])
+      if learning.arrays[p] === NO_ARRAY
+        push!(dims, Int[])
+        if n !== learning.shape.names[p]
+          #= a reference that is no element, named by the iterator in its parts =#
+          local templateCref::Union{Nothing, IR.ComponentRef} = learning.crefs[p]
+          local changes::Union{Nothing, Vector{Tuple{Int, Int}}} =
+            (templateCref === nothing || sampleNodes === nothing) ? nothing :
+            namedParts(templateCref, (sampleNodes[p]::IR.CREF).cref, learning.values[c], at[c])
+          fits = changes !== nothing && !isempty(changes)
+          fits && (parts[p] = changes::Vector{Tuple{Int, Int}})
+        end
+      else
+        local index::Vector{Int} = learning.indices[p]
+        local (array::Symbol, mine::Vector{Int}) = get(E.array, n, (NO_ARRAY, Int[]))
+        fits = array === learning.arrays[p] && length(mine) == length(index)
+        local changed::Vector{Int} = fits ? Int[d for d in eachindex(index) if mine[d] != index[d]] : Int[]
+        fits = fits && all(d::Int -> index[d] == learning.values[c] && mine[d] == at[c], changed)
+        push!(dims, changed)
+      end
+      fits || break
+    end
+  end
+  if !fits
+    lazy.renamed[key] = nothing
+    delete!(lazy.learning, key)
+    return nothing
+  end
+  learning.dims[c] = dims
+  learning.parts[c] = parts
+  learning.sampled[c] = true
+  if all(learning.sampled)
+    lazy.renamed[key] = RenamedRows(learning.shape.class, learning.shape.names, learning.values, learning.arrays,
+                                    learning.indices, learning.dims, learning.crefs, learning.parts)
+    delete!(lazy.learning, key)
+    #= the iteration told from must come out as written: else the rows are written =#
+    local (_, again::Vector{Symbol}) = renamedNames(lazy, values, E)
+    again == shape.names || (lazy.renamed[key] = nothing)
+  end
+  return nothing
 end
 
 "Whether the `j`-th element equation of `view` is not written (`Elements.rows`)."
@@ -1969,8 +2265,9 @@ function elementEquation(view::Scalarized, j::Int)::IR.SCALAR_EQUATION
   local values::Dict{Symbol, Int} = Dict{Symbol, Int}(zip(at.names, at.values))
   local eq::IR.SCALAR_EQUATION = lazy.body
   local E::Elements = view.elements
-  local lhs::IR.Expression = withoutEmptyTargets(equationExpression(eq.lhs, values, E; plain = true))
-  return IR.SCALAR_EQUATION(lhs, equationExpression(eq.rhs, values, E; plain = true), eq.ty, eq.source, unlinked(eq.attributes))
+  local (plainLhs::Bool, plainRhs::Bool) = plainSides(eq, E)
+  local lhs::IR.Expression = withoutEmptyTargets(equationExpression(eq.lhs, values, E; plain = plainLhs))
+  return IR.SCALAR_EQUATION(lhs, equationExpression(eq.rhs, values, E; plain = plainRhs), eq.ty, eq.source, unlinked(eq.attributes))
 end
 
 "`view` with every element equation written (`elementEquation!`): as a view without a shape table (`Elements.rows`)."
@@ -1995,6 +2292,12 @@ function rowShape!(shapes::EquationShapes, view::Scalarized, j::Int)::Union{Noth
   isLazyRow(view, j) || return shapeOf!(shapes, view.model.continuous[1].equations[j])
   isassigned(view.rowShapes, j) && return view.rowShapes[j]
   local (lazy::LazyBody, at::IterationValues) = lazyRow(view, j)
+  if !lazy.regular
+    #= an iteration written before, renamed (`RenamedRows`) =#
+    local (rows::RenamedRows, renamed::Vector{Symbol}) = renamedNames(lazy, at, view.elements)
+    view.rowShapes[j] = EquationShape(rows.class, renamed, rows.class.lhs, rows.class.rhs)
+    return view.rowShapes[j]
+  end
   local names::Vector{Symbol} = lazyNames(lazy, at, view.elements)
   local pattern::Vector{Int} = Int[something(findfirst(==(n), names)) for n in names]
   if !haskey(lazy.classes, pattern)

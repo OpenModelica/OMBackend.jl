@@ -834,11 +834,27 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
     local bodies::Vector{Union{Nothing, LazyBody}} = Union{Nothing, LazyBody}[
       (shapes !== nothing && d isa IR.SCALAR_EQUATION) ? regularBody(d, placeholders, E) : nothing for d in chain]
     local templates::CheckTemplates = CheckTemplates()
+    #= a body that is not regular whose iterations are one another renamed by its naming iterators (`RenamedRows`),
+       its derivatives in array form reading those iterators as it does (as subscripts alone): the check of an
+       iteration is that of another of the same other iterators' values, renamed (the key says so; no references
+       to compare, `NO_REFERENCES`) =#
+    local renaming::Union{Nothing, LazyBody} = (shapes !== nothing && body isa IR.SCALAR_EQUATION) ? get(view.elements.lazy, body, nothing) : nothing
+    (renaming !== nothing && !renaming.regular &&
+     all(d -> d isa IR.SCALAR_EQUATION && issubset(renaming.naming, namingIterators(d, placeholders)), chain)) || (renaming = nothing)
     local values = Dict{Symbol, Int}()
     for r in pathRows
       local shape::Union{Nothing, EquationShape} = shapes === nothing ? nothing : shapeAt!(shapes, viewEquations, r)
       local key::Vector{Int} = shape === nothing ? Int[] : checkKey(p, shape.names, count, elementVariables, known)
       local at::IterationValues = IterationValues(iterators, view.origins[r].iteration)
+      local renamedRow::Bool = false
+      if shape !== nothing && renaming !== nothing
+        local others::Vector{Int} = iteratorValues(renaming.others, at)
+        if get(renaming.renamed, others, nothing) !== nothing
+          renamedRow = true
+          push!(key, RENAMED_ROW)
+          append!(key, others)
+        end
+      end
       if shape !== nothing
         local byKey = get(templates, shape.class, nothing)
         local alike::Union{Nothing, Vector{Vector{Tuple{Int, Int}}}} = byKey === nothing ? nothing : get(byKey, key, nothing)
@@ -855,7 +871,9 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
           throw(NotHandled("a for-equation whose derivative in array form is not the element's at " *
                            "$(view.origins[r].iteration): $(firstDifference(foldedLine(mine), foldedLine(own)))"))
       end
-      shape === nothing || keepCheck!(templates, shape, key, bodies, at, E, p.structure, count)
+      if shape !== nothing
+        renamedRow ? keepRenamedCheck!(templates, shape, key) : keepCheck!(templates, shape, key, bodies, at, E, p.structure, count)
+      end
     end
     chains[path] = chain
   end
@@ -872,6 +890,19 @@ of it that the reference names. `nothing` for an iteration whose element equatio
 those of a regular body.
 """
 const CheckTemplates = IdDict{ShapeClass, Dict{Vector{Int}, Union{Nothing, Vector{Vector{Tuple{Int, Int}}}}}}
+
+"In a key of `CheckTemplates`: what follows are the other iterators' values of a row whose iterations are one another renamed."
+const RENAMED_ROW = -9
+
+"No references to compare (`CheckTemplates`): the check of a row that is a checked one renamed (`RenamedRows`)."
+const NO_REFERENCES = Vector{Tuple{Int, Int}}[]
+
+"The check of a row of the shape `shape` and the key `key` held, a row whose iterations are one another renamed: kept (`CheckTemplates`)."
+function keepRenamedCheck!(templates::CheckTemplates, shape::EquationShape, key::Vector{Int})::Nothing
+  local byKey = get!(() -> Dict{Vector{Int}, Union{Nothing, Vector{Vector{Tuple{Int, Int}}}}}(), templates, shape.class)
+  haskey(byKey, key) || (byKey[key] = NO_REFERENCES)
+  return nothing
+end
 
 """
 What the references `names` of an iteration's row are to `forDerivatives`' check of its derivatives up to `order`:

@@ -287,8 +287,18 @@ function writtenRow(shapes::EquationShapes, rows::DerivedRows, j::Int)::IR.SCALA
   local shape::EquationShape = rows.shapes[j]
   local class::ShapeClass = shape.class
   local (ty::IR.ModelicaType, source::IR.Source, attributes::IR.EquationAttributes) = rowHead(rows.parent, j)
-  return IR.SCALAR_EQUATION(renamed(class.lhs, class.names, shape.names, shapes, rows.variables),
-                            renamed(class.rhs, class.names, shape.names, shapes, rows.variables), ty, source, attributes)
+  #= a reference that is no variable (a record passed whole) has no reference of its own to name it by: the node of
+     the equation these rows were made of =#
+  local nodes::Dict{Symbol, IR.CREF} = Dict{Symbol, IR.CREF}()
+  if any(k::Int -> shape.names[k] !== class.names[k] && !haskey(rows.variables, shape.names[k]) && !haskey(shapes.crefs, shape.names[k]),
+         eachindex(shape.names))
+    local made::IR.SCALAR_EQUATION = writtenRow(shapes, rows.parent, j)
+    local keep::Function = (@nospecialize(x::IR.Expression)) -> (x isa IR.CREF && !haskey(nodes, x.cref.name) && (nodes[x.cref.name] = x); nothing)
+    IR.foreachExp(keep, made.lhs)
+    IR.foreachExp(keep, made.rhs)
+  end
+  return IR.SCALAR_EQUATION(renamed(class.lhs, class.names, shape.names, shapes, rows.variables, nodes),
+                            renamed(class.rhs, class.names, shape.names, shapes, rows.variables, nodes), ty, source, attributes)
 end
 
 "The reference of the variable `name`: the model's, or the one a pass made for a name no variable has (`EquationShapes.crefs`)."
@@ -301,18 +311,22 @@ end
     renamed(e, from, to, shapes, variables) -> IR.Expression
 
 `e` with each reference named the k-th of `from` named the k-th of `to` (the references of `variables`,
-`referenceOf`): an equation of a shape from its class's first one.
+`referenceOf`; of a name in `nodes`, that node): an equation of a shape from its class's first one.
 """
 function renamed(e::IR.Expression, from::Vector{Symbol}, to::Vector{Symbol}, shapes::EquationShapes,
-                 variables::IR.VariableSet)::IR.Expression
+                 variables::IR.VariableSet, nodes::Dict{Symbol, IR.CREF} = NO_NODES)::IR.Expression
   local rename::Function = (@nospecialize(x::IR.Expression)) -> begin
     x isa IR.CREF || return x
     local k::Int = IR.shapePosition(from, x.cref.name)
     (k == 0 || from[k] === to[k]) && return x
-    return IR.CREF(referenceOf(to[k], shapes, variables), x.ty)
+    local own::Union{Nothing, IR.CREF} = get(nodes, to[k], nothing)
+    return own === nothing ? IR.CREF(referenceOf(to[k], shapes, variables), x.ty) : own
   end
   return IR.mapExp(rename, e)
 end
+
+"No reference nodes (`renamed`); never changed."
+const NO_NODES = Dict{Symbol, IR.CREF}()
 
 """
     derivativeName!(shapes, name, variables) -> Symbol

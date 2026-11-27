@@ -911,6 +911,47 @@ end
            "for i in 2:3 loop\n  q[i] = (k * (T[(i - 1)] - T[i]));\nend for", "q[4] = 0.0", "q[1] = sin(time)",
            "for \$i1 in 1:3 loop\n  \$STATEDER.T[\$i1] = \$DER.T[\$i1];\nend for"]
     @test three.variables[:T].kind isa _IRM.STATE && three.variables[:q].kind isa _IRM.ALGEBRAIC
+    #= a body that is not regular (a scalar product of a slice), its iterator read as a subscript alone: the first
+       two iterations are written (the second tells which indices the iterator names), the others are those renamed
+       (`RenamedRows`); written at last they are the view's that writes them all, and the model simulates as scalarized =#
+    local slices = Modelica"""
+      model SliceRows
+        parameter Integer N = 5;
+        Real x[N](each start = 1, each fixed = true);
+        Real y[N];
+        Real A[N, 2];
+      equation
+        for i in 1:N loop
+          A[i, 1] = x[i];
+          A[i, 2] = 2 * x[i];
+          y[i] = A[i, :] * {1.0, 0.5};
+          der(x[i]) = -y[i];
+        end for;
+      end SliceRows;
+      """
+    local sliceModel = () -> begin
+      local (fm, cache) = OMFrontend.instantiateSCodeToFM("SliceRows", OMFrontend.translateToSCode(slices); scalarize = false)
+      OMBackend.Passes.runPassesKeepingArrays!(OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    end
+    local sliceTable::_Ev.EquationShapes = _Ev.EquationShapes()
+    local sliceView::_IRd.Scalarized = _IRd.scalarizeArrays(sliceModel(); rows = sliceTable)
+    local sliceWritten::_IRd.Scalarized = _IRd.scalarizeArrays(sliceModel())
+    local renamedBodies = [l for l in values(sliceView.elements.lazy) if l !== nothing && !l.regular]
+    @test length(renamedBodies) == 1 && only(renamedBodies).naming == [:i] && only(values(only(renamedBodies).renamed)) !== nothing
+    local sliceRows::Vector{_IRM.Equation} = sliceView.model.continuous[1].equations
+    #= of the 20 rows the 15 of the regular bodies and the last 3 of the product's are not written =#
+    @test length(sliceRows) == 20 && count(j -> _IRd.isLazyRow(sliceView, j), eachindex(sliceRows)) == 18
+    local product = (j::Int) -> occursin("A[", string(sliceWritten.model.continuous[1].equations[j])) &&
+                                occursin("y[", string(sliceWritten.model.continuous[1].equations[j]))
+    local productRows::Vector{Int} = Int[j for j in eachindex(sliceRows) if product(j)]
+    @test length(productRows) == 5 && count(j -> _IRd.isLazyRow(sliceView, j), productRows) == 3
+    @test all(j -> _Ev.shapeAt!(sliceTable, sliceRows, j).names ==
+                   _Ev.shapeOf!(_Ev.EquationShapes(), sliceWritten.model.continuous[1].equations[j]).names, productRows)
+    _IRd.materialize!(sliceView)
+    @test string.(sliceRows) == string.(sliceWritten.model.continuous[1].equations)
+    for kept in (false, true)
+      @test _irSimulateOf(slices, "SliceRows", ["x[1]", "x[5]"], 1.0; kept = kept) ≈ [exp(-2), exp(-2)] atol = 1e-7
+    end
   end
 
   @testset "inlining by shape: a class's first equation inlined, each equation's own references (inlinedByShape)" begin
