@@ -663,6 +663,75 @@ end
     end
   end
 
+  @testset "element view: an element at known subscripts straight from the table (directElement)" begin
+    #= a for-equation's reference at an iteration (`x[i - 1]` at i = 3) is the element variable's reference of the
+       table, with no reference `x[2]` built between; a subscript outside its dimension, or not known at the
+       iterators' values, goes the general way (`withIterators`, `elementReference`), which refuses the first as
+       before. Every side at every iteration gives what the general way gives. =#
+    local program = Modelica"""
+    model ElementsDirect
+      model M
+        Real v;
+      end M;
+      parameter Integer n = 4;
+      Real x[n](each start = 1, each fixed = true);
+      Real y[n, 2];
+      M m[3];
+    equation
+      der(x[1]) = -x[1];
+      for i in 2:n loop
+        der(x[i]) = x[i - 1] - x[i];
+      end for;
+      for i in 1:n loop
+        for j in 1:2 loop
+          y[i, j] = j * x[i];
+        end for;
+      end for;
+      for i in 1:3 loop
+        m[i].v = 2 * x[i + 1];
+      end for;
+    end ElementsDirect;
+    """
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("ElementsDirect", OMFrontend.translateToSCode(program); scalarize = false)
+    local model::_IRM.Model = OMBackend.Passes.runPassesKeepingArrays!(OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    local equations::Vector{_IRM.Equation} = model.continuous[1].equations
+    local E::_IRd.Elements = _IRd.elements(model.variables)
+    local byName::Dict{String, _IRM.CREF} = Dict{String, _IRM.CREF}()
+    foreach(eq -> _IRM.foreachExp(x -> ((x isa _IRM.CREF && _IRM.hasSubscripts(x.cref)) && (byName[string(x.cref.name)] = x); nothing), eq), equations)
+    local before::_IRM.CREF = byName["x[(i - 1)]"]
+    @test _IRd.directElement(before, Dict(:i => 3), E).cref === E.crefs[Symbol("x[2]")]
+    @test _IRd.directElement(before, Dict(:i => 1), E) === nothing        # x[0]
+    @test _IRd.directElement(before, Dict(:k => 1), E) === nothing        # i not known
+    @test_throws _IRd.NotHandled _IRd.equationExpression(before, Dict(:i => 1), E)
+    @test _IRd.directElement(byName["y[i,j]"], Dict(:i => 2, :j => 2), E).cref === E.crefs[Symbol("y[2,2]")]
+    @test _IRd.directElement(byName["y[i,j]"], Dict(:i => 2), E) === nothing
+    @test _IRd.iteratorIndex(before.cref.parts[1].subscripts[1].exp, Dict(:i => 3)) == 2
+    @test _IRd.iteratorIndex(_IRM.REAL(1.0), Dict(:i => 3)) === nothing
+    #= a reference of several parts: its array's name made once, kept by its parts =#
+    local field::_IRM.CREF = byName["m[i].v"]
+    @test _IRd.arrayNameOf(field.cref, E) === Symbol("m.v") && length(E.arrayNames) == 1
+    @test _IRd.directElement(field, Dict(:i => 3), E).cref === E.crefs[Symbol("m[3].v")]
+    @test length(E.arrayNames) == 1
+    local general = (e::_IRM.Expression, values::Dict{Symbol, Int}) ->
+      _IRM.mapExp(x -> x isa _IRM.CREF ? _IRd.elementReference(x, E) : x, _IRd.selectedParts(_IRd.withIterators(e, values)))
+    local sides::Vector{Tuple{_IRM.Expression, Dict{Symbol, Int}}} = Tuple{_IRM.Expression, Dict{Symbol, Int}}[]
+    local collect! = nothing
+    collect! = (eq::_IRM.Equation, values::Dict{Symbol, Int}) -> begin
+      if eq isa _IRM.FOR_EQUATION
+        for k in _IRd.iterationRange(eq.iterator.range, values, E), b in eq.body
+          collect!(b, merge(values, Dict(eq.iterator.name => k)))
+        end
+      else
+        push!(sides, (eq.lhs, values)); push!(sides, (eq.rhs, values))
+      end
+      nothing
+    end
+    foreach(eq -> collect!(eq, Dict{Symbol, Int}()), equations)
+    @test length(sides) == 30
+    @test all(((e, values),) -> string(_IRd.scalarExpression(e, values, E)) == string(general(e, values)), sides)
+    @test string(_IRd.scalarExpression(byName["x[(i - 1)]"], Dict(:i => 3), E)) == "x[2]"
+  end
+
   @testset "arrays kept: reduced in array form (OMBACKEND_ARRAY_INDEX_REDUCTION)" begin
     #= rigid pairs as array equations: the arrays phi1 and w1 states (omc's), phi2 read through phi1 (its array alias,
        `arrayAliasPlan`: phi1 = phi2), w2 a dummy state, the derivatives of the derivatives whole arrays, the states'

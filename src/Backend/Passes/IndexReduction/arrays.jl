@@ -49,6 +49,8 @@ the scalar passes (`scalarizeArrays(model; passesFollow = true)`), and keeps wha
 scalarization does: a reference by a subscript known at run time only (`chooseRuntimeIndices!`), a record equation
 of a call (`fieldEquations`). The view the array form's index reduction plans on does not. `structural[p]` the value
 of the structural Integer parameter `p` (`structuralValues`): a range over it (`1:N`) has its translated value.
+`arrayNames`: the array a reference of several parts is into, by its parts (their identity; `arrayNameOf`): the
+references of a for-equation's body are the same at every iteration, and the name is made once.
 """
 struct Elements
   elements::Dict{Symbol, Vector{Symbol}}
@@ -57,6 +59,7 @@ struct Elements
   crefs::Dict{Symbol, IR.ComponentRef}
   structural::Dict{Symbol, Int}
   passesFollow::Bool
+  arrayNames::IdDict{Vector{IR.CrefPart}, Symbol}
 end
 
 """
@@ -177,7 +180,8 @@ already (a record field array of a parameter, `expandRecordFieldArrays`). `passe
 """
 function elements(variables::IR.VariableSet; passesFollow::Bool = false)::Elements
   local E = Elements(Dict{Symbol, Vector{Symbol}}(), Dict{Symbol, Vector{Int}}(), Dict{Symbol, Tuple{Symbol, Vector{Int}}}(),
-                     Dict{Symbol, IR.ComponentRef}(), structuralValues(variables), passesFollow)
+                     Dict{Symbol, IR.ComponentRef}(), structuralValues(variables), passesFollow,
+                     IdDict{Vector{IR.CrefPart}, Symbol}())
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   #= the arrays of rolled components first (their elements may be another array's, kept beside them: rollComponents!) =#
   local rolledFirst::Vector{IR.Variable} = IR.Variable[v for v in variables if IR.isRolled(v.cref.parts[1].ty)]
@@ -279,7 +283,8 @@ end
 made of), a new `Elements`; `E` not changed. NotHandled for an added array that is no backend-made one.
 """
 function extendedElements(E::Elements, added::Vector{IR.Variable}, variables::IR.VariableSet)::Elements
-  local out = Elements(copy(E.elements), copy(E.sizes), copy(E.array), copy(E.crefs), E.structural, E.passesFollow)
+  local out = Elements(copy(E.elements), copy(E.sizes), copy(E.array), copy(E.crefs), E.structural, E.passesFollow,
+                       E.arrayNames)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   for v in added
     v.ty isa IR.T_ARRAY || continue
@@ -343,6 +348,8 @@ the passes subscript a field of a record array, is `c[2].p.T`), a whole array or
 loop) leaves the reference as it is; `danglingReference` finds those where they may not stay.
 """
 function elementReference(e::IR.CREF, E::Elements)::IR.Expression
+  #= an element variable's reference already (`directElement`'s; an unrolled equation's): the table's =#
+  (IR.hasSubscripts(e.cref) && haskey(E.array, e.cref.name)) && return IR.CREF(E.crefs[e.cref.name], IR.elementType(e.ty))
   local array = IR.hasSubscripts(e.cref) ? unsubscriptedName(e.cref) : e.cref.name
   local sizes = get(E.sizes, array, nothing)
   #= an array without elements has no variables: the empty array literal, as the frontend's scalarization writes it =#
@@ -469,8 +476,9 @@ A reference in `e` to an array that the scalarized model has as elements only, b
 function danglingReference(e::IR.Expression, E::Elements)::Union{Nothing, Symbol}
   local found = Ref{Union{Nothing, Symbol}}(nothing)
   IR.foreachExp(e) do x
-    (found[] === nothing && x isa IR.CREF && IR.hasSubscripts(x.cref) && IR.literalIndices(allSubscripts(x.cref)) === nothing &&
-     haskey(E.sizes, unsubscriptedName(x.cref))) && (found[] = x.cref.name)
+    #= an element variable's reference (most of them, in a scalarized expression) before the tests that allocate =#
+    (found[] === nothing && x isa IR.CREF && IR.hasSubscripts(x.cref) && !haskey(E.array, x.cref.name) &&
+     IR.literalIndices(allSubscripts(x.cref)) === nothing && haskey(E.sizes, unsubscriptedName(x.cref))) && (found[] = x.cref.name)
     nothing
   end
   return found[]
@@ -609,16 +617,112 @@ function selectedPart(@nospecialize(x::IR.Expression))::IR.Expression
 end
 
 """
+    arrayNameOf(cref, E) -> Symbol
+
+The array the subscripted reference `cref` is into (`unsubscriptedName`); of a reference of several parts kept by
+its parts in `E.arrayNames`: making that name builds a reference (0.2 us, 0.8 KB), per iteration of a for-equation.
+"""
+function arrayNameOf(cref::IR.ComponentRef, E::Elements)::Symbol
+  length(cref.parts) == 1 && return unsubscriptedName(cref)
+  local known::Union{Nothing, Symbol} = get(E.arrayNames, cref.parts, nothing)
+  known === nothing || return known
+  local name::Symbol = unsubscriptedName(cref)
+  E.arrayNames[cref.parts] = name
+  return name
+end
+
+"""
+    iteratorIndex(e, values) -> Union{Nothing, Int}
+
+The value of the Integer subscript expression `e` at the iterators `values`, where it is of literals, iterators,
+`+`, `-` and `*` (`i`, `i + 1`, `2 * j - 1`): what `substituteIterators` and `foldInteger` give, without building the
+expression. `nothing` for another (a range's element, a parameter).
+"""
+function iteratorIndex(e::IR.Expression, values::Dict{Symbol, Int})::Union{Nothing, Int}
+  e isa IR.INTEGER && return e.value
+  if e isa IR.CREF
+    (length(e.cref.parts) == 1 && !IR.hasSubscripts(e.cref)) || return nothing
+    return get(values, e.cref.name, nothing)
+  end
+  if e isa IR.UNARY && e.op === IR.UMINUS
+    local v::Union{Nothing, Int} = iteratorIndex(e.exp, values)
+    return v === nothing ? nothing : -v
+  end
+  if e isa IR.BINARY && e.op in (IR.ADD, IR.SUB, IR.MUL)
+    local a::Union{Nothing, Int} = iteratorIndex(e.exp1, values)
+    a === nothing && return nothing
+    local b::Union{Nothing, Int} = iteratorIndex(e.exp2, values)
+    b === nothing && return nothing
+    return e.op === IR.ADD ? a + b : e.op === IR.SUB ? a - b : a * b
+  end
+  return nothing
+end
+
+"""
+    directElement(x, values, E) -> Union{Nothing, CREF}
+
+The element variable the subscripted reference `x` reads at the iterators `values`, straight from the table
+(`E.crefs`): where `x` is into an array of `E` by as many subscripts as it has dimensions, each an index known
+there (`iteratorIndex`) inside its dimension. What `withIterators` and `elementReference` give for it, without the
+reference `x[2]` between them, built twice with its name (MSL EngineV6: 1.2 us and 3.3 KB per reference, 47752
+of them a view; 76 ns so). `nothing` for another reference: those two take it.
+"""
+function directElement(x::IR.CREF, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, IR.CREF}
+  local array::Symbol = arrayNameOf(x.cref, E)
+  local sizes::Union{Nothing, Vector{Int}} = get(E.sizes, array, nothing)
+  sizes === nothing && return nothing
+  #= the element's position, row-major (`rowMajorIndex`) =#
+  local k::Int = 0
+  local d::Int = 0
+  for p::IR.CrefPart in x.cref.parts, s::IR.Subscript in IR.partSubscripts(p)
+    d += 1
+    (d <= length(sizes) && s isa IR.INDEX) || return nothing
+    local i::Union{Nothing, Int} = iteratorIndex(s.exp, values)
+    (i === nothing || !(1 <= i <= sizes[d])) && return nothing
+    k = k * sizes[d] + (i - 1)
+  end
+  d == length(sizes) || return nothing
+  return IR.CREF(E.crefs[E.elements[array][k + 1]], IR.elementType(x.ty))
+end
+
+"""
+    scalarWithIterators(e, values, E) -> Expression
+
+`withIterators` for the scalarized model: a reference into an array of `E` whose subscripts are known at `values`
+is its element variable's at once (`directElement`); another reference, and the rest, as `withIterators` does.
+"""
+function scalarWithIterators(e::IR.Expression, values::Dict{Symbol, Int}, E::Elements)::IR.Expression
+  isempty(values) && return e
+  return IR.mapExpTopDown(e) do x
+    if x isa Union{IR.ARRAY_CONSTRUCTOR, IR.REDUCTION} && any(it -> haskey(values, it.name), x.iterators)
+      local inner::Dict{Symbol, Int} = filter(((name, _),) -> all(it -> it.name !== name, x.iterators), values)
+      return (IR.mapChildren(c -> scalarWithIterators(c, inner, E), x), false)
+    end
+    x isa IR.CREF || return (x, true)
+    (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
+      return (IR.INTEGER(values[x.cref.name]), false)
+    IR.hasSubscripts(x.cref) || return (x, false)
+    local direct::Union{Nothing, IR.CREF} = directElement(x, values, E)
+    direct === nothing || return (direct, false)
+    local parts::Vector{IR.CrefPart} =
+      IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
+                                                   for s in p.subscripts], p.ty) for p in x.cref.parts]
+    return (IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), false)
+  end
+end
+
+"""
     scalarExpression(e, values, E) -> Expression
 
-`e` in the scalarized model: the iterators of `values` replaced by their values (`withIterators`), references to
-arrays by their element variables (`elementReference`), an element picked out of an array value where its
-subscripts are literals (`pickElement`). What literals select is taken first (`selectedParts`). A name in `bound` is
-the iterator of a for-statement around `e`, which shadows a variable of that name (MLS 11.2.2.1): it stays.
+`e` in the scalarized model: the iterators of `values` replaced by their values (`scalarWithIterators`: a reference
+into an array at known subscripts its element variable's at once), references to arrays by their element variables
+(`elementReference`), an element picked out of an array value where its subscripts are literals (`pickElement`).
+What literals select is taken first (`selectedParts`). A name in `bound` is the iterator of a for-statement around
+`e`, which shadows a variable of that name (MLS 11.2.2.1): it stays.
 """
 function scalarExpression(e::IR.Expression, values::Dict{Symbol, Int}, E::Elements;
                           bound::Set{Symbol} = NO_BOUND_NAMES)::IR.Expression
-  local pruned::IR.Expression = selectedParts(withIterators(e, values))
+  local pruned::IR.Expression = selectedParts(scalarWithIterators(e, values, E))
   return IR.mapExp(pruned) do x
     x isa IR.CREF && return isBoundIterator(x, bound) ? x : elementReference(x, E)
     (x isa IR.SUBSCRIPTED && IR.literalIndices(x.subscripts) !== nothing) && return pickElement(x.exp, x.subscripts, x.ty, E)
