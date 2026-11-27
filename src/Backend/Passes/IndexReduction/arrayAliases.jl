@@ -379,7 +379,7 @@ function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache,
   local kinds::Vector{IR.VariableKind} = IR.VariableKind[v.kind for v in substituted]
   local substitutedView::Union{Nothing, Scalarized} = nothing
   local planned::Union{Nothing, Tuple{Scalarized, Plan}} = try
-    substitutedView = scalarizeArrays(model; cache, rows = view.elements.rows)
+    substitutedView = scalarizeArrays(model; cache, rows = view.elements.rows, shared = view.elements.shared)
     knownPlan(model, substitutedView, shapes)
   catch err
     err isa NotHandled || rethrow()

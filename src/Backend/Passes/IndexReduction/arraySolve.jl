@@ -319,7 +319,8 @@ function solvedInArrays(model::IR.Model;
   #= the element equations of the equations a split keeps (`ScalarCache`): the views of the split rounds share them;
      the view after the solve is new (the solve puts the derivatives into its view's) =#
   local cache::ScalarCache = ScalarCache()
-  local view::Scalarized = scalarizeArrays(model; cache)
+  #= and the elements and element variables of the arrays a split leaves as they are (`ElementCache`) =#
+  local view::Scalarized = scalarizeArrays(model; cache, shared = ElementCache())
   #= the coefficients that read only parameters as expressions: the array form's differ per element =#
   local solution::Union{Nothing, DerivativeSolution} =
     derivativeSolution(view.model, view.model.continuous[1]; known, literalCoefficients = false)

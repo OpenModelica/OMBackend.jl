@@ -460,7 +460,7 @@ equations are taken again (`scalarPartition`, from `cache` but for the unrolled 
 function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache::Union{Nothing, ScalarCache})::Scalarized
   local old::Elements = view.elements
   local E::Elements = Elements(copy(old.elements), copy(old.sizes), copy(old.array), copy(old.crefs), old.structural,
-                               old.passesFollow, old.arrayNames, old.plain, old.rows, old.lazy)
+                               old.passesFollow, old.arrayNames, old.plain, old.rows, old.lazy, old.shared)
   for a::Symbol in split
     for n::Symbol in old.elements[a]
       delete!(E.array, n)
@@ -494,7 +494,7 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
   if !isempty(inner)
     splitInner!(model, inner)
     setdiff!(bases, inner)
-    view = scalarizeArrays(model; cache, rows = E.rows)
+    view = scalarizeArrays(model; cache, rows = E.rows, shared = E.shared)
     (isempty(bases) && isempty(equations)) && return view
     E = view.elements
   end

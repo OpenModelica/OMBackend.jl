@@ -82,6 +82,62 @@ function iteratorValue(values::IterationValues, name::Symbol)::Union{Nothing, In
 end
 
 """
+    ArrayElements(ty, base, sizes, names, crefs, indices)
+
+The elements of an array variable as an element view names them, kept between the views of one reduction
+(`ElementCache`): of the array of type `ty` (a derivative array's made of the elements `base` of the array it is the
+derivative of), its `sizes`, and per element (row-major) its name, reference and indices. Making them is a reference
+and a name per element (MSL EngineV6: 35 MiB a view, 18986 elements).
+"""
+struct ArrayElements
+  ty::IR.ModelicaType
+  base::Union{Nothing, Vector{Symbol}}
+  sizes::Vector{Int}
+  names::Vector{Symbol}
+  crefs::Vector{IR.ComponentRef}
+  indices::Vector{Vector{Int}}
+end
+
+"""
+    ElementVariables
+
+The element variables an element view made of a variable (`scalarVariables`; of a scalar, the one view variable), kept
+between the views of one reduction (`ElementCache`) with what they were made of: the variable's type, kind, binding,
+attributes, direction, protection and connector kind; its elements then (`own`); and, of every name its binding,
+attributes and kind read, the elements of the array of that name then and its structural value then (`arrays`,
+`structural`). Another view takes copies of `made` where all of that is the same (`sameAsMade`): scalarizing the
+attributes of each element was 56 MiB a view of EngineV6.
+"""
+struct ElementVariables
+  ty::IR.ModelicaType
+  kind::IR.VariableKind
+  binding::Union{Nothing, IR.Expression}
+  attributes::IR.VariableAttributes
+  direction::IR.Direction
+  isProtected::Bool
+  connector::IR.ConnectorKind
+  own::Union{Nothing, Vector{Symbol}}
+  arrays::Vector{Tuple{Symbol, Union{Nothing, Vector{Symbol}}}}
+  structural::Vector{Tuple{Symbol, Union{Nothing, Int}}}
+  made::Vector{IR.Variable}
+end
+
+"""
+    ElementCache()
+
+What the element views of one index reduction, or of one solve of the derivatives, share: the elements of each array
+variable (`ArrayElements`) and the element variables made of each variable (`ElementVariables`), by the variable (its
+identity). The views of a reduction differ in the arrays a step changed (an alias substituted, an array split); the
+others' names, references and element variables are taken as made before.
+"""
+struct ElementCache
+  arrays::IdDict{IR.Variable, ArrayElements}
+  variables::IdDict{IR.Variable, ElementVariables}
+end
+
+ElementCache() = ElementCache(IdDict{IR.Variable, ArrayElements}(), IdDict{IR.Variable, ElementVariables}())
+
+"""
     Elements
 
 The element variables of the array variables of a model (`elements(variables)`): `elements[a]` the elements of
@@ -98,7 +154,8 @@ references of a for-equation's body are the same at every iteration, and the nam
 sides of a scalar equation are plain (`isPlain`), by the equation (its identity), found once for all its iterations.
 `rows`: the shape table of a view that leaves the element equations of a for-equation's regular body unwritten
 (`LazyBody`, kept per body in `lazy`; `nothing` for a body that is not regular); the view stands there for its
-equations (`Evaluation.RowSource`). `nothing`: every equation written.
+equations (`Evaluation.RowSource`). `nothing`: every equation written. `shared`: the elements and element variables
+the views of one reduction share (`ElementCache`).
 """
 struct Elements
   elements::Dict{Symbol, Vector{Symbol}}
@@ -111,6 +168,7 @@ struct Elements
   plain::IdDict{IR.Equation, Tuple{Bool, Bool}}
   rows::Union{Nothing, EquationShapes}
   lazy::IdDict{IR.Equation, Union{Nothing, LazyBody}}
+  shared::Union{Nothing, ElementCache}
 end
 
 """
@@ -226,18 +284,33 @@ function modelElementCref(v::IR.Variable, index::Vector{Int})::IR.ComponentRef
   return distributedCref(v, IR.Subscript[IR.INDEX(IR.dimensionIndex(dims[d], k)) for (d, k) in enumerate(index)])
 end
 
-"The elements `crefs` (row-major) of the array `v` of `sizes` into `E`."
-function addElements!(E::Elements, v::IR.Variable, sizes::Vector{Int}, crefs::Vector{IR.ComponentRef})::Nothing
-  local names = Vector{Symbol}(undef, length(crefs))
-  for (k, (index, cref)) in enumerate(zip(rowMajor(sizes), crefs))
-    haskey(E.array, cref.name) && throw(NotHandled("the element $(cref.name) of two arrays"))
-    names[k] = cref.name
-    E.array[cref.name] = (v.name, index)
-    E.crefs[cref.name] = cref
-  end
-  E.elements[v.name] = names
-  E.sizes[v.name] = sizes
+"The elements `crefs` (row-major) of the array `v` of `sizes` into `E`; kept for the views to come (`Elements.shared`), a derivative array's with the elements `base` it is made of."
+function addElements!(E::Elements, v::IR.Variable, sizes::Vector{Int}, crefs::Vector{IR.ComponentRef},
+                      base::Union{Nothing, Vector{Symbol}} = nothing)::Nothing
+  local made::ArrayElements = ArrayElements(v.ty, base, sizes, Symbol[c.name for c in crefs], crefs, rowMajor(sizes))
+  addElements!(E, v, made)
+  E.shared === nothing || (E.shared.arrays[v] = made)
   return nothing
+end
+
+"The elements `made` of the array `v` into `E`."
+function addElements!(E::Elements, v::IR.Variable, made::ArrayElements)::Nothing
+  for (k::Int, name::Symbol) in enumerate(made.names)
+    haskey(E.array, name) && throw(NotHandled("the element $(name) of two arrays"))
+    E.array[name] = (v.name, made.indices[k])
+    E.crefs[name] = made.crefs[k]
+  end
+  E.elements[v.name] = made.names
+  E.sizes[v.name] = made.sizes
+  return nothing
+end
+
+"The elements kept of the array `v` (`ElementCache`), made of it as it is now (its type; a derivative array's of the elements `base`); `nothing` where there are none."
+function keptElements(E::Elements, v::IR.Variable, base::Union{Nothing, Vector{Symbol}})::Union{Nothing, ArrayElements}
+  E.shared === nothing && return nothing
+  local kept::Union{Nothing, ArrayElements} = get(E.shared.arrays, v, nothing)
+  (kept !== nothing && kept.ty === v.ty && kept.base === base) || return nothing
+  return kept
 end
 
 """
@@ -249,11 +322,12 @@ elements of the array it is the derivative of (`\$DER.x[2]`, `\$DER.c[2].T`), af
 already (a record field array of a parameter, `expandRecordFieldArrays`). `passesFollow` as `Elements` has it.
 """
 function elements(variables::IR.VariableSet; passesFollow::Bool = false,
-                  rows::Union{Nothing, EquationShapes} = nothing)::Elements
+                  rows::Union{Nothing, EquationShapes} = nothing,
+                  shared::Union{Nothing, ElementCache} = nothing)::Elements
   local E = Elements(Dict{Symbol, Vector{Symbol}}(), Dict{Symbol, Vector{Int}}(), Dict{Symbol, Tuple{Symbol, Vector{Int}}}(),
                      Dict{Symbol, IR.ComponentRef}(), structuralValues(variables), passesFollow,
                      IdDict{Vector{IR.CrefPart}, Symbol}(), IdDict{IR.Equation, Tuple{Bool, Bool}}(), rows,
-                     IdDict{IR.Equation, Union{Nothing, LazyBody}}())
+                     IdDict{IR.Equation, Union{Nothing, LazyBody}}(), passesFollow ? nothing : shared)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   #= the arrays of rolled components first (their elements may be another array's, kept beside them: rollComponents!) =#
   local rolledFirst::Vector{IR.Variable} = IR.Variable[v for v in variables if IR.isRolled(v.cref.parts[1].ty)]
@@ -263,14 +337,15 @@ function elements(variables::IR.VariableSet; passesFollow::Bool = false,
     local from = derivedFrom(v, variables)
     if from === nothing
       local sizes = knownSizes(v.ty, "the array $(v.name)")
-      local crefs = IR.ComponentRef[modelElementCref(v, index) for index in rowMajor(sizes)]
+      local kept::Union{Nothing, ArrayElements} = keptElements(E, v, nothing)
+      local crefs = kept === nothing ? IR.ComponentRef[modelElementCref(v, index) for index in rowMajor(sizes)] : kept.crefs
       #= a record field array of a parameter or a constant: its elements are variables already, the array kept beside
          them for a call's whole argument (expandRecordFieldArrays), as in the scalarized model; or elements of a rolled
          array (an instance's array kept beside it) =#
       local existing = count(c -> haskey(variables, c.name) || haskey(E.array, c.name), crefs)
       existing == length(crefs) && continue
       existing == 0 || throw(NotHandled("the array $(v.name), $(existing) of its $(length(crefs)) elements variables of their own"))
-      addElements!(E, v, sizes, crefs)
+      kept === nothing ? addElements!(E, v, sizes, crefs) : addElements!(E, v, kept)
     else
       push!(derived, (v, from[1], from[2]))
     end
@@ -332,8 +407,14 @@ the references of the elements of the array `of` it is the derivative of (`\$DER
 function addDerivedElements!(E::Elements, v::IR.Variable, operators::Vector{IR.CrefPart}, of::Symbol)::Nothing
   local sizes = knownSizes(v.ty, "the array $(v.name)")
   sizes == E.sizes[of] || throw(NotHandled("the array $(v.name) of other dimensions than $(of)'s"))
+  local base::Vector{Symbol} = E.elements[of]
+  local kept::Union{Nothing, ArrayElements} = keptElements(E, v, base)
+  if kept !== nothing
+    addElements!(E, v, kept)
+    return nothing
+  end
   local operated = (c::IR.ComponentRef) -> foldr(IR.withOperator, operators; init = c)
-  addElements!(E, v, sizes, IR.ComponentRef[operated(E.crefs[e]) for e in E.elements[of]])
+  addElements!(E, v, sizes, IR.ComponentRef[operated(E.crefs[e]) for e in base], base)
   return nothing
 end
 
@@ -356,7 +437,7 @@ made of), a new `Elements`; `E` not changed. NotHandled for an added array that 
 """
 function extendedElements(E::Elements, added::Vector{IR.Variable}, variables::IR.VariableSet)::Elements
   local out = Elements(copy(E.elements), copy(E.sizes), copy(E.array), copy(E.crefs), E.structural, E.passesFollow,
-                       E.arrayNames, E.plain, E.rows, E.lazy)
+                       E.arrayNames, E.plain, E.rows, E.lazy, E.shared)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   for v in added
     v.ty isa IR.T_ARRAY || continue
@@ -1116,42 +1197,107 @@ reading arrays by the elements).
 """
 function scalarVariables(variables::IR.VariableSet, E::Elements)::IR.VariableSet
   local out = IR.VariableSet()
+  local shared::Union{Nothing, ElementCache} = E.shared
   for v in variables
-    local a = v.attributes
-    #= a scalar, or an array whose elements are variables already (`elements`): itself =#
-    if !haskey(E.elements, v.name)
-      local attributes = IR.VariableAttributes(scalarOptional(a.start, E), scalarOptional(a.fixed, E), scalarOptional(a.nominal, E),
-                                               scalarOptional(a.min, E), scalarOptional(a.max, E), a.unit, a.displayUnit,
-                                               a.quantity, a.stateSelect)
-      push!(out, IR.Variable(v.cref, v.ty, v.kind, scalarOptional(v.binding, E), attributes, v.direction, v.isProtected,
-                             v.connector, v.source, v.origin))
+    #= as an earlier view of the reduction made them, where the variable and what it reads are as then =#
+    local kept::Union{Nothing, ElementVariables} = shared === nothing ? nothing : get(shared.variables, v, nothing)
+    if kept !== nothing && sameAsMade(kept, v, E)
+      for x::IR.Variable in kept.made
+        push!(out, variableCopy(x))
+      end
       continue
     end
-    local element = IR.elementType(v.ty)
-    #= external objects (a table of each of an array of components: the array code makes one per element,
-       `_objectElementRead`); clocks: variables of the scalar passes only (the array form has no element of them) =#
-    element isa Union{IR.ScalarType, IR.T_STRING} ||
-      element isa IR.T_EXTERNAL_OBJECT || (E.passesFollow && element isa IR.T_CLOCK) ||
-      throw(NotHandled("the array $(v.name) of $(element) elements"))
-    local (binding, start, fixed, nominal, low, high) =
-      (elementValue(v.binding, v, E), elementValue(a.start, v, E), elementValue(a.fixed, v, E), elementValue(a.nominal, v, E),
-       elementValue(a.min, v, E), elementValue(a.max, v, E))
-    for name in E.elements[v.name]
-      local index = E.array[name][2]
-      local attributes = IR.VariableAttributes(valueAt(start, index, E), valueAt(fixed, index, E), valueAt(nominal, index, E),
-                                               valueAt(low, index, E), valueAt(high, index, E), a.unit, a.displayUnit,
-                                               a.quantity, a.stateSelect)
-      push!(out, IR.Variable(E.crefs[name], element, elementKind(v.kind, index, E), valueAt(binding, index, E), attributes,
-                             v.direction, v.isProtected, v.connector, v.source, v.origin))
-    end
+    local made::Vector{IR.Variable} = elementVariables(v, E)
+    foreach((x::IR.Variable) -> push!(out, x), made)
+    #= kept as copies: a view's variables can become the model's (`splitArrays!`), which the commit changes =#
+    shared === nothing || (shared.variables[v] = madeOf(v, E, IR.Variable[variableCopy(x) for x in made]))
   end
   return out
+end
+
+"A new variable of the fields of `x`."
+variableCopy(x::IR.Variable)::IR.Variable =
+  IR.Variable(x.cref, x.ty, x.kind, x.binding, x.attributes, x.direction, x.isProtected, x.connector, x.source, x.origin)
+
+"The variables an element view has for `v`: itself for a scalar or an array whose elements are variables already, else its elements (`scalarVariables`)."
+function elementVariables(v::IR.Variable, E::Elements)::Vector{IR.Variable}
+  local out::Vector{IR.Variable} = IR.Variable[]
+  local a = v.attributes
+  #= a scalar, or an array whose elements are variables already (`elements`): itself =#
+  if !haskey(E.elements, v.name)
+    local attributes = IR.VariableAttributes(scalarOptional(a.start, E), scalarOptional(a.fixed, E), scalarOptional(a.nominal, E),
+                                             scalarOptional(a.min, E), scalarOptional(a.max, E), a.unit, a.displayUnit,
+                                             a.quantity, a.stateSelect)
+    push!(out, IR.Variable(v.cref, v.ty, v.kind, scalarOptional(v.binding, E), attributes, v.direction, v.isProtected,
+                           v.connector, v.source, v.origin))
+    return out
+  end
+  local element = IR.elementType(v.ty)
+  #= external objects (a table of each of an array of components: the array code makes one per element,
+     `_objectElementRead`); clocks: variables of the scalar passes only (the array form has no element of them) =#
+  element isa Union{IR.ScalarType, IR.T_STRING} ||
+    element isa IR.T_EXTERNAL_OBJECT || (E.passesFollow && element isa IR.T_CLOCK) ||
+    throw(NotHandled("the array $(v.name) of $(element) elements"))
+  local (binding, start, fixed, nominal, low, high) =
+    (elementValue(v.binding, v, E), elementValue(a.start, v, E), elementValue(a.fixed, v, E), elementValue(a.nominal, v, E),
+     elementValue(a.min, v, E), elementValue(a.max, v, E))
+  for name in E.elements[v.name]
+    local index = E.array[name][2]
+    local attributes = IR.VariableAttributes(valueAt(start, index, E), valueAt(fixed, index, E), valueAt(nominal, index, E),
+                                             valueAt(low, index, E), valueAt(high, index, E), a.unit, a.displayUnit,
+                                             a.quantity, a.stateSelect)
+    push!(out, IR.Variable(E.crefs[name], element, elementKind(v.kind, index, E), valueAt(binding, index, E), attributes,
+                           v.direction, v.isProtected, v.connector, v.source, v.origin))
+  end
+  return out
+end
+
+"""
+    madeOf(v, E, made) -> ElementVariables
+
+`made`, the element variables of `v` in the view of `E`, with what they were made of: the fields of `v`, its elements,
+and for each name its binding, attributes and kind read (the name itself and the array a reference is into) the
+elements of the array of that name and its structural value, as `E` has them.
+"""
+function madeOf(v::IR.Variable, E::Elements, made::Vector{IR.Variable})::ElementVariables
+  local names::Vector{Symbol} = Symbol[]
+  local read::Function = (@nospecialize(x::IR.Expression)) -> begin
+    if x isa IR.CREF
+      x.cref.name in names || push!(names, x.cref.name)
+      local array::Symbol = arrayNameOf(x.cref, E)
+      array in names || push!(names, array)
+    end
+    return nothing
+  end
+  local a::IR.VariableAttributes = v.attributes
+  for e::Union{Nothing, IR.Expression} in (v.binding, a.start, a.fixed, a.nominal, a.min, a.max)
+    e === nothing || IR.foreachExp(read, e)
+  end
+  IR.mapKindNames((x::Symbol) -> (x in names || push!(names, x); x), v.kind)
+  return ElementVariables(v.ty, v.kind, v.binding, v.attributes, v.direction, v.isProtected, v.connector,
+                          get(E.elements, v.name, nothing),
+                          Tuple{Symbol, Union{Nothing, Vector{Symbol}}}[(n, get(E.elements, n, nothing)) for n in names],
+                          Tuple{Symbol, Union{Nothing, Int}}[(n, get(E.structural, n, nothing)) for n in names], made)
+end
+
+"Whether the variable `v` and what it reads are, in the view of `E`, as when `kept` was made of it (`madeOf`)."
+function sameAsMade(kept::ElementVariables, v::IR.Variable, E::Elements)::Bool
+  (kept.ty === v.ty && kept.kind === v.kind && kept.binding === v.binding && kept.attributes === v.attributes &&
+   kept.direction === v.direction && kept.isProtected == v.isProtected && kept.connector === v.connector &&
+   kept.own === get(E.elements, v.name, nothing)) || return false
+  for (n::Symbol, then::Union{Nothing, Vector{Symbol}}) in kept.arrays
+    get(E.elements, n, nothing) === then || return false
+  end
+  for (n::Symbol, value::Union{Nothing, Int}) in kept.structural
+    get(E.structural, n, nothing) === value || return false
+  end
+  return true
 end
 
 "`E` for equations all written (no `Elements.rows`), its tables shared."
 written(E::Elements)::Elements =
   E.rows === nothing ? E :
-  Elements(E.elements, E.sizes, E.array, E.crefs, E.structural, E.passesFollow, E.arrayNames, E.plain, nothing, E.lazy)
+  Elements(E.elements, E.sizes, E.array, E.crefs, E.structural, E.passesFollow, E.arrayNames, E.plain, nothing, E.lazy, E.shared)
 
 "An equation's attributes `a` without the link to its derivative (an equation of the array model)."
 unlinked(a::IR.EquationAttributes)::IR.EquationAttributes = IR.EquationAttributes(a.kind, a.differentiated, nothing, a.derivativeLink)
@@ -1577,13 +1723,15 @@ model with several continuous partitions, clocked partitions or structural modes
 `scalarEquations!` does not handle. `passesFollow`: `model` is as lowered and the scalar passes follow (`Elements`).
 `cache`: the element equations of earlier views of the model taken and kept (`ScalarCache`); the views share them.
 `rows`: a shape table; with it the element equations of a for-equation's regular body are not written (`Scalarized`).
+`shared`: the elements and element variables of earlier views of the model in one reduction (`ElementCache`).
 """
 function scalarizeArrays(model::IR.Model; passesFollow::Bool = false,
                          cache::Union{Nothing, ScalarCache} = nothing,
-                         rows::Union{Nothing, EquationShapes} = nothing)::Scalarized
+                         rows::Union{Nothing, EquationShapes} = nothing,
+                         shared::Union{Nothing, ElementCache} = nothing)::Scalarized
   (length(model.continuous) == 1 && isempty(model.clocked) && isempty(model.modes)) ||
     throw(NotHandled("arrays in a model of several partitions or structural modes"))
-  local E::Elements = elements(model.variables; passesFollow, rows)
+  local E::Elements = elements(model.variables; passesFollow, rows, shared)
   local (partition::IR.Partition, origins::Vector{EquationOrigin}, starts::Vector{Int}) = scalarPartition(model.continuous[1], E, cache)
   local scalar::IR.Model = IR.Model(model.name, scalarVariables(model.variables, E), IR.Partition[partition], model.clocked,
                                     model.baseClocks, model.functions, model.initialMode, model.modes, model.transitions,

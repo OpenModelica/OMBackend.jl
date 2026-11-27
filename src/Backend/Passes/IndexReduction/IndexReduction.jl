@@ -87,6 +87,7 @@ import ..substituteIterators, ..foldSubscripts, ..expressionLargerThan, ..foldIn
        ..unsubscriptedName, ..variableNameOf, ..allSubscripts, ..recordEquations, ..constantRecord,
        ..bodyRecordEquations
 import ...envSwitch
+import DataStructures
 import ...LowerUtil: assignedCrefs
 import ..Evaluation: asRecord, divide, elementOf, evaluate, foldScalar, genericOffset,
        genericValues, ifThenElse, inlineBody, isLiteral, isOne, isZero, isZeroExp, literalCondition,

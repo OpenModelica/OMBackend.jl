@@ -655,36 +655,42 @@ function derivativesZeroedInArrays(model::IR.Model, view::Scalarized, values::St
     arrayOf[element] = array
   end
   local arrays::Set{Symbol} = Set{Symbol}()
-  #= a row not written (`Scalarized`): the variables the zeros take out of it are those they take out of the first
-     row of its shape whose references are zeros and variables alike (`zeroKey`), by its own names =#
+  #= by shape (the view's table): the variables the zeros take out of a row are those they take out of the first row
+     of its shape whose references are zeros and variables alike (`zeroKey`), by its own names; a row not written
+     (`Scalarized`) stays so =#
+  local shapes::Union{Nothing, EquationShapes} = view.elements.rows
   local templates::IdDict{ShapeClass, Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}}} =
     IdDict{ShapeClass, Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}}}()
   for r::Int in eachindex(rows)
     equations[view.origins[r].equation] isa IR.SCALAR_EQUATION && continue
+    (isassigned(rows, r) && !(rows[r] isa IR.SCALAR_EQUATION)) && continue
     local dropped::Vector{Symbol}
-    local shape::Union{Nothing, EquationShape} = isassigned(rows, r) ? nothing : rowShape!(view.elements.rows::EquationShapes, view, r)
-    if !isassigned(rows, r)
+    local shape::Union{Nothing, EquationShape} = shapes === nothing ? nothing : shapeAt!(shapes, rows, r)
+    if shape !== nothing
       local byKey::Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}} =
-        get!(() -> Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}}(), templates, (shape::EquationShape).class)
+        get!(() -> Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}}(), templates, shape.class)
       local key::Vector{UInt8} = zeroKey(shape.names, variables, values)
       if !haskey(byKey, key)
-        local taken::Vector{Symbol} = zeroedReads(writtenRow(view.elements.rows::EquationShapes, view, r), variables, values, view.elements)
+        local taken::Vector{Symbol} = zeroedReads(readRow(view, r), variables, values, view.elements)
         local positions::Vector{Int} = Int[IR.shapePosition(shape.names, n) for n in taken]
         byKey[key] = (all(>(0), positions) && !hasSubscripted(shape.class)) ? positions : nothing
       end
       local at::Union{Nothing, Vector{Int}} = byKey[key]
-      dropped = at === nothing ? zeroedReads(writtenRow(view.elements.rows::EquationShapes, view, r), variables, values, view.elements) :
-                Symbol[shape.names[k] for k in at]
+      dropped = at === nothing ? zeroedReads(readRow(view, r), variables, values, view.elements) : Symbol[shape.names[k] for k in at]
     else
-      local row::IR.Equation = rows[r]
-      row isa IR.SCALAR_EQUATION || continue
-      dropped = zeroedReads(row, variables, values, view.elements)
+      dropped = zeroedReads(rows[r]::IR.SCALAR_EQUATION, variables, values, view.elements)
     end
     for name::Symbol in dropped
       (variables[name].kind isa IR.STATE_DER && haskey(arrayOf, name)) && push!(arrays, arrayOf[name])
     end
   end
   return sort!(collect(arrays))
+end
+
+"The `r`-th element equation of `view` to read: itself, or one not written as a new equation (the view's stays unwritten)."
+function readRow(view::Scalarized, r::Int)::IR.SCALAR_EQUATION
+  local rows::Vector{IR.Equation} = view.model.continuous[1].equations
+  return isassigned(rows, r) ? rows[r]::IR.SCALAR_EQUATION : writtenRow(view.elements.rows::EquationShapes, view, r)
 end
 
 "The variables the parameters known as zero take out of the scalar equation `row` (`withoutKnownZeros`); none where they take none out or put one in."
@@ -1317,7 +1323,7 @@ function exposeArrayLinearConstraints!(model::IR.Model, view::Scalarized; cache:
     empty!(partition.equations)
     append!(partition.equations, unrolled)
     changed = true
-    view = scalarizeArrays(model; cache, rows = shapes)
+    view = scalarizeArrays(model; cache, rows = shapes, shared = view.elements.shared)
     constraints = linearConstraints(view.model, view.model.continuous[1]; shapes)
   end
   for (i::Int, constraint::IR.SCALAR_EQUATION) in constraints
@@ -1363,10 +1369,12 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
      leave the element equations of regular for-equation bodies unwritten (`rows`): a step reads their shapes, or
      writes those it reads one by one =#
   local shapes::EquationShapes = EquationShapes()
-  local view::Scalarized = scalarizeArrays(model; cache, rows = shapes)
+  #= and the elements and element variables of the arrays a step leaves as they are (`ElementCache`) =#
+  local shared::ElementCache = ElementCache()
+  local view::Scalarized = scalarizeArrays(model; cache, rows = shapes, shared)
   #= the equations as the plan's structure reads them (the terms of parameters known as zero) =#
-  dropKnownZeroTerms!(model, view) && (view = scalarizeArrays(model; cache, rows = shapes))
-  exposeArrayLinearConstraints!(model, view; cache) && (view = scalarizeArrays(model; cache, rows = shapes))
+  dropKnownZeroTerms!(model, view) && (view = scalarizeArrays(model; cache, rows = shapes, shared))
+  exposeArrayLinearConstraints!(model, view; cache) && (view = scalarizeArrays(model; cache, rows = shapes, shared))
   local partition::IR.Partition = view.model.continuous[1]
   #= the arrays of aliases read through representatives (`arrayAliasPlan`) where the plan differentiates anything
      (`differentiates`): MSL EngineV6 differentiates 4974 element rows instead of 7132, translated and first simulated
@@ -1398,7 +1406,7 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
     try
       local c::ArrayCommit = arrayCommit(model, model.continuous[1], view, written; chains)
       if afterSplit && dropFunctionZeroTerms!(model, view, written.known)
-        view = scalarizeArrays(model)
+        view = scalarizeArrays(model; shared)
         written = plan(view.model, view.model.continuous[1]; known = written.known, indexOne = true,
                        initialDerivatives = true, shapes)::Plan
         empty!(chains)
@@ -1455,7 +1463,8 @@ where there are none (the simulation code not loaded).
 """
 function knownPlan(model::IR.Model, view::Scalarized, shapes::EquationShapes = EquationShapes())::Tuple{Scalarized, Plan}
   local known::Dict{Symbol, IR.Expression} = simulationValues(view.model; shapes)
-  local v::Scalarized = (!isempty(known) && dropFunctionZeroTerms!(model, view, known)) ? scalarizeArrays(model) : view
+  local v::Scalarized = (!isempty(known) && dropFunctionZeroTerms!(model, view, known)) ?
+                        scalarizeArrays(model; shared = view.elements.shared) : view
   return (v, plan(v.model, v.model.continuous[1]; known, indexOne = true, initialDerivatives = true, shapes)::Plan)
 end
 
