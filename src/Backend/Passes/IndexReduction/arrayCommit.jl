@@ -819,8 +819,25 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
       current = differentiateEquation(current, seeds)
       push!(chain, current)
     end
+    #= by shape (`CheckTemplates`): an iteration whose row is another's renamed, its references' derivatives alike
+       (`checkKey`), and whose element equations of the array form's derivatives name the same derivative variables
+       (`derivativesAlike`), is that one's check renamed, which held; its row and derivatives are not written =#
+    local shapes::Union{Nothing, EquationShapes} = view.elements.rows
+    local viewEquations::Vector{IR.Equation} = view.model.continuous[1].equations
+    local placeholders::Dict{Symbol, Int} = Dict{Symbol, Int}(it => 1 for it in iterators)
+    local bodies::Vector{Union{Nothing, LazyBody}} = Union{Nothing, LazyBody}[
+      (shapes !== nothing && d isa IR.SCALAR_EQUATION) ? regularBody(d, placeholders, E) : nothing for d in chain]
+    local templates::CheckTemplates = CheckTemplates()
     local values = Dict{Symbol, Int}()
     for r in pathRows
+      local shape::Union{Nothing, EquationShape} = shapes === nothing ? nothing : shapeAt!(shapes, viewEquations, r)
+      local key::Vector{Int} = shape === nothing ? Int[] : checkKey(p, shape.names, count, elementVariables, known)
+      local at::IterationValues = IterationValues(iterators, view.origins[r].iteration)
+      if shape !== nothing
+        local byKey = get(templates, shape.class, nothing)
+        local alike::Union{Nothing, Vector{Vector{Tuple{Int, Int}}}} = byKey === nothing ? nothing : get(byKey, key, nothing)
+        (alike !== nothing && derivativesAlike(alike, shape.names, bodies, at, E, p.structure)) && continue
+      end
       foreach(((it, k),) -> (values[it] = k), zip(iterators, view.origins[r].iteration))
       local own::IR.Equation = inlineEquation(elementEquation!(view, r), functions)
       own = withoutKnownZeros(own, elementVariables, known, E)
@@ -832,10 +849,76 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
           throw(NotHandled("a for-equation whose derivative in array form is not the element's at " *
                            "$(view.origins[r].iteration): $(firstDifference(foldedLine(mine), foldedLine(own)))"))
       end
+      shape === nothing || keepCheck!(templates, shape, key, bodies, at, E, p.structure, count)
     end
     chains[path] = chain
   end
   return chains
+end
+
+"""
+    CheckTemplates()
+
+The iterations of a for-equation's body whose derivatives `forDerivatives` checked, by the shape class of the
+iteration's row and its key (`checkKey`): for each derivative of the array form and each reference of its element
+equation at that iteration (`lazyNames`), the position of a name of the row and the order of the derivative variable
+of it that the reference names. `nothing` for an iteration whose element equations name another reference, or are not
+those of a regular body.
+"""
+const CheckTemplates = IdDict{ShapeClass, Dict{Vector{Int}, Union{Nothing, Vector{Vector{Tuple{Int, Int}}}}}}
+
+"""
+What the references `names` of an iteration's row are to `forDerivatives`' check of its derivatives up to `order`:
+whether each is a parameter known as zero (`withoutKnownZeros`), and what each is to the plan's differentiation
+(`chainKey` with the plan's constants).
+"""
+function checkKey(p::Plan, names::Vector{Symbol}, order::Int, variables::IR.VariableSet, known::StartValues)::Vector{Int}
+  local key::Vector{Int} = Int[isKnownZero(n, variables, known) ? 1 : 0 for n in names]
+  append!(key, chainKey(p.structure, names, order, p.constants))
+  return key
+end
+
+"""
+Whether the element equations of the array form's derivatives (`bodies`, regular: `LazyBody`) at the iteration `at`
+name, reference by reference, the derivative variables of the row's `names` that `alike` tells (`CheckTemplates`).
+"""
+function derivativesAlike(alike::Vector{Vector{Tuple{Int, Int}}}, names::Vector{Symbol}, bodies::Vector{Union{Nothing, LazyBody}},
+                          at::IterationValues, E::Elements, s::Structure)::Bool
+  for (k::Int, slots::Vector{Tuple{Int, Int}}) in enumerate(alike)
+    local lazy::LazyBody = bodies[k]::LazyBody
+    local fixed::Int = length(lazy.fixed)
+    for (q::Int, (position::Int, order::Int)) in enumerate(slots)
+      local expected::Union{Nothing, Symbol} = derivedName(s, names[position], order)
+      expected === nothing && return false
+      local actual::Symbol
+      if q <= fixed
+        actual = lazy.fixed[q]
+      else
+        local element::Int = lazyElement(lazy, q - fixed, at)
+        element == 0 && return false
+        actual = E.elements[lazy.arrays[q - fixed]][element]
+      end
+      actual === expected || return false
+    end
+  end
+  return true
+end
+
+"The check of the iteration `at`, whose row has the shape `shape` and the key `key`, held: kept as the template of its class and key (`CheckTemplates`)."
+function keepCheck!(templates::CheckTemplates, shape::EquationShape, key::Vector{Int}, bodies::Vector{Union{Nothing, LazyBody}},
+                    at::IterationValues, E::Elements, s::Structure, order::Int)::Nothing
+  local byKey = get!(() -> Dict{Vector{Int}, Union{Nothing, Vector{Vector{Tuple{Int, Int}}}}}(), templates, shape.class)
+  haskey(byKey, key) && return nothing
+  byKey[key] = nothing
+  local alike::Vector{Vector{Tuple{Int, Int}}} = Vector{Tuple{Int, Int}}[]
+  for lazy::Union{Nothing, LazyBody} in bodies
+    (lazy !== nothing && lazyResolves(lazy, at)) || return nothing
+    local slots::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[derivedSlot(s, shape.names, n, order) for n in lazyNames(lazy, at, E)]
+    all(slot::Tuple{Int, Int} -> slot[1] > 0, slots) || return nothing
+    push!(alike, slots)
+  end
+  byKey[key] = alike
+  return nothing
 end
 
 """

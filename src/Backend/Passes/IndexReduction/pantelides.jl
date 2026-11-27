@@ -397,7 +397,7 @@ function differentiatedEquations(s::Structure, partition::IR.Partition, function
     n == 0 && continue
     local chain = IR.Equation[]
     #= the inlined form, as the structure read it =#
-    local current = inlineEquation(partition.equations[eq], seeds.functions)
+    local current = inlinedEquation!(s, eq, partition, seeds.functions)
     for j in 1:n
       local positions = Int[k for k in eachindex(byPosition) if byPosition[k] >= j]
       current = differentiateEquation(positionsOf(current, positions, byPosition, j), seeds)
@@ -406,6 +406,65 @@ function differentiatedEquations(s::Structure, partition::IR.Partition, function
     out[eq] = chain
   end
   return out
+end
+
+"""
+    derivedName(s, name, order) -> Union{Nothing, Symbol}
+
+The name of the `order`-th derivative variable of `name` in the structure `s` (`name` itself at order 0); `nothing`
+where the structure has none.
+"""
+function derivedName(s::Structure, name::Symbol, order::Int)::Union{Nothing, Symbol}
+  order == 0 && return name
+  local v::Int = get(s.index, name, 0)
+  for _ in 1:order
+    v == 0 && return nothing
+    v = s.derivative[v]
+  end
+  return v == 0 ? nothing : s.variables[v]
+end
+
+"The position among `names` and the order (at most `order`) of the derivative variable named `target` (`derivedName`); (0, 0) where it is none of them."
+function derivedSlot(s::Structure, names::Vector{Symbol}, target::Symbol, order::Int)::Tuple{Int, Int}
+  for (k::Int, n::Symbol) in enumerate(names), o::Int in 0:order
+    derivedName(s, n, o) === target && return (k, o)
+  end
+  return (0, 0)
+end
+
+"""
+    chainKey(s, names, order, constants) -> Vector{Int}
+
+What the references `names` of an equation are to its differentiation `order` times by the structure `s`
+(`derivativeSeeds` with `constants`): per name, -2 time, -3 a name outside the structure (no derivative), else the
+number of its derivative variables up to `order` (1000 more where the chain ends on one of `constants`); then which of
+those variables and derivative variables are the same ones. Two equations of one shape and one key have derivatives
+of one shape, their names the derivative variables at the same places (measured: making the derivatives by shape and
+renaming them saved nothing, EngineV6 85 MiB either way: the cost is the derivatives' size; the commit's check of each
+iteration needs none of them, `forDerivatives`).
+"""
+function chainKey(s::Structure, names::Vector{Symbol}, order::Int, constants::Set{Symbol})::Vector{Int}
+  local key::Vector{Int} = Int[]
+  local read::Vector{Int} = Int[]
+  for name::Symbol in names
+    local v::Int = get(s.index, name, 0)
+    if v == 0
+      push!(key, name === :time ? -2 : -3)
+      continue
+    end
+    local depth::Int = 0
+    push!(read, v)
+    while depth < order && s.derivative[v] != 0
+      v = s.derivative[v]
+      depth += 1
+      push!(read, v)
+    end
+    push!(key, depth + ((depth < order && s.variables[v] in constants) ? 1000 : 0))
+  end
+  for x::Int in read
+    push!(key, findfirst(==(x), read)::Int)
+  end
+  return key
 end
 
 """

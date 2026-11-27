@@ -191,7 +191,7 @@ function rowEquation(s::Structure, r::Int, partition::IR.Partition, differentiat
                      functions::Dict{Symbol, IR.ModelicaFunction})::IR.Equation
   local k = rowOrder(s, r)
   local eq = s.rows[r].equation
-  local e = k == 0 ? inlineEquation(partition.equations[eq], functions) : differentiated[eq][k]
+  local e = k == 0 ? inlinedEquation!(s, eq, partition, functions) : differentiated[eq][k]
   return e isa IR.IF_EQUATION ? ifPosition(e, positionIndex(s, r)) : e
 end
 

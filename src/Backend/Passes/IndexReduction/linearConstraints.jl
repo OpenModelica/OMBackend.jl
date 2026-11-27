@@ -205,8 +205,7 @@ end
 
 The linear row of the equations of a shape whose references are alike to `linearTerms!` (`linearKey`): whether they
 are linear; the coefficients added in order, each to the variable at a position among the shape's names; the known
-terms of the shape's first equation, and whether one of them reads a reference (`named`: renamed for another
-equation).
+terms, which read no reference (`named` false: the same for every equation of the class and key).
 """
 struct LinearTemplate
   linear::Bool
@@ -268,7 +267,7 @@ function templateRow!(templates::LinearTemplates, shape::EquationShape, i::Int, 
     row.coefficients[v] = get(row.coefficients, v, 0 // 1) + a
   end
   for (c::Rational{Int}, e::IR.Expression) in template.known
-    push!(row.known, (c, template.named ? renamed(e, shape.class.names, shape.names, shapes, variables) : e))
+    push!(row.known, (c, e))
   end
   return row
 end
@@ -286,8 +285,8 @@ end
 
 """
 The template of the class and key of `shape`, from `eq`, an equation of that shape and key written: its terms as
-`linearTerms!` adds them, by the positions of their variables among the shape's names. `nothing` where the known
-terms would need the class's first equation and `eq` is another (they are renamed from that one).
+`linearTerms!` adds them, by the positions of their variables among the shape's names. `nothing` where a known term
+reads a reference (another equation's reads its own).
 """
 function linearTemplate(eq::IR.SCALAR_EQUATION, shape::EquationShape, index::Dict{Symbol, Int}, resolve::Resolver,
                         values::StartValues)::Union{Nothing, LinearTemplate}
@@ -295,9 +294,9 @@ function linearTemplate(eq::IR.SCALAR_EQUATION, shape::EquationShape, index::Dic
   local linear::Bool = linearSides!(recorded, eq, index, resolve, values)
   linear || return LinearTemplate(false, recorded.terms, recorded.known, false)
   local named::Bool = any(((_, e),) -> IR.anyExp((x::IR.Expression) -> x isa IR.CREF, e), recorded.known)
-  #= known terms that read a reference are renamed from the class's first equation: `eq` must have its names =#
-  (named && shape.names != shape.class.names) && return nothing
-  return LinearTemplate(true, recorded.terms, recorded.known, named)
+  #= known terms that read a reference are another equation's with other references: read equation by equation =#
+  named && return nothing
+  return LinearTemplate(true, recorded.terms, recorded.known, false)
 end
 
 """

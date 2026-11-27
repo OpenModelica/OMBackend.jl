@@ -74,6 +74,27 @@ struct EquationShape
 end
 
 """
+    InlinedShape(same, lhs, rhs, names, references, from, parts)
+
+The first equation of a shape class with its calls inlined (index reduction's `inlineEquation`), for the others of
+the class: `same`, inlining leaves it as it is; else its sides, its references' `names`, the first node of each
+(`references`), and what each is made of: the reference of the equation at the position `from`, with the parts
+`parts` after its own (a field or an element of a record or array passed to a function; none: that reference
+itself). Another equation of the class inlines to these sides with its own references in place (`inlinedByShape`):
+inlining reads an equation's form, not its names (MSL EngineV6: 150 KB allocated to inline one side that calls a
+MultiBody function, the result a few nodes).
+"""
+struct InlinedShape
+  same::Bool
+  lhs::IR.Expression
+  rhs::IR.Expression
+  names::Vector{Symbol}
+  references::Vector{IR.Expression}
+  from::Vector{Int}
+  parts::Vector{Vector{IR.CrefPart}}
+end
+
+"""
     RowSource
 
 What stands for the equations of a vector of equations that are not written (places of it not assigned): for the
@@ -100,11 +121,12 @@ struct EquationShapes
   sources::IdDict{Vector{IR.Equation}, RowSource}
   crefs::Dict{Symbol, IR.ComponentRef}
   derivatives::Dict{Symbol, Symbol}
+  inlined::IdDict{ShapeClass, Union{Nothing, InlinedShape}}
 end
 
 EquationShapes() = EquationShapes(IdDict{IR.Equation, EquationShape}(), Dict{UInt, Vector{ShapeClass}}(),
                                   IdDict{Vector{IR.Equation}, RowSource}(), Dict{Symbol, IR.ComponentRef}(),
-                                  Dict{Symbol, Symbol}())
+                                  Dict{Symbol, Symbol}(), IdDict{ShapeClass, Union{Nothing, InlinedShape}}())
 
 "The classes of `shapes`."
 classesOf(shapes::EquationShapes)::Vector{ShapeClass} = reduce(vcat, values(shapes.byHash); init = ShapeClass[])

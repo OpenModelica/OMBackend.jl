@@ -92,7 +92,136 @@ mutable struct Structure
   incidence::Vector{Vector{Int}}
   differentiated::Vector{Int}
   origin::Vector{Int}
+  inlined::Dict{Int, IR.Equation}
+  shapes::EquationShapes
 end
+
+"""
+    inlinedEquation!(s, eq, partition, functions) -> Equation
+
+The `eq`-th equation of `partition`, the one `s` is the structure of, with its calls inlined (`inlineEquation`), made
+once and kept in `s`: the differentiated equations, the start values carried through the equations and the generic
+point each read it (MSL EngineV6: the 10498 equations inlined again for the carried start values, 193 of the 233 MiB
+of the choice of dummy derivatives). Read only: the passes share it.
+"""
+function inlinedEquation!(s::Structure, eq::Int, partition::IR.Partition, functions::Dict{Symbol, IR.ModelicaFunction})::IR.Equation
+  local kept::Union{Nothing, IR.Equation} = get(s.inlined, eq, nothing)
+  kept === nothing || return kept
+  local e::IR.Equation = partition.equations[eq]
+  local byShape::Union{Nothing, IR.Equation} = inlinedByShape(s.shapes, e, functions)
+  local made::IR.Equation = byShape === nothing ? inlineEquation(e, functions) : byShape
+  s.inlined[eq] = made
+  return made
+end
+
+"""
+    inlinedByShape(shapes, e, functions) -> Union{Nothing, Equation}
+
+`inlineEquation` of the scalar equation `e` from its shape class's first equation inlined (`InlinedShape`, made once
+per class): that one's sides with the references of `e` in place, a field or element of one by the same parts after
+it. `nothing` where `e` has no shape, the class's inlined form names a reference this does not tell, or `e` names a
+variable by references that differ (`ownReferences`): inlined itself then.
+"""
+function inlinedByShape(shapes::EquationShapes, @nospecialize(e::IR.Equation), functions::Dict{Symbol, IR.ModelicaFunction})::Union{Nothing, IR.Equation}
+  local shape::Union{Nothing, EquationShape} = shapeOf!(shapes, e)
+  shape === nothing && return nothing
+  local class::ShapeClass = shape.class
+  haskey(shapes.inlined, class) || (shapes.inlined[class] = inlinedShape(shapes, class, functions))
+  local template::Union{Nothing, InlinedShape} = shapes.inlined[class]
+  template === nothing && return nothing
+  local eq::IR.SCALAR_EQUATION = e::IR.SCALAR_EQUATION
+  template.same && return eq
+  local own::Union{Nothing, Vector{IR.Expression}} = ownReferences(eq, shape.names)
+  own === nothing && return nothing
+  local nodes::Vector{IR.Expression} = Vector{IR.Expression}(undef, length(template.names))
+  for j::Int in eachindex(nodes)
+    local base::IR.CREF = own[template.from[j]]::IR.CREF
+    nodes[j] = isempty(template.parts[j]) ? base :
+               IR.CREF(IR.ComponentRef(IR.CrefPart[base.cref.parts; template.parts[j]]), (template.references[j]::IR.CREF).ty)
+  end
+  return IR.SCALAR_EQUATION(withReferences(template.lhs, template.names, nodes), withReferences(template.rhs, template.names, nodes),
+                            eq.ty, eq.source, eq.attributes)
+end
+
+"The `InlinedShape` of `class`: its first equation inlined, each reference of the result told by one of the equation's; `nothing` where one is not."
+function inlinedShape(shapes::EquationShapes, class::ShapeClass, functions::Dict{Symbol, IR.ModelicaFunction})::Union{Nothing, InlinedShape}
+  local leading::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION(class.lhs, class.rhs, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES)
+  local inlined::IR.SCALAR_EQUATION = inlineEquation(leading, functions)::IR.SCALAR_EQUATION
+  (inlined.lhs === class.lhs && inlined.rhs === class.rhs) &&
+    return InlinedShape(true, class.lhs, class.rhs, class.names, IR.Expression[], Int[], Vector{IR.CrefPart}[])
+  local own::Union{Nothing, Vector{IR.Expression}} = ownReferences(leading, class.names)
+  own === nothing && return nothing
+  local made::Union{Nothing, EquationShape} = shapeOf!(shapes, inlined)
+  made === nothing && return nothing
+  local references::Union{Nothing, Vector{IR.Expression}} = ownReferences(inlined, made.names)
+  references === nothing && return nothing
+  local from::Vector{Int} = Int[]
+  local parts::Vector{Vector{IR.CrefPart}} = Vector{IR.CrefPart}[]
+  for reference::IR.Expression in references
+    local result::Vector{IR.CrefPart} = (reference::IR.CREF).cref.parts
+    #= a subscript that is no literal reads a reference of its own: not told by the parts =#
+    isempty(IR.openSubscripts(reference.cref)) || return nothing
+    #= the equation's reference whose parts are the first of the result's: the longest =#
+    local (best::Int, length_::Int) = (0, 0)
+    for (k::Int, x::IR.Expression) in enumerate(own)
+      local given::Vector{IR.CrefPart} = (x::IR.CREF).cref.parts
+      (length(given) > length_ && length(given) <= length(result) && isempty(IR.openSubscripts(x.cref)) &&
+       all(i::Int -> sameCrefPart(given[i], result[i]), eachindex(given))) || continue
+      (best, length_) = (k, length(given))
+    end
+    best == 0 && return nothing
+    #= the same reference: the equation's own node, of its type =#
+    (length_ == length(result) && !isequal((own[best]::IR.CREF).ty, reference.ty)) && return nothing
+    push!(from, best)
+    push!(parts, result[(length_ + 1):end])
+  end
+  return InlinedShape(false, inlined.lhs, inlined.rhs, made.names, references, from, parts)
+end
+
+"""
+    ownReferences(e, names) -> Union{Nothing, Vector{IR.Expression}}
+
+The reference of `e` to each of `names` (its shape's): the node itself. `nothing` where `e` names one of them by two
+references that are not the same (their parts or types differ): which one a renamed form takes is then not told by
+name.
+"""
+function ownReferences(e::IR.SCALAR_EQUATION, names::Vector{Symbol})::Union{Nothing, Vector{IR.Expression}}
+  local nodes::Vector{IR.Expression} = Vector{IR.Expression}(undef, length(names))
+  local uniform::Base.RefValue{Bool} = Ref(true)
+  local visit::Function = (@nospecialize(x::IR.Expression)) -> begin
+    x isa IR.CREF || return nothing
+    local k::Int = IR.shapePosition(names, x.cref.name)
+    k == 0 && return nothing
+    if !isassigned(nodes, k)
+      nodes[k] = x
+    elseif nodes[k] !== x && !sameReference(nodes[k]::IR.CREF, x)
+      uniform[] = false
+    end
+    return nothing
+  end
+  IR.foreachExp(visit, e.lhs)
+  IR.foreachExp(visit, e.rhs)
+  (uniform[] && all(k::Int -> isassigned(nodes, k), eachindex(nodes))) || return nothing
+  return nodes
+end
+
+"Whether two references are the same node for node: their types and their parts (`sameCrefPart`)."
+sameReference(a::IR.CREF, b::IR.CREF)::Bool =
+  isequal(a.ty, b.ty) && length(a.cref.parts) == length(b.cref.parts) &&
+  all(i::Int -> sameCrefPart(a.cref.parts[i], b.cref.parts[i]), eachindex(a.cref.parts))
+
+"`e` with each reference named the k-th of `from` replaced by the k-th of `nodes`."
+function withReferences(e::IR.Expression, from::Vector{Symbol}, nodes::Vector{IR.Expression})::IR.Expression
+  local replace::Function = (@nospecialize(x::IR.Expression)) -> begin
+    x isa IR.CREF || return x
+    local k::Int = IR.shapePosition(from, x.cref.name)
+    return k == 0 ? x : nodes[k]
+  end
+  return IR.mapExp(replace, e)
+end
+
+"Whether two parts of references are the same: name, subscripts and type."
+sameCrefPart(a::IR.CrefPart, b::IR.CrefPart)::Bool = a.name === b.name && a.subscripts == b.subscripts && a.ty == b.ty
 
 "The number of times `v` is a derivative: 0 for a variable, 1 for a derivative, ..."
 function derivativeOrder(s::Structure, v::Int)::Int
@@ -551,7 +680,8 @@ function Structure(variables::IR.VariableSet, partition::IR.Partition, functions
                    shapes::EquationShapes = EquationShapes())::Structure
   local functionsByName = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in functions)
   local discretes = discreteTargets(partition)
-  local s::Structure = Structure(Symbol[], IR.ComponentRef[], Dict{Symbol, Int}(), Int[], Int[], Row[], Vector{Int}[], Int[], Int[])
+  local s::Structure = Structure(Symbol[], IR.ComponentRef[], Dict{Symbol, Int}(), Int[], Int[], Row[], Vector{Int}[], Int[], Int[],
+                                 Dict{Int, IR.Equation}(), shapes)
   for v in variables
     isContinuousVariable(v, discretes) && addVariable!(s, v.cref)
   end
