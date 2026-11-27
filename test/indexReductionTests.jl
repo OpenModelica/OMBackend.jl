@@ -791,6 +791,16 @@ end
     @test length(sides) == 30
     @test all(((e, values),) -> string(_IRd.scalarExpression(e, values, E)) == string(general(e, values)), sides)
     @test string(_IRd.scalarExpression(byName["x[(i - 1)]"], Dict(:i => 3), E)) == "x[2]"
+    #= a plain side (nothing to select or expand: the mapping of its references alone) in one walk gives the same;
+       a subscript outside its dimension is refused as before; a scalar product is not plain =#
+    @test count(((e, _),) -> _IRd.isPlain(e), sides) >= 20
+    @test all(((e, values),) -> !_IRd.isPlain(e) ||
+                                string(_IRd.equationExpression(e, values, E; plain = true)) == string(general(e, values)), sides)
+    @test _IRd.plainScalarExpression(before, Dict(:i => 3), E)[2] && !_IRd.plainScalarExpression(before, Dict(:k => 3), E)[2]
+    @test_throws _IRd.NotHandled _IRd.equationExpression(before, Dict(:i => 1), E; plain = true)
+    @test !_IRd.isPlain(_IRM.BINARY(before, _IRM.SCALAR_PRODUCT, before, _IRM.T_REAL()))
+    local first::_IRM.SCALAR_EQUATION = only(filter(eq -> eq isa _IRM.SCALAR_EQUATION, equations))
+    @test _IRd.plainSides(first, E) == (true, true) && haskey(E.plain, first)
   end
 
   @testset "element view after a split: made from the view before (splitView)" begin

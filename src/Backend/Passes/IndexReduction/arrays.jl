@@ -50,7 +50,8 @@ scalarization does: a reference by a subscript known at run time only (`chooseRu
 of a call (`fieldEquations`). The view the array form's index reduction plans on does not. `structural[p]` the value
 of the structural Integer parameter `p` (`structuralValues`): a range over it (`1:N`) has its translated value.
 `arrayNames`: the array a reference of several parts is into, by its parts (their identity; `arrayNameOf`): the
-references of a for-equation's body are the same at every iteration, and the name is made once.
+references of a for-equation's body are the same at every iteration, and the name is made once. `plain`: whether the
+sides of a scalar equation are plain (`isPlain`), by the equation (its identity), found once for all its iterations.
 """
 struct Elements
   elements::Dict{Symbol, Vector{Symbol}}
@@ -60,6 +61,7 @@ struct Elements
   structural::Dict{Symbol, Int}
   passesFollow::Bool
   arrayNames::IdDict{Vector{IR.CrefPart}, Symbol}
+  plain::IdDict{IR.Equation, Tuple{Bool, Bool}}
 end
 
 """
@@ -181,7 +183,7 @@ already (a record field array of a parameter, `expandRecordFieldArrays`). `passe
 function elements(variables::IR.VariableSet; passesFollow::Bool = false)::Elements
   local E = Elements(Dict{Symbol, Vector{Symbol}}(), Dict{Symbol, Vector{Int}}(), Dict{Symbol, Tuple{Symbol, Vector{Int}}}(),
                      Dict{Symbol, IR.ComponentRef}(), structuralValues(variables), passesFollow,
-                     IdDict{Vector{IR.CrefPart}, Symbol}())
+                     IdDict{Vector{IR.CrefPart}, Symbol}(), IdDict{IR.Equation, Tuple{Bool, Bool}}())
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   #= the arrays of rolled components first (their elements may be another array's, kept beside them: rollComponents!) =#
   local rolledFirst::Vector{IR.Variable} = IR.Variable[v for v in variables if IR.isRolled(v.cref.parts[1].ty)]
@@ -284,7 +286,7 @@ made of), a new `Elements`; `E` not changed. NotHandled for an added array that 
 """
 function extendedElements(E::Elements, added::Vector{IR.Variable}, variables::IR.VariableSet)::Elements
   local out = Elements(copy(E.elements), copy(E.sizes), copy(E.array), copy(E.crefs), E.structural, E.passesFollow,
-                       E.arrayNames)
+                       E.arrayNames, E.plain)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   for v in added
     v.ty isa IR.T_ARRAY || continue
@@ -779,12 +781,68 @@ function vectorSize(ty::IR.ModelicaType)::Union{Nothing, Int}
 end
 
 """
-    equationExpression(e, values, E) -> Expression
+    isPlain(e) -> Bool
+
+Whether the scalarization of `e` is the mapping of its references alone: it has no node the scalarization selects
+from or expands (`selectedPart`, `scalarExpression`: an if-expression, a subscripted value, an array constructor, a
+reduction, a scalar product). Most equations are: MSL EngineV6, 31402 sides, a view of four walks a side.
+"""
+isPlain(e::IR.Expression)::Bool =
+  !IR.anyExp((x::IR.Expression) -> x isa Union{IR.IF_EXPRESSION, IR.SUBSCRIPTED, IR.ARRAY_CONSTRUCTOR, IR.REDUCTION} ||
+                                   (x isa IR.BINARY && x.op == IR.SCALAR_PRODUCT), e)
+
+"Whether the sides of the scalar equation `eq` are plain (`isPlain`), kept by the equation in `E.plain`."
+function plainSides(eq::IR.SCALAR_EQUATION, E::Elements)::Tuple{Bool, Bool}
+  local known::Union{Nothing, Tuple{Bool, Bool}} = get(E.plain, eq, nothing)
+  known === nothing || return known
+  local sides::Tuple{Bool, Bool} = (isPlain(eq.lhs), isPlain(eq.rhs))
+  E.plain[eq] = sides
+  return sides
+end
+
+"""
+    plainScalarExpression(e, values, E) -> Tuple{Expression, Bool}
+
+`scalarExpression` of a plain `e` (`isPlain`) in one walk: an iterator by its value, a reference into an array at
+subscripts known at `values` by its element variable from the table (`directElement`: the index mapping), another
+reference as the general way maps it (`withIterators`' reference, then `elementReference`). With nothing to select
+or expand, the general way's other walks change nothing. Whether every subscripted reference was taken from the
+table: then none is left by a subscript that is not literal (`danglingReference` has nothing to find).
+"""
+function plainScalarExpression(e::IR.Expression, values::Dict{Symbol, Int}, E::Elements)::Tuple{IR.Expression, Bool}
+  local direct::Base.RefValue{Bool} = Ref(true)
+  local scalar::IR.Expression = IR.mapExpTopDown(e) do x
+    x isa IR.CREF || return (x, true)
+    (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
+      return (IR.INTEGER(values[x.cref.name]), false)
+    IR.hasSubscripts(x.cref) || return (elementReference(x, E), false)
+    local element::Union{Nothing, IR.CREF} = directElement(x, values, E)
+    element === nothing || return (element, false)
+    direct[] = false
+    isempty(values) && return (elementReference(x, E), false)
+    local parts::Vector{IR.CrefPart} =
+      IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
+                                                   for s in p.subscripts], p.ty) for p in x.cref.parts]
+    return (elementReference(IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), E), false)
+  end
+  return (scalar, direct[])
+end
+
+"""
+    equationExpression(e, values, E; plain = false) -> Expression
 
 `scalarExpression` of an expression of an equation, which may not keep a reference to an array by a subscript
 that is not literal (`danglingReference`): NotHandled for one, unless the scalar passes follow (`E.passesFollow`).
+`plain`: `e` is plain (`isPlain`), scalarized in one walk (`plainScalarExpression`).
 """
-function equationExpression(e::IR.Expression, values::Dict{Symbol, Int}, E::Elements)::IR.Expression
+function equationExpression(e::IR.Expression, values::Dict{Symbol, Int}, E::Elements; plain::Bool = false)::IR.Expression
+  if plain
+    local (mapped::IR.Expression, direct::Bool) = plainScalarExpression(e, values, E)
+    (direct || E.passesFollow) && return mapped
+    local left::Union{Nothing, Symbol} = danglingReference(mapped, E)
+    left === nothing || throw(NotHandled("the reference $(left) to an array by a subscript that is not constant"))
+    return mapped
+  end
   local scalar = scalarExpression(e, values, E)
   E.passesFollow && return scalar
   local dangling = danglingReference(scalar, E)
@@ -1049,8 +1107,10 @@ end
 
 function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrigin}, eq::IR.SCALAR_EQUATION,
                           origin::EquationOrigin, values::Dict{Symbol, Int}, E::Elements)::Nothing
-  local lhs::IR.Expression = withoutEmptyTargets(equationExpression(eq.lhs, values, E))
-  push!(out, IR.SCALAR_EQUATION(lhs, equationExpression(eq.rhs, values, E), eq.ty, eq.source, unlinked(eq.attributes)))
+  local (plainLhs::Bool, plainRhs::Bool) = plainSides(eq, E)
+  local lhs::IR.Expression = withoutEmptyTargets(equationExpression(eq.lhs, values, E; plain = plainLhs))
+  push!(out, IR.SCALAR_EQUATION(lhs, equationExpression(eq.rhs, values, E; plain = plainRhs), eq.ty, eq.source,
+                                unlinked(eq.attributes)))
   push!(origins, origin)
   return nothing
 end

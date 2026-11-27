@@ -460,7 +460,7 @@ equations are taken again (`scalarPartition`, from `cache` but for the unrolled 
 function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache::Union{Nothing, ScalarCache})::Scalarized
   local old::Elements = view.elements
   local E::Elements = Elements(copy(old.elements), copy(old.sizes), copy(old.array), copy(old.crefs), old.structural,
-                               old.passesFollow, old.arrayNames)
+                               old.passesFollow, old.arrayNames, old.plain)
   for a::Symbol in split
     for n::Symbol in old.elements[a]
       delete!(E.array, n)
