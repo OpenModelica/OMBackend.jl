@@ -56,7 +56,8 @@ export traverseFields, traverseField, traverseElements
     traverseFields(x, recur, arg) -> (x2, arg2)
 
 `x` with each of its fields traversed by `traverseField(value, recur, arg)`, in declaration
-order, `arg` threaded through. An immutable `x` (a value) is rebuilt by its default constructor
+order, `arg` threaded through (of its type `A`: a child's traversal by dynamic dispatch, an abstract field's,
+leaves it known). An immutable `x` (a value) is rebuilt by its default constructor
 if a field changed, else returned itself (`===`); a mutable `x` (an entity, OMJLIR's
 equations) has its changed fields set in place and is returned itself.
 """
@@ -74,7 +75,7 @@ equations) has its changed fields set in place and is returned itself.
     :($(foldl((l, r) -> :($l && $r), unchanged; init = true)) ? x : $T($(values...)))
   end
   return quote
-    a = arg
+    local a::A = arg
     $(traversals...)
     return ($result, a)
   end
@@ -97,7 +98,7 @@ if none changed, else a new vector of the same element type.
 """
 function traverseElements(xs::Vector{T}, recur::R, arg::A) where {T, R, A}
   local out::Union{Nothing, Vector{T}} = nothing
-  local a = arg
+  local a::A = arg
   for i in eachindex(xs)
     local (y, a2) = traverseField(xs[i], recur, a)
     a = a2

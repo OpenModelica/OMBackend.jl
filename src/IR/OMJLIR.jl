@@ -1840,10 +1840,42 @@ const TraversalContainer = Union{Iterator, StatementBranch, WhenBranch, Equation
 
 #= A component reference holds its subscripts (its own rule below). Anything else (types,
    attributes, an equation's derivative link) is a leaf, kept. =#
-Traversal.traverseField(x::TraversalChild, recur::R, arg::A) where {R, A} = recur(x, arg)
+Traversal.traverseField(@nospecialize(x::TraversalChild), recur::R, arg::A) where {R, A} = recur(x, arg)
 Traversal.traverseField(x::TraversalContainer, recur::R, arg::A) where {R, A} = traverseFields(x, recur, arg)
 Traversal.traverseField(xs::Vector{<:Union{TraversalChild, TraversalContainer, ComponentRef}}, recur::R, arg::A) where {R, A} =
   traverseElements(xs, recur, arg)
+
+"""
+Subscripts, each by a branch per type (`traverseElements` otherwise): a subscript's traversal by dynamic dispatch on
+the abstract element type, or one returning a tuple of it, boxes what it returns (a tuple of an abstract type is not
+concrete).
+"""
+function Traversal.traverseField(subscripts::Vector{Subscript}, recur::R, arg::A) where {R, A}
+  local out::Union{Nothing, Vector{Subscript}} = nothing
+  local a::A = arg
+  for i in eachindex(subscripts)
+    local s::Subscript = subscripts[i]
+    local y::Subscript = s
+    #= a subscript kept as it is where it did not change (a new one is boxed to be stored) =#
+    if s isa INDEX
+      local (index::INDEX, ai::A) = traverseFields(s, recur, a)
+      a = ai
+      index === s || (y = index)
+    elseif s isa SLICE
+      local (slice::SLICE, as::A) = traverseFields(s, recur, a)
+      a = as
+      slice === s || (y = slice)
+    elseif !(s isa WHOLE)
+      local (other, ao) = traverseFields(s, recur, a)
+      (y, a) = (other::Subscript, ao::A)
+    end
+    if out === nothing && y !== s
+      out = copy(subscripts)
+    end
+    out === nothing || (out[i] = y)
+  end
+  return (out === nothing ? subscripts : out, a)
+end
 
 "A component reference: its parts' subscripts traversed, its flat name following them."
 function Traversal.traverseField(cref::ComponentRef, recur::R, arg::A) where {R, A}
@@ -1857,7 +1889,10 @@ end
    copy of that code for each node type it meets. Untyped, there is one copy per wrapper and node type, compiled with
    the package. The function is then called by dynamic dispatch, once per node, and what it returns is asserted.
    Mutable: a wrapper is made once per traversal and passed as it is (an immutable one with an untyped field is boxed
-   at each dynamic call). =#
+   at each dynamic call). A child goes to `recur` as it is (`@nospecialize`: a static call), and each node once to the
+   code of its type (`_visitFields`, `_anyFields`, `_mappedFields`), which returns nothing, a truth value or a new
+   node: a call by dynamic dispatch that returns a tuple, or the node it was given, boxes it again (MSL EngineV6: a
+   walk 323 bytes a node; now none). =#
 
 """
     mapChildren(g, e)
@@ -1871,7 +1906,7 @@ mapChildren(@nospecialize(g), @nospecialize(e::Expression))::Expression = first(
 mutable struct _Apply
   const g::Any
 end
-(m::_Apply)(x::Expression, a::Nothing) = (m.g(x)::Expression, a)
+(m::_Apply)(@nospecialize(x::Expression), a::Nothing) = (m.g(x)::Expression, a)
 
 """
     mapExp(f, e)
@@ -1885,12 +1920,21 @@ mapExp(@nospecialize(f), @nospecialize(e::Expression))::Expression = _mapExp(_Ma
 mutable struct _MapExp
   const f::Any
 end
-(m::_MapExp)(x::Expression, a::Nothing) = (_mapExp(m, x), a)
+(m::_MapExp)(@nospecialize(x::Expression), a::Nothing) = (_mapExp(m, x), a)
 (m::_MapExp)(x::Statement, a::Nothing) = (_mapFields(m, x)::Statement, a)
 (m::_MapExp)(x::Equation, a::Nothing) = (_mapFields(m, x)::Equation, a)
 
 "`mapExp` by its wrapper: the children of `e` mapped, then `m.f` of the result."
-_mapExp(m::_MapExp, e::Expression)::Expression = m.f(first(traverseFields(e, m, nothing)))::Expression
+function _mapExp(m::_MapExp, @nospecialize(e::Expression))::Expression
+  local mapped::Union{Nothing, Expression} = _mappedFields(m, e)
+  return m.f(mapped === nothing ? e : mapped)::Expression
+end
+
+"`e` with its children mapped by `m`, compiled per node type; `nothing` where none changed (`e` returned would be boxed again)."
+function _mappedFields(m::_MapExp, e::Expression)::Union{Nothing, Expression}
+  local r::Expression = first(traverseFields(e, m, nothing))
+  return r === e ? nothing : r
+end
 
 "A statement or an equation with its fields mapped by `m` (an equation in place)."
 _mapFields(m::_MapExp, x::Union{Statement, Equation}) = first(traverseFields(x, m, nothing))
@@ -1907,7 +1951,7 @@ mapExpTopDown(@nospecialize(f), @nospecialize(e::Expression))::Expression = _map
 mutable struct _TopDown
   const f::Any
 end
-(m::_TopDown)(x::Expression, a::Nothing) = (_mapExpTopDown(m, x), a)
+(m::_TopDown)(@nospecialize(x::Expression), a::Nothing) = (_mapExpTopDown(m, x), a)
 
 "`mapExpTopDown` by its wrapper: one method for every node type, the node traversed is the one `m.f` returns."
 function _mapExpTopDown(m::_TopDown, @nospecialize(e::Expression))::Expression
@@ -1917,7 +1961,16 @@ function _mapExpTopDown(m::_TopDown, @nospecialize(e::Expression))::Expression
 end
 
 "`e` with its children mapped top-down."
-_mapChildrenTopDown(m::_TopDown, @nospecialize(e::Expression))::Expression = first(traverseFields(e, m, nothing))
+function _mapChildrenTopDown(m::_TopDown, @nospecialize(e::Expression))::Expression
+  local mapped::Union{Nothing, Expression} = _mappedTopDown(m, e)
+  return mapped === nothing ? e : mapped
+end
+
+"`e` with its children mapped top-down by `m`, compiled per node type; `nothing` where none changed (`_mappedFields`)."
+function _mappedTopDown(m::_TopDown, e::Expression)::Union{Nothing, Expression}
+  local r::Expression = first(traverseFields(e, m, nothing))
+  return r === e ? nothing : r
+end
 
 """
     foreachExp(f, e)
@@ -1930,15 +1983,18 @@ foreachExp(@nospecialize(f), @nospecialize(e::Expression))::Nothing = _foreachEx
 mutable struct _VisitChild
   const f::Any
 end
-(v::_VisitChild)(x::Expression, a::Nothing) = (_foreachExp(v, x); (x, a))
-(v::_VisitChild)(x::Expression)::Nothing = _foreachExp(v, x)
+(v::_VisitChild)(@nospecialize(x::Expression), a::Nothing) = (_foreachExp(v, x); (x, a))
+(v::_VisitChild)(@nospecialize(x::Expression))::Nothing = _foreachExp(v, x)
 
 "`foreachExp` by its wrapper."
-function _foreachExp(v::_VisitChild, e::Expression)::Nothing
+function _foreachExp(v::_VisitChild, @nospecialize(e::Expression))::Nothing
   v.f(e)
-  traverseFields(e, v, nothing)
+  _visitFields(v, e)
   return nothing
 end
+
+"The children of `e` visited by `v`, compiled per node type."
+_visitFields(v::_VisitChild, e::Expression)::Nothing = (traverseFields(e, v, nothing); nothing)
 
 """
     anyExp(p, e)
@@ -1952,13 +2008,16 @@ anyExp(@nospecialize(p), @nospecialize(e::Expression))::Bool = _anyExp(_Any(p), 
 mutable struct _Any
   const p::Any
 end
-(s::_Any)(x::Expression, found::Bool) = (x, found || _anyExp(s, x))
+(s::_Any)(@nospecialize(x::Expression), found::Bool) = (x, found || _anyExp(s, x))
 
 "`anyExp` by its wrapper."
-function _anyExp(s::_Any, e::Expression)::Bool
+function _anyExp(s::_Any, @nospecialize(e::Expression))::Bool
   (s.p(e)::Bool) && return true
-  return last(traverseFields(e, s, false))
+  return _anyFields(s, e)
 end
+
+"Whether `p` of `s` holds in a child of `e`, compiled per node type."
+_anyFields(s::_Any, e::Expression)::Bool = last(traverseFields(e, s, false))
 
 """
     anyExp(p, x::Union{Statement, Equation})
@@ -2037,7 +2096,7 @@ foreachRootExp(@nospecialize(f),
 mutable struct _RootVisit
   const f::Any
 end
-(v::_RootVisit)(e::Expression, a::Nothing) = (v.f(e); (e, a))
+(v::_RootVisit)(@nospecialize(e::Expression), a::Nothing) = (v.f(e); (e, a))
 (v::_RootVisit)(x::Union{Statement, Equation}, a::Nothing) = (_foreachRootExp(v, x); (x, a))
 
 "`foreachRootExp` by its wrapper; a reinit's state as a reference."

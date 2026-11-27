@@ -43,7 +43,7 @@ const TraversalChild = Union{Exp, Statement}
 const TraversalContainer = Union{Iterator, Branch, WHEN_STMTS, Equation, Construct}
 
 #= Anything else (types, references, sources, attributes) is a leaf, kept. =#
-Traversal.traverseField(x::TraversalChild, recur::R, arg::A) where {R, A} = recur(x, arg)
+Traversal.traverseField(@nospecialize(x::TraversalChild), recur::R, arg::A) where {R, A} = recur(x, arg)
 Traversal.traverseField(x::TraversalContainer, recur::R, arg::A) where {R, A} = traverseFields(x, recur, arg)
 Traversal.traverseField(xs::Vector{<:Union{TraversalChild, TraversalContainer}}, recur::R, arg::A) where {R, A} =
   traverseElements(xs, recur, arg)
@@ -62,7 +62,9 @@ _pushChild(x::Exp, out::Vector{Exp})::Tuple{Exp, Vector{Exp}} = (push!(out, x); 
 #= The traversals below hold the caller's function untyped, in a mutable wrapper, as OMJLIR's (IR/OMJLIR.jl,
    Traversal): one copy of `traverseFields` per wrapper and node type, the function called by dynamic dispatch. The
    traversals with an accumulator (`traverseExpTopDown`, `traverseExpBottomUp`) keep their visitor typed: the passes
-   give them named functions, a few. =#
+   give them named functions, a few. A child goes to `recur` as it is (`@nospecialize`), each node once to the code
+   of its type (`_visitFields`, `_anyFields`, `_mappedFields`), which returns no tuple and not the node it was given:
+   either would be boxed again at each dynamic call (OMJLIR's). =#
 
 """
     mapChildren(g, e)
@@ -75,7 +77,7 @@ mapChildren(@nospecialize(g), @nospecialize(e::Exp))::Exp = first(traverseFields
 mutable struct _Apply
   const g::Any
 end
-(m::_Apply)(x::Exp, a::Nothing) = (m.g(x)::Exp, a)
+(m::_Apply)(@nospecialize(x::Exp), a::Nothing) = (m.g(x)::Exp, a)
 
 """
     mapExp(f, e)
@@ -89,11 +91,20 @@ mapExp(@nospecialize(f), @nospecialize(e::Exp))::Exp = _mapExp(_MapExp(f), e)
 mutable struct _MapExp
   const f::Any
 end
-(m::_MapExp)(x::Exp, a::Nothing) = (_mapExp(m, x), a)
-(m::_MapExp)(x::Exp)::Exp = _mapExp(m, x)
+(m::_MapExp)(@nospecialize(x::Exp), a::Nothing) = (_mapExp(m, x), a)
+(m::_MapExp)(@nospecialize(x::Exp))::Exp = _mapExp(m, x)
 
 "`mapExp` by its wrapper: the children of `e` mapped, then `m.f` of the result."
-_mapExp(m::_MapExp, e::Exp)::Exp = m.f(first(traverseFields(e, m, nothing)))::Exp
+function _mapExp(m::_MapExp, @nospecialize(e::Exp))::Exp
+  local mapped::Union{Nothing, Exp} = _mappedFields(m, e)
+  return m.f(mapped === nothing ? e : mapped)::Exp
+end
+
+"`e` with its children mapped by `m`, compiled per node type; `nothing` where none changed."
+function _mappedFields(m::_MapExp, e::Exp)::Union{Nothing, Exp}
+  local r::Exp = first(traverseFields(e, m, nothing))
+  return r === e ? nothing : r
+end
 
 """
     foreachExp(f, e)
@@ -106,14 +117,17 @@ foreachExp(@nospecialize(f), @nospecialize(e::Exp))::Nothing = _foreachExp(_Visi
 mutable struct _Visit
   const f::Any
 end
-(v::_Visit)(x::Exp, a::Nothing) = (_foreachExp(v, x); (x, a))
+(v::_Visit)(@nospecialize(x::Exp), a::Nothing) = (_foreachExp(v, x); (x, a))
 
 "`foreachExp` by its wrapper."
-function _foreachExp(v::_Visit, e::Exp)::Nothing
+function _foreachExp(v::_Visit, @nospecialize(e::Exp))::Nothing
   v.f(e)
-  traverseFields(e, v, nothing)
+  _visitFields(v, e)
   return nothing
 end
+
+"The children of `e` visited by `v`, compiled per node type."
+_visitFields(v::_Visit, e::Exp)::Nothing = (traverseFields(e, v, nothing); nothing)
 
 "Whether `p` holds for `e` or one of its subexpressions."
 anyExp(@nospecialize(p), @nospecialize(e::Exp))::Bool = _anyExp(_Any(p), e)
@@ -122,13 +136,16 @@ anyExp(@nospecialize(p), @nospecialize(e::Exp))::Bool = _anyExp(_Any(p), e)
 mutable struct _Any
   const p::Any
 end
-(s::_Any)(x::Exp, found::Bool) = (x, found || _anyExp(s, x))
+(s::_Any)(@nospecialize(x::Exp), found::Bool) = (x, found || _anyExp(s, x))
 
 "`anyExp` by its wrapper."
-function _anyExp(s::_Any, e::Exp)::Bool
+function _anyExp(s::_Any, @nospecialize(e::Exp))::Bool
   (s.p(e)::Bool) && return true
-  return last(traverseFields(e, s, false))
+  return _anyFields(s, e)
 end
+
+"Whether `p` of `s` holds in a child of `e`, compiled per node type."
+_anyFields(s::_Any, e::Exp)::Bool = last(traverseFields(e, s, false))
 
 """
     mapStatementExps(g, s)
@@ -147,7 +164,7 @@ end
 mutable struct _StatementExps
   const g::Any
 end
-(m::_StatementExps)(e::Exp, a::Nothing) = (m.g(e)::Exp, a)
+(m::_StatementExps)(@nospecialize(e::Exp), a::Nothing) = (m.g(e)::Exp, a)
 (m::_StatementExps)(s::Statement, a::Nothing) = (_mapStatementExps(m, s), a)
 
 "`mapStatementExps` by its wrapper."
@@ -211,7 +228,7 @@ foreachRead(@nospecialize(f), @nospecialize(e::Exp))::Nothing = _foreachRead(_Vi
 mutable struct _VisitReads
   const f::Any
 end
-(v::_VisitReads)(x::Exp, a::Nothing) = (_foreachRead(v, x); (x, a))
+(v::_VisitReads)(@nospecialize(x::Exp), a::Nothing) = (_foreachRead(v, x); (x, a))
 
 "`foreachRead` by its wrapper."
 function _foreachRead(v::_VisitReads, e::Exp)::Nothing
@@ -310,7 +327,7 @@ mutable struct _StatementVisit
   const f::Any
   const statement::Any
 end
-(v::_StatementVisit)(e::Exp, a::Nothing) = (v.f(e); (e, a))
+(v::_StatementVisit)(@nospecialize(e::Exp), a::Nothing) = (v.f(e); (e, a))
 (v::_StatementVisit)(s::Statement, a::Nothing) = (v.statement(s); traverseFields(s, v, nothing); (s, a))
 
 "The references a statement holds outside its expressions, pushed onto `out`: a `reinit`'s state, OMJL's structural changes' components."
