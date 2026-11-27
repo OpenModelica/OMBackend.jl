@@ -52,7 +52,9 @@ end
 
 The work arrays of the augmenting-path searches: a visit is marked with the search's number
 (`epoch`), so no array is cleared between searches; the rows and variables the last search
-visited, for differentiating them where it failed.
+visited, for differentiating them where it failed. `rows`, `position`, `through`: the path of the search under way
+(`augmentingPath!`), kept between searches: made anew for each, a chain of N rods allocated a path's length per row
+(index reduction of 1600 rods: 362 MiB in `pantelides!`).
 """
 mutable struct Search
   epoch::Int
@@ -60,9 +62,12 @@ mutable struct Search
   variableMark::Vector{Int}
   visitedRows::Vector{Int}
   visitedVariables::Vector{Int}
+  rows::Vector{Int}
+  position::Vector{Int}
+  through::Vector{Int}
 end
 
-Search() = Search(0, Int[], Int[], Int[], Int[])
+Search() = Search(0, Int[], Int[], Int[], Int[], Int[], Int[], Int[])
 
 "The search's marks grown to `nRows` rows and `nVariables` variables (differentiation adds both)."
 function growMarks!(search::Search, nRows::Int, nVariables::Int)::Search
@@ -90,9 +95,11 @@ function augmentingPath!(s::Structure, m::PantelidesMatching, search::Search, ro
   local epoch = search.epoch
   empty!(search.visitedRows)
   empty!(search.visitedVariables)
-  local rows = Int[root]          # the path's rows
-  local position = Int[0]         # the next neighbor to try of each row on the path; 0: not looked at yet
-  local through = Int[]           # through[k]: the variable leading from rows[k] to rows[k + 1]
+  local rows::Vector{Int} = empty!(search.rows)          # the path's rows
+  local position::Vector{Int} = empty!(search.position)  # the next neighbor to try of each row on the path; 0: not looked at yet
+  local through::Vector{Int} = empty!(search.through)    # through[k]: the variable leading from rows[k] to rows[k + 1]
+  push!(rows, root)
+  push!(position, 0)
   search.rowMark[root] = epoch
   push!(search.visitedRows, root)
   while !isempty(rows)
