@@ -663,6 +663,28 @@ end
     end
   end
 
+  @testset "the simulation code's values only where a function call defines a variable (simulationValues)" begin
+    #= a plan reads them through functionDefinedValues alone: a model whose equations call no Modelica function has
+       none to read, and the simulation code is not run for it (a = 2 is known to it; nothing reads that) =#
+    local plain = Modelica"""
+    model NoCalls
+      Real a;
+      Real x(start = 1, fixed = true);
+    equation
+      a = 2;
+      der(x) = -a * x;
+    end NoCalls;
+    """
+    local m::_IRM.Model = _irUnreducedOf(plain, "NoCalls")
+    @test !isempty(OMBackend.knownValues(m)) && isempty(_IRd.simulationValues(m))
+    @test isempty(_Ev.functionDefinedValues(m.continuous[1], OMBackend.knownValues(m)))
+    local file::String = joinpath(@__DIR__, "Models", "TupleKnownValues.mo")
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("TupleKnownValues.Clamp", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+    local clamp::_IRM.Model = OMBackend.Passes.runPasses!(OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache));
+                                                        through = "unrollConstantReductions")
+    @test _IRd.simulationValues(clamp) == OMBackend.knownValues(clamp) && haskey(_IRd.simulationValues(clamp), :c)
+  end
+
   @testset "structure: an equation's reads made once per shape (sharedReads!)" begin
     #= the same shape: one is the other with its references renamed one to one =#
     local ref = (name::Symbol) -> _IRM.CREF(_IRM.ComponentRef(name), _IRM.T_REAL())

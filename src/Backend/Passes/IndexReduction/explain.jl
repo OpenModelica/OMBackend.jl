@@ -103,7 +103,7 @@ function explain(model::IR.Model)::Explanation
       return Explanation(model.name, :notHandled, sprint(showerror, err))
     end
     p === nothing && return Explanation(model.name, :index1, "")
-    local known = KNOWN_VALUES[] === nothing ? Dict{Symbol, IR.Expression}() : KNOWN_VALUES[](model)
+    local known::Dict{Symbol, IR.Expression} = simulationValues(model)
     return explainPlan(model, partition, p, trace, known)
   finally
     #= the model restored =#

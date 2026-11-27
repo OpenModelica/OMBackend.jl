@@ -69,6 +69,23 @@ capacitance's der() out of the system). `nothing` when not set.
 const KNOWN_VALUES = Ref{Union{Nothing, Function}}(nothing)
 
 """
+    simulationValues(model) -> Dict{Symbol, IR.Expression}
+
+The simulation code's values of the model's variables (`KNOWN_VALUES`), for a plan. A plan reads them only for the
+variables a call of a Modelica function defines (`functionDefinedValues`: `v = f(...)`), so there are none to get
+where the continuous equations call no such function, nor will index reduction put one in. The run is the simulation
+code's lowering and first passes over every scalar equation: a heated rod of 3200 cells in one for-equation, 262 of
+the 475 MiB of its reduction, for one value nothing reads.
+"""
+function simulationValues(model::IR.Model)::Dict{Symbol, IR.Expression}
+  KNOWN_VALUES[] === nothing && return Dict{Symbol, IR.Expression}()
+  local calls::Function = (x::IR.Expression) -> x isa IR.CALL && !x.attributes.builtin
+  any(p::IR.Partition -> any(eq::IR.Equation -> IR.anyExp(calls, eq), p.equations), model.continuous) ||
+    return Dict{Symbol, IR.Expression}()
+  return KNOWN_VALUES[](model)
+end
+
+"""
     plan(model, partition; indexOne = false, initialDerivatives = false) -> Union{Nothing, Plan}
 
 The index reduction of `partition`, without changing the model; `nothing` where the partition
@@ -408,7 +425,7 @@ fold (they can take a der() out: `KNOWN_VALUES`).
 function knownPlan(model::IR.Model, partition::IR.Partition;
                    trace::Union{Nothing, Vector{BlockTrace}} = nothing)::Union{Nothing, Plan}
   local firstPlan = plan(model, partition; trace)
-  local known = (firstPlan === nothing || KNOWN_VALUES[] === nothing) ? Dict{Symbol, IR.Expression}() : KNOWN_VALUES[](model)
+  local known::Dict{Symbol, IR.Expression} = firstPlan === nothing ? Dict{Symbol, IR.Expression}() : simulationValues(model)
   return isempty(known) ? firstPlan : plan(model, partition; known, trace)
 end
 
@@ -435,7 +452,7 @@ function aliasPlan(model::IR.Model, partition::IR.Partition;
     end
     undoAliases!(model, partition, aliases)
   end
-  local known::Dict{Symbol, IR.Expression} = KNOWN_VALUES[] === nothing ? Dict{Symbol, IR.Expression}() : KNOWN_VALUES[](model)
+  local known::Dict{Symbol, IR.Expression} = simulationValues(model)
   return (plan(model, partition; known, trace), nothing)
 end
 

@@ -1317,8 +1317,7 @@ the model as the plan with these values reads it: without the terms a function's
 where there are none (the simulation code not loaded).
 """
 function knownPlan(model::IR.Model, view::Scalarized)::Tuple{Scalarized, Plan}
-  local known::Dict{Symbol, IR.Expression} =
-    KNOWN_VALUES[] === nothing ? Dict{Symbol, IR.Expression}() : KNOWN_VALUES[](view.model)
+  local known::Dict{Symbol, IR.Expression} = simulationValues(view.model)
   local v::Scalarized = (!isempty(known) && dropFunctionZeroTerms!(model, view, known)) ? scalarizeArrays(model) : view
   return (v, plan(v.model, v.model.continuous[1]; known, indexOne = true, initialDerivatives = true)::Plan)
 end
