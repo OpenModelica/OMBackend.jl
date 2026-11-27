@@ -690,7 +690,7 @@ end
        model of Models/IndexReduction.mo; and one more where those passes had dropped the variable before they looked
        (AlgorithmRecordOverwrite: `p.a = initPair(3.0)[1]`, 3, nothing but observed). The clamp diode's model: 1 of
        its 3 equations =#
-    @test length(_IRd.functionCallModel(clamp, nothing).continuous[1].equations) == 1 && length(clamp.continuous[1].equations) == 3
+    @test length(first(_IRd.functionCallModel(clamp, nothing)).continuous[1].equations) == 1 && length(clamp.continuous[1].equations) == 3
     local same::Int = 0
     local more::Vector{String} = String[]
     for name in String[String(x.captures[1]) for x in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
@@ -702,6 +702,53 @@ end
     @test same >= 55 && more == ["AlgorithmRecordOverwrite"]
     local overwrite::_IRM.Model = _irUnreduced("AlgorithmRecordOverwrite")
     @test _IRd.simulationValues(overwrite)[Symbol("p.a")] == _IRM.REAL(3.0)
+    #= one equation of each call shape goes to the simulation code, with the variables it reads; the others of the
+       shape take its value: the same values as with every defining equation and every variable, for every model =#
+    for name in String[String(x.captures[1]) for x in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+      local unreduced::_IRM.Model = _irUnreduced(name)
+      local every = OMBackend.functionOutputValues(first(_IRd.functionCallModel(unreduced, nothing; representatives = false)))
+      @test defined(unreduced, _IRd.simulationValues(unreduced)) == defined(unreduced, every)
+    end
+    local gains = Modelica"""
+      model Gains
+        function gain
+          input Real k;
+          input Real u;
+          output Real y;
+        protected
+          Real t;
+        algorithm
+          t := 0 * u;
+          if k > 0 then
+            y := k + t;
+          else
+            y := -k + t;
+          end if;
+        end gain;
+        parameter Real k1 = 2;
+        parameter Real k2 = 2;
+        parameter Real k3 = 3;
+        Real x(start = 1, fixed = true);
+        Real a;
+        Real b;
+        Real c;
+      equation
+        a = gain(k1, x);
+        b = gain(k2, x);
+        c = gain(k3, x);
+        der(x) = -(a + b + c);
+      end Gains;
+      """
+    local gainsModel::_IRM.Model = _irUnreducedOf(gains, "Gains")
+    local (callModel, alike) = _IRd.functionCallModel(gainsModel, nothing)
+    #= `a` and `b` are one shape with the same literal, `c` another: two equations, and the variables they read =#
+    @test length(callModel.continuous[1].equations) == 2 && Dict(alike) == Dict(:b => [:a], :c => Symbol[])
+    @test length(callModel.variables) < length(gainsModel.variables)
+    local gainValues = _IRd.simulationValues(gainsModel)
+    @test gainValues[:a] == _IRM.REAL(2.0) && gainValues[:b] == _IRM.REAL(2.0) && gainValues[:c] == _IRM.REAL(3.0)
+    for kept in (false, true)
+      @test _irSimulateOf(gains, "Gains", ["x"], 1.0; kept = kept) ≈ [1.0 - 7.0] atol = 1e-7
+    end
   end
 
   @testset "equations by shape: the fold, the der()s and the reads once per shape (EquationShapes)" begin

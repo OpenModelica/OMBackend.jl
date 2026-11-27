@@ -99,46 +99,193 @@ function simulationValues(model::IR.Model; shapes::Union{Nothing, EquationShapes
     called && break
   end
   called || return Dict{Symbol, IR.Expression}()
-  return KNOWN_VALUES[](functionCallModel(model, shapes))
+  local (callModel::IR.Model, alike::Vector{Pair{Symbol, Vector{Symbol}}}) = functionCallModel(model, shapes)
+  #= with the variables its equations read only; with all of them where the simulation code does not take that =#
+  local values::Union{Nothing, Dict{Symbol, IR.Expression}} = KNOWN_VALUES[](callModel)
+  values === nothing && (values = KNOWN_VALUES[](withVariables(callModel, model.variables)))
+  local known::Dict{Symbol, IR.Expression} = values === nothing ? Dict{Symbol, IR.Expression}() : values
+  #= the variables defined as the one whose equation went to the simulation code: its value =#
+  for (first::Symbol, others::Vector{Symbol}) in alike
+    local value::Union{Nothing, IR.Expression} = get(known, first, nothing)
+    value === nothing && continue
+    foreach((n::Symbol) -> (known[n] = value), others)
+  end
+  return known
 end
 
-"""
-    functionCallModel(model, shapes) -> IR.Model
+"What a reference of a call's equation is to the simulation code's constant outputs (`callKey`): a code, a value, a name."
+const CallKeyEntry = Tuple{UInt8, Float64, Symbol}
 
-`model` with, of each continuous partition, only the scalar equations that call a Modelica function and those that
-set a variable to a literal, as the fold of this pass leaves them (`withKnownValuesAndConstants`: a parameter by its
-known value, a variable an equation sets to a literal by that literal); no initial equations. What the simulation
-code tells the constant function outputs from (`simulationValues`). An equation not written (`shapes`) is written
-only where it is one of these.
 """
-function functionCallModel(model::IR.Model, shapes::Union{Nothing, EquationShapes})::IR.Model
+    functionCallModel(model, shapes; representatives = true) -> Tuple{IR.Model, Vector{Pair{Symbol, Vector{Symbol}}}}
+
+`model` with, of each continuous partition, only the scalar equations that define a variable by a call of a Modelica
+function (`v = f(...)`, `(c, v) = f(...)`: what `functionDefinedValues` reads the values of) and the equations that
+set a variable under a record or array such a call is passed to a literal, as the fold of this pass leaves them
+(`withKnownValuesAndConstants`: a parameter by its known value, a variable an equation sets to a literal by that
+literal); no initial equations. What the simulation code tells the constant function outputs from
+(`simulationValues`). Whether an output is constant follows from the call's form and from which of its arguments,
+and of the fields of a record passed whole, are literals: the equations of one shape whose references are alike to
+that (`callKey`) have the same constant outputs, so one of them goes into the model (`representatives`) and the
+others' variables are given with it: the variable it defines and those the others define (MSL EngineV6: 456 such
+equations of 36 shapes, among 11185). An equation not written (`shapes`) is written only where it goes in. The model has the variables these equations read
+only (`readVariables`); without `representatives`, every such equation and every variable.
+"""
+function functionCallModel(model::IR.Model, shapes::Union{Nothing, EquationShapes};
+                           representatives::Bool = true)::Tuple{IR.Model, Vector{Pair{Symbol, Vector{Symbol}}}}
   local calls::Function = (x::IR.Expression) -> x isa IR.CALL && !x.attributes.builtin
   local table::EquationShapes = shapes === nothing ? EquationShapes() : shapes
   local partitions::Vector{IR.Partition} = IR.Partition[]
+  local alike::Vector{Pair{Symbol, Vector{Symbol}}} = Pair{Symbol, Vector{Symbol}}[]
+  local resolve::Resolver = Resolver(Symbol[v.name for v in model.variables])
+  local values::StartValues = StartValues(model.variables, model.functions; parametersOnly = true)
   for p::IR.Partition in model.continuous
     local folded::IR.Partition = first(withKnownValuesAndConstants(model, p; shapes = table))
-    local rows::Vector{IR.Equation} = IR.Equation[]
-    local wanted::IdDict{ShapeClass, Bool} = IdDict{ShapeClass, Bool}()
+    #= the variables the equations set to a literal, each with its equation =#
+    local literals::Dict{Symbol, Tuple{Float64, Int}} = Dict{Symbol, Tuple{Float64, Int}}()
     local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}} =
       IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}}()
+    local defining::Vector{Int} = Int[]
+    local wanted::IdDict{ShapeClass, Bool} = IdDict{ShapeClass, Bool}()
     for i::Int in eachindex(folded.equations)
+      local set::Union{Nothing, Tuple{Symbol, IR.Expression}} = nothing
       if !isassigned(folded.equations, i)
-        local shape::EquationShape = shapeAt!(table, folded.equations, i)::EquationShape
-        local class::ShapeClass = shape.class
-        (get!(() -> IR.anyExp(calls, class.lhs) || IR.anyExp(calls, class.rhs), wanted, class) ||
-         setsConstant(shape, model.variables, forms) !== nothing) || continue
-        push!(rows, equationAt!(table, folded.equations, i))
-        continue
+        local row::EquationShape = shapeAt!(table, folded.equations, i)::EquationShape
+        local class::ShapeClass = row.class
+        get!(() -> class.lhs isa IR.CREF && IR.anyExp(calls, class.rhs), wanted, class) && push!(defining, i)
+        set = setsConstant(row, model.variables, forms)
+      else
+        local eq::IR.Equation = folded.equations[i]
+        eq isa IR.SCALAR_EQUATION || continue
+        (eq.lhs isa Union{IR.CREF, IR.TUPLE} && IR.anyExp(calls, eq.rhs)) && push!(defining, i)
+        set = setsConstant(eq, model.variables)
       end
-      local eq::IR.Equation = folded.equations[i]
-      (eq isa IR.SCALAR_EQUATION && (IR.anyExp(calls, eq) || setsConstant(eq, model.variables) !== nothing)) || continue
-      push!(rows, eq)
+      set === nothing || (literals[set[1]] = (something(literalValue(set[2]), NaN), i))
+    end
+    #= one equation of each shape and key; the literal-setting equations of the variables under its references =#
+    local rows::Vector{IR.Equation} = IR.Equation[]
+    local chosen::IdDict{ShapeClass, Dict{Vector{CallKeyEntry}, Int}} = IdDict{ShapeClass, Dict{Vector{CallKeyEntry}, Int}}()
+    local setters::Set{Int} = Set{Int}()
+    for i::Int in defining
+      local shape::Union{Nothing, EquationShape} = shapeAt!(table, folded.equations, i)
+      if representatives && shape !== nothing && shape.class.lhs isa IR.CREF
+        local defined::Symbol = shape.names[IR.shapePosition(shape.class.names, (shape.class.lhs::IR.CREF).cref.name)]
+        local byKey::Dict{Vector{CallKeyEntry}, Int} = get!(() -> Dict{Vector{CallKeyEntry}, Int}(), chosen, shape.class)
+        local key::Vector{CallKeyEntry} = callKey(shape.names, model.variables, resolve, values, literals)
+        local at::Int = get(byKey, key, 0)
+        if at != 0
+          push!(alike[at].second, defined)
+          continue
+        end
+        push!(alike, defined => Symbol[])
+        byKey[key] = length(alike)
+      end
+      local written::IR.Equation = equationAt!(table, folded.equations, i)
+      push!(rows, written)
+      IR.foreachExp(written) do x
+        x isa IR.CREF || return nothing
+        for n::Symbol in resolve(x.cref.name)
+          haskey(literals, n) && push!(setters, literals[n][2])
+        end
+        nothing
+      end
+    end
+    for i::Int in sort!(collect(setters))
+      push!(rows, equationAt!(table, folded.equations, i))
     end
     push!(partitions, IR.Partition(p.index, p.association, p.unknowns, rows, IR.Equation[]))
   end
-  return IR.Model(model.name, model.variables, partitions, model.clocked, model.baseClocks, model.functions, model.initialMode,
-                  model.modes, model.transitions, model.frontendModel)
+  local all::IR.Model = IR.Model(model.name, model.variables, partitions, model.clocked, model.baseClocks, model.functions,
+                                 model.initialMode, model.modes, model.transitions, model.frontendModel)
+  return (representatives ? withVariables(all, readVariables(all, resolve)) : all, alike)
 end
+
+"`model` with the variables `variables`."
+withVariables(model::IR.Model, variables::IR.VariableSet)::IR.Model =
+  IR.Model(model.name, variables, model.continuous, model.clocked, model.baseClocks, model.functions, model.initialMode,
+           model.modes, model.transitions, model.frontendModel)
+
+"""
+    readVariables(model, resolve) -> IR.VariableSet
+
+The variables of `model` its continuous equations read (a record or array passed whole: those under it, `resolve`),
+and those their bindings, attributes and kinds read in turn, in the model's order: what the simulation code of
+`functionCallModel` needs (MSL EngineV6: 796 of 18986, 139 -> 53 MiB for its passes).
+"""
+function readVariables(model::IR.Model, resolve::Resolver)::IR.VariableSet
+  local variables::IR.VariableSet = model.variables
+  local read::Set{Symbol} = Set{Symbol}()
+  local queue::Vector{Symbol} = Symbol[]
+  local add::Function = (n::Symbol) -> begin
+    for x::Symbol in resolve(n)
+      x in read && continue
+      push!(read, x)
+      push!(queue, x)
+    end
+    return nothing
+  end
+  local visit::Function = (@nospecialize(x::IR.Expression)) -> (x isa IR.CREF && add(x.cref.name); nothing)
+  for p::IR.Partition in model.continuous, eq::IR.Equation in p.equations
+    IR.foreachExp(visit, eq)
+  end
+  while !isempty(queue)
+    local v::IR.Variable = variables[pop!(queue)]
+    local a::IR.VariableAttributes = v.attributes
+    for e::Union{Nothing, IR.Expression} in (v.binding, a.start, a.fixed, a.nominal, a.min, a.max)
+      e === nothing || IR.foreachExp(visit, e)
+    end
+    IR.mapKindNames((x::Symbol) -> (add(x); x), v.kind)
+  end
+  local out::IR.VariableSet = IR.VariableSet()
+  for v::IR.Variable in variables
+    v.name in read && push!(out, v)
+  end
+  return out
+end
+
+"""
+    callKey(names, variables, resolve, values, literals) -> Vector{CallKeyEntry}
+
+What the references `names` of an equation that defines a variable by a call are to the simulation code's constant
+outputs, in order: a variable by its kind (a parameter or constant by its name: its value is the simulation
+code's to tell); a reference over variables (a record or array passed whole) by each of them, the text after the
+reference's and, of a parameter its known value (else its name), of a variable an equation sets to a literal that
+literal, of another its kind; any other name by itself.
+"""
+function callKey(names::Vector{Symbol}, variables::IR.VariableSet, resolve::Resolver, values::StartValues,
+                 literals::Dict{Symbol, Tuple{Float64, Int}})::Vector{CallKeyEntry}
+  local key::Vector{CallKeyEntry} = CallKeyEntry[]
+  for n::Symbol in names
+    local v::Union{Nothing, IR.Variable} = get(variables, n, nothing)
+    if v !== nothing
+      push!(key, v.kind isa Union{IR.PARAMETER, IR.CONSTANT} ? (0x09, 0.0, n) : (kindCode(v.kind), 0.0, :_))
+      continue
+    end
+    local under = resolve(n)
+    if isempty(under)
+      push!(key, (0x09, 0.0, n))
+      continue
+    end
+    push!(key, (0x08, Float64(length(under)), :_))
+    local prefix::Int = ncodeunits(String(n))
+    for f::Symbol in under
+      local field::IR.Variable = variables[f]
+      local after::Symbol = Symbol(SubString(String(f), prefix + 1))
+      if field.kind isa Union{IR.PARAMETER, IR.CONSTANT}
+        local (kind::UInt8, x::Float64) = knownParameter(f, variables, values)
+        push!(key, kind == 0x00 ? (0x09, 0.0, f) : (kind, x, after))
+      elseif haskey(literals, f)
+        push!(key, (0x04, literals[f][1], after))
+      else
+        push!(key, (kindCode(field.kind), 0.0, after))
+      end
+    end
+  end
+  return key
+end
+
+"A code of a variable's kind, by its type (`callKey`): 16 and up."
+kindCode(kind::IR.VariableKind)::UInt8 = UInt8(16 + (hash(nameof(typeof(kind))) % 200))
 
 """
     plan(model, partition; indexOne = false, initialDerivatives = false) -> Union{Nothing, Plan}

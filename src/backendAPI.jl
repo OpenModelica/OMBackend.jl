@@ -501,15 +501,16 @@ end
 (`Passes.IndexReduction.simulationValues` makes it of the equations as index reduction folds them): the simulation
 code through the passes that read the calls alone (`SimCode.simulationCodeOfFunctionOutputs`). What index reduction
 plans with (`Passes.IndexReduction.KNOWN_VALUES`): it reads the values of the variables a function call defines only.
+`nothing` where the simulation code fails (the caller gives it the model with all its variables then).
 """
-function functionOutputValues(model::OMJLIR.Model)::Dict{Symbol, OMJLIR.Expression}
+function functionOutputValues(model::OMJLIR.Model)::Union{Nothing, Dict{Symbol, OMJLIR.Expression}}
   local sc = try
     redirect_stdout(devnull) do
       SimCode.simulationCodeOfFunctionOutputs(model)
     end
   catch err
     _fallback(err, :functionOutputValues)
-    return Dict{Symbol, OMJLIR.Expression}()
+    return nothing
   end
   return _literalValues(sc, model)
 end

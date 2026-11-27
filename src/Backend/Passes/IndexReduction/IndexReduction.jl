@@ -95,7 +95,7 @@ import ..Evaluation: asRecord, divide, elementOf, evaluate, foldScalar, genericO
        times, withKnownValues, withKnownValuesAndConstants, functionDefinedValues, ZERO, zeroOf,
        EquationShapes, EquationShape, ShapeClass, shapeOf!, classesOf, hasDerivative!,
        RowSource, DerivedRows, rowSource, rowsOf!, shapeAt!, equationAt!, writeRows!, derivativeName!, renamed, InlinedShape
-import ..Evaluation: rowShape!, writtenRow, rowHead, keptRow!, setsConstant
+import ..Evaluation: rowShape!, writtenRow, rowHead, keptRow!, setsConstant, knownParameter
 const IR = OMJLIR
 
 include("structure.jl")

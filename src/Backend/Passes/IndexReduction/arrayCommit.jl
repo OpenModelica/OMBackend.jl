@@ -534,8 +534,8 @@ class, their equations for-equations: Spice3's inverter chains); one of some zer
 Whether an equation changed.
 """
 function dropFunctionZeroTerms!(model::IR.Model, view::Scalarized, known::Dict{Symbol, IR.Expression})::Bool
-  materialize!(view)
-  local constants::Dict{Symbol, Tuple{IR.Expression, Int}} = functionDefinedValues(view.model.continuous[1], known)
+  local constants::Dict{Symbol, Tuple{IR.Expression, Int}} =
+    functionDefinedValues(view.model.continuous[1], known; shapes = view.elements.rows)
   local zeroElements::Set{Symbol} = Set{Symbol}()
   for (name::Symbol, c::Tuple{IR.Expression, Int}) in constants
     isZero(c[1]) && push!(zeroElements, name)
