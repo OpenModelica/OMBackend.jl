@@ -36,8 +36,8 @@
 #= Author: John Tinnerholm
 
    The statements of a generated function of the array models (ArrayPreserveDE) in an order that puts statements of one
-   shape next to each other, for `_rollRuns` to roll: MSL EngineV6's `equations!` has 1117 of its 1655 statements in
-   shapes that repeat apart from each other (29.9k of its 59.5k nodes). A statement moves only past statements it does
+   shape next to each other, for `_rollRuns` to roll: a model's equations repeat by shape, but in an order of their
+   dependencies, other shapes between them (MSL EngineV6's cylinders). A statement moves only past statements it does
    not depend on and that do not depend on it: what each reads and writes is known element by element
    (`_statementAccesses`), and a statement whose accesses are not known keeps its place among all others. =#
 

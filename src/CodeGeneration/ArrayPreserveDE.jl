@@ -1740,21 +1740,21 @@ const ROLL_PERIOD = 8
 Runs of classes of one column (`_isOneColumn`) and of classes' column loops (`_isColumnLoop`) as loops, in their order.
 A run is a group of up to `ROLL_PERIOD` consecutive statements repeated at least twice, each repetition's code
 differing from the first only in its subscripts' integer literals (`_indexShape!`). In the loop, a literal the same in
-all repetitions stays; one that varies is affine in the loop's counter `_run` or read from a table of its values. Each position takes the period that covers the most
-statements (`_bestRun`); a run whose loop would not be smaller stays as it is.
+all repetitions stays; one that varies is affine in the loop's counter `_run` or read from a table of its values. Each
+position takes the period that covers the most statements (`_bestRun`); a run whose loop would not be smaller stays as
+it is.
 
-Period 1: the rows of an array split into classes of one element each (MSL EngineV6: 9,889 of them, 204k of its 411k
-nodes, in runs of up to 216). Longer periods: a recurrence over a chain's elements scheduled one column at a time
-(rodChain's torn block: three statements per mass, the literals advancing by one).
+Period 1: the rows of an array split into classes of one element each, or a class's loops over the instances of a
+component (MSL EngineV6's cylinders) one per column of another index. Longer periods: a recurrence over a chain's
+elements scheduled one column at a time (rodChain's torn block: three statements per mass, the literals advancing by
+one).
 
 The subscripts are folded first and in each loop (`_foldIndices`). The runs are taken in the statements' order and in
 one with the statements of a shape next to each other where their dependencies allow (`_groupedOrder`), and the smaller
-code kept: grouping can part a run of a longer period into runs too short to roll. MSL EngineV6's module: 242k nodes
-before, 157k with the column loops rolled, the subscripts folded and the shapes grouped (the solution the same to the
-bit). `equations!`, `invariants!` and `assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps
-(`RHS!`, `crossings!`, the torn blocks' `BLOCK_k!`) take `tables = false`: only runs whose literals are all affine, as
-there the tables' reads cost more than the code saves (EngineV6's solve 3.15 -> 3.70 s with all functions rolled with
-tables); affine loops cost nothing there (EngineV6's right-hand side 7.1 us per call before and after).
+code kept: grouping can part a run of a longer period into runs too short to roll. `equations!`, `invariants!` and
+`assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps (`RHS!`, `crossings!`, the torn
+blocks' `BLOCK_k!`) take `tables = false`: only runs whose literals are all affine, as there a table's reads cost more
+than the code saves; affine loops cost nothing there.
 """
 function _rollRuns(given::Vector{Any}; tables::Bool = true)::Vector{Any}
   local stmts::Vector{Any} = Any[_foldIndices(s) for s in given]
@@ -1798,7 +1798,7 @@ end
 
 The run `_rollRuns` takes at statement `i`: of the periods up to `ROLL_PERIOD`, the one whose run covers the most
 statements (the shortest of equal ones), with at least two repetitions, a subscript literal, and a loop smaller than the
-statements by at least 64 nodes. `nodes`: the statements' sizes; `ids`: their shapes (`0`: not one column); `ints`:
+statements by at least 64 nodes. `nodes`: the statements' sizes; `ids`: their shapes (`0`: not rollable, `_isRollable`); `ints`:
 their literals. `affine`: only as far as every literal is affine in the repetition. `(0, 0)`: no run.
 """
 function _bestRun(nodes::Vector{Int}, ids::Vector{Int}, ints::Vector{Vector{Int}}, i::Int, affine::Bool)::Tuple{Int, Int}
@@ -1853,8 +1853,8 @@ end
 """
     _runLoop(stmts, ints, i, p, r) -> loop
 
-The `r` repetitions of the `p` statements from `stmts[i]` as one loop over `_run` (each statement in its own `let`
-when `p > 1`): a literal that varies is `a + b * _run` if it is affine in the repetition, else read from a table of its
+The `r` repetitions of the `p` statements from `stmts[i]` as one loop over `_run` (for `p > 1` each statement
+in its own `let`, a column loop as it is): a literal that varies is `a + b * _run` if it is affine in the repetition, else read from a table of its
 values.
 """
 function _runLoop(stmts::Vector{Any}, ints::Vector{Vector{Int}}, i::Int, p::Int, r::Int)::Expr
@@ -1885,12 +1885,10 @@ end
     _splitStatements(name, args, passed, paramLocals, stmts; fired, pure) -> (defs, stmts)
 
 A generated function's statements (run under @inbounds) in functions of about `CHUNK_NODES` expression nodes each
-(`name_chunk1`, ...), called in order, where they are at least twice that: Julia's compilation of one function grows
-faster than its size. MSL EngineV6's module (917k nodes, equations! 445k) took 56 s and 11.7 GB max RSS to compile;
-split at 20k nodes 24 s and 3.8 GB, the right-hand side as fast (at 5k nodes 17 % slower). At 157k nodes
-(2026-11-27), the solver's functions at 10k (`CHUNK_NODES`) and the cold ones at 5k (`COLD_CHUNK_NODES`): its compile
-4.9 -> 3.8 s, the solve 2.06 -> 2.11 s (all at 5k: 3.4 s and 2.20 s). `limit`: the size. The statements write only to
-the arrays. Each part takes the function's arguments `args` and its locals `passed`, declares the parameter views
+(`name_chunk1`, ...), called in order, where they are at least twice that: Julia's compilation (mostly inference) of
+one function grows faster than its size. `limit`: the size, `CHUNK_NODES` (10k) for the functions of the solver's
+steps, `COLD_CHUNK_NODES` (5k) for the cold ones: smaller parts compile faster, and in the solver's steps cost
+calls (MSL EngineV6: all at 5k, its solve 7 % slower). The statements write only to the arrays. Each part takes the function's arguments `args` and its locals `passed`, declares the parameter views
 it reads (of `paramLocals`) and returns its `_fired` (an algorithm's when-statement fired), which the calls OR into
 the caller's where it has one (`fired`). No definitions below the size. The calls of the pure functions `pure` each
 part (or the whole) makes more than once with the same arguments made once (`_shareCalls`).
@@ -2563,10 +2561,11 @@ function _affineIndex(a::Int, b::Int, k::Symbol)::Any
 end
 
 """
-A loop over the domain columns `cols` of a class running `body` with the slots (and _col,
-the column) bound: an affine range when the columns allow it, else a table. Slots with one value over the columns
-are folded into `body` (`_foldSlots`): a single column's code has no slot left, an affine range only the slots that
-vary.
+A loop over the domain columns `cols` of a class running `body` with the slots (and _col, the column) bound: an
+affine range when the columns allow it, else a table. Slots with one value over the columns are folded into `body`
+(`_foldSlots`): a single column's code has no slot left. In an affine range a varying slot's code is put into the
+subscripts that read it (`_inlineIndexSlots`, `_foldIndices`); a `local` only for a slot read elsewhere. A table loop
+binds only the slots `body` reads.
 """
 function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Expr)
   local M = vcat(domain[:, cols], reshape(cols, 1, :))
@@ -2793,8 +2792,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   end
   #= Code: one loop per batch (body: all rows but the time-invariant ones, which equations! takes from invariants!;
      rhsBody: the rows the state derivatives need, condBody: those the relations need, invariantBody: the
-     time-invariant ones; Schedule). MSL EngineV6: the invariant rows were 28 % of equations! (120k of 426k nodes),
-     compiled there and in invariants!. =#
+     time-invariant ones; Schedule): the invariant rows are compiled in invariants! only. =#
   local body = Any[]; local rhsBody = Any[]
   local invariantBody = Any[]; local condBody = Any[]
   #= the rows the asserts' checks during a solve compute (`assertRows!`, `_assertRows`) =#
@@ -3787,8 +3785,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= equations!, invariants! with their parts and whens! at LLVM level 0: called at the saved points, the events, the
        initialization, the event callback's condition (with equations!) and, where the model has asserts, once per
        accepted step (their check), not in the solver's stages (RHS!, the blocks and crossings! are; MSL FullRobot's
-       whens! 0.8 s to compile at the default level). They are most of a large model's
-       code (MSL EngineV6: 445k of 739k nodes; its rebuild's compile 17.9 -> 13.8 s, the solve unchanged). The module's
+       whens! 0.8 s to compile at the default level). They are most of a large model's code. The module's
        names so far are imported first (`importParentNames!`). Defined here: after what they call, before CODE. =#
     module ColdCode
       Base.Experimental.@optlevel 0
