@@ -220,10 +220,15 @@ function equationAt!(shapes::EquationShapes, equations::Vector{IR.Equation}, j::
   local shape::EquationShape = rowShape!(shapes, source, j)
   #= the shape may have written it (the first of its kind: `rowShape!` of an element view) =#
   isassigned(equations, j) && return equations[j]
-  local made::IR.SCALAR_EQUATION = writtenRow(shapes, source, j)
-  equations[j] = made
+  local made::IR.SCALAR_EQUATION = keptRow!(shapes, source, equations, j)::IR.SCALAR_EQUATION
   keepShape!(shapes, made, shape)
   return made
+end
+
+"The unwritten `j`-th of `equations`, which `source` stands for, written and kept there (`writtenRow`)."
+function keptRow!(shapes::EquationShapes, source::RowSource, equations::Vector{IR.Equation}, j::Int)::IR.Equation
+  equations[j] = writtenRow(shapes, source, j)
+  return equations[j]
 end
 equationAt!(::Nothing, equations::Vector{IR.Equation}, j::Int)::IR.Equation = equations[j]
 

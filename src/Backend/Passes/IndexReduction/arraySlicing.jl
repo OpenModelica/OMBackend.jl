@@ -469,10 +469,10 @@ function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache:
     delete!(E.elements, a)
     delete!(E.sizes, a)
   end
-  local (partition::IR.Partition, origins::Vector{EquationOrigin}) = scalarPartition(model.continuous[1], E, cache)
+  local (partition::IR.Partition, origins::Vector{EquationOrigin}, starts::Vector{Int}) = scalarPartition(model.continuous[1], E, cache)
   local scalar::IR.Model = IR.Model(model.name, view.model.variables, IR.Partition[partition], model.clocked, model.baseClocks,
                                     model.functions, model.initialMode, model.modes, model.transitions, model.frontendModel)
-  return scalarized(scalar, origins, E, copy(model.continuous[1].equations))
+  return scalarized(scalar, origins, E, copy(model.continuous[1].equations), starts, cache)
 end
 
 """

@@ -805,7 +805,6 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
   local elementVariables::IR.VariableSet = view.model.variables
   local byPath = Dict{Vector{Int}, Vector{Int}}()
   foreach(r -> push!(get!(() -> Int[], byPath, view.origins[r].path), r), rows)
-  local viewEquations = view.model.continuous[1].equations
   local chains = Dict{Vector{Int}, Vector{IR.Equation}}()
   for (path, pathRows) in byPath
     local count = length(get(p.differentiated, pathRows[1], IR.Equation[]))
@@ -823,7 +822,7 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
     local values = Dict{Symbol, Int}()
     for r in pathRows
       foreach(((it, k),) -> (values[it] = k), zip(iterators, view.origins[r].iteration))
-      local own::IR.Equation = inlineEquation(viewEquations[r], functions)
+      local own::IR.Equation = inlineEquation(elementEquation!(view, r), functions)
       own = withoutKnownZeros(own, elementVariables, known, E)
       for derivative in chain
         own = differentiateEquation(own, planSeeds)
@@ -955,7 +954,9 @@ function sameRows(c::ForChains, p::Plan, rows::Vector{Int}, view::Scalarized)::B
   local equations::Vector{IR.Equation} = view.model.continuous[1].equations
   for (k::Int, r::Int) in enumerate(rows)
     local o::EquationOrigin = view.origins[r]
-    (c.rows[k] === equations[r] && c.origins[k][1] == o.path && c.origins[k][2] == o.iteration) || return false
+    #= a row not written then and now is the same: the for-equation, the same object, at the same iteration =#
+    local same::Bool = isassigned(c.rows, k) ? (isassigned(equations, r) && c.rows[k] === equations[r]) : !isassigned(equations, r)
+    (same && c.origins[k][1] == o.path && c.origins[k][2] == o.iteration) || return false
   end
   return true
 end
@@ -975,7 +976,11 @@ function cachedForDerivatives!(cache::ForChainCache, eq::IR.FOR_EQUATION, rows::
   local chains::Dict{Vector{Int}, Vector{IR.Equation}} =
     forDerivatives(eq, rows, view, p, seeds, planSeeds, E, variables, functions, known)
   local equations::Vector{IR.Equation} = view.model.continuous[1].equations
-  cache[eq] = ForChains(p, IR.Equation[equations[r] for r in rows],
+  local checked::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(rows))
+  for (k::Int, r::Int) in enumerate(rows)
+    isassigned(equations, r) && (checked[k] = equations[r])
+  end
+  cache[eq] = ForChains(p, checked,
                         Tuple{Vector{Int}, Vector{Int}}[(view.origins[r].path, view.origins[r].iteration) for r in rows], chains)
   return chains
 end
@@ -1115,7 +1120,6 @@ earlier commit of `p` made them), the selected states' derivatives (`stateLinks`
 """
 function arrayCommit(model::IR.Model, partition::IR.Partition, view::Scalarized, p::Plan;
                      chains::ForChainCache = ForChainCache())::ArrayCommit
-  materialize!(view)
   local s = p.structure
   local added = newArrays(Symbol[n for n in s.variables if !haskey(view.model.variables, n)], s, view.elements, model)
   #= all variables, the model's and the new ones (not yet in the model), and their arrays' elements =#
@@ -1379,7 +1383,6 @@ The plan `p` of the element view `view` of `model` committed in array form (`c`,
 the derivative unknowns solved for; whether it reduced the index (differentiated equations).
 """
 function commitPlan!(model::IR.Model, view::Scalarized, p::Plan, c::ArrayCommit)::Bool
-  materialize!(view)
   local reduced::Bool = !isempty(p.differentiated)
   commitArrays!(model, model.continuous[1], c)
   applyCarried!(model.variables, p.carried)

@@ -141,7 +141,8 @@ of the partition with arrays the view was made of (`origins[j].equation` indexes
 element equation of a regular body is not written: its place in the scalar partition's equations is not assigned
 (`isLazyRow`), and the view stands for it in that shape table (`Evaluation.RowSource`): read by `equationAt!`
 (written then), `shapeAt!` (its shape and references without it, kept in `rowShapes`), or all written by
-`materialize!`.
+`materialize!`. `starts`: the place of the first element equation of each of `sources`; `cache`: the element equations
+the view was made with (`ScalarCache`), where a row written later is kept too, for the views that share them.
 """
 struct Scalarized <: RowSource
   model::IR.Model
@@ -149,12 +150,15 @@ struct Scalarized <: RowSource
   elements::Elements
   sources::Vector{IR.Equation}
   rowShapes::Vector{EquationShape}
+  starts::Vector{Int}
+  cache::Union{Nothing, IdDict{IR.Equation, Tuple{Vector{IR.Equation}, Vector{EquationOrigin}}}}
 end
 
 "The element view of `scalar`, standing for its unwritten equations in the shape table of `E` (`Elements.rows`)."
-function scalarized(scalar::IR.Model, origins::Vector{EquationOrigin}, E::Elements, sources::Vector{IR.Equation})::Scalarized
+function scalarized(scalar::IR.Model, origins::Vector{EquationOrigin}, E::Elements, sources::Vector{IR.Equation},
+                    starts::Vector{Int}, cache::Union{Nothing, IdDict{IR.Equation, Tuple{Vector{IR.Equation}, Vector{EquationOrigin}}}})::Scalarized
   local view::Scalarized = Scalarized(scalar, origins, E, sources,
-                                      Vector{EquationShape}(undef, E.rows === nothing ? 0 : length(origins)))
+                                      Vector{EquationShape}(undef, E.rows === nothing ? 0 : length(origins)), starts, cache)
   E.rows === nothing || rowsOf!(E.rows, scalar.continuous[1].equations, view)
   return view
 end
@@ -1580,24 +1584,27 @@ function scalarizeArrays(model::IR.Model; passesFollow::Bool = false,
   (length(model.continuous) == 1 && isempty(model.clocked) && isempty(model.modes)) ||
     throw(NotHandled("arrays in a model of several partitions or structural modes"))
   local E::Elements = elements(model.variables; passesFollow, rows)
-  local (partition::IR.Partition, origins::Vector{EquationOrigin}) = scalarPartition(model.continuous[1], E, cache)
+  local (partition::IR.Partition, origins::Vector{EquationOrigin}, starts::Vector{Int}) = scalarPartition(model.continuous[1], E, cache)
   local scalar::IR.Model = IR.Model(model.name, scalarVariables(model.variables, E), IR.Partition[partition], model.clocked,
                                     model.baseClocks, model.functions, model.initialMode, model.modes, model.transitions,
                                     model.frontendModel)
-  return scalarized(scalar, origins, E, copy(model.continuous[1].equations))
+  return scalarized(scalar, origins, E, copy(model.continuous[1].equations), starts, cache)
 end
 
 """
-    scalarPartition(p, E, cache) -> (partition, origins)
+    scalarPartition(p, E, cache) -> (partition, origins, starts)
 
 The partition `p` with its equations and initial equations as their elements (`scalarEquationsOf!`) and its array
-unknowns as their elements (`E`), and the origins of its element equations.
+unknowns as their elements (`E`), the origins of its element equations, and the place of the first element equation
+of each of its equations.
 """
 function scalarPartition(p::IR.Partition, E::Elements,
-                         cache::Union{Nothing, ScalarCache})::Tuple{IR.Partition, Vector{EquationOrigin}}
+                         cache::Union{Nothing, ScalarCache})::Tuple{IR.Partition, Vector{EquationOrigin}, Vector{Int}}
   local equations::Vector{IR.Equation} = IR.Equation[]
   local origins::Vector{EquationOrigin} = EquationOrigin[]
+  local starts::Vector{Int} = Vector{Int}(undef, length(p.equations))
   for (i, eq) in enumerate(p.equations)
+    starts[i] = length(equations) + 1
     scalarEquationsOf!(equations, origins, eq, i, E, cache)
   end
   local initialEquations::Vector{IR.Equation} = IR.Equation[]
@@ -1610,7 +1617,7 @@ function scalarPartition(p::IR.Partition, E::Elements,
   for n in p.unknowns
     haskey(E.elements, n) ? append!(unknowns, E.elements[n]) : push!(unknowns, n)
   end
-  return (IR.Partition(p.index, p.association, unknowns, equations, initialEquations), origins)
+  return (IR.Partition(p.index, p.association, unknowns, equations, initialEquations), origins, starts)
 end
 
 """
@@ -1786,9 +1793,26 @@ The `j`-th element equation of `view`; one not written yet (`isLazyRow`) is writ
 function elementEquation!(view::Scalarized, j::Int)::IR.Equation
   local equations::Vector{IR.Equation} = view.model.continuous[1].equations
   isassigned(equations, j) && return equations[j]
+  #= the one another view of the same element equations wrote (`ScalarCache`), else made and kept there too =#
+  local i::Int = view.origins[j].equation
+  local shared::Union{Nothing, Tuple{Vector{IR.Equation}, Vector{EquationOrigin}}} =
+    view.cache === nothing ? nothing : get(view.cache, view.sources[i], nothing)
+  local k::Int = j - view.starts[i] + 1
+  if shared !== nothing && isassigned(shared[1], k)
+    equations[j] = shared[1][k]
+    return equations[j]
+  end
   local made::IR.SCALAR_EQUATION = elementEquation(view, j)
   equations[j] = made
+  shared === nothing || (shared[1][k] = made)
   return made
+end
+
+"The `j`-th of `equations`, an unwritten one of `view`, written and kept: the view's own shared with the views of its element equations (`elementEquation!`)."
+function keptRow!(shapes::EquationShapes, view::Scalarized, equations::Vector{IR.Equation}, j::Int)::IR.Equation
+  equations === view.model.continuous[1].equations && return elementEquation!(view, j)
+  equations[j] = writtenRow(shapes, view, j)
+  return equations[j]
 end
 
 "The unwritten `j`-th element equation of `view`, made of its body at its iteration: a new equation."
