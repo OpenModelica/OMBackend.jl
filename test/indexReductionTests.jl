@@ -663,6 +663,67 @@ end
     end
   end
 
+  @testset "structure: an equation's reads made once per shape (sharedReads!)" begin
+    #= the same shape: one is the other with its references renamed one to one =#
+    local ref = (name::Symbol) -> _IRM.CREF(_IRM.ComponentRef(name), _IRM.T_REAL())
+    local minus = (a::_IRM.Expression, b::_IRM.Expression) -> _IRM.BINARY(a, _IRM.SUB, b, _IRM.T_REAL())
+    local shape = (e::_IRM.Expression) -> (local names::Vector{Symbol} = Symbol[]; (_IRM.shapeHash(e, zero(UInt), names), names))
+    local (hxx, nxx) = shape(minus(ref(:x), ref(:x)))
+    local (hyy, nyy) = shape(minus(ref(:y), ref(:y)))
+    local (hxy, nxy) = shape(minus(ref(:x), ref(:y)))
+    @test hxx == hyy && nxx == [:x] && nyy == [:y] && nxy == [:x, :y]
+    @test _IRM.sameShape(minus(ref(:x), ref(:x)), minus(ref(:y), ref(:y)), nxx, nyy)
+    @test hxx != hxy && !_IRM.sameShape(minus(ref(:x), ref(:x)), minus(ref(:x), ref(:y)), nxx, nxy)
+    local times = (k::Float64) -> _IRM.BINARY(_IRM.REAL(k), _IRM.MUL, ref(:x), _IRM.T_REAL())
+    @test !_IRM.sameShape(times(2.0), times(3.0), [:x], [:x]) && _IRM.sameShape(times(2.0), times(2.0), [:x], [:x])
+    @test !_IRM.sameShape(ref(:x), _IRM.REAL(1.0), [:x], Symbol[])
+    #= a name asked for, by the reference it is named after: itself, a field or an element of it; not after none
+       (`x[2,3]` of `x[2]`) nor after two =#
+    @test _IRd.referencesByName([:a, Symbol("f.R.T[1,2]"), Symbol("f.R")], [:a, Symbol("f.R")]) == [(1, ""), (2, ".T[1,2]"), (2, "")]
+    @test _IRd.referencesByName([Symbol("x[2,3]")], [Symbol("x[2]")]) === nothing
+    @test _IRd.referencesByName([Symbol("f.R.T")], [:f, Symbol("f.R")]) === nothing
+    @test _IRd.referencesByName([Symbol("fR.T")], [:f]) === nothing
+    #= every model of Models/IndexReduction.mo, scalarized and as the element view of its arrays kept: the structure
+       with the reads shared is the one read equation by equation (rows, reads in their order, derivative links) =#
+    local names::Vector{String} = String[String(m.captures[1]) for m in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+    local structures = (model::_IRM.Model, shared::Bool) -> begin
+      local (folded, _) = _Ev.withKnownValuesAndConstants(model, model.continuous[1])
+      local functions = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in model.functions)
+      local derived = _IRd.expandDerivatives!(folded.equations, _IRd.continuousNames(model.variables, folded), model.variables, functions)
+      (_IRd.Structure(model.variables, folded, model.functions; derived, shared), folded, functions)
+    end
+    local built::Int = 0
+    local sharedShapes::Int = 0
+    local fieldShapes::Int = 0
+    for name in names, kept in (false, true)
+      local model::Union{Nothing, _IRM.Model} = try
+        kept ? _IRd.scalarizeArrays(_irArrayUnreduced(name)).model : _irUnreduced(name)
+      catch err
+        err isa Union{_IRd.NotHandled, OMBackend.UnsupportedLowering} || rethrow()
+        nothing
+      end
+      model === nothing && continue
+      local (one, folded, functions) = structures(model, false)
+      local (all, _, _) = structures(model, true)
+      built += 1
+      @test all.variables == one.variables && all.rows == one.rows && all.incidence == one.incidence &&
+            all.derivative == one.derivative && all.antiderivative == one.antiderivative
+      local shapes::_IRd.ReadShapes = _IRd.ReadShapes()
+      local resolve::_IRd.Resolver = _IRd.Resolver(copy(all.variables))
+      local scalars::Int = 0
+      for eq in folded.equations
+        (eq isa _IRM.SCALAR_EQUATION && !(eq.lhs isa _IRM.TUPLE) && eq.ty isa _IRM.T_REAL) || continue
+        scalars += 1
+        _IRd.sharedReads!(shapes, eq, resolve, functions)
+      end
+      local found::Vector{_IRd.ReadShape} = reduce(vcat, values(shapes); init = _IRd.ReadShape[])
+      scalars > length(found) && (sharedShapes += 1)
+      any(x -> x.references !== nothing && any(t -> !isempty(t[2]), x.references), found) && (fieldShapes += 1)
+    end
+    #= most models repeat a shape; a record passed to a function is read by its fields (RecordsArray) =#
+    @test built >= 100 && sharedShapes >= 60 && fieldShapes >= 1
+  end
+
   @testset "element view: an element at known subscripts straight from the table (directElement)" begin
     #= a for-equation's reference at an iteration (`x[i - 1]` at i = 3) is the element variable's reference of the
        table, with no reference `x[2]` built between; a subscript outside its dimension, or not known at the

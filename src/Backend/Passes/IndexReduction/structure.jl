@@ -349,6 +349,104 @@ function equationReads(@nospecialize(eq::IR.Equation), resolve::F, functions::Di
 end
 
 """
+    ReadShape(lhs, rhs, names, references)
+
+The first equation of a shape (`IR.sameShape`: `lhs = rhs`, its references `names` in the order met) and the
+references it reads once its calls are inlined (`equationReads`), each as a reference of the equation (its position
+in `names`) and what follows that name (`.T[1,2]` of `frame_a.R`: the field of a record argument the inlined body
+reads; nothing for the reference itself). `nothing` where one of them is not named after a reference of the
+equation: the equations of that shape are read one by one.
+"""
+struct ReadShape
+  lhs::IR.Expression
+  rhs::IR.Expression
+  names::Vector{Symbol}
+  references::Union{Nothing, Vector{Tuple{Int, String}}}
+end
+
+"The equations' shapes met so far (`sharedReads!`), by their hash (`IR.shapeHash`)."
+const ReadShapes = Dict{UInt, Vector{ReadShape}}
+
+"A resolver that keeps the names it is asked for, each once, in order (`sharedReads!`)."
+struct RecordingResolver
+  resolve::Resolver
+  asked::Vector{Symbol}
+end
+
+function (r::RecordingResolver)(name::Symbol)
+  name in r.asked || push!(r.asked, name)
+  return r.resolve(name)
+end
+
+"""
+    referencesByName(asked, names) -> Union{Nothing, Vector{Tuple{Int, String}}}
+
+The names `asked` each as one of `names` and the text after it (a field or subscripts: it starts with `.` or `[`);
+`nothing` where one is named after none of them, or after several.
+"""
+function referencesByName(asked::Vector{Symbol}, names::Vector{Symbol})::Union{Nothing, Vector{Tuple{Int, String}}}
+  local out::Vector{Tuple{Int, String}} = Tuple{Int, String}[]
+  local texts::Vector{String} = String[String(n) for n in names]
+  for q::Symbol in asked
+    local own::Int = IR.shapePosition(names, q)
+    if own != 0
+      push!(out, (own, ""))
+      continue
+    end
+    local text::String = String(q)
+    local found::Int = 0
+    for (k::Int, t::String) in enumerate(texts)
+      #= the byte after a matched prefix starts a character =#
+      (startswith(text, t) && ncodeunits(text) > ncodeunits(t) && text[ncodeunits(t) + 1] in ('.', '[')) || continue
+      found == 0 || return nothing
+      found = k
+    end
+    found == 0 && return nothing
+    push!(out, (found, text[(ncodeunits(texts[found]) + 1):end]))
+  end
+  return out
+end
+
+"""
+    sharedReads!(shapes, eq, resolve, functions) -> Vector{Union{Nothing, Vector{Symbol}}}
+
+`equationReads` of `eq`, made once per shape: a scalar Real equation that is an earlier one with its references
+renamed one to one (`IR.sameShape`) reads what that one reads, renamed (`ReadShape`: the names it asks the resolver
+for, by this equation's references), each resolved for this equation. Inlining and folding tell a reference from
+another only by whether they are the same, so the inlined form of this equation is the earlier one's renamed and asks
+for the renamed names in the same order; what a name resolves to (a variable, the variables under a record) is
+looked up for each equation. The first equation of a shape, and one whose shape's reads are not named after its
+references, is read as before. MSL EngineV6: 10492 scalar equations of 201 shapes, 1128 of them with calls of
+Modelica functions in 128 shapes; the inlining of those calls was 172 of a structure's 235 MiB.
+"""
+function sharedReads!(shapes::ReadShapes, @nospecialize(eq::IR.Equation), resolve::Resolver,
+                      functions::Dict{Symbol, IR.ModelicaFunction})::Vector{Union{Nothing, Vector{Symbol}}}
+  (eq isa IR.SCALAR_EQUATION && !(eq.lhs isa IR.TUPLE) && eq.ty isa IR.T_REAL) || return equationReads(eq, resolve, functions)
+  local names::Vector{Symbol} = Symbol[]
+  local h::UInt = IR.shapeHash(eq.rhs, IR.shapeHash(eq.lhs, zero(UInt), names), names)
+  local known::Vector{ReadShape} = get!(() -> ReadShape[], shapes, h)
+  for shape::ReadShape in known
+    (IR.sameShape(shape.lhs, eq.lhs, shape.names, names) && IR.sameShape(shape.rhs, eq.rhs, shape.names, names)) || continue
+    local references::Union{Nothing, Vector{Tuple{Int, String}}} = shape.references
+    references === nothing && return equationReads(eq, resolve, functions)
+    local reads::Vector{Symbol} = Symbol[]
+    for (k::Int, after::String) in references
+      local name::Symbol = isempty(after) ? names[k] : Symbol(names[k], after)
+      for n::Symbol in resolve(name)
+        n in reads || push!(reads, n)
+      end
+    end
+    return Union{Nothing, Vector{Symbol}}[reads]
+  end
+  local recorder::RecordingResolver = RecordingResolver(resolve, Symbol[])
+  local out::Vector{Symbol} = Symbol[]
+  continuousReads!(out, inlineCalls(eq.lhs, functions), recorder)
+  continuousReads!(out, inlineCalls(eq.rhs, functions), recorder)
+  push!(known, ReadShape(eq.lhs, eq.rhs, names, referencesByName(recorder.asked, names)))
+  return Union{Nothing, Vector{Symbol}}[out]
+end
+
+"""
     Structure(variables, partition, functions; derived) -> Structure
 
 The continuous-time structure of `partition`: its continuous Real variables (a state linked to
@@ -357,7 +455,7 @@ read, `expandDerivatives!`) and its scalar rows with the variables each reads (t
 inlined form of the calls: `planarRotation(e, phi, w).T` reads phi, not w).
 """
 function Structure(variables::IR.VariableSet, partition::IR.Partition, functions::Vector{IR.ModelicaFunction};
-                   derived::Vector{Symbol} = Symbol[])::Structure
+                   derived::Vector{Symbol} = Symbol[], shared::Bool = true)::Structure
   local functionsByName = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in functions)
   local discretes = discreteTargets(partition)
   local s::Structure = Structure(Symbol[], IR.ComponentRef[], Dict{Symbol, Int}(), Int[], Int[], Row[], Vector{Int}[], Int[], Int[])
@@ -374,8 +472,11 @@ function Structure(variables::IR.VariableSet, partition::IR.Partition, functions
   end
   foreach(name -> haskey(s.index, name) && addDerivative!(s, s.index[name]), derived)
   local resolve = Resolver(copy(s.variables))
+  #= the reads of an equation made once per shape (`sharedReads!`); `shared` false: each equation's own, as before
+     (the tests compare the two) =#
+  local shapes::ReadShapes = ReadShapes()
   for (i, eq) in enumerate(partition.equations)
-    for (k, reads) in enumerate(equationReads(eq, resolve, functionsByName))
+    for (k, reads) in enumerate(shared ? sharedReads!(shapes, eq, resolve, functionsByName) : equationReads(eq, resolve, functionsByName))
       reads === nothing && continue
       push!(s.rows, Row(i, k))
       push!(s.incidence, Int[s.index[n] for n in reads])

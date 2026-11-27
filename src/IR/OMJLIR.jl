@@ -1692,6 +1692,107 @@ dimensions(::ModelicaType)::Vector{Dimension} = Dimension[]
 isArray(ty::ModelicaType)::Bool = ty isa T_ARRAY
 
 #= ==================================================================================== =#
+#= Shapes: values up to the names of their references                                   =#
+#= ==================================================================================== =#
+
+#= Two expressions have the same shape where one is the other with its references renamed one to one: the same
+   nodes, operators, literals, called functions and types, and the same references equal to each other (`x - x` and
+   `y - y`, not `x - y`). The equations of a model repeat by shape: the elements of an array equation, the instances
+   of a component (MSL EngineV6: 10492 scalar equations of 201 shapes). A transformation that reads a reference's
+   name only to tell it from another (inlining a call, folding, differentiating) gives the same result for each
+   member up to the renaming, so it is made once per shape. =#
+
+"The position of `name` among `names` (the references of a shape in the order first met), added where new."
+function shapeIndex!(names::Vector{Symbol}, name::Symbol)::Int
+  for k::Int in eachindex(names)
+    names[k] === name && return k
+  end
+  push!(names, name)
+  return length(names)
+end
+
+"The position of `name` among `names`; 0 where it is not one of them."
+function shapePosition(names::Vector{Symbol}, name::Symbol)::Int
+  for k::Int in eachindex(names)
+    names[k] === name && return k
+  end
+  return 0
+end
+
+"""
+    shapeHash(a, h, names) -> UInt
+
+The hash of `a` up to the names of its references (`CREF`): a reference by its position among those met so far
+(`names`, which it adds to: after the call the references of `a` in the order first met) and its type; any other
+node as `hash`, its fields in turn. Equal for two values of the same shape (`sameShape`).
+"""
+@generated function shapeHash(a::T, h::UInt, names::Vector{Symbol})::UInt where {T <: Node}
+  local ex::Expr = :(hash($(QuoteNode(nameof(T))), h))
+  for f in fieldnames(T)
+    ex = :(shapeFieldHash(getfield(a, $(QuoteNode(f))), $ex, names))
+  end
+  return ex
+end
+shapeHash(a::CREF, h::UInt, names::Vector{Symbol})::UInt =
+  hash(a.ty, hash(shapeIndex!(names, a.cref.name), hash(:CREF, h)))
+#= a reference that is no expression of its own (a reinit's state), and a type: as they are =#
+shapeHash(a::ComponentRef, h::UInt, ::Vector{Symbol})::UInt = hash(a, h)
+shapeHash(a::ModelicaType, h::UInt, ::Vector{Symbol})::UInt = hash(a, h)
+
+"A field's value hashed for `shapeHash`: a node and a vector of nodes by their shapes, another value as `fieldHash`."
+shapeFieldHash(x::Node, h::UInt, names::Vector{Symbol})::UInt = shapeHash(x, h, names)
+function shapeFieldHash(xs::Vector{<:Node}, h::UInt, names::Vector{Symbol})::UInt
+  local out::UInt = hash(length(xs), h)
+  for x in xs
+    out = shapeHash(x, out, names)
+  end
+  return out
+end
+shapeFieldHash(x::Any, h::UInt, ::Vector{Symbol})::UInt = fieldHash(x, h)
+
+"""
+    sameShape(a, b, namesA, namesB) -> Bool
+
+Whether `a` and `b` are the same up to the names of their references: field by field as `isequal`, a reference of
+`a` against one of `b` at the same position among its value's references (`namesA`, `namesB`: `shapeHash`'s, of the
+whole values `a` and `b` are parts of), of the same type and form (`sameReferenceForm`). Then `b` is `a` with the
+k-th name of `namesA` replaced by the k-th of `namesB`, one to one.
+"""
+@generated function sameShape(a::T, b::T, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool where {T <: Node}
+  local ex::Union{Bool, Expr} = true
+  for f in reverse(fieldnames(T))
+    ex = :(sameShapeField(getfield(a, $(QuoteNode(f))), getfield(b, $(QuoteNode(f))), namesA, namesB) && $ex)
+  end
+  return ex
+end
+sameShape(::Node, ::Node, ::Vector{Symbol}, ::Vector{Symbol})::Bool = false
+sameShape(a::CREF, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool =
+  shapePosition(namesA, a.cref.name) == shapePosition(namesB, b.cref.name) && isequal(a.ty, b.ty) &&
+  sameReferenceForm(a.cref, b.cref)
+sameShape(a::ComponentRef, b::ComponentRef, ::Vector{Symbol}, ::Vector{Symbol})::Bool = isequal(a, b)
+sameShape(a::T, b::T, ::Vector{Symbol}, ::Vector{Symbol}) where {T <: ModelicaType} = isequal(a, b)
+
+"""
+Whether a field or subscripts appended to `a` and to `b` give names made the same way (the appended text after the
+name): their last parts both with subscripts or both without, both a slice (`T_SLICE`) or neither.
+"""
+function sameReferenceForm(a::ComponentRef, b::ComponentRef)::Bool
+  local (p::CrefPart, q::CrefPart) = (a.parts[end], b.parts[end])
+  return isempty(p.subscripts) == isempty(q.subscripts) && (p.ty isa T_SLICE) == (q.ty isa T_SLICE)
+end
+
+"Two fields' values compared for `sameShape`: nodes and vectors of nodes by their shapes, other values as `isequal`."
+sameShapeField(a::Node, b::Node, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool = sameShape(a, b, namesA, namesB)
+function sameShapeField(a::Vector{<:Node}, b::Vector{<:Node}, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool
+  length(a) == length(b) || return false
+  for k::Int in eachindex(a)
+    sameShape(a[k], b[k], namesA, namesB) || return false
+  end
+  return true
+end
+sameShapeField(a::Any, b::Any, ::Vector{Symbol}, ::Vector{Symbol})::Bool = isequal(a, b)
+
+#= ==================================================================================== =#
 #= Traversal                                                                            =#
 #= ==================================================================================== =#
 
