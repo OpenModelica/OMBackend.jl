@@ -199,16 +199,21 @@ variable; MSL SMPM_CurrentSource's `dqToThreePhase.rotator.u[1]`, a gain of the 
 `shapes`: the equations' shapes (`EquationShapes`), which the copies keep. An equation of a shape that folding leaves
 as it is (`foldsAlone!`), none of whose references is a parameter or a constant, is copied as it is, its references
 taken from its shape: the two walks of each equation are made once per shape (a heated rod of 3200 cells: 34 MiB a
-fold, 5 KB an equation).
+fold, 5 KB an equation). `keep`: the fold is kept in `shapes` for the next fold of these equations (`KeptFold`), which
+takes it where it has no values from elsewhere either; the fold kept is the caller's to read, not to change.
 """
 function withKnownValuesAndConstants(model::IR.Model, partition::IR.Partition;
                                      known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(),
-                                     shapes::Union{Nothing, EquationShapes} = nothing
-                                     )::Tuple{IR.Partition, Set{Symbol}}
-  local values = StartValues(model.variables, model.functions; parametersOnly = true)
+                                     shapes::Union{Nothing, EquationShapes} = nothing,
+                                     keep::Bool = false)::Tuple{IR.Partition, Set{Symbol}}
   #= the values known from elsewhere (SimCode's folding: `knownValues`) of variables a function call defines (what
      this folding cannot evaluate: a record function's output), each kept in its defining equation =#
   local constants = functionDefinedValues(partition, known; shapes)
+  if shapes !== nothing && isempty(constants)
+    local kept::Union{Nothing, KeptFold} = pop!(shapes.folded, partition.equations, nothing)
+    (kept !== nothing && kept[1] === model.variables) && return (kept[2], kept[3])
+  end
+  local values = StartValues(model.variables, model.functions; parametersOnly = true)
   local substitute = (e::IR.Expression, i::Int) -> begin
     if e isa IR.CREF
       local c = get(constants, e.cref.name, nothing)
@@ -300,7 +305,9 @@ function withKnownValuesAndConstants(model::IR.Model, partition::IR.Partition;
   end
   local folded::IR.Partition =
     IR.Partition(partition.index, partition.association, partition.unknowns, equations, partition.initialEquations)
-  return (folded, Set{Symbol}(keys(constants)))
+  local taken::Set{Symbol} = Set{Symbol}(keys(constants))
+  (keep && shapes !== nothing) && (shapes.folded[partition.equations] = (model.variables, folded, taken))
+  return (folded, taken)
 end
 
 """

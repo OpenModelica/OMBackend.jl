@@ -108,12 +108,22 @@ the rows a pass made of another's by shape another (`DerivedRows`).
 abstract type RowSource end
 
 """
+    KeptFold
+
+A fold of `withKnownValuesAndConstants` without values from elsewhere (`keep = true`): the variables it read, the
+folded partition and the variables taken as constant. The next fold of the same equations that has no values from
+elsewhere either takes it instead of folding again (MSL EngineV6: the known values' fold and the plan's, 36 MiB).
+"""
+const KeptFold = Tuple{IR.VariableSet, IR.Partition, Set{Symbol}}
+
+"""
     EquationShapes()
 
 The shapes of the equations asked for (`shapeOf!`): each equation's by its identity, the classes by their hash.
 `sources`: what stands for the unwritten equations of a vector of equations (`RowSource`), by the vector (its
 identity); `crefs`: the references of the names a pass made that no variable has yet (a derivative's,
-`derivativeName!`), `derivatives`: a variable's derivative's name once made.
+`derivativeName!`), `derivatives`: a variable's derivative's name once made; `folded`: a fold of a vector of
+equations kept for the next fold of it (`KeptFold`).
 """
 struct EquationShapes
   ofEquation::IdDict{IR.Equation, EquationShape}
@@ -122,11 +132,13 @@ struct EquationShapes
   crefs::Dict{Symbol, IR.ComponentRef}
   derivatives::Dict{Symbol, Symbol}
   inlined::IdDict{ShapeClass, Union{Nothing, InlinedShape}}
+  folded::IdDict{Vector{IR.Equation}, KeptFold}
 end
 
 EquationShapes() = EquationShapes(IdDict{IR.Equation, EquationShape}(), Dict{UInt, Vector{ShapeClass}}(),
                                   IdDict{Vector{IR.Equation}, RowSource}(), Dict{Symbol, IR.ComponentRef}(),
-                                  Dict{Symbol, Symbol}(), IdDict{ShapeClass, Union{Nothing, InlinedShape}}())
+                                  Dict{Symbol, Symbol}(), IdDict{ShapeClass, Union{Nothing, InlinedShape}}(),
+                                  IdDict{Vector{IR.Equation}, KeptFold}())
 
 "The classes of `shapes`."
 classesOf(shapes::EquationShapes)::Vector{ShapeClass} = reduce(vcat, values(shapes.byHash); init = ShapeClass[])

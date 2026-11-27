@@ -140,7 +140,7 @@ function functionCallModel(model::IR.Model, shapes::Union{Nothing, EquationShape
   local resolve::Resolver = Resolver(Symbol[v.name for v in model.variables])
   local values::StartValues = StartValues(model.variables, model.functions; parametersOnly = true)
   for p::IR.Partition in model.continuous
-    local folded::IR.Partition = first(withKnownValuesAndConstants(model, p; shapes = table))
+    local folded::IR.Partition = first(withKnownValuesAndConstants(model, p; shapes = table, keep = shapes !== nothing))
     #= the variables the equations set to a literal, each with its equation =#
     local literals::Dict{Symbol, Tuple{Float64, Int}} = Dict{Symbol, Tuple{Float64, Int}}()
     local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}} =

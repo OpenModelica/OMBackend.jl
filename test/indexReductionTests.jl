@@ -746,6 +746,14 @@ end
     @test length(callModel.variables) < length(gainsModel.variables)
     local gainValues = _IRd.simulationValues(gainsModel)
     @test gainValues[:a] == _IRM.REAL(2.0) && gainValues[:b] == _IRM.REAL(2.0) && gainValues[:c] == _IRM.REAL(3.0)
+    #= the fold of `functionCallModel` is kept for the next fold of the same equations (`KeptFold`): not for one with
+       values from elsewhere (the calls' outputs), taken once by one without =#
+    local foldShapes::_Ev.EquationShapes = _Ev.EquationShapes()
+    _IRd.functionCallModel(gainsModel, foldShapes)
+    local keptFold::_Ev.KeptFold = foldShapes.folded[gainsModel.continuous[1].equations]
+    @test first(_Ev.withKnownValuesAndConstants(gainsModel, gainsModel.continuous[1]; known = gainValues, shapes = foldShapes)) !== keptFold[2]
+    @test first(_Ev.withKnownValuesAndConstants(gainsModel, gainsModel.continuous[1]; shapes = foldShapes)) === keptFold[2]
+    @test isempty(foldShapes.folded)
     for kept in (false, true)
       @test _irSimulateOf(gains, "Gains", ["x"], 1.0; kept = kept) ≈ [1.0 - 7.0] atol = 1e-7
     end
