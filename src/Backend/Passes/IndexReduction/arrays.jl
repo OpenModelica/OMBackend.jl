@@ -38,6 +38,50 @@
    scalars. =#
 
 """
+    LazyBody(body, fixed, arrays, sizes, subscripts)
+
+The scalar equation `body` of a for-equation whose element equations need not be written out (`lazyBody`): every
+reference of it is either the same at every iteration (`fixed`: its names) or into an array by index subscripts (per
+such reference its array, the array's sizes and its subscripts' expressions). The element equation of an iteration
+is the body with those references mapped (the index mapping of pseudo-array causalization: Abdelhak, Symbolic
+Methods for Systems of Array-Based DAEs, 5.1.2), so its shape and its references' names follow from the iteration's
+values without the equation. `classes`: by the pattern of equal names among its references at an iteration, the
+shape of the element equations of that pattern and each reference's position among the shape's names (`rowShape!`;
+`nothing`: written out); `iterators`: the iterators around the body, outermost first, once asked (`lazyRow`).
+"""
+mutable struct LazyBody
+  const body::IR.SCALAR_EQUATION
+  const fixed::Vector{Symbol}
+  const arrays::Vector{Symbol}
+  const sizes::Vector{Vector{Int}}
+  const subscripts::Vector{Vector{IR.Expression}}
+  const classes::Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}
+  iterators::Union{Nothing, Vector{Symbol}}
+end
+
+"""
+    IterationValues(names, values)
+
+The iterators around a for-equation's body and their values at one iteration (outermost first): `iteratorValue`.
+"""
+struct IterationValues
+  names::Vector{Symbol}
+  values::Vector{Int}
+end
+
+"The values of iterators at an iteration: by name (the unrolling's), or in order (`IterationValues`)."
+const IteratorValues = Union{Dict{Symbol, Int}, IterationValues}
+
+"The value of the iterator `name`; `nothing` for a name that is none."
+iteratorValue(values::Dict{Symbol, Int}, name::Symbol)::Union{Nothing, Int} = get(values, name, nothing)
+function iteratorValue(values::IterationValues, name::Symbol)::Union{Nothing, Int}
+  for k::Int in eachindex(values.names)
+    values.names[k] === name && return values.values[k]
+  end
+  return nothing
+end
+
+"""
     Elements
 
 The element variables of the array variables of a model (`elements(variables)`): `elements[a]` the elements of
@@ -52,6 +96,9 @@ of the structural Integer parameter `p` (`structuralValues`): a range over it (`
 `arrayNames`: the array a reference of several parts is into, by its parts (their identity; `arrayNameOf`): the
 references of a for-equation's body are the same at every iteration, and the name is made once. `plain`: whether the
 sides of a scalar equation are plain (`isPlain`), by the equation (its identity), found once for all its iterations.
+`rows`: the shape table of a view that leaves the element equations of a for-equation's regular body unwritten
+(`LazyBody`, kept per body in `lazy`; `nothing` for a body that is not regular); the view stands there for its
+equations (`Evaluation.RowSource`). `nothing`: every equation written.
 """
 struct Elements
   elements::Dict{Symbol, Vector{Symbol}}
@@ -62,6 +109,8 @@ struct Elements
   passesFollow::Bool
   arrayNames::IdDict{Vector{IR.CrefPart}, Symbol}
   plain::IdDict{IR.Equation, Tuple{Bool, Bool}}
+  rows::Union{Nothing, EquationShapes}
+  lazy::IdDict{IR.Equation, Union{Nothing, LazyBody}}
 end
 
 """
@@ -87,12 +136,27 @@ EquationOrigin(i::Int) = EquationOrigin(i, Int[], Int[], Int[])
 
 A model with arrays as its scalarized form (`scalarizeArrays`): the model of the element variables and the
 partition's equations one per element (for-equations unrolled, array equations per element), `origins[j]` the
-origin of the `j`-th equation of its continuous partition, `elements` the arrays' elements.
+origin of the `j`-th equation of its continuous partition, `elements` the arrays' elements. `sources`: the equations
+of the partition with arrays the view was made of (`origins[j].equation` indexes them). With `elements.rows` an
+element equation of a regular body is not written: its place in the scalar partition's equations is not assigned
+(`isLazyRow`), and the view stands for it in that shape table (`Evaluation.RowSource`): read by `equationAt!`
+(written then), `shapeAt!` (its shape and references without it, kept in `rowShapes`), or all written by
+`materialize!`.
 """
-struct Scalarized
+struct Scalarized <: RowSource
   model::IR.Model
   origins::Vector{EquationOrigin}
   elements::Elements
+  sources::Vector{IR.Equation}
+  rowShapes::Vector{EquationShape}
+end
+
+"The element view of `scalar`, standing for its unwritten equations in the shape table of `E` (`Elements.rows`)."
+function scalarized(scalar::IR.Model, origins::Vector{EquationOrigin}, E::Elements, sources::Vector{IR.Equation})::Scalarized
+  local view::Scalarized = Scalarized(scalar, origins, E, sources,
+                                      Vector{EquationShape}(undef, E.rows === nothing ? 0 : length(origins)))
+  E.rows === nothing || rowsOf!(E.rows, scalar.continuous[1].equations, view)
+  return view
 end
 
 "No iterator values: an expression outside a for-equation."
@@ -180,10 +244,12 @@ array's by its reference (`modelElementCref`), a derivative array's (`\$DER.x`) 
 elements of the array it is the derivative of (`\$DER.x[2]`, `\$DER.c[2].T`), after that array's. Not an array whose elements are variables
 already (a record field array of a parameter, `expandRecordFieldArrays`). `passesFollow` as `Elements` has it.
 """
-function elements(variables::IR.VariableSet; passesFollow::Bool = false)::Elements
+function elements(variables::IR.VariableSet; passesFollow::Bool = false,
+                  rows::Union{Nothing, EquationShapes} = nothing)::Elements
   local E = Elements(Dict{Symbol, Vector{Symbol}}(), Dict{Symbol, Vector{Int}}(), Dict{Symbol, Tuple{Symbol, Vector{Int}}}(),
                      Dict{Symbol, IR.ComponentRef}(), structuralValues(variables), passesFollow,
-                     IdDict{Vector{IR.CrefPart}, Symbol}(), IdDict{IR.Equation, Tuple{Bool, Bool}}())
+                     IdDict{Vector{IR.CrefPart}, Symbol}(), IdDict{IR.Equation, Tuple{Bool, Bool}}(), rows,
+                     IdDict{IR.Equation, Union{Nothing, LazyBody}}())
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   #= the arrays of rolled components first (their elements may be another array's, kept beside them: rollComponents!) =#
   local rolledFirst::Vector{IR.Variable} = IR.Variable[v for v in variables if IR.isRolled(v.cref.parts[1].ty)]
@@ -286,7 +352,7 @@ made of), a new `Elements`; `E` not changed. NotHandled for an added array that 
 """
 function extendedElements(E::Elements, added::Vector{IR.Variable}, variables::IR.VariableSet)::Elements
   local out = Elements(copy(E.elements), copy(E.sizes), copy(E.array), copy(E.crefs), E.structural, E.passesFollow,
-                       E.arrayNames, E.plain)
+                       E.arrayNames, E.plain, E.rows, E.lazy)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   for v in added
     v.ty isa IR.T_ARRAY || continue
@@ -640,11 +706,11 @@ The value of the Integer subscript expression `e` at the iterators `values`, whe
 `+`, `-` and `*` (`i`, `i + 1`, `2 * j - 1`): what `substituteIterators` and `foldInteger` give, without building the
 expression. `nothing` for another (a range's element, a parameter).
 """
-function iteratorIndex(e::IR.Expression, values::Dict{Symbol, Int})::Union{Nothing, Int}
+function iteratorIndex(e::IR.Expression, values::IteratorValues)::Union{Nothing, Int}
   e isa IR.INTEGER && return e.value
   if e isa IR.CREF
     (length(e.cref.parts) == 1 && !IR.hasSubscripts(e.cref)) || return nothing
-    return get(values, e.cref.name, nothing)
+    return iteratorValue(values, e.cref.name)
   end
   if e isa IR.UNARY && e.op === IR.UMINUS
     local v::Union{Nothing, Int} = iteratorIndex(e.exp, values)
@@ -1078,6 +1144,11 @@ function scalarVariables(variables::IR.VariableSet, E::Elements)::IR.VariableSet
   return out
 end
 
+"`E` for equations all written (no `Elements.rows`), its tables shared."
+written(E::Elements)::Elements =
+  E.rows === nothing ? E :
+  Elements(E.elements, E.sizes, E.array, E.crefs, E.structural, E.passesFollow, E.arrayNames, E.plain, nothing, E.lazy)
+
 "An equation's attributes `a` without the link to its derivative (an equation of the array model)."
 unlinked(a::IR.EquationAttributes)::IR.EquationAttributes = IR.EquationAttributes(a.kind, a.differentiated, nothing, a.derivativeLink)
 
@@ -1107,6 +1178,15 @@ end
 
 function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrigin}, eq::IR.SCALAR_EQUATION,
                           origin::EquationOrigin, values::Dict{Symbol, Int}, E::Elements)::Nothing
+  #= a regular body's element equation is not written (`LazyBody`): its place left unassigned =#
+  if E.rows !== nothing && !isempty(values)
+    local lazy::Union{Nothing, LazyBody} = lazyBody(eq, values, E)
+    if lazy !== nothing && lazyResolves(lazy, values)
+      resize!(out, length(out) + 1)
+      push!(origins, origin)
+      return nothing
+    end
+  end
   local (plainLhs::Bool, plainRhs::Bool) = plainSides(eq, E)
   local lhs::IR.Expression = withoutEmptyTargets(equationExpression(eq.lhs, values, E; plain = plainLhs))
   push!(out, IR.SCALAR_EQUATION(lhs, equationExpression(eq.rhs, values, E; plain = plainRhs), eq.ty, eq.source,
@@ -1149,18 +1229,20 @@ function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrig
                           origin::EquationOrigin, values::Dict{Symbol, Int}, E::Elements)::Nothing
   local branches = IR.EquationBranch[]
   local elseEquations = eq.elseEquations
+  #= the equations of a branch are written: an unwritten row is a for-equation's own body (`lazyRow` finds it by its path) =#
+  local W::Elements = written(E)
   for b in eq.branches
     local condition = foldTree(equationExpression(b.condition, values, E))
     local known = literalCondition(condition)
     known === false && continue
     #= a branch taken whatever the time ends the if-equation: the else of the branches before it =#
     known === true && (elseEquations = b.equations; break)
-    push!(branches, IR.EquationBranch(condition, scalarBranch(b.equations, origin, values, E)))
+    push!(branches, IR.EquationBranch(condition, scalarBranch(b.equations, origin, values, W)))
   end
   if isempty(branches)
-    foreach(e -> scalarEquations!(out, origins, e, origin, values, E), elseEquations)
+    foreach(e -> scalarEquations!(out, origins, e, origin, values, W), elseEquations)
   else
-    push!(out, IR.IF_EQUATION(branches, scalarBranch(elseEquations, origin, values, E), eq.source, unlinked(eq.attributes)))
+    push!(out, IR.IF_EQUATION(branches, scalarBranch(elseEquations, origin, values, W), eq.source, unlinked(eq.attributes)))
     push!(origins, origin)
   end
   return nothing
@@ -1490,17 +1572,19 @@ initial equations of its continuous partition (`scalarEquations!`). The model is
 model with several continuous partitions, clocked partitions or structural modes, and for what
 `scalarEquations!` does not handle. `passesFollow`: `model` is as lowered and the scalar passes follow (`Elements`).
 `cache`: the element equations of earlier views of the model taken and kept (`ScalarCache`); the views share them.
+`rows`: a shape table; with it the element equations of a for-equation's regular body are not written (`Scalarized`).
 """
 function scalarizeArrays(model::IR.Model; passesFollow::Bool = false,
-                         cache::Union{Nothing, ScalarCache} = nothing)::Scalarized
+                         cache::Union{Nothing, ScalarCache} = nothing,
+                         rows::Union{Nothing, EquationShapes} = nothing)::Scalarized
   (length(model.continuous) == 1 && isempty(model.clocked) && isempty(model.modes)) ||
     throw(NotHandled("arrays in a model of several partitions or structural modes"))
-  local E::Elements = elements(model.variables; passesFollow)
+  local E::Elements = elements(model.variables; passesFollow, rows)
   local (partition::IR.Partition, origins::Vector{EquationOrigin}) = scalarPartition(model.continuous[1], E, cache)
   local scalar::IR.Model = IR.Model(model.name, scalarVariables(model.variables, E), IR.Partition[partition], model.clocked,
                                     model.baseClocks, model.functions, model.initialMode, model.modes, model.transitions,
                                     model.frontendModel)
-  return Scalarized(scalar, origins, E)
+  return scalarized(scalar, origins, E, copy(model.continuous[1].equations))
 end
 
 """
@@ -1518,8 +1602,9 @@ function scalarPartition(p::IR.Partition, E::Elements,
   end
   local initialEquations::Vector{IR.Equation} = IR.Equation[]
   local initialOrigins::Vector{EquationOrigin} = EquationOrigin[]
+  local W::Elements = written(E)
   for (i, eq) in enumerate(p.initialEquations)
-    scalarEquationsOf!(initialEquations, initialOrigins, eq, i, E, cache)
+    scalarEquationsOf!(initialEquations, initialOrigins, eq, i, W, cache)
   end
   local unknowns::Vector{Symbol} = Symbol[]
   for n in p.unknowns
@@ -1587,6 +1672,195 @@ function scalarEquationsOf!(out::Vector{IR.Equation}, origins::Vector{EquationOr
     push!(origins, EquationOrigin(i, o.path, o.iteration, o.element))
   end
   return nothing
+end
+
+#= Rows not written: the element equations of a for-equation's regular body =#
+
+"""
+    lazyBody(eq, values, E) -> Union{Nothing, LazyBody}
+
+The body `eq` of a for-equation (at the iterators of `values`) as one whose element equations need not be written
+(`LazyBody`), kept in `E.lazy`: a scalar Real equation of plain sides (`isPlain`) whose references are each the same at
+every iteration (no subscript, or literal ones, and one element variable: its name `fixed`) or into an array of `E` by
+as many index subscripts as it has dimensions. `nothing` for another (an iterator read as a value, a whole array or a
+record, a slice).
+"""
+function lazyBody(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, LazyBody}
+  haskey(E.lazy, eq) && return E.lazy[eq]
+  local made::Union{Nothing, LazyBody} = regularBody(eq, values, E)
+  E.lazy[eq] = made
+  return made
+end
+
+"`lazyBody` of `eq`, made."
+function regularBody(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, LazyBody}
+  (eq.ty isa IR.T_REAL && !(eq.lhs isa IR.TUPLE) && !E.passesFollow && plainSides(eq, E) == (true, true)) || return nothing
+  local fixed::Vector{Symbol} = Symbol[]
+  local arrays::Vector{Symbol} = Symbol[]
+  local sizes::Vector{Vector{Int}} = Vector{Int}[]
+  local subscripts::Vector{Vector{IR.Expression}} = Vector{IR.Expression}[]
+  local regular::Base.RefValue{Bool} = Ref(true)
+  #= a reference the same at every iteration: its element variable's name =#
+  local same = (x::IR.CREF) -> begin
+    local mapped::IR.Expression = elementReference(x, E)
+    mapped isa IR.CREF ? push!(fixed, mapped.cref.name) : (regular[] = false)
+    nothing
+  end
+  local reference = (x::IR.Expression) -> begin
+    x isa IR.CREF || return (x, true)
+    regular[] || return (x, false)
+    local subs::Vector{IR.Subscript} = allSubscripts(x.cref)
+    if isempty(subs)
+      (length(x.cref.parts) == 1 && haskey(values, x.cref.name)) ? (regular[] = false) : same(x)
+      return (x, false)
+    end
+    local array::Symbol = arrayNameOf(x.cref, E)
+    local dims::Union{Nothing, Vector{Int}} = get(E.sizes, array, nothing)
+    if dims === nothing
+      IR.literalIndices(subs) === nothing ? (regular[] = false) : same(x)
+    elseif length(subs) == length(dims) && all(s::IR.Subscript -> s isa IR.INDEX, subs)
+      push!(arrays, array)
+      push!(sizes, dims)
+      push!(subscripts, IR.Expression[(s::IR.INDEX).exp for s in subs])
+    else
+      regular[] = false
+    end
+    return (x, false)
+  end
+  IR.mapExpTopDown(reference, eq.lhs)
+  IR.mapExpTopDown(reference, eq.rhs)
+  regular[] || return nothing
+  return LazyBody(eq, fixed, arrays, sizes, subscripts, Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(), nothing)
+end
+
+"The position (row-major, from 1) of the element the `t`-th array reference of `lazy` reads at `values`; 0 where a subscript has no value there or is outside its dimension."
+function lazyElement(lazy::LazyBody, t::Int, values::IteratorValues)::Int
+  local dims::Vector{Int} = lazy.sizes[t]
+  local k::Int = 0
+  for (d::Int, e::IR.Expression) in enumerate(lazy.subscripts[t])
+    local i::Union{Nothing, Int} = iteratorIndex(e, values)
+    (i === nothing || !(1 <= i <= dims[d])) && return 0
+    k = k * dims[d] + (i - 1)
+  end
+  return k + 1
+end
+
+"Whether every array reference of `lazy` reads an element at `values` (`lazyElement`): the row can stay unwritten."
+function lazyResolves(lazy::LazyBody, values::IteratorValues)::Bool
+  for t::Int in eachindex(lazy.arrays)
+    lazyElement(lazy, t, values) == 0 && return false
+  end
+  return true
+end
+
+"The names of the references of `lazy` at `values`: the fixed ones, then each array reference's element."
+function lazyNames(lazy::LazyBody, values::IteratorValues, E::Elements)::Vector{Symbol}
+  local names::Vector{Symbol} = copy(lazy.fixed)
+  for t::Int in eachindex(lazy.arrays)
+    push!(names, E.elements[lazy.arrays[t]][lazyElement(lazy, t, values)])
+  end
+  return names
+end
+
+"Whether the `j`-th element equation of `view` is not written (`Elements.rows`)."
+isLazyRow(view::Scalarized, j::Int)::Bool = !isassigned(view.model.continuous[1].equations, j)
+
+"The body the unwritten `j`-th element equation of `view` is of, and its iteration's values."
+function lazyRow(view::Scalarized, j::Int)::Tuple{LazyBody, IterationValues}
+  local origin::EquationOrigin = view.origins[j]
+  local (body::IR.Equation, iterators::Vector{Symbol}) = bodyAt(view.sources[origin.equation]::IR.FOR_EQUATION, origin.path)
+  #= a view made of another's element equations (`ScalarCache`) has not met the body yet =#
+  local known::Union{Nothing, LazyBody} = get(view.elements.lazy, body, nothing)
+  local lazy::LazyBody = known !== nothing ? known :
+    lazyBody(body::IR.SCALAR_EQUATION, Dict{Symbol, Int}(zip(iterators, origin.iteration)), view.elements)::LazyBody
+  lazy.iterators === nothing && (lazy.iterators = iterators)
+  return (lazy, IterationValues(lazy.iterators::Vector{Symbol}, origin.iteration))
+end
+
+"""
+    elementEquation!(view, j) -> IR.Equation
+
+The `j`-th element equation of `view`; one not written yet (`isLazyRow`) is written, as `scalarEquations!` writes it
+(`elementEquation`), and kept.
+"""
+function elementEquation!(view::Scalarized, j::Int)::IR.Equation
+  local equations::Vector{IR.Equation} = view.model.continuous[1].equations
+  isassigned(equations, j) && return equations[j]
+  local made::IR.SCALAR_EQUATION = elementEquation(view, j)
+  equations[j] = made
+  return made
+end
+
+"The unwritten `j`-th element equation of `view`, made of its body at its iteration: a new equation."
+function elementEquation(view::Scalarized, j::Int)::IR.SCALAR_EQUATION
+  local (lazy::LazyBody, at::IterationValues) = lazyRow(view, j)
+  local values::Dict{Symbol, Int} = Dict{Symbol, Int}(zip(at.names, at.values))
+  local eq::IR.SCALAR_EQUATION = lazy.body
+  local E::Elements = view.elements
+  local lhs::IR.Expression = withoutEmptyTargets(equationExpression(eq.lhs, values, E; plain = true))
+  return IR.SCALAR_EQUATION(lhs, equationExpression(eq.rhs, values, E; plain = true), eq.ty, eq.source, unlinked(eq.attributes))
+end
+
+"`view` with every element equation written (`elementEquation!`): as a view without a shape table (`Elements.rows`)."
+function materialize!(view::Scalarized)::Scalarized
+  for j::Int in eachindex(view.model.continuous[1].equations)
+    elementEquation!(view, j)
+  end
+  return view
+end
+
+"""
+    rowShape!(shapes, view, j) -> Union{Nothing, EquationShape}
+
+The shape of the `j`-th element equation of `view` (`shapeOf!`: `nothing` for a written one without), of an unwritten one without writing it, kept
+(`Scalarized.rowShapes`): its body's references at its iteration (`lazyNames`) give the pattern of equal names among
+them; the first row of a pattern is written and its shape taken, with each reference's position among the shape's
+names; another row of the pattern is that equation with its references renamed, so it has the shape's class and its
+own names at those positions (its `lhs`, `rhs` the class's first equation's: it has none of its own). A pattern
+whose written equation does not name exactly the body's references writes its rows.
+"""
+function rowShape!(shapes::EquationShapes, view::Scalarized, j::Int)::Union{Nothing, EquationShape}
+  isLazyRow(view, j) || return shapeOf!(shapes, view.model.continuous[1].equations[j])
+  isassigned(view.rowShapes, j) && return view.rowShapes[j]
+  local (lazy::LazyBody, at::IterationValues) = lazyRow(view, j)
+  local names::Vector{Symbol} = lazyNames(lazy, at, view.elements)
+  local pattern::Vector{Int} = Int[something(findfirst(==(n), names)) for n in names]
+  if !haskey(lazy.classes, pattern)
+    local written::EquationShape = shapeOf!(shapes, elementEquation!(view, j))::EquationShape
+    local slots::Vector{Int} = Int[IR.shapePosition(written.names, n) for n in names]
+    lazy.classes[pattern] = (all(>(0), slots) && length(unique(slots)) == length(written.names)) ? (written.class, slots) : nothing
+    return written
+  end
+  local found::Union{Nothing, Tuple{ShapeClass, Vector{Int}}} = lazy.classes[pattern]
+  found === nothing && return shapeOf!(shapes, elementEquation!(view, j))::EquationShape
+  local (class::ShapeClass, positions::Vector{Int}) = found
+  local own::Vector{Symbol} = Vector{Symbol}(undef, length(class.names))
+  for (k::Int, n::Symbol) in enumerate(names)
+    own[positions[k]] = n
+  end
+  local shape::EquationShape = EquationShape(class, own, class.lhs, class.rhs)
+  view.rowShapes[j] = shape
+  return shape
+end
+
+"The `j`-th element equation of `view` as a new equation (`Evaluation.writtenRow`): an unwritten one made of its body, a written one's sides shared."
+function writtenRow(::EquationShapes, view::Scalarized, j::Int)::IR.SCALAR_EQUATION
+  local equations::Vector{IR.Equation} = view.model.continuous[1].equations
+  if isassigned(equations, j)
+    local eq::IR.SCALAR_EQUATION = equations[j]::IR.SCALAR_EQUATION
+    return IR.SCALAR_EQUATION(eq.lhs, eq.rhs, eq.ty, eq.source, eq.attributes)
+  end
+  return elementEquation(view, j)
+end
+
+function rowHead(view::Scalarized, j::Int)::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes}
+  local equations::Vector{IR.Equation} = view.model.continuous[1].equations
+  if isassigned(equations, j)
+    local eq::IR.SCALAR_EQUATION = equations[j]::IR.SCALAR_EQUATION
+    return (eq.ty, eq.source, eq.attributes)
+  end
+  local body::IR.SCALAR_EQUATION = first(lazyRow(view, j)).body
+  return (body.ty, body.source, unlinked(body.attributes))
 end
 
 "Whether `model` has a continuous-time array variable (not a parameter's or a constant's)."

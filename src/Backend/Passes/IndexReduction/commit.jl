@@ -77,11 +77,23 @@ where the continuous equations call no such function, nor will index reduction p
 code's lowering and first passes over every scalar equation: a heated rod of 3200 cells in one for-equation, 262 of
 the 475 MiB of its reduction, for one value nothing reads.
 """
-function simulationValues(model::IR.Model)::Dict{Symbol, IR.Expression}
+function simulationValues(model::IR.Model; shapes::Union{Nothing, EquationShapes} = nothing)::Dict{Symbol, IR.Expression}
   KNOWN_VALUES[] === nothing && return Dict{Symbol, IR.Expression}()
   local calls::Function = (x::IR.Expression) -> x isa IR.CALL && !x.attributes.builtin
-  any(p::IR.Partition -> any(eq::IR.Equation -> IR.anyExp(calls, eq), p.equations), model.continuous) ||
-    return Dict{Symbol, IR.Expression}()
+  #= an equation not written (`RowSource`) calls a function where its shape's first equation does =#
+  local byClass::IdDict{ShapeClass, Bool} = IdDict{ShapeClass, Bool}()
+  local called::Bool = false
+  for p::IR.Partition in model.continuous, i::Int in eachindex(p.equations)
+    if isassigned(p.equations, i)
+      called = IR.anyExp(calls, p.equations[i])
+    else
+      local class::ShapeClass = (shapeAt!(shapes::EquationShapes, p.equations, i)::EquationShape).class
+      called = get!(() -> IR.anyExp(calls, class.lhs) || IR.anyExp(calls, class.rhs), byClass, class)
+    end
+    called && break
+  end
+  called || return Dict{Symbol, IR.Expression}()
+  foreach(p::IR.Partition -> writeRows!(shapes, p.equations), model.continuous)
   return KNOWN_VALUES[](model)
 end
 
@@ -114,17 +126,17 @@ function plan(model::IR.Model, partition::IR.Partition;
   local nRows = length(s.rows)
   nRows == unknownCount(s) ||
     throw(NotHandled("a continuous system of $(nRows) rows over $(unknownCount(s)) unknowns (not square as the structure reads it)"))
-  local preferred = artificialStates!(s, folded, model.variables; prefer = envSwitch("OMBACKEND_PREFER_STATES"))
-  preferred == 0 && return planStructure(s, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives)
+  local preferred = artificialStates!(s, folded, model.variables; prefer = envSwitch("OMBACKEND_PREFER_STATES"), shapes)
+  preferred == 0 && return planStructure(s, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives, shapes)
   try
-    return planStructure(s, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives)
+    return planStructure(s, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives, shapes)
   catch e
     e isa NotHandled || rethrow()
     #= the artificial states of StateSelect.prefer given up where their equations do not differentiate, as
        OpenModelica's sanityCheckArtificialStates (all of them here) =#
     local t = Structure(model.variables, folded, model.functions; derived, shapes)
-    artificialStates!(t, folded, model.variables; prefer = false)
-    return planStructure(t, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives)
+    artificialStates!(t, folded, model.variables; prefer = false, shapes)
+    return planStructure(t, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives, shapes)
   end
 end
 
@@ -150,7 +162,7 @@ function differentiates(model::IR.Model, partition::IR.Partition; initialDerivat
   nRows == unknownCount(s) ||
     throw(NotHandled("a continuous system of $(nRows) rows over $(unknownCount(s)) unknowns (not square as the structure reads it)"))
   try
-    artificialStates!(s, folded, model.variables; prefer = envSwitch("OMBACKEND_PREFER_STATES"))
+    artificialStates!(s, folded, model.variables; prefer = envSwitch("OMBACKEND_PREFER_STATES"), shapes)
     local m::PantelidesMatching = pantelides!(s)
     length(s.rows) > nRows && return true
     initialDerivatives && initialDerivatives!(s, m, initialDerivativeReads(folded.initialEquations))
@@ -174,8 +186,11 @@ function planStructure(s::Structure, nRows::Int, partition::IR.Partition, model:
                        trace::Union{Nothing, Vector{BlockTrace}} = nothing,
                        known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(),
                        indexOne::Bool = false, constants::Set{Symbol} = Set{Symbol}(),
-                       initialDerivatives::Bool = false)::Union{Nothing, Plan}
+                       initialDerivatives::Bool = false,
+                       shapes::Union{Nothing, EquationShapes} = nothing)::Union{Nothing, Plan}
   local m::PantelidesMatching = pantelides!(s)
+  #= the steps below read every equation: those not written by then are (`writeRows!`; an index above 1) =#
+  length(s.rows) > nRows && writeRows!(shapes, partition.equations)
   local sets = DynamicSet[]
   local start = Ref{Union{Nothing, StartValues}}(nothing)
   local dummies = Set{Int}()
@@ -193,7 +208,10 @@ function planStructure(s::Structure, nRows::Int, partition::IR.Partition, model:
   if initialDerivatives
     local rows::Int = length(s.rows)
     union!(dummies, initialDerivatives!(s, m, initialDerivativeReads(partition.initialEquations)))
-    length(s.rows) > rows && (differentiated = differentiatedEquations(s, partition, model.functions))
+    if length(s.rows) > rows
+      writeRows!(shapes, partition.equations)
+      differentiated = differentiatedEquations(s, partition, model.functions)
+    end
   end
   if length(s.rows) == nRows
     indexOne || return nothing

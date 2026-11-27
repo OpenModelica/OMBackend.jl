@@ -169,8 +169,9 @@ differentiated (RollingWheelSet's `x`, its prismatic joint's `s`): that alias is
 derivative of `x` would be a dummy (`der(x) = der(s)` read at different orders). The number of
 prefer variables given a derivative.
 """
-function artificialStates!(s::Structure, partition::IR.Partition, variables::IR.VariableSet; prefer::Bool = true)::Int
-  local root = aliasRoots(s, partition)
+function artificialStates!(s::Structure, partition::IR.Partition, variables::IR.VariableSet; prefer::Bool = true,
+                           shapes::Union{Nothing, EquationShapes} = nothing)::Int
+  local root = aliasRoots(s, partition; shapes)
   local differentiated = Set{Int}(root[v] for v in eachindex(s.variables) if s.derivative[v] != 0)
   local preferred = 0
   for v in 1:length(s.variables)

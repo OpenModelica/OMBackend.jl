@@ -116,8 +116,10 @@ end
 Each structure variable's alias set, as a representative variable: the sets the alias equations
 of `partition` (`a = b`, `a = -b`) join.
 """
-function aliasRoots(s::Structure, partition::IR.Partition)::Vector{Int}
+function aliasRoots(s::Structure, partition::IR.Partition; shapes::Union{Nothing, EquationShapes} = nothing)::Vector{Int}
   local parent = collect(eachindex(s.variables))
+  #= an equation not written (`RowSource`): an alias where its shape's first equation is one, of its own names =#
+  local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int}}} = IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int}}}()
   local find = function (v::Int)
     while parent[v] != v
       parent[v] = parent[parent[v]]
@@ -125,8 +127,20 @@ function aliasRoots(s::Structure, partition::IR.Partition)::Vector{Int}
     end
     return v
   end
-  for eq in partition.equations
-    local pair = aliasPair(eq)
+  for i::Int in eachindex(partition.equations)
+    local pair::Union{Nothing, Tuple{Symbol, Symbol}} = nothing
+    if isassigned(partition.equations, i)
+      pair = aliasPair(partition.equations[i])
+    else
+      local shape::EquationShape = shapeAt!(shapes::EquationShapes, partition.equations, i)::EquationShape
+      local class::ShapeClass = shape.class
+      if !haskey(forms, class)
+        local own::Union{Nothing, Tuple{Symbol, Symbol}} = aliasPair(IR.SCALAR_EQUATION(class.lhs, class.rhs, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
+        forms[class] = own === nothing ? nothing : (IR.shapePosition(class.names, own[1]), IR.shapePosition(class.names, own[2]))
+      end
+      local form::Union{Nothing, Tuple{Int, Int}} = forms[class]
+      form === nothing || (pair = (shape.names[form[1]], shape.names[form[2]]))
+    end
     pair === nothing && continue
     local (a, b) = (get(s.index, first(pair), 0), get(s.index, last(pair), 0))
     (a == 0 || b == 0) && continue

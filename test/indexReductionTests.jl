@@ -776,6 +776,124 @@ end
     @test length(n2) == 1 && !_IRM.sameShape(indexed(:x, ref(:n)), indexed(:x, _IRM.INTEGER(2)), nn, n2)
   end
 
+  @testset "equations not written: the element view by shape (RowSource)" begin
+    #= every model of Models/IndexReduction.mo with its arrays kept: the element view that leaves the equations of
+       regular for-equation bodies unwritten against the one that writes them all. A row's shape without its equation
+       (`rowShape!`: the same names, the classes one to one), the rows once written (`materialize!`), and the passes
+       that read shapes: the fold, the der()s and the structure of a plan, the linear constraints, the derivatives
+       the zeros take out =#
+    local names::Vector{String} = String[String(m.captures[1]) for m in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+    local pipeline = (model::_IRM.Model, shapes::_Ev.EquationShapes) -> begin
+      local (folded, constants) = _Ev.withKnownValuesAndConstants(model, model.continuous[1]; shapes)
+      local functions = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in model.functions)
+      local derived = _IRd.expandDerivatives!(folded.equations, _IRd.continuousNames(model.variables, folded), model.variables, functions; shapes)
+      local s = _IRd.Structure(model.variables, folded, model.functions; derived, shapes)
+      local roots = _IRd.aliasRoots(s, folded; shapes)
+      local unwritten::Int = count(j -> !isassigned(folded.equations, j), eachindex(folded.equations))
+      (s, _Ev.writeRows!(shapes, folded.equations), constants, derived, roots, unwritten)
+    end
+    local same = (a, b) -> a[1].variables == b[1].variables && a[1].rows == b[1].rows && a[1].incidence == b[1].incidence &&
+                           a[1].derivative == b[1].derivative && a[1].antiderivative == b[1].antiderivative &&
+                           string.(a[2]) == string.(b[2]) && a[3] == b[3] && a[4] == b[4] && a[5] == b[5]
+    local (views::Int, withUnwritten::Int, neverWritten::Int) = (0, 0, 0)
+    for name in names
+      local made = () -> begin
+        local m::_IRM.Model = _irArrayUnreduced(name)
+        _IRd.rollComponents!(m)
+        m
+      end
+      local written::Union{Nothing, _IRd.Scalarized} = try
+        _IRd.scalarizeArrays(made())
+      catch err
+        err isa Union{_IRd.NotHandled, OMBackend.UnsupportedLowering} || rethrow()
+        nothing
+      end
+      written === nothing && continue
+      views += 1
+      local writtenRows::Vector{_IRM.Equation} = written.model.continuous[1].equations
+      #= shapes without the equations =#
+      local shapes::_Ev.EquationShapes = _Ev.EquationShapes()
+      local view::_IRd.Scalarized = _IRd.scalarizeArrays(made(); rows = shapes)
+      local rows::Vector{_IRM.Equation} = view.model.continuous[1].equations
+      @test length(rows) == length(writtenRows)
+      local unwritten::Int = count(j -> _IRd.isLazyRow(view, j), eachindex(rows))
+      unwritten > 0 && (withUnwritten += 1)
+      local reference::_Ev.EquationShapes = _Ev.EquationShapes()
+      local classOf::IdDict{_Ev.ShapeClass, _Ev.ShapeClass} = IdDict{_Ev.ShapeClass, _Ev.ShapeClass}()
+      local alike::Bool = true
+      for j in eachindex(rows)
+        local (a, b) = (_Ev.shapeAt!(shapes, rows, j), _Ev.shapeOf!(reference, writtenRows[j]))
+        alike &= (a === nothing) == (b === nothing)
+        (a === nothing || b === nothing) && continue
+        alike &= a.names == b.names && get!(classOf, a.class, b.class) === b.class
+      end
+      @test alike && length(Set{UInt}(objectid(c) for c in values(classOf))) == length(classOf)
+      #= the plan's passes on shapes, and what they leave unwritten =#
+      local planned = pipeline(view.model, shapes)
+      @test same(planned, pipeline(written.model, _Ev.EquationShapes()))
+      planned[6] > 0 && (neverWritten += 1)
+      #= the linear constraints and the zeroed derivatives =#
+      local lazy::_IRd.Scalarized = _IRd.scalarizeArrays(made(); rows = _Ev.EquationShapes())
+      local constraints = (v::_IRd.Scalarized) ->
+        [(i, string(eq)) for (i, eq) in _IRd.linearConstraints(v.model, v.model.continuous[1]; shapes = v.elements.rows)]
+      @test constraints(lazy) == constraints(written)
+      local zeroed = (v::_IRd.Scalarized, m::_IRM.Model) ->
+        _IRd.derivativesZeroedInArrays(m, v, _Ev.StartValues(v.model.variables, v.model.functions; parametersOnly = true))
+      local again::_IRM.Model = made()
+      @test zeroed(_IRd.scalarizeArrays(again; rows = _Ev.EquationShapes()), again) == zeroed(_IRd.scalarizeArrays(again), again)
+      #= written at last: the view that writes them all =#
+      _IRd.materialize!(view)
+      @test string.(rows) == string.(writtenRows) && all(j -> !_IRd.isLazyRow(view, j), eachindex(rows))
+      @test [(o.equation, o.path, o.iteration, o.element) for o in view.origins] ==
+            [(o.equation, o.path, o.iteration, o.element) for o in written.origins]
+    end
+    @test views >= 40 && withUnwritten >= 20 && neverWritten >= 20
+    #= a for-equation over N cells (a heated rod, of index 1): its plan writes a few equations per shape, not one per
+       cell, and gives the structure of the written view; the same reduced model at N = 3 as every cell written =#
+    local rod = (n::Int) -> OMFrontend.OpenModelicaParser.parseString("""
+      model HeatedRod
+        parameter Integer N = $n;
+        parameter Real k = 2;
+        parameter Real c[N] = fill(0.5, N);
+        Real T[N](each start = 0, each fixed = true);
+        Real q[N + 1];
+      equation
+        q[1] = sin(time);
+        q[N + 1] = 0;
+        for i in 2:N loop
+          q[i] = k * (T[i - 1] - T[i]);
+        end for;
+        for i in 1:N loop
+          c[i] * der(T[i]) = q[i] - q[i + 1];
+        end for;
+      end HeatedRod;
+      """)
+    local rodModel = (n::Int) -> begin
+      local (fm, cache) = OMFrontend.instantiateSCodeToFM("HeatedRod", OMFrontend.translateToSCode(rod(n)); scalarize = false)
+      OMBackend.Passes.runPassesKeepingArrays!(OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    end
+    local table::_Ev.EquationShapes = _Ev.EquationShapes()
+    local cells::_IRd.Scalarized = _IRd.scalarizeArrays(rodModel(40); rows = table)
+    local cellRows::Vector{_IRM.Equation} = cells.model.continuous[1].equations
+    @test length(cellRows) == 81 && count(j -> _IRd.isLazyRow(cells, j), eachindex(cellRows)) == 79
+    @test isempty(_IRd.linearConstraints(cells.model, cells.model.continuous[1]; shapes = table))
+    @test !_IRd.differentiates(cells.model, cells.model.continuous[1]; initialDerivatives = true, shapes = table)
+    local planOfCells::_IRd.Plan = _IRd.plan(cells.model, cells.model.continuous[1]; indexOne = true, initialDerivatives = true, shapes = table)
+    @test count(j -> _IRd.isLazyRow(cells, j), eachindex(cellRows)) >= 70
+    local allWritten::_IRd.Scalarized = _IRd.scalarizeArrays(rodModel(40))
+    local planOfWritten::_IRd.Plan = _IRd.plan(allWritten.model, allWritten.model.continuous[1]; indexOne = true, initialDerivatives = true)
+    @test planOfCells.structure.variables == planOfWritten.structure.variables &&
+          planOfCells.structure.incidence == planOfWritten.structure.incidence &&
+          planOfCells.structure.derivative == planOfWritten.structure.derivative && planOfCells.constants == planOfWritten.constants
+    local three::_IRM.Model = rodModel(3)
+    @test !_IRd.reduceIndexArrays!(three)
+    @test string.(three.continuous[1].equations) ==
+          ["for i in 1:3 loop\n  (c[i] * \$DER.T[i]) = (q[i] - q[(i + 1)]);\nend for",
+           "for i in 2:3 loop\n  q[i] = (k * (T[(i - 1)] - T[i]));\nend for", "q[4] = 0.0", "q[1] = sin(time)",
+           "for \$i1 in 1:3 loop\n  \$STATEDER.T[\$i1] = \$DER.T[\$i1];\nend for"]
+    @test three.variables[:T].kind isa _IRM.STATE && three.variables[:q].kind isa _IRM.ALGEBRAIC
+  end
+
   @testset "element view: an element at known subscripts straight from the table (directElement)" begin
     #= a for-equation's reference at an iteration (`x[i - 1]` at i = 3) is the element variable's reference of the
        table, with no reference `x[2]` built between; a subscript outside its dimension, or not known at the

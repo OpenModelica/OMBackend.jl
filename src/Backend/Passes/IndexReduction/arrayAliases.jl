@@ -235,6 +235,7 @@ a set with two fixed starts too. The alias equations stay as written (each array
 states substituted become algebraic, their derivative arrays removed. Returns what to restore (`undoAliases!`).
 """
 function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
+  materialize!(view)
   local variables::IR.VariableSet = model.variables
   local partition::IR.Partition = model.continuous[1]
   local E::Elements = view.elements
@@ -360,7 +361,7 @@ function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache,
   local kinds::Vector{IR.VariableKind} = IR.VariableKind[v.kind for v in substituted]
   local substitutedView::Union{Nothing, Scalarized} = nothing
   local planned::Union{Nothing, Tuple{Scalarized, Plan}} = try
-    substitutedView = scalarizeArrays(model; cache)
+    substitutedView = scalarizeArrays(model; cache, rows = view.elements.rows)
     knownPlan(model, substitutedView, shapes)
   catch err
     err isa NotHandled || rethrow()

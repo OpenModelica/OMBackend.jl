@@ -92,7 +92,9 @@ import ..Evaluation: asRecord, divide, elementOf, evaluate, foldScalar, genericO
        genericValues, ifThenElse, inlineBody, isLiteral, isOne, isZero, isZeroExp, literalCondition,
        literalValue, minus, negate, ONE, ownValues, plus, power, real, selectElement, StartValues,
        times, withKnownValues, withKnownValuesAndConstants, functionDefinedValues, ZERO, zeroOf,
-       EquationShapes, EquationShape, ShapeClass, shapeOf!, classesOf, hasDerivative!
+       EquationShapes, EquationShape, ShapeClass, shapeOf!, classesOf, hasDerivative!,
+       RowSource, DerivedRows, rowSource, rowsOf!, shapeAt!, equationAt!, writeRows!, derivativeName!, renamed
+import ..Evaluation: rowShape!, writtenRow, rowHead
 const IR = OMJLIR
 
 include("structure.jl")

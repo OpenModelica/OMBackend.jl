@@ -132,7 +132,7 @@ function splitEquations(equations::Vector{IR.Equation}, E::Elements, split::Set{
       continue
     end
     local unrolled::Vector{IR.Equation} = IR.Equation[]
-    scalarEquations!(unrolled, EquationOrigin[], eq, EquationOrigin(i), NO_ITERATORS, E)
+    scalarEquations!(unrolled, EquationOrigin[], eq, EquationOrigin(i), NO_ITERATORS, written(E))
     foreach(u::IR.Equation -> push!(out, IR.mapEquation!(x::IR.Expression -> splitReference(x, E, split, variables), u)), unrolled)
   end
   return out
@@ -460,7 +460,7 @@ equations are taken again (`scalarPartition`, from `cache` but for the unrolled 
 function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache::Union{Nothing, ScalarCache})::Scalarized
   local old::Elements = view.elements
   local E::Elements = Elements(copy(old.elements), copy(old.sizes), copy(old.array), copy(old.crefs), old.structural,
-                               old.passesFollow, old.arrayNames, old.plain)
+                               old.passesFollow, old.arrayNames, old.plain, old.rows, old.lazy)
   for a::Symbol in split
     for n::Symbol in old.elements[a]
       delete!(E.array, n)
@@ -472,7 +472,7 @@ function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache:
   local (partition::IR.Partition, origins::Vector{EquationOrigin}) = scalarPartition(model.continuous[1], E, cache)
   local scalar::IR.Model = IR.Model(model.name, view.model.variables, IR.Partition[partition], model.clocked, model.baseClocks,
                                     model.functions, model.initialMode, model.modes, model.transitions, model.frontendModel)
-  return Scalarized(scalar, origins, E)
+  return scalarized(scalar, origins, E, copy(model.continuous[1].equations))
 end
 
 """
@@ -487,6 +487,7 @@ the equations it does not change: MSL EngineV6's first split round 0.36 s withou
 """
 function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol}, equations::Vector{Int};
                       cache::Union{Nothing, ScalarCache} = nothing)::Scalarized
+  materialize!(view)
   local E::Elements = view.elements
   local bases::Set{Symbol} = Set{Symbol}(familyBase(a, model.variables) for a in arrays)
   #= a rolled array of more dimensions than the instances' (rolled components): along its inner dimensions only =#
@@ -494,7 +495,7 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
   if !isempty(inner)
     splitInner!(model, inner)
     setdiff!(bases, inner)
-    view = scalarizeArrays(model; cache)
+    view = materialize!(scalarizeArrays(model; cache, rows = E.rows))
     (isempty(bases) && isempty(equations)) && return view
     E = view.elements
   end

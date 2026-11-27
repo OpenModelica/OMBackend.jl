@@ -140,7 +140,10 @@ system (as parameters, constants and time are).
 """
 function discreteTargets(partition::IR.Partition)::Set{Symbol}
   local out::Set{Symbol} = Set{Symbol}()
-  for eq in partition.equations
+  for i::Int in eachindex(partition.equations)
+    #= an equation not written (`RowSource`) is a scalar one =#
+    isassigned(partition.equations, i) || continue
+    local eq::IR.Equation = partition.equations[i]
     eq isa IR.WHEN_EQUATION || continue
     for b in eq.branches, s::IR.Statement in b.body
       whenAssignedNames!(out, s)
@@ -242,15 +245,46 @@ function expandDerivatives!(equations::Vector{IR.Equation}, continuous::Set{Symb
                             functions::Dict{Symbol, IR.ModelicaFunction};
                             shapes::Union{Nothing, EquationShapes} = nothing)::Vector{Symbol}
   local derived = Symbol[]
+  local seen::Set{Symbol} = Set{Symbol}()
+  #= the variables whose derivative the expansion of one equation asked for, in order =#
+  local asked::Vector{Symbol} = Symbol[]
+  local recording::Base.RefValue{Bool} = Ref(false)
   local variable = (name::Symbol) -> begin
     name in continuous || return nothing
-    name in derived || push!(derived, name)
+    name in seen || (push!(seen, name); push!(derived, name))
+    (recording[] && !(name in asked)) && push!(asked, name)
     return IR.CREF(IR.derivativeCref(variables[name].cref), IR.T_REAL())
   end
   local seeds = Seeds(variable, 1.0, functions)
   local expand = (@nospecialize(e::IR.Expression)) -> (e isa IR.CALL && e.attributes.builtin && e.name === :der) ?
     differentiate(only(e.arguments), seeds) : e
-  for eq in equations
+  #= the equations not written (`RowSource`), where a pass's rows by shape stand for them (`DerivedRows`): expanded by
+     shape, the first of a class and a key (`DerivativeTemplates`) written and expanded =#
+  local source::Union{Nothing, RowSource} = rowSource(shapes, equations)
+  local templates::DerivativeTemplates = DerivativeTemplates()
+  for i::Int in eachindex(equations)
+    if !isassigned(equations, i)
+      local row::EquationShape = shapeAt!(shapes::EquationShapes, equations, i)::EquationShape
+      if !isassigned(equations, i)
+        hasDerivative!(row.class) || continue
+        if source isa DerivedRows
+          local expanded::Union{Nothing, EquationShape} =
+            expandedShape!(templates, row, continuous, variables, shapes::EquationShapes, derived, seen)
+          if expanded !== nothing
+            source.shapes[i] = expanded
+            continue
+          end
+        end
+        empty!(asked)
+        local made::IR.Equation = equationAt!(shapes::EquationShapes, equations, i)
+        recording[] = true
+        IR.mapEquation!(expand, made)
+        recording[] = false
+        keepExpansion!(templates, row, shapeOf!(shapes::EquationShapes, made), asked, continuous, variables, shapes::EquationShapes)
+        continue
+      end
+    end
+    local eq::IR.Equation = equations[i]
     if shapes !== nothing
       local shape::Union{Nothing, EquationShape} = shapeOf!(shapes, eq)
       (shape !== nothing && !hasDerivative!(shape.class)) && continue
@@ -258,6 +292,67 @@ function expandDerivatives!(equations::Vector{IR.Equation}, continuous::Set{Symb
     IR.mapEquation!(expand, eq)
   end
   return derived
+end
+
+"""
+    DerivativeTemplates()
+
+What `expandDerivatives!` makes of the equations of a shape, by the shape's class and what each of its references is
+to the expansion (`derivativeKey`: a continuous variable, time, another): the class of the expanded equation; for each
+of its references the position of that name among the unexpanded equation's, negative for the derivative of the
+variable there (`derivativeName!`); and the positions of the variables whose derivative it asks for, in order.
+`nothing` for an expansion whose result names another reference.
+"""
+const DerivativeTemplates =
+  IdDict{ShapeClass, Dict{Vector{UInt8}, Union{Nothing, Tuple{ShapeClass, Vector{Int}, Vector{Int}}}}}
+
+"What each of `names` is to the expansion of der(): 1 a continuous variable (its derivative a variable), 2 time, 0 another."
+derivativeKey(names::Vector{Symbol}, continuous::Set{Symbol})::Vector{UInt8} =
+  UInt8[n in continuous ? 0x01 : n === :time ? 0x02 : 0x00 for n in names]
+
+"""
+The expanded shape of an unwritten equation of the shape `row` from the templates, the variables it asks the
+derivative of added to `derived` (`seen`: those in it); `nothing` where there is no template yet, or none to use.
+"""
+function expandedShape!(templates::DerivativeTemplates, row::EquationShape, continuous::Set{Symbol}, variables::IR.VariableSet,
+                        shapes::EquationShapes, derived::Vector{Symbol}, seen::Set{Symbol})::Union{Nothing, EquationShape}
+  local byKey = get(templates, row.class, nothing)
+  byKey === nothing && return nothing
+  local found::Union{Nothing, Tuple{ShapeClass, Vector{Int}, Vector{Int}}} =
+    get(byKey, derivativeKey(row.names, continuous), nothing)
+  found === nothing && return nothing
+  local (class::ShapeClass, positions::Vector{Int}, asks::Vector{Int}) = found
+  for k::Int in asks
+    local name::Symbol = row.names[k]
+    name in seen || (push!(seen, name); push!(derived, name))
+  end
+  local names::Vector{Symbol} = Symbol[k > 0 ? row.names[k] : derivativeName!(shapes, row.names[-k], variables) for k in positions]
+  return EquationShape(class, names, class.lhs, class.rhs)
+end
+
+"The expansion of an equation of the shape `row` gave one of the shape `expanded`, asking for the derivatives of `asked`: kept as the template of its class and key (`DerivativeTemplates`)."
+function keepExpansion!(templates::DerivativeTemplates, row::EquationShape, expanded::Union{Nothing, EquationShape},
+                        asked::Vector{Symbol}, continuous::Set{Symbol}, variables::IR.VariableSet, shapes::EquationShapes)::Nothing
+  local byKey = get!(() -> Dict{Vector{UInt8}, Union{Nothing, Tuple{ShapeClass, Vector{Int}, Vector{Int}}}}(), templates, row.class)
+  local key::Vector{UInt8} = derivativeKey(row.names, continuous)
+  haskey(byKey, key) && return nothing
+  byKey[key] = nothing
+  expanded === nothing && return nothing
+  local asks::Vector{Int} = Int[IR.shapePosition(row.names, n) for n in asked]
+  all(>(0), asks) || return nothing
+  local positions::Vector{Int} = Int[]
+  for n::Symbol in expanded.names
+    local k::Int = IR.shapePosition(row.names, n)
+    if k == 0
+      for a::Int in asks
+        derivativeName!(shapes, row.names[a], variables) === n && (k = -a; break)
+      end
+    end
+    k == 0 && return nothing
+    push!(positions, k)
+  end
+  byKey[key] = (expanded.class, positions, asks)
+  return nothing
 end
 
 "Whether the body of an array constructor reads a reference subscripted by one of its iterators (`x[i]`)."
@@ -410,26 +505,37 @@ function sharedReads!(shapes::EquationShapes, @nospecialize(eq::IR.Equation), re
                       functions::Dict{Symbol, IR.ModelicaFunction})::Vector{Union{Nothing, Vector{Symbol}}}
   local shape::Union{Nothing, EquationShape} = shapeOf!(shapes, eq)
   shape === nothing && return equationReads(eq, resolve, functions)
+  local reads::Union{Nothing, Vector{Symbol}} = shapeReads!(shape, resolve, functions)
+  return reads === nothing ? equationReads(eq, resolve, functions) : Union{Nothing, Vector{Symbol}}[reads]
+end
+
+"""
+    shapeReads!(shape, resolve, functions) -> Union{Nothing, Vector{Symbol}}
+
+What an equation of the shape `shape` reads (`sharedReads!`): the references its class reads (found once, on the
+class's first equation: `ShapeClass.reads`), by the equation's own names, each resolved. `nothing` where the class's
+reads are not named after its references: the equation is read itself.
+"""
+function shapeReads!(shape::EquationShape, resolve::Resolver, functions::Dict{Symbol, IR.ModelicaFunction})::Union{Nothing, Vector{Symbol}}
   local class::ShapeClass = shape.class
-  if class.readsKnown
-    local references::Union{Nothing, Vector{Tuple{Int, String}}} = class.reads
-    references === nothing && return equationReads(eq, resolve, functions)
-    local reads::Vector{Symbol} = Symbol[]
-    for (k::Int, after::String) in references
-      local name::Symbol = isempty(after) ? shape.names[k] : Symbol(shape.names[k], after)
-      for n::Symbol in resolve(name)
-        n in reads || push!(reads, n)
-      end
-    end
-    return Union{Nothing, Vector{Symbol}}[reads]
+  if !class.readsKnown
+    local recorder::RecordingResolver = RecordingResolver(resolve, Symbol[])
+    local unused::Vector{Symbol} = Symbol[]
+    continuousReads!(unused, inlineCalls(class.lhs, functions), recorder)
+    continuousReads!(unused, inlineCalls(class.rhs, functions), recorder)
+    class.reads = referencesByName(recorder.asked, class.names)
+    class.readsKnown = true
   end
-  local recorder::RecordingResolver = RecordingResolver(resolve, Symbol[])
-  local out::Vector{Symbol} = Symbol[]
-  continuousReads!(out, inlineCalls(shape.lhs, functions), recorder)
-  continuousReads!(out, inlineCalls(shape.rhs, functions), recorder)
-  class.reads = referencesByName(recorder.asked, shape.names)
-  class.readsKnown = true
-  return Union{Nothing, Vector{Symbol}}[out]
+  local references::Union{Nothing, Vector{Tuple{Int, String}}} = class.reads
+  references === nothing && return nothing
+  local reads::Vector{Symbol} = Symbol[]
+  for (k::Int, after::String) in references
+    local name::Symbol = isempty(after) ? shape.names[k] : Symbol(shape.names[k], after)
+    for n::Symbol in resolve(name)
+      n in reads || push!(reads, n)
+    end
+  end
+  return reads
 end
 
 """
@@ -462,7 +568,22 @@ function Structure(variables::IR.VariableSet, partition::IR.Partition, functions
   #= the reads of an equation made once per shape (`sharedReads!`, with the caller's `shapes`: the equations' shapes
      and their reads kept from an earlier structure); `shared` false: each equation's own, as before (the tests
      compare the two) =#
-  for (i, eq) in enumerate(partition.equations)
+  for i::Int in eachindex(partition.equations)
+    #= an equation not written (`RowSource`): its reads from its shape, the equation written only where the shape's
+       reads are not named after its references =#
+    if !isassigned(partition.equations, i)
+      local row::EquationShape = shapeAt!(shapes, partition.equations, i)::EquationShape
+      local rowReads::Union{Nothing, Vector{Symbol}} =
+        (shared && !isassigned(partition.equations, i)) ? shapeReads!(row, resolve, functionsByName) : nothing
+      if rowReads !== nothing
+        push!(s.rows, Row(i, 1))
+        push!(s.incidence, Int[s.index[n] for n in rowReads])
+        push!(s.differentiated, 0)
+        push!(s.origin, 0)
+        continue
+      end
+    end
+    local eq::IR.Equation = equationAt!(shapes, partition.equations, i)
     for (k, reads) in enumerate(shared ? sharedReads!(shapes, eq, resolve, functionsByName) : equationReads(eq, resolve, functionsByName))
       reads === nothing && continue
       push!(s.rows, Row(i, k))
