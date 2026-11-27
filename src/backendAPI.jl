@@ -477,17 +477,16 @@ end
 The algebraic variables of `model` the simulation code's first passes fold to a literal (a
 residual `v - c`, eliminated or not yet; a record function's output its interpretation finds constant), by
 their OMJLIR names: what index reduction plans with (`Passes.IndexReduction.KNOWN_VALUES`).
-SimCode of a copy of the model through the evaluation of constant function outputs
-(`SimCode.simulationCodeThroughFunctionOutputs`); empty where that fails.
+SimCode of the model through the evaluation of constant function outputs
+(`SimCode.simulationCodeThroughFunctionOutputs`); empty where that fails. The model is not changed: the lowering
+(`SimCode.fromOMJLIR`) reads it into a representation of its own, which the passes work on (a deep copy of it was
+made before: 0.11 GiB and 0.19 s of MSL EngineV6's element view, 18985 variables and 11185 equations).
 """
 function knownValues(model::OMJLIR.Model)::Dict{Symbol, OMJLIR.Expression}
   local out = Dict{Symbol, OMJLIR.Expression}()
   local sc = try
     redirect_stdout(devnull) do
-      #= a copy of what the passes change (variables, partitions); the frontend model shared =#
-      SimCode.simulationCodeThroughFunctionOutputs(OMJLIR.Model(model.name, deepcopy(model.variables), deepcopy(model.continuous),
-                                          deepcopy(model.clocked), model.baseClocks, model.functions,
-                                          model.initialMode, model.modes, model.transitions, model.frontendModel))
+      SimCode.simulationCodeThroughFunctionOutputs(model)
     end
   catch err
     _fallback(err, :knownValues)
