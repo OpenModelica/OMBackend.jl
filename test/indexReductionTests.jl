@@ -894,6 +894,47 @@ end
     @test three.variables[:T].kind isa _IRM.STATE && three.variables[:q].kind isa _IRM.ALGEBRAIC
   end
 
+  @testset "inlining by shape: a class's first equation inlined, each equation's own references (inlinedByShape)" begin
+    #= every scalar equation of the models of Models/IndexReduction.mo, scalarized and as the element view: inlined
+       by shape it is the equation inlined itself, node for node (its text, each reference's parts and types) =#
+    local names::Vector{String} = String[String(m.captures[1]) for m in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+    local signature = (eq::_IRM.Equation) -> begin
+      local io::IOBuffer = IOBuffer()
+      print(io, eq)
+      _IRM.foreachExp(eq) do x
+        x isa _IRM.CREF && print(io, "#", x.cref.name, "|", x.ty, "|",
+                                 join((string(p.name, ":", p.ty, ":", length(p.subscripts)) for p in x.cref.parts), ","))
+        nothing
+      end
+      String(take!(io))
+    end
+    local (renamed::Int, asItIs::Int, different::Int) = (0, 0, 0)
+    for name in names, kept in (false, true)
+      local model::Union{Nothing, _IRM.Model} = try
+        kept ? _IRd.scalarizeArrays(_irArrayUnreduced(name)).model : _irUnreduced(name)
+      catch err
+        err isa Union{_IRd.NotHandled, OMBackend.UnsupportedLowering} || rethrow()
+        nothing
+      end
+      model === nothing && continue
+      local shapes::_Ev.EquationShapes = _Ev.EquationShapes()
+      local functions = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in model.functions)
+      for eq in model.continuous[1].equations
+        local byShape::Union{Nothing, _IRM.Equation} = _IRd.inlinedByShape(shapes, eq, functions)
+        byShape === nothing && continue
+        byShape === eq ? (asItIs += 1) : (renamed += 1)
+        signature(byShape) == signature(_IRd.inlineEquation(eq, functions)) || (different += 1)
+      end
+    end
+    @test different == 0
+    @test renamed >= 10 && asItIs >= 500
+    #= kept with the structure: asked twice, the same equation =#
+    local pendulum::_IRM.Model = _irUnreduced("Pendulum")
+    local s::_IRd.Structure = _IRd.Structure(pendulum.variables, pendulum.continuous[1], pendulum.functions)
+    local fs = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in pendulum.functions)
+    @test _IRd.inlinedEquation!(s, 1, pendulum.continuous[1], fs) === _IRd.inlinedEquation!(s, 1, pendulum.continuous[1], fs)
+  end
+
   @testset "element view: an element at known subscripts straight from the table (directElement)" begin
     #= a for-equation's reference at an iteration (`x[i - 1]` at i = 3) is the element variable's reference of the
        table, with no reference `x[2]` built between; a subscript outside its dimension, or not known at the
