@@ -374,7 +374,7 @@ function substituteAliases!(model::IR.Model, partition::IR.Partition)::AliasUndo
   local reads = (eq::IR.Equation) ->
     IR.anyExp((@nospecialize(x::IR.Expression)) -> x isa IR.CREF && haskey(replacements, x.cref.name), eq)
   local rewrite = (@nospecialize(eq::IR.Equation)) ->
-    (eq in definitions || eq isa Union{IR.WHEN_EQUATION, IR.ASSERT_EQUATION} || !reads(eq)) ? eq : IR.mapEquation!(substitute, deepcopy(eq))
+    (eq in definitions || eq isa Union{IR.WHEN_EQUATION, IR.ASSERT_EQUATION} || !reads(eq)) ? eq : IR.mapEquation!(substitute, IR.copyEquation(eq))
   partition.equations = IR.Equation[rewrite(eq) for eq in partition.equations]
   partition.initialEquations = IR.Equation[rewrite(eq) for eq in partition.initialEquations]
   #= the states whose derivatives the substitution removed: algebraic =#

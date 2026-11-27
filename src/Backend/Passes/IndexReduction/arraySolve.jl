@@ -195,6 +195,12 @@ function replaceBody!(eq::IR.FOR_EQUATION, path::Vector{Int}, new::IR.Equation):
   return nothing
 end
 
+"Whether the body's reference `x` is the element `d` at the iterators' values `values` (`equationExpression`)."
+function isElementAt(x::IR.CREF, values::Dict{Symbol, Int}, d::Symbol, E::Elements)::Bool
+  local scalar::IR.Expression = equationExpression(x, values, E)
+  return scalar isa IR.CREF && scalar.cref.name === d
+end
+
 """
     solvedTemplate(body, iterators, rows, view, E, model, functions) -> SolvedTemplate
 
@@ -211,19 +217,16 @@ function solvedTemplate(body::IR.SCALAR_EQUATION, iterators::Vector{Symbol}, row
   local canonical::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION(canonicalReferences(body.lhs, E, model.variables), canonicalReferences(body.rhs, E, model.variables),
                                        body.ty, body.source, body.attributes)
   local valuesAt::Function = (r::Int) -> Dict{Symbol, Int}(zip(iterators, view.origins[r].iteration))
-  local isElement::Function = (x::IR.CREF, r::Int, d::Symbol) -> begin
-    local scalar::IR.Expression = equationExpression(x, valuesAt(r), E)
-    scalar isa IR.CREF && scalar.cref.name === d
-  end
   local (r1::Int, d1::Symbol) = rows[1]
   local candidates::Dict{Symbol, IR.CREF} = Dict{Symbol, IR.CREF}()
+  local values1::Dict{Symbol, Int} = valuesAt(r1)
   for side in (canonical.lhs, canonical.rhs)
-    IR.foreachExp(x::IR.Expression -> ((x isa IR.CREF && isElement(x, r1, d1)) && (candidates[x.cref.name] = x); nothing), side)
+    IR.foreachExp(x::IR.Expression -> ((x isa IR.CREF && isElementAt(x, values1, d1, E)) && (candidates[x.cref.name] = x); nothing), side)
   end
   length(candidates) == 1 ||
     throw(NotHandled("a body solved for $(d1) through $(length(candidates)) references ($(equationLine(body)))"))
   local cref::IR.CREF = only(values(candidates))
-  all(((r, d)::Pair{Int, Symbol},) -> isElement(cref, r, d), rows) ||
+  all(((r, d)::Pair{Int, Symbol},) -> isElementAt(cref, valuesAt(r), d, E), rows) ||
     throw(NotHandled("a for-equation whose iterations are solved for different references ($(equationLine(body)))"))
   #= each iterator once, as a subscript of its own: the value is over the iterators, read at any subscripts; a variable
      of its own (an element of an array split for index reduction, `\$DER.x[2]`, as `solvedTarget` reads it) has none =#

@@ -94,7 +94,7 @@ import ..Evaluation: asRecord, divide, elementOf, evaluate, foldScalar, genericO
        literalValue, minus, negate, ONE, ownValues, plus, power, real, selectElement, StartValues,
        times, withKnownValues, withKnownValuesAndConstants, functionDefinedValues, ZERO, zeroOf,
        EquationShapes, EquationShape, ShapeClass, shapeOf!, classesOf, hasDerivative!,
-       RowSource, DerivedRows, rowSource, rowsOf!, shapeAt!, equationAt!, writeRows!, derivativeName!, renamed, InlinedShape
+       RowSource, DerivedRows, rowSource, rowsOf!, shapeAt!, equationAt!, writeRows!, allWritten, derivativeName!, renamed, InlinedShape
 import ..Evaluation: rowShape!, writtenRow, rowHead, keptRow!, setsConstant, knownParameter
 const IR = OMJLIR
 

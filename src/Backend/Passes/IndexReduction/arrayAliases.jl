@@ -232,7 +232,7 @@ assert-equations; `eq` itself where it changes nothing.
 """
 function rewriteAliasLeaves(eq::IR.Equation, at::EquationLeaf, kept::Set{EquationLeaf}, substitute::F, reads::G)::IR.Equation where {F, G}
   (at in kept || eq isa Union{IR.WHEN_EQUATION, IR.ASSERT_EQUATION} || !reads(eq)) && return eq
-  eq isa IR.FOR_EQUATION || return IR.mapEquation!(substitute, deepcopy(eq))
+  eq isa IR.FOR_EQUATION || return IR.mapEquation!(substitute, IR.copyEquation(eq))
   local body::Vector{IR.Equation} = IR.Equation[rewriteAliasLeaves(b, (at[1], vcat(at[2], k)), kept, substitute, reads)
                                                for (k, b) in enumerate(eq.body)]
   return IR.FOR_EQUATION(eq.iterator, body, eq.source, eq.attributes)

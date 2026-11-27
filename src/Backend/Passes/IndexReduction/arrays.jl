@@ -2684,7 +2684,7 @@ function staticIfsSplit(eq::IR.Equation)::Vector{IR.Equation}
       for run in valueRuns(Int[v for (v, t) in zip(range, taken) if t == k])
         local runRange::IR.RANGE = IR.RANGE(IR.INTEGER(first(run)), nothing, IR.INTEGER(last(run)),
                                             IR.T_ARRAY(IR.T_INTEGER(), IR.Dimension[IR.DIM_SIZE(length(run))]))
-        push!(split, IR.FOR_EQUATION(IR.Iterator(eq.iterator.name, runRange), deepcopy(equations), eq.source, eq.attributes))
+        push!(split, IR.FOR_EQUATION(IR.Iterator(eq.iterator.name, runRange), IR.Equation[IR.copyEquation(x) for x in equations], eq.source, eq.attributes))
       end
     end
   end

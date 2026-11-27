@@ -393,7 +393,7 @@ function auxiliaryVariables(model::IR.Model, partition::IR.Partition, g::Compone
     local k::Int = only(ks)
     local role::RolledForm = equationForm(IR.mapEquation!((@nospecialize(e::IR.Expression)) ->
                                                             roleExpression(e, x, memberOf),
-                                                                         deepcopy(firstReader[x])))
+                                                                         IR.copyEquation(firstReader[x])))
     haskey(roles[k], role) && throw(NotHandled("two auxiliaries of one role in $(g.members[k])"))
     roles[k][role] = x
   end
@@ -705,7 +705,7 @@ function rolledEquations(equations::Vector{IR.Equation}, groups::Vector{Componen
   local loop::Function = (::Int, ::Int) -> IR.CREF(IR.ComponentRef(iterator, IR.T_INTEGER()), IR.T_INTEGER())
   local rewrite::Function = (@nospecialize(eq::IR.Equation), index::Function) ->
     rolledReinits(IR.mapEquation!((@nospecialize(e::IR.Expression)) ->
-                                    rolledExpression(e, groups, memberOf, names, index), deepcopy(eq)),
+                                    rolledExpression(e, groups, memberOf, names, index), IR.copyEquation(eq)),
                   groups, memberOf, names, index)
   local (kept::Vector{IR.Equation}, equalities::Vector{IR.Equation}) = aliases ? aliasClasses(equations, memberOf, names) : (equations, IR.Equation[])
   #= each instance's equations by their rolled forms =#

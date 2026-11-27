@@ -121,7 +121,7 @@ a scalar equation's sides mapped, another kind copied and mapped.
 arrayEquation(eq::IR.SCALAR_EQUATION, E::Elements, variables::IR.VariableSet)::IR.Equation =
   IR.SCALAR_EQUATION(arrayReferences(eq.lhs, E, variables), arrayReferences(eq.rhs, E, variables), eq.ty, eq.source, eq.attributes)
 arrayEquation(eq::IR.Equation, E::Elements, variables::IR.VariableSet)::IR.Equation =
-  IR.mapEquation!(x -> arrayReference(x, E, variables), deepcopy(eq))
+  IR.mapEquation!(x -> arrayReference(x, E, variables), IR.copyEquation(eq))
 
 """
     canonicalReferences(e, E, variables) -> Expression
@@ -1284,7 +1284,7 @@ A copy of the equation `eq` with der() of an expression replaced by its time der
 function derivativesExpanded(eq::IR.Equation, seeds::Seeds)::IR.Equation
   local expand::Function = (@nospecialize(e::IR.Expression)) ->
     IR.isBuiltinCall(e, :der) ? differentiate(only((e::IR.CALL).arguments), seeds) : e
-  return IR.mapEquation!(expand, deepcopy(eq))
+  return IR.mapEquation!(expand, IR.copyEquation(eq))
 end
 
 """
@@ -1322,7 +1322,7 @@ function initialDummyDerivatives(eq::IR.Equation, variables::IR.VariableSet)::IR
   IR.anyExp(isDummy, eq) || return eq
   local replace::Function = (@nospecialize(x::IR.Expression)) ->
     isDummy(x) ? IR.CREF(IR.derivativeCref(only((x::IR.CALL).arguments).cref), IR.T_REAL()) : x
-  return IR.mapEquation!(replace, deepcopy(eq))
+  return IR.mapEquation!(replace, IR.copyEquation(eq))
 end
 
 """

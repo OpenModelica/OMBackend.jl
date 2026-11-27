@@ -116,14 +116,15 @@ function wholeSplitArray(x::IR.CREF, E::Elements, split::Set{Symbol})::IR.Expres
 end
 
 """
-    splitEquations(equations, E, split, unroll, variables) -> Vector{IR.Equation}
+    splitEquations(equations, E, split, unroll, variables; cache) -> Vector{IR.Equation}
 
 The equations of a partition with the arrays `split` split: an equation that reads one or a record around one (or
 whose index is in `unroll`, a for-equation differentiated unequally) unrolled into the element view's equations
-(`scalarEquations!`), its references then in the split model's form (`splitReference`); another as it is.
+(`scalarEquations!`; copies of those `cache` has of it, all written: the view's), its references then in the split
+model's form (`splitReference`); another as it is.
 """
 function splitEquations(equations::Vector{IR.Equation}, E::Elements, split::Set{Symbol}, unroll::Set{Int},
-                        variables::IR.VariableSet)::Vector{IR.Equation}
+                        variables::IR.VariableSet; cache::Union{Nothing, ScalarCache} = nothing)::Vector{IR.Equation}
   local out::Vector{IR.Equation} = IR.Equation[]
   local containers::Set{Symbol} = arrayContainers(split)
   for (i, eq) in enumerate(equations)
@@ -132,7 +133,13 @@ function splitEquations(equations::Vector{IR.Equation}, E::Elements, split::Set{
       continue
     end
     local unrolled::Vector{IR.Equation} = IR.Equation[]
-    scalarEquations!(unrolled, EquationOrigin[], eq, EquationOrigin(i), NO_ITERATORS, written(E))
+    local entry::Union{Nothing, Tuple{Vector{IR.Equation}, Vector{EquationOrigin}}} =
+      cache === nothing ? nothing : get(cache, eq, nothing)
+    if entry !== nothing && allWritten(entry[1])
+      foreach(x::IR.Equation -> push!(unrolled, IR.copyEquation(x)), entry[1])
+    else
+      scalarEquations!(unrolled, EquationOrigin[], eq, EquationOrigin(i), NO_ITERATORS, written(E))
+    end
     foreach(u::IR.Equation -> push!(out, IR.mapEquation!(x::IR.Expression -> splitReference(x, E, split, variables), u)), unrolled)
   end
   return out
@@ -196,6 +203,23 @@ function sliceCref(cref::IR.ComponentRef, t::Vector{Int})::IR.ComponentRef
   length(cref.parts) == 1 &&
     return IR.ComponentRef(IR.CrefPart[IR.CrefPart(last.name, IR.Subscript[], IR.T_SLICE(t, last.ty))])
   return IR.ComponentRef(IR.CrefPart[cref.parts[1]; sliceParts(@view(cref.parts[2:end]), t)])
+end
+
+"""
+    sliceable(cref, t) -> Bool
+
+Whether `sliceCref(cref, t)` has the slice `t` (else NotHandled): a reference of one part (of a derivative, its
+operand's), or one whose parts after the first have `length(t)` inner dimensions in all (`sliceParts`). Asked first
+where a reference may not be a slice's (`slicedCref`: MSL EngineV6, 402 throws a round, 0.16 ms each).
+"""
+function sliceable(cref::IR.ComponentRef, t::Vector{Int})::Bool
+  local start::Int = IR.isDerivativeCref(cref) ? IR.operandStart(cref) : 1
+  start == length(cref.parts) && return true
+  local n::Int = 0
+  for k::Int in (start + 1):length(cref.parts)
+    n += length(IR.dimensions(cref.parts[k].ty))
+  end
+  return n == length(t)
 end
 
 """
@@ -268,13 +292,9 @@ function slicedCref(cref::IR.ComponentRef, isVariable::Function)::Union{Nothing,
     for j in 0:length(last.subscripts) - 1
       local innerOf::Union{Nothing, Vector{Int}} = IR.literalIndices(last.subscripts[j + 1:end])
       innerOf === nothing && continue
-      local slice::Union{Nothing, IR.ComponentRef} = try
-        sliceCref(bare, innerOf)
-      catch err
-        err isa NotHandled || rethrow()
-        nothing
-      end
-      (slice !== nothing && isVariable(slice.name)) && return IR.withLastSubscripts(slice, last.subscripts[1:j])
+      sliceable(bare, innerOf) || continue
+      local slice::IR.ComponentRef = sliceCref(bare, innerOf)
+      isVariable(slice.name) && return IR.withLastSubscripts(slice, last.subscripts[1:j])
     end
     return nothing
   end
@@ -357,7 +377,7 @@ function slicedEquation(@nospecialize(eq::IR.Equation), family::Dict{Symbol, Vec
   end
   reads[] || return eq
   local unrolled::Vector{IR.Equation} = isempty(iterators) ? IR.Equation[eq] : unrollIterators(eq, iterators)
-  local mapped::Vector{IR.Equation} = IR.Equation[IR.mapEquation!(x::IR.Expression -> slicedReference(x, family), deepcopy(u)) for u in unrolled]
+  local mapped::Vector{IR.Equation} = IR.Equation[IR.mapEquation!(x::IR.Expression -> slicedReference(x, family), IR.copyEquation(u)) for u in unrolled]
   length(mapped) == 1 && return mapped[1]
   #= several equations from one: kept together in a for-equation of one iteration =#
   return IR.FOR_EQUATION(IR.Iterator(Symbol("\$u"), IR.RANGE(IR.INTEGER(1), nothing, IR.INTEGER(1), IR.T_ARRAY(IR.T_INTEGER(), IR.Dimension[IR.DIM_SIZE(1)]))),
@@ -376,7 +396,7 @@ function unrollIterators(eq::IR.Equation, iterators::Set{Symbol})::Vector{IR.Equ
   if eq.iterator.name in iterators
     local range::Union{Nothing, StepRange{Int, Int}} = literalRange(foldTree(eq.iterator.range))
     range === nothing && throw(NotHandled("a for-equation over $(eq.iterator.name) of a range not known, to unroll"))
-    return IR.Equation[IR.mapEquation!(x::IR.Expression -> withIterators(x, Dict{Symbol, Int}(eq.iterator.name => k)), deepcopy(b))
+    return IR.Equation[IR.mapEquation!(x::IR.Expression -> withIterators(x, Dict{Symbol, Int}(eq.iterator.name => k)), IR.copyEquation(b))
                        for k in range for b in body]
   end
   return IR.Equation[IR.FOR_EQUATION(eq.iterator, body, eq.source, eq.attributes)]
@@ -500,7 +520,7 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
   end
   local split::Set{Symbol} = Set{Symbol}(n for n in keys(E.elements) if familyBase(n, model.variables) in bases)
   local partition::IR.Partition = model.continuous[1]
-  local newEquations::Vector{IR.Equation} = splitEquations(partition.equations, E, split, Set{Int}(equations), model.variables)
+  local newEquations::Vector{IR.Equation} = splitEquations(partition.equations, E, split, Set{Int}(equations), model.variables; cache)
   local newInitial::Vector{IR.Equation} = splitEquations(partition.initialEquations, E, split, Set{Int}(), model.variables)
   empty!(partition.equations); append!(partition.equations, newEquations)
   empty!(partition.initialEquations); append!(partition.initialEquations, newInitial)
