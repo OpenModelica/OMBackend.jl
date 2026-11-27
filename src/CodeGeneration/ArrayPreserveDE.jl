@@ -125,6 +125,7 @@ _noCrossings(z::CrossingOut)::Bool = z.z === nothing
 include("arrayBlockSolve.jl")
 include("arrayInitialBlocks.jl")
 include("arraySharedCalls.jl")
+include("arrayStatementOrder.jl")
 
 """
 The array model's ODE `prob` (mass matrix I: its algebraic loops are solved in the right-hand side) as the problem
@@ -1537,7 +1538,13 @@ _whenSampleBase(g::Gen, wi::Int) = sum((g.whens[k].nsample * size(g.whens[k].dom
 """
 Expression nodes per function that the generated module's large functions are split into (`_splitStatements`).
 """
-const CHUNK_NODES = Base.RefValue(20_000)
+const CHUNK_NODES = Base.RefValue(10_000)
+
+"""
+The size of the parts of the functions not in the solver's steps (`ColdCode`: equations!, invariants!, assertRows!),
+compiled at LLVM level 0, where inference is most of their compile.
+"""
+const COLD_CHUNK_NODES = Base.RefValue(5_000)
 
 "The number of expression nodes of `x`."
 _nodeCount(x)::Int = x isa Expr ? 1 + sum(_nodeCount, x.args; init = 0) : 1
@@ -1569,6 +1576,19 @@ end
 "Whether `x` is the code of a class of one column (`_oneColumn`, `_loopCode`): a `let` without bindings."
 _isOneColumn(@nospecialize(x::Any))::Bool =
   x isa Expr && x.head === :let && x.args[1] isa Expr && (x.args[1]::Expr).head === :block && isempty((x.args[1]::Expr).args)
+
+"Whether `x` is the loop of a class over its columns (`_loopCode`): `for _k in ...` or `for _c in ...`."
+function _isColumnLoop(@nospecialize(x::Any))::Bool
+  x isa Expr && x.head === :for || return false
+  local spec::Any = (x::Expr).args[1]
+  return spec isa Expr && spec.head === :(=) && (spec.args[1] === :_k || spec.args[1] === :_c)
+end
+
+"Whether `_rollRuns` takes `x` into a run: a class of one column or a class's loop over its columns."
+_isRollable(@nospecialize(x::Any))::Bool = _isOneColumn(x) || _isColumnLoop(x)
+
+"The code of `x` a run repeats: a one-column class's body, a column loop whole."
+_rollCode(x::Expr)::Expr = x.head === :let ? x.args[2] : x
 
 "Whether `x` is the operator of a subscript's integer arithmetic."
 _isIndexArithmetic(x::Expr)::Bool = x.head === :call && length(x.args) >= 2 && x.args[1] in (:+, :-, :*)
@@ -1613,47 +1633,160 @@ function _withIndexInts(@nospecialize(x::Any), subs::Vector{Any}, at::Base.RefVa
   return Expr(x.head, Any[_withIndexInts(y, subs, at, false) for y in x.args]...)
 end
 
+"""
+An integer index expression as `constant + sum(coefficient * symbol)` (`_affineForm`): the symbols in their order.
+"""
+struct AffineForm
+  constant::Int
+  terms::Vector{Pair{Symbol, Int}}
+end
+
+"`f` plus `k * g`."
+function _addForm(f::AffineForm, g::AffineForm, k::Int)::AffineForm
+  local terms::Vector{Pair{Symbol, Int}} = copy(f.terms)
+  for (s::Symbol, c::Int) in g.terms
+    local at::Int = 0
+    for j::Int in eachindex(terms)
+      first(terms[j]) === s && (at = j; break)
+    end
+    if at == 0
+      push!(terms, s => k * c)
+    else
+      terms[at] = s => last(terms[at]) + k * c
+    end
+  end
+  return AffineForm(f.constant + k * g.constant, terms)
+end
+
+"""
+    _affineForm(x) -> (affine, form)
+
+Whether the index code `x` is integer literals and symbols under `+`, `-` and `*` (a product of at most one
+non-constant factor), and if so its `AffineForm`.
+"""
+function _affineForm(@nospecialize(x::Any))::Tuple{Bool, AffineForm}
+  local none::AffineForm = AffineForm(0, Pair{Symbol, Int}[])
+  x isa Int && return (true, AffineForm(x, Pair{Symbol, Int}[]))
+  x isa Symbol && return (true, AffineForm(0, Pair{Symbol, Int}[x => 1]))
+  (x isa Expr && _isIndexArithmetic(x)) || return (false, none)
+  local args::Vector{Any} = (x::Expr).args
+  local op::Any = args[1]
+  if op === :+ || (op === :- && length(args) <= 3)
+    local form::AffineForm = none
+    for j::Int in 2:length(args)
+      local (ok::Bool, g::AffineForm) = _affineForm(args[j])
+      ok || return (false, none)
+      form = _addForm(form, g, op === :- && (j == 3 || length(args) == 2) ? -1 : 1)
+    end
+    return (true, form)
+  elseif op === :*
+    local scale::Int = 1
+    local varying::AffineForm = none
+    local seen::Bool = false
+    for j::Int in 2:length(args)
+      local (ok::Bool, g::AffineForm) = _affineForm(args[j])
+      ok || return (false, none)
+      if isempty(g.terms)
+        scale *= g.constant
+      elseif seen
+        return (false, none)
+      else
+        (seen, varying) = (true, g)
+      end
+    end
+    return (true, seen ? _addForm(none, varying, scale) : AffineForm(scale, Pair{Symbol, Int}[]))
+  end
+  return (false, none)
+end
+
+"The code of `f`: the constant first (left out when 0), then `symbol` or `k * symbol` per term (none for `k == 0`)."
+function _formCode(f::AffineForm)::Any
+  local pieces::Vector{Any} = Any[]
+  f.constant == 0 || push!(pieces, f.constant)
+  for (s::Symbol, k::Int) in f.terms
+    k == 0 && continue
+    push!(pieces, k == 1 ? s : :($k * $s))
+  end
+  isempty(pieces) && return 0
+  return length(pieces) == 1 ? pieces[1] : Expr(:call, :+, pieces...)
+end
+
+"""
+    _foldIndices(x) -> x
+
+`x` with each subscript that is affine in integer literals and symbols (`_affineForm`) written as its form (`_formCode`)
+where that is smaller: `a[529 + (1 - 1) + (s1 - 1) * 3]` is `a[526 + 3 * s1]`. The same values (integer arithmetic).
+"""
+function _foldIndices(@nospecialize(x::Any))::Any
+  x isa Expr || return x
+  if x.head === :ref
+    local args::Vector{Any} = Any[_foldIndices(x.args[1])]
+    for y in @view x.args[2:end]
+      local (ok::Bool, f::AffineForm) = _affineForm(y)
+      local code::Any = ok ? _formCode(f) : _foldIndices(y)
+      push!(args, ok && _nodeCount(code) >= _nodeCount(y) ? y : code)
+    end
+    return Expr(:ref, args...)
+  end
+  return Expr(x.head, Any[_foldIndices(y) for y in x.args]...)
+end
+
 "The most statements a group of `_rollRuns` has (the longest period of a run it finds)."
 const ROLL_PERIOD = 8
 
 """
     _rollRuns(stmts; tables = true) -> stmts
 
-Runs of classes of one column (`_isOneColumn`) as loops, in their order. A run is a group of up to `ROLL_PERIOD`
-consecutive statements repeated at least twice, each repetition's code differing from the first only in its subscripts'
-integer literals (`_indexShape!`). In the loop, a literal the same in all repetitions stays; one that varies is affine
-in the loop's counter `_run` or read from a table of its values. Each position takes the period that covers the most
+Runs of classes of one column (`_isOneColumn`) and of classes' column loops (`_isColumnLoop`) as loops, in their order.
+A run is a group of up to `ROLL_PERIOD` consecutive statements repeated at least twice, each repetition's code
+differing from the first only in its subscripts' integer literals (`_indexShape!`). In the loop, a literal the same in
+all repetitions stays; one that varies is affine in the loop's counter `_run` or read from a table of its values. Each position takes the period that covers the most
 statements (`_bestRun`); a run whose loop would not be smaller stays as it is.
 
 Period 1: the rows of an array split into classes of one element each (MSL EngineV6: 9,889 of them, 204k of its 411k
 nodes, in runs of up to 216). Longer periods: a recurrence over a chain's elements scheduled one column at a time
 (rodChain's torn block: three statements per mass, the literals advancing by one).
 
-`equations!`, `invariants!` and `assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps
+The subscripts are folded first and in each loop (`_foldIndices`). The runs are taken in the statements' order and in
+one with the statements of a shape next to each other where their dependencies allow (`_groupedOrder`), and the smaller
+code kept: grouping can part a run of a longer period into runs too short to roll. MSL EngineV6's module: 242k nodes
+before, 157k with the column loops rolled, the subscripts folded and the shapes grouped (the solution the same to the
+bit). `equations!`, `invariants!` and `assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps
 (`RHS!`, `crossings!`, the torn blocks' `BLOCK_k!`) take `tables = false`: only runs whose literals are all affine, as
 there the tables' reads cost more than the code saves (EngineV6's solve 3.15 -> 3.70 s with all functions rolled with
 tables); affine loops cost nothing there (EngineV6's right-hand side 7.1 us per call before and after).
 """
-function _rollRuns(stmts::Vector{Any}; tables::Bool = true)::Vector{Any}
+function _rollRuns(given::Vector{Any}; tables::Bool = true)::Vector{Any}
+  local stmts::Vector{Any} = Any[_foldIndices(s) for s in given]
   local n::Int = length(stmts)
   local ids::Vector{Int} = zeros(Int, n)
   local ints::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:n]
   local nodes::Vector{Int} = zeros(Int, n)
   local shapes::Dict{Any, Int} = Dict{Any, Int}()
   for i::Int in 1:n
-    _isOneColumn(stmts[i]) || continue
-    ids[i] = get!(shapes, _indexShape!(ints[i], (stmts[i]::Expr).args[2], false), length(shapes) + 1)
+    _isRollable(stmts[i]) || continue
+    ids[i] = get!(shapes, _indexShape!(ints[i], _rollCode(stmts[i]::Expr), false), length(shapes) + 1)
     nodes[i] = _nodeCount(stmts[i])
   end
+  local plain::Vector{Any} = _rolled(stmts, ids, ints, nodes, tables)
+  local order::Vector{Int} = _groupedOrder(stmts, ids)
+  order == 1:n && return plain
+  local grouped::Vector{Any} = _rolled(stmts[order], ids[order], ints[order], nodes[order], tables)
+  return sum(_nodeCount, grouped; init = 0) < sum(_nodeCount, plain; init = 0) ? grouped : plain
+end
+
+"The statements `stmts` with their runs as loops (`_bestRun`, `_runLoop`): `_rollRuns` in the statements' order."
+function _rolled(stmts::Vector{Any}, ids::Vector{Int}, ints::Vector{Vector{Int}}, nodes::Vector{Int},
+                 tables::Bool)::Vector{Any}
   local out::Vector{Any} = Any[]
   local i::Int = 1
-  while i <= n
+  while i <= length(stmts)
     local (p::Int, r::Int) = _bestRun(nodes, ids, ints, i, !tables)
     if p == 0
       push!(out, stmts[i])
       i += 1
     else
-      push!(out, _runLoop(stmts, ints, i, p, r))
+      push!(out, _foldIndices(_runLoop(stmts, ints, i, p, r)))
       i += p * r
     end
   end
@@ -1742,8 +1875,8 @@ function _runLoop(stmts::Vector{Any}, ints::Vector{Vector{Int}}, i::Int, p::Int,
       push!(subs, affine ? (b == 0 ? a : :($a + $b * _run)) :
                   :($(Int[ints[i + k + c * p][row] for c::Int in 0:(r - 1)])[_run + 1]))
     end
-    local code::Any = _withIndexInts((stmts[i + k]::Expr).args[2], subs, Base.RefValue{Int}(0), false)
-    push!(body, p == 1 ? code : Expr(:let, Expr(:block), code))
+    local code::Any = _withIndexInts(_rollCode(stmts[i + k]::Expr), subs, Base.RefValue{Int}(0), false)
+    push!(body, p == 1 || _isColumnLoop(code) ? code : Expr(:let, Expr(:block), code))
   end
   return Expr(:for, :(_run = 0:$(r - 1)), Expr(:block, body...))
 end
@@ -1754,15 +1887,17 @@ end
 A generated function's statements (run under @inbounds) in functions of about `CHUNK_NODES` expression nodes each
 (`name_chunk1`, ...), called in order, where they are at least twice that: Julia's compilation of one function grows
 faster than its size. MSL EngineV6's module (917k nodes, equations! 445k) took 56 s and 11.7 GB max RSS to compile;
-split at 20k nodes 24 s and 3.8 GB, the right-hand side as fast (at 5k nodes 17 % slower). The statements write only
-to the arrays. Each part takes the function's arguments `args` and its locals `passed`, declares the parameter views
+split at 20k nodes 24 s and 3.8 GB, the right-hand side as fast (at 5k nodes 17 % slower). At 157k nodes
+(2026-11-27), the solver's functions at 10k (`CHUNK_NODES`) and the cold ones at 5k (`COLD_CHUNK_NODES`): its compile
+4.9 -> 3.8 s, the solve 2.06 -> 2.11 s (all at 5k: 3.4 s and 2.20 s). `limit`: the size. The statements write only to
+the arrays. Each part takes the function's arguments `args` and its locals `passed`, declares the parameter views
 it reads (of `paramLocals`) and returns its `_fired` (an algorithm's when-statement fired), which the calls OR into
 the caller's where it has one (`fired`). No definitions below the size. The calls of the pure functions `pure` each
 part (or the whole) makes more than once with the same arguments made once (`_shareCalls`).
 """
 function _splitStatements(name::Symbol, args::Vector{Symbol}, passed::Vector{Symbol}, paramLocals::Vector{Any},
-                          stmts::Vector{Any}; fired::Bool, pure::Set{Symbol})::Tuple{Vector{Expr}, Vector{Any}}
-  local limit::Int = CHUNK_NODES[]
+                          stmts::Vector{Any}; fired::Bool, pure::Set{Symbol},
+                          limit::Int = CHUNK_NODES[])::Tuple{Vector{Expr}, Vector{Any}}
   local counter::Base.RefValue{Int} = Base.RefValue{Int}(0)
   sum(_nodeCount, stmts; init = 0) < 2 * limit && return (Expr[], _shareCalls(stmts, pure, counter))
   local parts::Vector{Vector{Any}} = Vector{Any}[Any[]]
@@ -2403,6 +2538,31 @@ end
 _oneColumn(body::Expr)::Expr = Expr(:let, Expr(:block), _foldSlots(body, Dict{Symbol, Int}(:_col => 1)))
 
 """
+    _inlineIndexSlots(x, codes, inIndex) -> x
+
+`x` with the slots `codes` (symbol => its affine code over the loop's counter) replaced by their code where they are
+subscripts or in a subscript's integer arithmetic, so that `_foldIndices` folds them: `a[7522 + 3 * s14]` with
+`s14 = 2 + _k` is `a[7528 + 3 * _k]`. Elsewhere (a function's argument) a slot stays, and its `local` with it.
+"""
+function _inlineIndexSlots(@nospecialize(x::Any), codes::Dict{Symbol, Any}, inIndex::Bool)::Any
+  inIndex && x isa Symbol && return get(codes, x, x)
+  x isa Expr || return x
+  if x.head === :ref
+    return Expr(:ref, _inlineIndexSlots(x.args[1], codes, false),
+                Any[_inlineIndexSlots(y, codes, true) for y in @view x.args[2:end]]...)
+  elseif inIndex && _isIndexArithmetic(x)
+    return Expr(x.head, x.args[1], Any[_inlineIndexSlots(y, codes, true) for y in @view x.args[2:end]]...)
+  end
+  return Expr(x.head, Any[_inlineIndexSlots(y, codes, false) for y in x.args]...)
+end
+
+"`a + b * k` as code: `a + k` for `b == 1`, `k` for `a == 0` too."
+function _affineIndex(a::Int, b::Int, k::Symbol)::Any
+  local step::Any = b == 1 ? k : :($b * $k)
+  return a == 0 ? step : :($a + $step)
+end
+
+"""
 A loop over the domain columns `cols` of a class running `body` with the slots (and _col,
 the column) bound: an affine range when the columns allow it, else a table. Slots with one value over the columns
 are folded into `body` (`_foldSlots`): a single column's code has no slot left, an affine range only the slots that
@@ -2420,10 +2580,15 @@ function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Ex
   local b = M[:, 2] .- M[:, 1]
   if all(j -> M[:, j] == a .+ b .* (j - 1), 1:m)
     local fixed::Dict{Symbol, Int} = Dict{Symbol, Int}(syms[k] => a[k] for k in 1:rows if b[k] == 0)
-    local sets = [:(local $(syms[k]) = $(a[k]) + $(b[k]) * _k) for k in 1:rows if b[k] != 0]
-    return :(for _k in 0:$(m - 1); $(sets...); $(_foldSlots(body, fixed)); end)
+    local varying::Dict{Symbol, Any} = Dict{Symbol, Any}(syms[k] => _affineIndex(a[k], b[k], :_k)
+                                                         for k in 1:rows if b[k] != 0)
+    local folded::Any = _foldIndices(_inlineIndexSlots(_foldSlots(body, fixed), varying, false))
+    local used::Set{Symbol} = _symbolsIn!(Set{Symbol}(), folded)
+    local sets = [:(local $(syms[k]) = $(varying[syms[k]])) for k in 1:rows if b[k] != 0 && syms[k] in used]
+    return :(for _k in 0:$(m - 1); $(sets...); $folded; end)
   end
-  local sets = [:(local $(syms[k]) = $M[$k, _c]) for k in 1:rows]
+  local read::Set{Symbol} = _symbolsIn!(Set{Symbol}(), body)
+  local sets = [:(local $(syms[k]) = $M[$k, _c]) for k in 1:rows if syms[k] in read]
   return :(for _c in 1:$m; $(sets...); $body; end)
 end
 
@@ -3154,7 +3319,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local pure::Set{Symbol} = Set{Symbol}(Symbol(nm) for nm::String in keys(g.functions) if !(nm in g.impure))
   local (eqDefs::Vector{Expr}, eqStmts::Vector{Any}) =
     _splitStatements(:equations!, Symbol[:du, :a, :u, :p, :t, :z, :mode, :fire], Symbol[], paramLocals, _rollRuns(body);
-                     fired = true, pure)
+                     fired = true, pure, limit = COLD_CHUNK_NODES[])
   local (rhsDefs::Vector{Expr}, rhsStmts::Vector{Any}) =
     _splitStatements(:RHS!, Symbol[:du, :u, :p, :t], Symbol[:a, :z, :mode, :fire], paramLocals,
                      _rollRuns(rhsBody; tables = false); fired = true, pure)
@@ -3162,10 +3327,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     _splitStatements(:crossings!, Symbol[:du, :a, :u, :p, :t, :z, :mode], Symbol[:fire], paramLocals,
                      _rollRuns(condBody; tables = false); fired = true, pure)
   local (invDefs::Vector{Expr}, invStmts::Vector{Any}) =
-    _splitStatements(:invariants!, Symbol[:a, :p], Symbol[], paramLocals, _rollRuns(invariantBody); fired = false, pure)
+    _splitStatements(:invariants!, Symbol[:a, :p], Symbol[], paramLocals, _rollRuns(invariantBody); fired = false, pure,
+                     limit = COLD_CHUNK_NODES[])
   local (assertRowDefs::Vector{Expr}, assertRowStmts::Vector{Any}) =
     _splitStatements(:assertRows!, Symbol[:du, :a, :u, :p, :t], Symbol[:z, :mode, :fire], paramLocals,
-                     _rollRuns(assertRowBody); fired = true, pure)
+                     _rollRuns(assertRowBody); fired = true, pure, limit = COLD_CHUNK_NODES[])
   local blockSplits::Vector{Tuple{Vector{Expr}, Vector{Any}}} =
     Tuple{Vector{Expr}, Vector{Any}}[_splitStatements(Symbol("BLOCK_", k, "!"), Symbol[:res, :y, :du, :a, :u, :p, :t, :z, :mode, :fire],
                                                       Symbol[], paramLocals, _rollRuns(code.args; tables = false);
