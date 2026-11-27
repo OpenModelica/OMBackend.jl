@@ -732,6 +732,28 @@ end
     @test string(_IRd.scalarExpression(byName["x[(i - 1)]"], Dict(:i => 3), E)) == "x[2]"
   end
 
+  @testset "element view after a split: made from the view before (splitView)" begin
+    #= splitArrays! returns the split model's view: the view it split on, without the split arrays (their elements
+       variables of their own, in the arrays' places: the element variables kept), the equations taken again. What
+       scalarizeArrays gives for the split model: a vector with its derivative (the family), pendulums in a
+       for-equation (unrolled), a grid =#
+    for (name, array) in (("InertiaArray", :phi1), ("PendulumArray", :x), ("PendulumGrid", :x))
+      local m::_IRM.Model = _irArrayUnreduced(name)
+      local view::_IRd.Scalarized = _IRd.scalarizeArrays(m)
+      local after::_IRd.Scalarized = _IRd.splitArrays!(m, view, Symbol[array], Int[])
+      local new::_IRd.Scalarized = _IRd.scalarizeArrays(m)
+      @test !haskey(after.elements.elements, array) && !isempty(after.elements.elements)
+      @test after.model.variables === view.model.variables
+      @test [v.name for v in after.model.variables] == [v.name for v in new.model.variables]
+      @test string.(after.model.continuous[1].equations) == string.(new.model.continuous[1].equations)
+      @test [(o.equation, o.path, o.iteration, o.element) for o in after.origins] ==
+            [(o.equation, o.path, o.iteration, o.element) for o in new.origins]
+      @test after.elements.elements == new.elements.elements && after.elements.sizes == new.elements.sizes &&
+            after.elements.array == new.elements.array && keys(after.elements.crefs) == keys(new.elements.crefs)
+      @test after.model.continuous[1].unknowns == new.model.continuous[1].unknowns
+    end
+  end
+
   @testset "arrays kept: reduced in array form (OMBACKEND_ARRAY_INDEX_REDUCTION)" begin
     #= rigid pairs as array equations: the arrays phi1 and w1 states (omc's), phi2 read through phi1 (its array alias,
        `arrayAliasPlan`: phi1 = phi2), w2 a dummy state, the derivatives of the derivatives whole arrays, the states'

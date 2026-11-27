@@ -448,16 +448,45 @@ function innerValues(s::IR.Subscript, n::Int, name::Symbol)::Vector{Int}
 end
 
 """
-    splitArrays!(model, view, arrays, equations; cache)
+    splitView(model, view, split, cache) -> Scalarized
+
+The element view of `model` once the arrays `split` of its view `view` are split into their element variables and
+the equations that read them unrolled (`splitArrays!`): what `scalarizeArrays(model; cache)` gives, made from `view`.
+The element variables are the same ones in the same order (a split array's elements took its place), so `view`'s are
+kept; the tables are `view`'s without the split arrays, whose elements are variables of their own now; only the
+equations are taken again (`scalarPartition`, from `cache` but for the unrolled ones). MSL EngineV6: 0.05 s and
+100 MiB a view for its 23001 element variables and their tables, 5 such views a solve.
+"""
+function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache::Union{Nothing, ScalarCache})::Scalarized
+  local old::Elements = view.elements
+  local E::Elements = Elements(copy(old.elements), copy(old.sizes), copy(old.array), copy(old.crefs), old.structural,
+                               old.passesFollow, old.arrayNames)
+  for a::Symbol in split
+    for n::Symbol in old.elements[a]
+      delete!(E.array, n)
+      delete!(E.crefs, n)
+    end
+    delete!(E.elements, a)
+    delete!(E.sizes, a)
+  end
+  local (partition::IR.Partition, origins::Vector{EquationOrigin}) = scalarPartition(model.continuous[1], E, cache)
+  local scalar::IR.Model = IR.Model(model.name, view.model.variables, IR.Partition[partition], model.clocked, model.baseClocks,
+                                    model.functions, model.initialMode, model.modes, model.transitions, model.frontendModel)
+  return Scalarized(scalar, origins, E)
+end
+
+"""
+    splitArrays!(model, view, arrays, equations; cache) -> Scalarized
 
 The arrays `arrays` of the arrays-kept `model` split into their element variables (the element view `view`'s), with
 the arrays of their families (`familyBase`), and the equations that read them unrolled (`splitEquations`), with the
-for-equations `equations` (indices in the partition); the initial equations likewise. The model changed in place.
-`cache`: the caller's element equations (`ScalarCache`), for the view made after an inner split (`splitInner!` keeps
+for-equations `equations` (indices in the partition); the initial equations likewise. The model changed in place;
+its element view then is returned (`splitView`: made from the view the split was made on; after an inner split
+alone, a new one). `cache`: the caller's element equations (`ScalarCache`), for the views made (`splitInner!` keeps
 the equations it does not change: MSL EngineV6's first split round 0.36 s without).
 """
 function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol}, equations::Vector{Int};
-                      cache::Union{Nothing, ScalarCache} = nothing)::Nothing
+                      cache::Union{Nothing, ScalarCache} = nothing)::Scalarized
   local E::Elements = view.elements
   local bases::Set{Symbol} = Set{Symbol}(familyBase(a, model.variables) for a in arrays)
   #= a rolled array of more dimensions than the instances' (rolled components): along its inner dimensions only =#
@@ -465,8 +494,8 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
   if !isempty(inner)
     splitInner!(model, inner)
     setdiff!(bases, inner)
-    (isempty(bases) && isempty(equations)) && return nothing
     view = scalarizeArrays(model; cache)
+    (isempty(bases) && isempty(equations)) && return view
     E = view.elements
   end
   local split::Set{Symbol} = Set{Symbol}(n for n in keys(E.elements) if familyBase(n, model.variables) in bases)
@@ -494,5 +523,5 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
     n in split ? append!(unknowns, E.elements[n]) : push!(unknowns, n)
   end
   empty!(partition.unknowns); append!(partition.unknowns, unknowns)
-  return nothing
+  return splitView(model, view, split, cache)
 end

@@ -473,8 +473,7 @@ function dropKnownZeroTerms!(model::IR.Model, view::Scalarized)::Bool
      split and their equations unrolled; the terms then go out of the scalar equations =#
   local sliced::Vector{Symbol} = derivativesZeroedInArrays(model, view, values)
   if !isempty(sliced)
-    splitArrays!(model, view, sliced, Int[])
-    view = scalarizeArrays(model)
+    view = splitArrays!(model, view, sliced, Int[])
     variables = view.model.variables
     values = StartValues(variables, view.model.functions; parametersOnly = true)
   end
@@ -1272,7 +1271,7 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
       end
     catch err
       (err isa NotHandled && needsSplit(err) && splits < 256) || rethrow()
-      splitArrays!(model, view, err.arrays, err.equations; cache)
+      local after::Scalarized = splitArrays!(model, view, err.arrays, err.equations; cache)
       splits += 1
       #= split down to no array equations, or most of the arrays' elements split: little the array form keeps, the
          scalarized path is the one (MSL EngineV6: its frames' vectors and rotations, 10877 elements split) =#
@@ -1280,7 +1279,7 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
       (hasArrayEquations(model) && 2 * kept >= arrayElements) ||
         throw(NotHandled("slicing that splits most of the arrays ($(arrayElements - kept) of $(arrayElements) elements, " *
                          "starting at $(err.reason))"))
-      view = scalarizeArrays(model; cache)
+      view = after
       afterSplit = true
     end
   end

@@ -346,8 +346,7 @@ function solvedInArrays(model::IR.Model;
       return solvedInArraysOnce(model, view, fresh, cache, found)
     catch err
       (err isa NotHandled && needsSplit(err)) || rethrow()
-      splitArrays!(model, view, err.arrays, err.equations; cache)
-      view = scalarizeArrays(model; cache)
+      view = splitArrays!(model, view, err.arrays, err.equations; cache)
       stale = true
     end
   end
@@ -667,7 +666,8 @@ function solvedInArraysOnce(model::IR.Model, view::Scalarized, solution::Derivat
     leftElements[eq] = (IR.Equation[IR.copyEquation(x) for x in entry[1]], entry[2])
   end
   substituteDerivatives!(elementPartition, solution, view.model.variables)
-  local mine::Vector{IR.Equation} = scalarizeArrays(solved; cache = leftElements).model.continuous[1].equations
+  #= the solved model has the model's variables: the view's tables are its own (made again: 0.05 s, 100 MiB) =#
+  local mine::Vector{IR.Equation} = first(scalarPartition(solvedPartition, E, leftElements)).equations
   length(mine) == length(elementPartition.equations) ||
     throw(NotHandled("derivatives solved in array form: $(length(mine)) element equations, the element view $(length(elementPartition.equations))"))
   #= scalar and if-equations folded (`sameEquation`: a whole array's value written out per element, `{0, 0, 0}[1] * r`) =#
