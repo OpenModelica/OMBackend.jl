@@ -1289,7 +1289,17 @@ end
     m = _irArrayUnreduced("InertiaArray")
     _IRd.reduceIndexArrays!(m)
     local beforeSolve::Vector{String} = string.(m.continuous[1].equations)
+    #= the solve of a copy (`workingModel`) with the reduction's elements (`takeReducedElements!`, taken once) as without =#
+    local copied::_IRM.Model = _IRd.workingModel(m)
+    @test all(((a, b),) -> a !== b && string(a) == string(b), zip(m.continuous[1].equations, copied.continuous[1].equations))
+    @test haskey(_IRd.REDUCED_ELEMENTS, m.continuous[1])
+    local reducedElements::_IRd.ElementCache = _IRd.takeReducedElements!(m, copied)
+    @test !isempty(reducedElements.arrays) && !haskey(_IRd.REDUCED_ELEMENTS, m.continuous[1])
+    @test all(v::_IRM.Variable -> any(w::_IRM.Variable -> w === v, collect(copied.variables)), collect(keys(reducedElements.arrays)))
+    local withElements::Vector{String} = string.(first(_IRd.solvedInArrays(copied; shared = reducedElements)).continuous[1].equations)
+    @test string.(m.continuous[1].equations) == beforeSolve
     local (solved::_IRM.Model, solvedNames::Vector{Symbol}) = _IRd.solvedInArrays(m)
+    @test string.(solved.continuous[1].equations) == withElements
     @test Symbol("\$DER.w1") in solvedNames && Symbol("\$DER.\$DER.phi1") in solvedNames
     local lines::Vector{String} = string.(solved.continuous[1].equations)
     @test all(eq::_IRM.Equation -> eq isa _IRM.FOR_EQUATION, solved.continuous[1].equations)

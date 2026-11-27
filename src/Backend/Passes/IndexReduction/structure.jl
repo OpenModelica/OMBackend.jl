@@ -509,12 +509,14 @@ struct Resolver
 end
 
 function Resolver(names::Vector{Symbol})
-  local under = Dict{Symbol, Vector{Symbol}}()
-  for n in names
-    local str = String(n)
-    for (i, c) in enumerate(str)
+  local under::Dict{Symbol, Vector{Symbol}} = Dict{Symbol, Vector{Symbol}}()
+  for n::Symbol in names
+    local str::String = String(n)
+    #= by byte index (`pairs`): a prefix of a name with a character of several bytes before its separator; a
+       SubString's Symbol is made without a String =#
+    for (i::Int, c::Char) in pairs(str)
       (c == '.' || c == '[') || continue
-      push!(get!(() -> Symbol[], under, Symbol(str[1:prevind(str, i)])), n)
+      push!(get!(() -> Symbol[], under, Symbol(SubString(str, 1, prevind(str, i)))), n)
     end
   end
   return Resolver(Set{Symbol}(names), under)

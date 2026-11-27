@@ -2251,20 +2251,25 @@ expression as written; a slice's part (`T_SLICE`) with its inner subscripts firs
 """
 function flatName(parts::Vector{CrefPart})::Symbol
   length(parts) == 1 && isempty(parts[1].subscripts) && !(parts[1].ty isa T_SLICE) && return parts[1].name
-  local io = IOBuffer()
-  for (i, p) in enumerate(parts)
-    i > 1 && print(io, '.')
+  #= sized for most names (`unsubscriptedFlatName`), the bytes made a Symbol as they are =#
+  local io::IOBuffer = IOBuffer(; sizehint = 128)
+  for (i::Int, p::CrefPart) in enumerate(parts)
+    i > 1 && write(io, '.')
     print(io, p.name)
-    p.ty isa T_SLICE && print(io, '[', join((p.ty::T_SLICE).inner, ','), ']')
+    if p.ty isa T_SLICE
+      write(io, '[')
+      join(io, (p.ty::T_SLICE).inner, ',')
+      write(io, ']')
+    end
     isempty(p.subscripts) && continue
-    print(io, '[')
-    for (j, sub) in enumerate(p.subscripts)
-      j > 1 && print(io, ',')
+    write(io, '[')
+    for (j::Int, sub::Subscript) in enumerate(p.subscripts)
+      j > 1 && write(io, ',')
       _printSubscriptInName(io, sub)
     end
-    print(io, ']')
+    write(io, ']')
   end
-  return Symbol(String(take!(io)))
+  return Symbol(take!(io))
 end
 
 """
@@ -2294,8 +2299,27 @@ function unsubscriptedFlatName(parts::Vector{CrefPart})::Symbol
   return Symbol(take!(io))
 end
 
-_printSubscriptInName(io::IO, s::INDEX) =
-  s.exp isa INTEGER ? print(io, s.exp.value) : s.exp isa BOOLEAN ? print(io, s.exp.value) : _print(io, s.exp)
+function _printSubscriptInName(io::IO, s::INDEX)
+  local e::Expression = s.exp
+  e isa INTEGER && return _writeDecimal(io, e.value)
+  e isa BOOLEAN && return print(io, e.value)
+  return _print(io, e)
+end
+
+"`n` in decimal, written digit by digit (`print` of an Int makes a String: 64 B a subscript of a name)."
+function _writeDecimal(io::IO, n::Int)::Nothing
+  n < 0 && write(io, '-')
+  local u::UInt = n < 0 ? UInt(-(n + 1)) + UInt(1) : UInt(n)
+  local p::UInt = UInt(1)
+  while u ÷ p >= UInt(10)
+    p *= UInt(10)
+  end
+  while p > UInt(0)
+    write(io, UInt8('0') + UInt8((u ÷ p) % UInt(10)))
+    p ÷= UInt(10)
+  end
+  return nothing
+end
 _printSubscriptInName(io::IO, s::Subscript) = _print(io, s)
 
 _print(io::IO, e::INTEGER) = print(io, e.value)

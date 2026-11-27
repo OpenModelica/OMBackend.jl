@@ -180,16 +180,28 @@ variable (`ArrayElements`) and the element variables made of each variable (`Ele
 identity). The views of a reduction differ in the arrays a step changed (an alias substituted, an array split); the
 others' names, references and element variables are taken as made before. `lazy`: the bodies whose element equations
 are not written (`LazyBody`, `Elements.lazy`), by body: a view made of another's element equations finds what that one
-found of a body (the equations a step changes are new ones).
+found of a body (the equations a step changes are new ones). `arrayNames`: the views' `Elements.arrayNames`, one table
+(a name is of its reference's parts alone): the passes between the views (a split round's `splitEquations`,
+`splitClosure!`, `splitInner!`) ask it of the same references (MSL EngineV6: 22874 a walk, 355 B a name made).
 """
 struct ElementCache
   arrays::IdDict{IR.Variable, ArrayElements}
   variables::IdDict{IR.Variable, ElementVariables}
   lazy::IdDict{IR.Equation, Union{Nothing, LazyBody}}
+  arrayNames::IdDict{Vector{IR.CrefPart}, Symbol}
 end
 
 ElementCache() = ElementCache(IdDict{IR.Variable, ArrayElements}(), IdDict{IR.Variable, ElementVariables}(),
-                              IdDict{IR.Equation, Union{Nothing, LazyBody}}())
+                              IdDict{IR.Equation, Union{Nothing, LazyBody}}(), IdDict{Vector{IR.CrefPart}, Symbol}())
+
+"""
+The elements and element variables (`ElementCache`) the index reduction in array form of a model left
+(`reduceIndexArrays!`), by its reduced partition: the derivatives' solve takes them for its first element view
+(`solvedInArrays`, `takeReducedElements!`: MSL EngineV6 65 MiB instead of 115). Taken once; the entry of a partition
+no longer reachable is dropped (a weak key). Not its element equations: the reduction leaves bodies unwritten
+(`rows`), and the solve's view writes them all.
+"""
+const REDUCED_ELEMENTS = WeakKeyDict{IR.Partition, ElementCache}()
 
 """
     Elements
@@ -380,7 +392,8 @@ function elements(variables::IR.VariableSet; passesFollow::Bool = false,
                   shared::Union{Nothing, ElementCache} = nothing)::Elements
   local E = Elements(Dict{Symbol, Vector{Symbol}}(), Dict{Symbol, Vector{Int}}(), Dict{Symbol, Tuple{Symbol, Vector{Int}}}(),
                      Dict{Symbol, IR.ComponentRef}(), structuralValues(variables), passesFollow,
-                     IdDict{Vector{IR.CrefPart}, Symbol}(), IdDict{IR.Equation, Tuple{Bool, Bool}}(), rows,
+                     shared === nothing ? IdDict{Vector{IR.CrefPart}, Symbol}() : shared.arrayNames,
+                     IdDict{IR.Equation, Tuple{Bool, Bool}}(), rows,
                      (passesFollow || shared === nothing) ? IdDict{IR.Equation, Union{Nothing, LazyBody}}() : shared.lazy,
                      passesFollow ? nothing : shared)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
@@ -830,14 +843,20 @@ end
 The array the subscripted reference `cref` is into (`unsubscriptedName`); of a reference of several parts kept by
 its parts in `E.arrayNames`: making that name builds a reference (0.2 us, 0.8 KB), per iteration of a for-equation.
 """
-function arrayNameOf(cref::IR.ComponentRef, E::Elements)::Symbol
+arrayNameOf(cref::IR.ComponentRef, E::Elements)::Symbol = arrayNameOf(cref, E.arrayNames)
+
+function arrayNameOf(cref::IR.ComponentRef, names::IdDict{Vector{IR.CrefPart}, Symbol})::Symbol
   length(cref.parts) == 1 && return unsubscriptedName(cref)
-  local known::Union{Nothing, Symbol} = get(E.arrayNames, cref.parts, nothing)
+  local known::Union{Nothing, Symbol} = get(names, cref.parts, nothing)
   known === nothing || return known
   local name::Symbol = unsubscriptedName(cref)
-  E.arrayNames[cref.parts] = name
+  names[cref.parts] = name
   return name
 end
+
+"The variable a reference reads, by its name or (subscripted) its array's (`arrayNameOf`, of the table `names`)."
+readName(x::IR.CREF, names::IdDict{Vector{IR.CrefPart}, Symbol})::Symbol =
+  IR.hasSubscripts(x.cref) ? arrayNameOf(x.cref, names) : x.cref.name
 
 """
     iteratorIndex(e, values) -> Union{Nothing, Int}
@@ -1292,6 +1311,13 @@ end
 "A new variable of the fields of `x`."
 variableCopy(x::IR.Variable)::IR.Variable =
   IR.Variable(x.cref, x.ty, x.kind, x.binding, x.attributes, x.direction, x.isProtected, x.connector, x.source, x.origin)
+
+"""
+A new set of new variables (`variableCopy`) of `variables`, in order: a variable's fields set on the copy leave
+`variables` as they are; its expressions and attributes, immutable, shared (in place of a `deepcopy`).
+"""
+variableSetCopy(variables::IR.VariableSet)::IR.VariableSet =
+  IR.VariableSet(copy(variables.index), IR.Variable[variableCopy(v) for v in variables])
 
 "The variables an element view has for `v`: itself for a scalar or an array whose elements are variables already, else its elements (`scalarVariables`)."
 function elementVariables(v::IR.Variable, E::Elements)::Vector{IR.Variable}

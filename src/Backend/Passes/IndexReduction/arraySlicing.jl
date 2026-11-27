@@ -57,15 +57,17 @@ function familyBase(name::Symbol, variables::IR.VariableSet)::Symbol
 end
 
 """
-    readsArrays(eq, arrays, containers) -> Bool
+    readsArrays(eq, arrays, containers, names) -> Bool
 
 Whether the equation `eq` reads one of the arrays `arrays` (by any subscripts, or whole), or a whole record or array
 that contains one (`containers`, `arrayContainers`: a record argument `G[\$c].frame.R` whose field `R.T` is split).
+`names`: the references' array names made (`arrayNameOf`).
 """
-function readsArrays(eq::IR.Equation, arrays::Set{Symbol}, containers::Set{Symbol} = Set{Symbol}())::Bool
+function readsArrays(eq::IR.Equation, arrays::Set{Symbol}, containers::Set{Symbol},
+                     names::IdDict{Vector{IR.CrefPart}, Symbol})::Bool
   return IR.anyExp(eq) do x::IR.Expression
     x isa IR.CREF || return false
-    local name::Symbol = IR.hasSubscripts(x.cref) ? unsubscriptedName(x.cref) : x.cref.name
+    local name::Symbol = readName(x, names)
     return name in arrays || (x.ty isa Union{IR.T_RECORD, IR.T_ARRAY} && name in containers)
   end
 end
@@ -128,7 +130,7 @@ function splitEquations(equations::Vector{IR.Equation}, E::Elements, split::Set{
   local out::Vector{IR.Equation} = IR.Equation[]
   local containers::Set{Symbol} = arrayContainers(split)
   for (i, eq) in enumerate(equations)
-    if !(i in unroll) && !readsArrays(eq, split, containers)
+    if !(i in unroll) && !readsArrays(eq, split, containers, E.arrayNames)
       push!(out, eq)
       continue
     end
@@ -223,7 +225,7 @@ function sliceable(cref::IR.ComponentRef, t::Vector{Int})::Bool
 end
 
 """
-    splitInner!(model, bases)
+    splitInner!(model, bases, names)
 
 The rolled arrays `bases`, with the arrays derived from them (`\$DER.`), split along their inner dimensions: one array
 over the instances per inner subscript (`G.b.T[1,2]`, its elements `cylinder3.b.T[1,2]` as before), its kind, binding
@@ -231,7 +233,7 @@ and attributes the slice's; the references with literal inner subscripts the sli
 instance only the array literal of the slices; the for-equations whose iterators subscript an inner dimension unrolled
 over them (`unrollIterators`). The model changed in place.
 """
-function splitInner!(model::IR.Model, bases::Set{Symbol})::Nothing
+function splitInner!(model::IR.Model, bases::Set{Symbol}, names::IdDict{Vector{IR.CrefPart}, Symbol})::Nothing
   #= each family member's slices: name => inner sizes =#
   local family::Dict{Symbol, Vector{Int}} = Dict{Symbol, Vector{Int}}()
   for v in model.variables
@@ -265,8 +267,8 @@ function splitInner!(model::IR.Model, bases::Set{Symbol})::Nothing
   empty!(model.variables)
   foreach(v::IR.Variable -> push!(model.variables, v), out)
   local partition::IR.Partition = model.continuous[1]
-  partition.equations = IR.Equation[slicedEquation(eq, family) for eq in partition.equations]
-  partition.initialEquations = IR.Equation[slicedEquation(eq, family) for eq in partition.initialEquations]
+  partition.equations = IR.Equation[slicedEquation(eq, family, names) for eq in partition.equations]
+  partition.initialEquations = IR.Equation[slicedEquation(eq, family, names) for eq in partition.initialEquations]
   local unknowns::Vector{Symbol} = Symbol[]
   for u in partition.unknowns
     haskey(family, u) ? append!(unknowns, Symbol[sliceOf(u, t) for t in rowMajor(family[u])]) : push!(unknowns, u)
@@ -352,18 +354,19 @@ function slicedKind(kind::IR.VariableKind, family::Dict{Symbol, Vector{Int}}, t:
 end
 
 """
-    slicedEquation(eq, family) -> IR.Equation
+    slicedEquation(eq, family, names) -> IR.Equation
 
 An equation reading the split arrays `family` by their slices (`slicedReference`); its for-equations whose iterators
-subscript an inner dimension unrolled first (`unrollIterators`).
+subscript an inner dimension unrolled first (`unrollIterators`). `names`: the references' array names (`arrayNameOf`).
 """
-function slicedEquation(@nospecialize(eq::IR.Equation), family::Dict{Symbol, Vector{Int}})::IR.Equation
+function slicedEquation(@nospecialize(eq::IR.Equation), family::Dict{Symbol, Vector{Int}},
+                        names::IdDict{Vector{IR.CrefPart}, Symbol})::IR.Equation
   local iterators::Set{Symbol} = Set{Symbol}()
   #= a Ref: a flag the closure sets is boxed =#
   local reads::Base.RefValue{Bool} = Base.RefValue{Bool}(false)
   IR.foreachExp(eq) do x::IR.Expression
     x isa IR.CREF || return nothing
-    local name::Symbol = IR.hasSubscripts(x.cref) ? unsubscriptedName(x.cref) : x.cref.name
+    local name::Symbol = readName(x, names)
     haskey(family, name) || return nothing
     reads[] = true
     local subscripts::Vector{IR.Subscript} = allSubscripts(x.cref)
@@ -377,7 +380,7 @@ function slicedEquation(@nospecialize(eq::IR.Equation), family::Dict{Symbol, Vec
   end
   reads[] || return eq
   local unrolled::Vector{IR.Equation} = isempty(iterators) ? IR.Equation[eq] : unrollIterators(eq, iterators)
-  local mapped::Vector{IR.Equation} = IR.Equation[IR.mapEquation!(x::IR.Expression -> slicedReference(x, family), IR.copyEquation(u)) for u in unrolled]
+  local mapped::Vector{IR.Equation} = IR.Equation[IR.mapEquation!(x::IR.Expression -> slicedReference(x, family, names), IR.copyEquation(u)) for u in unrolled]
   length(mapped) == 1 && return mapped[1]
   #= several equations from one: kept together in a for-equation of one iteration =#
   return IR.FOR_EQUATION(IR.Iterator(Symbol("\$u"), IR.RANGE(IR.INTEGER(1), nothing, IR.INTEGER(1), IR.T_ARRAY(IR.T_INTEGER(), IR.Dimension[IR.DIM_SIZE(1)]))),
@@ -403,18 +406,18 @@ function unrollIterators(eq::IR.Equation, iterators::Set{Symbol})::Vector{IR.Equ
 end
 
 """
-    slicedReference(x, family) -> IR.Expression
+    slicedReference(x, family, names) -> IR.Expression
 
 A reference to a split array by its slices: with literal inner subscripts the slice's element (the instance's
 subscript kept), by the instance's subscript only the array literal of the slices' elements (picked where literal
 subscripts follow); NotHandled for another (a whole array, an inner subscript not literal).
 """
-function slicedReference(x::IR.Expression, family::Dict{Symbol, Vector{Int}})::IR.Expression
+function slicedReference(x::IR.Expression, family::Dict{Symbol, Vector{Int}}, names::IdDict{Vector{IR.CrefPart}, Symbol})::IR.Expression
   #= the array literal of slices a part became, at literal subscripts (an unrolled `R.T[2, \$i1]`): the element =#
   (x isa IR.SUBSCRIPTED && x.exp isa IR.ARRAY && IR.literalIndices(x.subscripts) !== nothing) &&
     return foldTree(selectElement(x.exp, x.subscripts, x.ty))
   x isa IR.CREF || return x
-  local name::Symbol = IR.hasSubscripts(x.cref) ? unsubscriptedName(x.cref) : x.cref.name
+  local name::Symbol = readName(x, names)
   haskey(family, name) || return x
   local sizes::Vector{Int} = family[name]
   local subscripts::Vector{IR.Subscript} = allSubscripts(x.cref)
@@ -475,17 +478,19 @@ the equations that read them unrolled (`splitArrays!`): what `scalarizeArrays(mo
 The element variables are the same ones in the same order (a split array's elements took its place), so `view`'s are
 kept; the tables are `view`'s without the split arrays, whose elements are variables of their own now; only the
 equations are taken again (`scalarPartition`, from `cache` but for the unrolled ones). MSL EngineV6: 0.05 s and
-100 MiB a view for its 23001 element variables and their tables, 5 such views a solve.
+100 MiB a view for its 23001 element variables and their tables, 5 such views a solve. The tables are taken from
+`view` (changed in place: the callers go on with the view returned; 2.5 MiB a round copied before).
 """
 function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache::Union{Nothing, ScalarCache})::Scalarized
   local old::Elements = view.elements
-  local E::Elements = Elements(copy(old.elements), copy(old.sizes), copy(old.array), copy(old.crefs), old.structural,
+  local E::Elements = Elements(old.elements, old.sizes, old.array, old.crefs, old.structural,
                                old.passesFollow, old.arrayNames, old.plain, old.rows, old.lazy, old.shared)
+  local splitElements::Vector{Vector{Symbol}} = Vector{Symbol}[old.elements[a] for a in split]
+  for names::Vector{Symbol} in splitElements, n::Symbol in names
+    delete!(E.array, n)
+    delete!(E.crefs, n)
+  end
   for a::Symbol in split
-    for n::Symbol in old.elements[a]
-      delete!(E.array, n)
-      delete!(E.crefs, n)
-    end
     delete!(E.elements, a)
     delete!(E.sizes, a)
   end
@@ -512,7 +517,7 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
   #= a rolled array of more dimensions than the instances' (rolled components): along its inner dimensions only =#
   local inner::Set{Symbol} = Set{Symbol}(b for b in bases if innerSplittable(model, b))
   if !isempty(inner)
-    splitInner!(model, inner)
+    splitInner!(model, inner, E.arrayNames)
     setdiff!(bases, inner)
     view = scalarizeArrays(model; cache, rows = E.rows, shared = E.shared)
     (isempty(bases) && isempty(equations)) && return view

@@ -86,7 +86,7 @@ function solvedTarget(x::IR.Expression, E::Elements, templates::Dict{Symbol, Sol
   x isa IR.CREF || return nothing
   #= a scalar of its own first (an element of an array split for index reduction, `x[2]`) =#
   (haskey(templates, x.cref.name) && !haskey(E.sizes, x.cref.name)) && return x.cref.name
-  local array::Symbol = IR.hasSubscripts(x.cref) ? unsubscriptedName(x.cref) : x.cref.name
+  local array::Symbol = readName(x, E.arrayNames)
   return (haskey(E.sizes, array) && haskey(templates, array)) ? array : nothing
 end
 
@@ -301,7 +301,49 @@ function resolvedTemplates(templates::Dict{Symbol, SolvedTemplate}, E::Elements,
 end
 
 """
-    solvedInArrays(model; known) -> Tuple{IR.Model, Vector{Symbol}}
+    workingModel(model) -> IR.Model
+
+A copy of `model` that `solvedInArrays` may change in place (`splitArrays!`) while `model` stays as it is: new
+variables (`variableCopy`) and new partitions of new equations (`IR.copyEquation`: the expressions, immutable,
+shared); the rest shared. In place of a `deepcopy` (MSL EngineV6: every expression node of 3716 equations made again).
+"""
+function workingModel(model::IR.Model)::IR.Model
+  local variables::IR.VariableSet = variableSetCopy(model.variables)
+  local partitions::Vector{IR.Partition} = IR.Partition[
+    IR.Partition(p.index, p.association, copy(p.unknowns), IR.Equation[IR.copyEquation(eq) for eq in p.equations],
+                 IR.Equation[IR.copyEquation(eq) for eq in p.initialEquations], deepcopy(p.adjacency), deepcopy(p.matching),
+                 deepcopy(p.components)) for p in model.continuous]
+  return IR.Model(model.name, variables, partitions, model.clocked, model.baseClocks, model.functions, model.initialMode,
+                  model.modes, model.transitions, model.frontendModel)
+end
+
+"""
+    takeReducedElements!(model, working) -> ElementCache
+
+The elements the index reduction of `model` left (`REDUCED_ELEMENTS`), taken out, for its copy `working`
+(`workingModel`: its variables, in the same order, the keys); a new cache where there are none.
+"""
+function takeReducedElements!(model::IR.Model, working::IR.Model)::ElementCache
+  isempty(model.continuous) && return ElementCache()
+  local kept::Union{Nothing, ElementCache} = pop!(REDUCED_ELEMENTS, model.continuous[1], nothing)
+  kept === nothing && return ElementCache()
+  local copyOf::IdDict{IR.Variable, IR.Variable} = IdDict{IR.Variable, IR.Variable}()
+  for (v::IR.Variable, w::IR.Variable) in zip(model.variables, working.variables)
+    copyOf[v] = w
+  end
+  local out::ElementCache = ElementCache(IdDict{IR.Variable, ArrayElements}(), IdDict{IR.Variable, ElementVariables}(),
+                                         IdDict{IR.Equation, Union{Nothing, LazyBody}}(), kept.arrayNames)
+  for (v::IR.Variable, e::ArrayElements) in kept.arrays
+    haskey(copyOf, v) && (out.arrays[copyOf[v]] = e)
+  end
+  for (v::IR.Variable, e::ElementVariables) in kept.variables
+    haskey(copyOf, v) && (out.variables[copyOf[v]] = e)
+  end
+  return out
+end
+
+"""
+    solvedInArrays(model; known, shared) -> Tuple{IR.Model, Vector{Symbol}}
 
 The model reduced in array form (`reduceIndexArrays!`) with its derivative unknowns solved for in array form (the
 switch OMBACKEND_SOLVE_DERIVATIVES): a new model (its variables shared, its partition's equations new) and the
@@ -314,16 +356,18 @@ element view solved. NotHandled where a derivative array's elements are solved f
 them, a body's iterations for different references, from an element of an array equation, or where the check
 fails. A derivative the element view solved with the values of others put into its equation (`solveThroughSolved!`:
 a stray inductance in series with a main one, MSL Machines' air gaps) is solved from its body with the others'
-values put in (`withTemplateValues`).
+values put in (`withTemplateValues`). `shared`: the elements of its index reduction (`takeReducedElements!`).
 """
 function solvedInArrays(model::IR.Model;
-                        known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}())::Tuple{IR.Model, Vector{Symbol}}
+                        known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(),
+                        shared::ElementCache = ElementCache())::Tuple{IR.Model, Vector{Symbol}}
   envSwitch("OMBACKEND_SOLVE_DERIVATIVES") || return (model, Symbol[])
   #= the element equations of the equations a split keeps (`ScalarCache`): the views of the split rounds share them;
      the view after the solve is new (the solve puts the derivatives into its view's) =#
   local cache::ScalarCache = ScalarCache()
-  #= and the elements and element variables of the arrays a split leaves as they are (`ElementCache`) =#
-  local view::Scalarized = scalarizeArrays(model; cache, shared = ElementCache())
+  #= and the elements and element variables of the arrays a split leaves as they are (`ElementCache`; `shared`: the
+     index reduction's, `takeReducedElements!`) =#
+  local view::Scalarized = scalarizeArrays(model; cache, shared)
   #= the coefficients that read only parameters as expressions: the array form's differ per element =#
   local solution::Union{Nothing, DerivativeSolution} =
     derivativeSolution(view.model, view.model.continuous[1]; known, literalCoefficients = false)
@@ -335,18 +379,20 @@ function solvedInArrays(model::IR.Model;
      variables' order shapes the resolved expressions, and so which are small). MSL EngineV6 splits along its frames'
      chain, a frame per round (29 rounds): solving the element view each round took 18 s. =#
   local stale::Bool = false
+  #= the templates of the bodies the splits keep (`TemplateCache`), made once over the rounds =#
+  local templates::TemplateCache = TemplateCache()
   for _ in 1:64
     try
-      stale || return solvedInArraysOnce(model, view, solution, cache)
+      stale || return solvedInArraysOnce(model, view, solution, cache, arrayTemplates(model, view, solution; templates))
       #= after a split only the splits asked for (`arrayTemplates`), then the view solved: the stale view's values
          and check were made and dropped (EngineV6: 0.8 s). `view` is the model's view already (made after the last
          split; neither call changes the model or the view): scalarized again, 0.22 s. The templates are kept where
          the view solved made the same decisions (`sameDecisions`; EngineV6: 0.21 s) =#
-      local found::TemplatesAndBodies = arrayTemplates(model, view, solution)
+      local found::TemplatesAndBodies = arrayTemplates(model, view, solution; templates)
       local fresh::Union{Nothing, DerivativeSolution} =
         derivativeSolution(view.model, view.model.continuous[1]; known, literalCoefficients = false)
       fresh === nothing && return (model, Symbol[])
-      sameDecisions(solution, fresh) || return solvedInArraysOnce(model, view, fresh, cache)
+      sameDecisions(solution, fresh) || return solvedInArraysOnce(model, view, fresh, cache, arrayTemplates(model, view, fresh; templates))
       return solvedInArraysOnce(model, view, fresh, cache, found)
     catch err
       (err isa NotHandled && needsSplit(err)) || rethrow()
@@ -472,13 +518,27 @@ function withTemplateValues(body::IR.SCALAR_EQUATION, others::Set{Symbol}, E::El
 end
 
 """
-    arrayTemplates(model, view, solution) -> Tuple{Dict{Symbol, SolvedTemplate}, Dict{Symbol, Tuple{Int, Vector{Int}}}}
+The templates `solvedTemplate` made of a body, by its partition equation (identity), then its path and the rows it
+solved (each row's iteration and derivative): a split round's `arrayTemplates` takes those of the equations the
+splits kept (`splitEquations` keeps an equation that reads no split array, and its elements stay), the others are
+new equations. MSL EngineV6: 2421 templates solved in each of its last 3 split rounds.
+"""
+const TemplateCache = IdDict{IR.Equation, Dict{Tuple{Vector{Int}, Vector{Tuple{Vector{Int}, Symbol}}}, SolvedTemplate}}
+
+"The key of a body's rows in a `TemplateCache` entry: its path, each row's iteration and derivative."
+templateKey(path::Vector{Int}, rows::Vector{Pair{Int, Symbol}}, view::Scalarized)::Tuple{Vector{Int}, Vector{Tuple{Vector{Int}, Symbol}}} =
+  (path, Tuple{Vector{Int}, Symbol}[(view.origins[r].iteration, d) for (r, d) in rows])
+
+"""
+    arrayTemplates(model, view, solution; templates) -> Tuple{Dict{Symbol, SolvedTemplate}, Dict{Symbol, Tuple{Int, Vector{Int}}}}
 
 The solved derivatives (arrays or scalars) of `model` in array form, of its element view `view` and its derivatives'
 solution `solution`: each one's template (`solvedTemplate`) and its body (equation, path). NotHandled, naming the
 arrays or for-equations to split, where solved differently: the only place `solvedInArraysOnce` asks for splits.
+`templates`: those made in the rounds before (`TemplateCache`), taken and added to.
 """
-function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeSolution)::TemplatesAndBodies
+function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeSolution;
+                        templates::TemplateCache = TemplateCache())::TemplatesAndBodies
   local E::Elements = view.elements
   local partition::IR.Partition = model.continuous[1]
   local rowsOf::Dict{Tuple{Int, Vector{Int}}, Vector{Int}} = Dict{Tuple{Int, Vector{Int}}, Vector{Int}}()
@@ -509,15 +569,24 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
                      "$(length(splitEquations)) for-equations: slicing)", sort!(collect(splitArrays)), sort!(collect(splitEquations))))
   end
   local functions::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
-  local templates::Dict{Symbol, SolvedTemplate} = Dict{Symbol, SolvedTemplate}()
+  local made::Dict{Symbol, SolvedTemplate} = Dict{Symbol, SolvedTemplate}()
   local partners::Dict{Symbol, Set{Symbol}} = throughPartners(solution, E, bodyOf)
   for (target, key) in bodyOf
     haskey(partners, target) && continue
     local rows::Vector{Pair{Int, Symbol}} = solvedRows[key]
     local (body::IR.SCALAR_EQUATION, iterators::Vector{Symbol}) = templateBody(partition, key)
+    local ofEquation::Dict{Tuple{Vector{Int}, Vector{Tuple{Vector{Int}, Symbol}}}, SolvedTemplate} =
+      get!(() -> Dict{Tuple{Vector{Int}, Vector{Tuple{Vector{Int}, Symbol}}}, SolvedTemplate}(), templates, partition.equations[key[1]])
+    local rowsKey::Tuple{Vector{Int}, Vector{Tuple{Vector{Int}, Symbol}}} = templateKey(key[2], rows, view)
+    local before::Union{Nothing, SolvedTemplate} = get(ofEquation, rowsKey, nothing)
+    if before !== nothing
+      made[target] = before
+      continue
+    end
     #= a body its iterations solve for different references, or not in array form: unrolled (slicing) =#
     try
-      templates[target] = solvedTemplate(body, iterators, rows, view, E, model, functions)
+      made[target] = solvedTemplate(body, iterators, rows, view, E, model, functions)
+      ofEquation[rowsKey] = made[target]
     catch err
       (err isa NotHandled && !isempty(iterators)) || rethrow()
       push!(splitEquations, key[1])
@@ -529,12 +598,12 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
     local key::Tuple{Int, Vector{Int}} = bodyOf[target]
     key[1] in splitEquations && continue
     local others::Set{Symbol} = partners[target]
-    all(o::Symbol -> haskey(templates, o), others) ||
+    all(o::Symbol -> haskey(made, o), others) ||
       throw(NotHandled("derivatives solved through the values of others that have no value in array form ($(target))"))
     local (body::IR.SCALAR_EQUATION, iterators::Vector{Symbol}) = templateBody(partition, key)
-    local substituted::IR.SCALAR_EQUATION = withTemplateValues(body, others, E, templates)
+    local substituted::IR.SCALAR_EQUATION = withTemplateValues(body, others, E, made)
     try
-      templates[target] = solvedTemplate(substituted, iterators, solvedRows[key], view, E, model, functions)
+      made[target] = solvedTemplate(substituted, iterators, solvedRows[key], view, E, model, functions)
     catch err
       (err isa NotHandled && !isempty(iterators)) || rethrow()
       push!(splitEquations, key[1])
@@ -546,7 +615,7 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
     throw(NotHandled("for-equations whose iterations are solved differently ($(length(splitEquations)): slicing)",
                      sort!(collect(more)), sort!(collect(splitEquations))))
   end
-  return (templates, bodyOf)
+  return (made, bodyOf)
 end
 
 """
@@ -575,7 +644,7 @@ function splitClosure!(arrays::Set{Symbol}, equations::Set{Int}, model::IR.Model
   for (i, eq) in enumerate(model.continuous[1].equations)
     IR.foreachExp(eq) do x::IR.Expression
       x isa IR.CREF || return nothing
-      local name::Symbol = IR.hasSubscripts(x.cref) ? unsubscriptedName(x.cref) : x.cref.name
+      local name::Symbol = readName(x, E.arrayNames)
       push!(get!(() -> Int[], readers, name), i)
       x.ty isa Union{IR.T_RECORD, IR.T_ARRAY} && push!(get!(() -> Int[], wholeReaders, name), i)
       nothing

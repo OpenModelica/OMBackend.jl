@@ -708,12 +708,12 @@ function _arrayModuleCode(reduced::OMJLIR.Model, moduleName::String;
                           owner::String = moduleName)::Tuple{Union{Nothing, String}, Union{String, Expr}}
   #= solvedInArrays splits arrays in place (splitArrays!), a split that throws part-way leaves its model half split:
      a copy, so the scalarized fallback reads `reduced` as reduced =#
-  local working::OMJLIR.Model = OMJLIR.Model(reduced.name, deepcopy(reduced.variables), deepcopy(reduced.continuous),
-                                             reduced.clocked, reduced.baseClocks, reduced.functions, reduced.initialMode,
-                                             reduced.modes, reduced.transitions, reduced.frontendModel)
-  local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working)
+  local working::OMJLIR.Model = Passes.IndexReduction.workingModel(reduced)
+  #= the elements the reduction made (`REDUCED_ELEMENTS`), for the solve's first view =#
+  local shared::Passes.IndexReduction.ElementCache = Passes.IndexReduction.takeReducedElements!(reduced, working)
+  local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working; shared)
   Passes.arrayCodeForm!(solved)
-  local sc::SimCode.SIM_CODE = @BACKEND_PERFLOG "[backendAPI] array simulation code" SimCode.lowerArraySystem(solved)
+  local sc::SimCode.SIM_CODE = @BACKEND_PERFLOG "[backendAPI] array simulation code" SimCode.lowerArraySystem(solved; shared)
   return @BACKEND_PERFLOG "[backendAPI] array code (after index reduction)" CodeGeneration.ArrayPreserveDE.generateArrayPreserveDECode(sc, moduleName; owner)
 end
 

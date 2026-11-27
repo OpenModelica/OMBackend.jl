@@ -39,6 +39,11 @@ import OMBackend
     @test_throws P.IndexReduction.NotHandled P.IndexReduction.sliceCref(bare, [2])
     @test P.IndexReduction.sliceable(IRp.derivativeCref(bare), [2, 1]) && !P.IndexReduction.sliceable(IRp.derivativeCref(bare), [1, 2, 3])
     @test P.IndexReduction.sliceable(ref(part(:x, Int[], T)), [2])
+    #= the variables under a record or array name (`Resolver`), by its byte prefixes: a quoted name of characters
+       of several bytes =#
+    local resolve = P.IndexReduction.Resolver(Symbol[Symbol("'äö'.b[1]"), Symbol("'äö'.c"), :x])
+    @test collect(resolve(Symbol("'äö'"))) == Symbol[Symbol("'äö'.b[1]"), Symbol("'äö'.c")]
+    @test collect(resolve(Symbol("'äö'.b"))) == Symbol[Symbol("'äö'.b[1]")] && collect(resolve(:x)) == Symbol[:x]
   end
 
   @testset "references overlap by their parts" begin

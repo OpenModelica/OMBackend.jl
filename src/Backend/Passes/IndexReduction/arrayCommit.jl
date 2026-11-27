@@ -1148,8 +1148,8 @@ end
 hasSplits(pending::PendingSplits)::Bool = !(isempty(pending.arrays) && isempty(pending.equations))
 
 "Whether the splits `pending` change the `i`-th equation `eq` of the partition (`PendingSplits`)."
-touchedBySplits(pending::PendingSplits, eq::IR.Equation, i::Int)::Bool =
-  i in pending.equations || readsArrays(eq, pending.touched, pending.containers)
+touchedBySplits(pending::PendingSplits, eq::IR.Equation, i::Int, names::IdDict{Vector{IR.CrefPart}, Symbol})::Bool =
+  i in pending.equations || readsArrays(eq, pending.touched, pending.containers, names)
 
 """
     differentiatedArrayEquations(partition, view, p, E, variables, derivatives, functions; chains) -> Vector{IR.Equation}
@@ -1176,7 +1176,7 @@ function differentiatedArrayEquations(partition::IR.Partition, view::Scalarized,
   for i::Int in sort!(unique(Int[view.origins[r].equation for r in keys(p.differentiated)]))
     local eq::IR.Equation = partition.equations[i]
     if eq isa IR.FOR_EQUATION
-      (hasSplits(pending) && touchedBySplits(pending, eq, i)) && continue
+      (hasSplits(pending) && touchedBySplits(pending, eq, i, E.arrayNames)) && continue
       local body::Dict{Vector{Int}, Vector{IR.Equation}}
       try
         body = cachedForDerivatives!(chains, eq, rowsOf[i], view, p, seeds, planSeeds, E, variables, functionsByName, known)
@@ -1465,7 +1465,9 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
       afterSplit = true
     end
   end
-  return commitPlan!(model, view, written, taken::ArrayCommit)
+  local reduced::Bool = commitPlan!(model, view, written, taken::ArrayCommit)
+  REDUCED_ELEMENTS[model.continuous[1]] = shared
+  return reduced
 end
 
 """

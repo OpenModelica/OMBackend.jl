@@ -155,12 +155,17 @@ function derivativeEdges(model::IR.Model, partition::IR.Partition, unknowns::Set
                          simValues::Dict{Symbol, Tuple{IR.Expression, Int}} = Dict{Symbol, Tuple{IR.Expression, Int}}(),
                          literalCoefficients::Bool = true)::Dict{Symbol, Vector{DerivativeEdge}}
   local edges = Dict{Symbol, Vector{DerivativeEdge}}(d => DerivativeEdge[] for d in unknowns)
-  for (i, eq) in enumerate(partition.equations)
+  #= the derivative unknowns an equation reads, one set for all of them (emptied), in order once =#
+  local read::Set{Symbol} = Set{Symbol}()
+  local readInOrder::Vector{Symbol} = Symbol[]
+  for (i::Int, eq::IR.Equation) in enumerate(partition.equations)
     (isDerivativeLink(eq) || !(eq isa Union{IR.SCALAR_EQUATION, IR.IF_EQUATION}) || readsHomotopy(eq)) && continue
-    local read = Set{Symbol}()
+    empty!(read)
     IR.foreachExp(x -> (x isa IR.CREF && x.cref.name in unknowns && push!(read, x.cref.name); nothing), eq)
-    for d in read
-      local others = sort!(collect(setdiff(read, (d,))))
+    isempty(read) && continue
+    empty!(readInOrder); append!(readInOrder, read); sort!(readInOrder)
+    for d::Symbol in readInOrder
+      local others::Vector{Symbol} = Symbol[o for o in readInOrder if o !== d]
       if !(eq isa IR.SCALAR_EQUATION)
         push!(edges[d], DerivativeEdge(i, nothing, true, Inf, others))
         continue

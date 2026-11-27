@@ -485,7 +485,7 @@ end
 
 "A copy of the equation `eq` with the iterators of `values` replaced by their values (`IndexReduction.withIterators`)."
 withIterator(eq::IR.Equation, values::Dict{Symbol, Int})::IR.Equation =
-  IR.mapEquation!((x::IR.Expression) -> IndexReduction.withIterators(x, values), deepcopy(eq))
+  IR.mapEquation!((x::IR.Expression) -> IndexReduction.withIterators(x, values), IR.copyEquation(eq))
 
 #= ==================================================================================== =#
 #= The element form                                                                     =#
