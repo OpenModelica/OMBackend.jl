@@ -669,11 +669,11 @@ function derivativesZeroedInArrays(model::IR.Model, view::Scalarized, values::St
     if shape !== nothing
       local byKey::Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}} =
         get!(() -> Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}}(), templates, shape.class)
-      local key::Vector{UInt8} = zeroKey(shape.names, variables, values)
+      local key::Vector{UInt8} = zeroKey(shape.names, variables, values, view.elements)
       if !haskey(byKey, key)
         local taken::Vector{Symbol} = zeroedReads(readRow(view, r), variables, values, view.elements)
         local positions::Vector{Int} = Int[IR.shapePosition(shape.names, n) for n in taken]
-        byKey[key] = (all(>(0), positions) && !hasSubscripted(shape.class)) ? positions : nothing
+        byKey[key] = all(>(0), positions) ? positions : nothing
       end
       local at::Union{Nothing, Vector{Int}} = byKey[key]
       dropped = at === nothing ? zeroedReads(readRow(view, r), variables, values, view.elements) : Symbol[shape.names[k] for k in at]
@@ -702,19 +702,25 @@ function zeroedReads(row::IR.SCALAR_EQUATION, variables::IR.VariableSet, values:
   return collect(setdiff(before, after))
 end
 
-"What each of `names` is to `zeroedReads`: 1 a parameter known as zero (`isKnownZero`), 2 a variable that is no parameter or constant, 0 another."
-function zeroKey(names::Vector{Symbol}, variables::IR.VariableSet, values::StartValues)::Vector{UInt8}
-  local key::Vector{UInt8} = Vector{UInt8}(undef, length(names))
-  for (k::Int, n::Symbol) in enumerate(names)
+"""
+What each of `names` is to `zeroedReads`: 1 a parameter known as zero (`isKnownZero`), 2 a variable that is no
+parameter or constant, 0 another; and of an array of the view (a whole array an element of which a subscripted value
+picks), after its own code, which of its elements are known as zero.
+"""
+function zeroKey(names::Vector{Symbol}, variables::IR.VariableSet, values::StartValues, E::Elements)::Vector{UInt8}
+  local key::Vector{UInt8} = UInt8[]
+  for n::Symbol in names
     local v::Union{Nothing, IR.Variable} = get(variables, n, nothing)
-    key[k] = isKnownZero(n, variables, values) ? 0x01 : (v !== nothing && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT})) ? 0x02 : 0x00
+    push!(key, isKnownZero(n, variables, values) ? 0x01 : (v !== nothing && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT})) ? 0x02 : 0x00)
+    local elements::Union{Nothing, Vector{Symbol}} = get(E.elements, n, nothing)
+    elements === nothing && continue
+    push!(key, 0x03)
+    for element::Symbol in elements
+      push!(key, isKnownZero(element, variables, values) ? 0x01 : 0x00)
+    end
   end
   return key
 end
-
-"Whether the first equation of `class` has a subscripted value (`IR.SUBSCRIPTED`: an element named by the node, not by a reference's name)."
-hasSubscripted(class::ShapeClass)::Bool =
-  IR.anyExp((x::IR.Expression) -> x isa IR.SUBSCRIPTED, class.lhs) || IR.anyExp((x::IR.Expression) -> x isa IR.SUBSCRIPTED, class.rhs)
 
 """
     demoteDeadStates!(model, candidates)

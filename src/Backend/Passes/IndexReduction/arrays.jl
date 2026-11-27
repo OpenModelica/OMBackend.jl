@@ -1190,13 +1190,32 @@ cannot scalarize (a reference by a subscript that is not literal, an element-wis
 """
 valueAt(::Nothing, ::Vector{Int}, ::Elements)::Nothing = nothing
 valueAt(v::EachValue, ::Vector{Int}, E::Elements)::IR.Expression = checkedValue(v.value, E)
-valueAt(v::ArrayValue, index::Vector{Int}, E::Elements)::IR.Expression =
-  checkedValue(pickElement(v.value, IR.Subscript[IR.INDEX(IR.INTEGER(index[k])) for k in (v.lead + 1):length(index)],
-                           IR.elementType(v.ty), E), E)
+function valueAt(v::ArrayValue, index::Vector{Int}, E::Elements)::IR.Expression
+  #= a literal of an array of literals: itself (MSL EngineV6: 4649 of 7241 element bindings; picked and checked the
+     general way 5 KB each, 36 of the 57 MiB of a view's element variables) =#
+  local literal::Union{Nothing, IR.Expression} = literalElement(v.value, index, v.lead)
+  literal === nothing || return literal
+  return checkedValue(pickElement(v.value, IR.Subscript[IR.INDEX(IR.INTEGER(index[k])) for k in (v.lead + 1):length(index)],
+                                  IR.elementType(v.ty), E), E)
+end
+
+"A literal value: a number, a truth value, a string, an enumeration's literal."
+const LiteralValue = Union{IR.REAL, IR.INTEGER, IR.BOOLEAN, IR.STRING, IR.ENUM_LITERAL}
+
+"The element `index` (from its place `lead + 1` on) of the array `e` of arrays, where it is a literal (`LiteralValue`); `nothing` for another."
+function literalElement(@nospecialize(e::IR.Expression), index::Vector{Int}, lead::Int)::Union{Nothing, IR.Expression}
+  local at::IR.Expression = e
+  for k::Int in (lead + 1):length(index)
+    (at isa IR.ARRAY && 1 <= index[k] <= length(at.elements)) || return nothing
+    at = at.elements[index[k]]
+  end
+  return at isa LiteralValue ? at : nothing
+end
 valueAt(v::ComponentValue, index::Vector{Int}, E::Elements)::IR.Expression = checkedValue(componentElement(v, index, E), E)
 
 "`value`, scalarized for an element; NotHandled where it is not (`valueAt`)."
 function checkedValue(@nospecialize(value::IR.Expression), E::Elements)::IR.Expression
+  value isa LiteralValue && return value
   local dangling = E.passesFollow ? nothing : danglingReference(value, E)
   dangling === nothing || throw(NotHandled("an attribute reading $(dangling) by a subscript that is not constant"))
   IR.anyExp(x -> x isa IR.CALL && isElementwise(x), value) &&
