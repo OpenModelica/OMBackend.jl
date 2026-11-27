@@ -127,6 +127,7 @@ include("arrayInitialBlocks.jl")
 include("arraySharedCalls.jl")
 include("arrayStatementOrder.jl")
 include("arraySubexpressions.jl")
+include("arrayAliasCopies.jl")
 
 """
 The array model's ODE `prob` (mass matrix I: its algebraic loops are solved in the right-hand side) as the problem
@@ -4070,6 +4071,10 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       return sol
     end
   end
+  #= the element copies out of the solver's functions (`_withoutAliasCopies`); the model's functions not scanned =#
+  local modelFunctions::Vector{Expr} = Expr[]
+  foreach(d -> _functionsIn!(modelFunctions, d), functionDefs)
+  code = _withoutAliasCopies(code, Set{Symbol}(Symbol[_functionName(d) for d in modelFunctions]))
   _dropUnusedParameterLocals!(code, Set{Symbol}(Symbol[_localName(l) for l in paramLocals]))
   return Expr(:module, true, Symbol(modelName), stripBeginBlocks(code))
 end
