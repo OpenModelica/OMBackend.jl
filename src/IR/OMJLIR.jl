@@ -1733,8 +1733,17 @@ node as `hash`, its fields in turn. Equal for two values of the same shape (`sam
   end
   return ex
 end
-shapeHash(a::CREF, h::UInt, names::Vector{Symbol})::UInt =
-  hash(a.ty, hash(shapeIndex!(names, a.cref.name), hash(:CREF, h)))
+function shapeHash(a::CREF, h::UInt, names::Vector{Symbol})::UInt
+  local out::UInt = hash(a.ty, hash(shapeIndex!(names, a.cref.name), hash(:CREF, h)))
+  #= a subscript that is no literal is not in the name alone: its references are the value's too =#
+  for p::CrefPart in a.cref.parts, s::Subscript in p.subscripts
+    literalSubscript(s) || (out = shapeHash(s, out, names))
+  end
+  return out
+end
+
+"Whether the subscript is a literal index: part of its reference's name (`x[2]`), with no reference of its own."
+literalSubscript(s::Subscript)::Bool = s isa INDEX && s.exp isa Union{INTEGER, BOOLEAN, ENUM_LITERAL}
 #= a reference that is no expression of its own (a reinit's state), and a type: as they are =#
 shapeHash(a::ComponentRef, h::UInt, ::Vector{Symbol})::UInt = hash(a, h)
 shapeHash(a::ModelicaType, h::UInt, ::Vector{Symbol})::UInt = hash(a, h)
@@ -1768,7 +1777,31 @@ end
 sameShape(::Node, ::Node, ::Vector{Symbol}, ::Vector{Symbol})::Bool = false
 sameShape(a::CREF, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool =
   shapePosition(namesA, a.cref.name) == shapePosition(namesB, b.cref.name) && isequal(a.ty, b.ty) &&
-  sameReferenceForm(a.cref, b.cref)
+  sameReferenceForm(a.cref, b.cref) && sameOpenSubscripts(a.cref, b.cref, namesA, namesB)
+
+"The subscripts of `cref` that are no literals (`literalSubscript`), in order: those `shapeHash` reads."
+function openSubscripts(cref::ComponentRef)::Vector{Subscript}
+  local out::Vector{Subscript} = NO_SUBSCRIPTS
+  for p::CrefPart in cref.parts, s::Subscript in p.subscripts
+    literalSubscript(s) && continue
+    out === NO_SUBSCRIPTS && (out = Subscript[])
+    push!(out, s)
+  end
+  return out
+end
+
+"No subscripts (`openSubscripts` of a reference by literals: most of them); never changed."
+const NO_SUBSCRIPTS = Subscript[]
+
+"Whether the subscripts of `a` and `b` that are no literals are the same up to the names of their references."
+function sameOpenSubscripts(a::ComponentRef, b::ComponentRef, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool
+  local (sa::Vector{Subscript}, sb::Vector{Subscript}) = (openSubscripts(a), openSubscripts(b))
+  length(sa) == length(sb) || return false
+  for k::Int in eachindex(sa)
+    sameShape(sa[k], sb[k], namesA, namesB) || return false
+  end
+  return true
+end
 sameShape(a::ComponentRef, b::ComponentRef, ::Vector{Symbol}, ::Vector{Symbol})::Bool = isequal(a, b)
 sameShape(a::T, b::T, ::Vector{Symbol}, ::Vector{Symbol}) where {T <: ModelicaType} = isequal(a, b)
 

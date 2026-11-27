@@ -196,9 +196,14 @@ withKnownValues(model::IR.Model, partition::IR.Partition;
 `withKnownValues` and the variables it took as constant (each substituted in the equations but its own): their time
 derivatives are zero, as the folded equations read them (an index reduction made on them gives them no derivative
 variable; MSL SMPM_CurrentSource's `dqToThreePhase.rotator.u[1]`, a gain of the constant d-current reference).
+`shapes`: the equations' shapes (`EquationShapes`), which the copies keep. An equation of a shape that folding leaves
+as it is (`foldsAlone!`), none of whose references is a parameter or a constant, is copied as it is, its references
+taken from its shape: the two walks of each equation are made once per shape (a heated rod of 3200 cells: 34 MiB a
+fold, 5 KB an equation).
 """
 function withKnownValuesAndConstants(model::IR.Model, partition::IR.Partition;
-                                     known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
+                                     known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(),
+                                     shapes::Union{Nothing, EquationShapes} = nothing
                                      )::Tuple{IR.Partition, Set{Symbol}}
   local values = StartValues(model.variables, model.functions; parametersOnly = true)
   #= the values known from elsewhere (SimCode's folding: `knownValues`) of variables a function call defines (what
@@ -212,9 +217,29 @@ function withKnownValuesAndConstants(model::IR.Model, partition::IR.Partition;
     end
     return foldScalar(e)
   end
-  local equations::Vector{IR.Equation} = IR.Equation[IR.copyEquation(eq) for eq in partition.equations]
+  local equations::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(partition.equations))
   local readers = Dict{Symbol, Vector{Int}}()
-  for (i, eq) in enumerate(equations)
+  #= a reference the substitution replaces: a parameter or a constant (by its value where known), a variable taken
+     as constant =#
+  local replaced = (name::Symbol) -> begin
+    haskey(constants, name) && return true
+    local v::Union{Nothing, IR.Variable} = get(model.variables, name, nothing)
+    return v !== nothing && v.kind isa Union{IR.PARAMETER, IR.CONSTANT}
+  end
+  for (i, original) in enumerate(partition.equations)
+    local shape::Union{Nothing, EquationShape} = shapes === nothing ? nothing : shapeOf!(shapes, original)
+    if shape !== nothing && foldsAlone!(shape.class) && !any(replaced, shape.names)
+      local same::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION((original::IR.SCALAR_EQUATION).lhs, original.rhs, original.ty,
+                                                          original.source, original.attributes)
+      equations[i] = same
+      keepShape!(shapes::EquationShapes, same, shape)
+      for name::Symbol in shape.names
+        push!(get!(Vector{Int}, readers, name), i)
+      end
+      continue
+    end
+    local eq::IR.Equation = IR.copyEquation(original)
+    equations[i] = eq
     IR.mapEquation!((@nospecialize(e::IR.Expression)) -> substitute(e, i), eq)
     IR.foreachRootExp(eq) do root
       IR.foreachExp((@nospecialize(x::IR.Expression)) ->

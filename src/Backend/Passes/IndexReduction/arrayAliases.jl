@@ -342,7 +342,8 @@ were the constraint: a capacitor loop's `v1 = v2`) or is not handled, the model 
 caller plans it as written). Kept where the simulation code's zeros took terms out (`dropFunctionZeroTerms!`), also of
 nothing to reduce: they, not the aliases, took the derivatives out (MSL Spice3's MOSFETs without capacitances).
 """
-function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache)::Tuple{Scalarized, Union{Nothing, Plan}}
+function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache,
+                        shapes::EquationShapes = EquationShapes())::Tuple{Scalarized, Union{Nothing, Plan}}
   local order::Vector{Symbol} = Symbol[v.name for v in model.variables]
   #= a reference it does not rewrite (a slice of the representative that ends inside a part's dimensions) throws
      before the model is changed =#
@@ -360,7 +361,7 @@ function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache)::
   local substitutedView::Union{Nothing, Scalarized} = nothing
   local planned::Union{Nothing, Tuple{Scalarized, Plan}} = try
     substitutedView = scalarizeArrays(model; cache)
-    knownPlan(model, substitutedView)
+    knownPlan(model, substitutedView, shapes)
   catch err
     err isa NotHandled || rethrow()
     nothing

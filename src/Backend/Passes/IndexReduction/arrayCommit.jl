@@ -1227,6 +1227,9 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
      it changes; the views share the others' (MSL EngineV6: 5 splits, re-scalarized in 0.27 s instead of 1.0 s) =#
   local cache::ScalarCache = ScalarCache()
   local view::Scalarized = scalarizeArrays(model; cache)
+  #= the element equations' shapes (`EquationShapes`): the views share the element equations (`cache`), so a shape is
+     found once for the test below and the plans; their folds, der()s and structures are made per shape =#
+  local shapes::EquationShapes = EquationShapes()
   #= the equations as the plan's structure reads them (the terms of parameters known as zero) =#
   dropKnownZeroTerms!(model, view) && (view = scalarizeArrays(model; cache))
   exposeArrayLinearConstraints!(model, view; cache) && (view = scalarizeArrays(model; cache))
@@ -1236,12 +1239,12 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
      5 s faster. The plan of the model as written only where that does not apply (EngineV6: a plan fewer, 0.4 s). Both
      made with the simulation code's values (`knownPlan`). =#
   local aliased::Union{Nothing, Plan} = nothing
-  if envSwitch("OMBACKEND_ALIAS_SUBSTITUTION") && differentiates(view.model, partition; initialDerivatives = true)
-    (view, aliased) = arrayAliasPlan(model, view, cache)
+  if envSwitch("OMBACKEND_ALIAS_SUBSTITUTION") && differentiates(view.model, partition; initialDerivatives = true, shapes)
+    (view, aliased) = arrayAliasPlan(model, view, cache, shapes)
   end
   local written::Plan
   if aliased === nothing
-    (view, written) = knownPlan(model, view)
+    (view, written) = knownPlan(model, view, shapes)
   else
     written = aliased
   end
@@ -1263,7 +1266,7 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
       if afterSplit && dropFunctionZeroTerms!(model, view, written.known)
         view = scalarizeArrays(model)
         written = plan(view.model, view.model.continuous[1]; known = written.known, indexOne = true,
-                       initialDerivatives = true)::Plan
+                       initialDerivatives = true, shapes)::Plan
         empty!(chains)
         afterSplit = false
       else
@@ -1316,10 +1319,10 @@ the model as the plan with these values reads it: without the terms a function's
 (`dropFunctionZeroTerms!`; `model` changed, its view made again: another view than `view`). The plan without values
 where there are none (the simulation code not loaded).
 """
-function knownPlan(model::IR.Model, view::Scalarized)::Tuple{Scalarized, Plan}
+function knownPlan(model::IR.Model, view::Scalarized, shapes::EquationShapes = EquationShapes())::Tuple{Scalarized, Plan}
   local known::Dict{Symbol, IR.Expression} = simulationValues(view.model)
   local v::Scalarized = (!isempty(known) && dropFunctionZeroTerms!(model, view, known)) ? scalarizeArrays(model) : view
-  return (v, plan(v.model, v.model.continuous[1]; known, indexOne = true, initialDerivatives = true)::Plan)
+  return (v, plan(v.model, v.model.continuous[1]; known, indexOne = true, initialDerivatives = true, shapes)::Plan)
 end
 
 """

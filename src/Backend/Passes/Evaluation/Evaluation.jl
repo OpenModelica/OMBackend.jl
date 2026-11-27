@@ -62,6 +62,7 @@ const FlatValue = Dict{Path, Float64}
 include("algebra.jl")
 include("elements.jl")
 include("inline.jl")
+include("shapes.jl")
 include("evaluate.jl")
 include("interpret.jl")
 

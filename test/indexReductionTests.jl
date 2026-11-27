@@ -685,7 +685,7 @@ end
     @test _IRd.simulationValues(clamp) == OMBackend.knownValues(clamp) && haskey(_IRd.simulationValues(clamp), :c)
   end
 
-  @testset "structure: an equation's reads made once per shape (sharedReads!)" begin
+  @testset "equations by shape: the fold, the der()s and the reads once per shape (EquationShapes)" begin
     #= the same shape: one is the other with its references renamed one to one =#
     local ref = (name::Symbol) -> _IRM.CREF(_IRM.ComponentRef(name), _IRM.T_REAL())
     local minus = (a::_IRM.Expression, b::_IRM.Expression) -> _IRM.BINARY(a, _IRM.SUB, b, _IRM.T_REAL())
@@ -708,15 +708,27 @@ end
     #= every model of Models/IndexReduction.mo, scalarized and as the element view of its arrays kept: the structure
        with the reads shared is the one read equation by equation (rows, reads in their order, derivative links) =#
     local names::Vector{String} = String[String(m.captures[1]) for m in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
-    local structures = (model::_IRM.Model, shared::Bool) -> begin
-      local (folded, _) = _Ev.withKnownValuesAndConstants(model, model.continuous[1])
+    #= one by one: the fold, the der()s and the reads of every equation; by shape: one table (`EquationShapes`)
+       through the three, as a plan has it, a second fold and structure of the same equations with the table filled =#
+    local oneByOne = (model::_IRM.Model) -> begin
+      local (folded, constants) = _Ev.withKnownValuesAndConstants(model, model.continuous[1])
       local functions = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in model.functions)
       local derived = _IRd.expandDerivatives!(folded.equations, _IRd.continuousNames(model.variables, folded), model.variables, functions)
-      (_IRd.Structure(model.variables, folded, model.functions; derived, shared), folded, functions)
+      (_IRd.Structure(model.variables, folded, model.functions; derived, shared = false), folded, constants, derived)
     end
+    local byShape = (model::_IRM.Model, shapes::_Ev.EquationShapes) -> begin
+      local (folded, constants) = _Ev.withKnownValuesAndConstants(model, model.continuous[1]; shapes)
+      local functions = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in model.functions)
+      local derived = _IRd.expandDerivatives!(folded.equations, _IRd.continuousNames(model.variables, folded), model.variables, functions; shapes)
+      (_IRd.Structure(model.variables, folded, model.functions; derived, shapes), folded, constants, derived)
+    end
+    local same = (a, b) -> a[1].variables == b[1].variables && a[1].rows == b[1].rows && a[1].incidence == b[1].incidence &&
+                           a[1].derivative == b[1].derivative && a[1].antiderivative == b[1].antiderivative &&
+                           string.(a[2].equations) == string.(b[2].equations) && a[3] == b[3] && a[4] == b[4]
     local built::Int = 0
     local sharedShapes::Int = 0
     local fieldShapes::Int = 0
+    local copied::Int = 0
     for name in names, kept in (false, true)
       local model::Union{Nothing, _IRM.Model} = try
         kept ? _IRd.scalarizeArrays(_irArrayUnreduced(name)).model : _irUnreduced(name)
@@ -725,25 +737,43 @@ end
         nothing
       end
       model === nothing && continue
-      local (one, folded, functions) = structures(model, false)
-      local (all, _, _) = structures(model, true)
+      local one = oneByOne(model)
+      local shapes::_Ev.EquationShapes = _Ev.EquationShapes()
+      local first = byShape(model, shapes)
+      local second = byShape(model, shapes)
       built += 1
-      @test all.variables == one.variables && all.rows == one.rows && all.incidence == one.incidence &&
-            all.derivative == one.derivative && all.antiderivative == one.antiderivative
-      local shapes::_IRd.ReadShapes = _IRd.ReadShapes()
-      local resolve::_IRd.Resolver = _IRd.Resolver(copy(all.variables))
-      local scalars::Int = 0
-      for eq in folded.equations
-        (eq isa _IRM.SCALAR_EQUATION && !(eq.lhs isa _IRM.TUPLE) && eq.ty isa _IRM.T_REAL) || continue
-        scalars += 1
-        _IRd.sharedReads!(shapes, eq, resolve, functions)
-      end
-      local found::Vector{_IRd.ReadShape} = reduce(vcat, values(shapes); init = _IRd.ReadShape[])
-      scalars > length(found) && (sharedShapes += 1)
-      any(x -> x.references !== nothing && any(t -> !isempty(t[2]), x.references), found) && (fieldShapes += 1)
+      @test same(first, one) && same(second, one)
+      local classes::Vector{_Ev.ShapeClass} = _Ev.classesOf(shapes)
+      #= the model's scalar equations and their shapes (the table has the folded equations' too) =#
+      local own::Vector{_Ev.EquationShape} = _Ev.EquationShape[x for x in (_Ev.shapeOf!(shapes, eq) for eq in model.continuous[1].equations)
+                                                               if x !== nothing]
+      length(own) > length(Set{UInt}(objectid(x.class) for x in own)) && (sharedShapes += 1)
+      any(c -> c.reads !== nothing && any(t -> !isempty(t[2]), c.reads), classes) && (fieldShapes += 1)
+      #= an equation the fold copies as it is shares its sides with the model's =#
+      copied += count(((a, b),) -> a isa _IRM.SCALAR_EQUATION && a !== b && a.lhs === b.lhs && a.rhs === b.rhs,
+                      zip(first[2].equations, model.continuous[1].equations))
     end
     #= most models repeat a shape; a record passed to a function is read by its fields (RecordsArray) =#
-    @test built >= 100 && sharedShapes >= 60 && fieldShapes >= 1
+    @test built >= 100 && sharedShapes >= 60 && fieldShapes >= 1 && copied >= 200
+    #= a shape: asked again, the one kept; of an equation changed in place, taken again; a subscript that is no
+       literal is part of the shape (`x[n]` and `x[m]` alike, not `x[n]` and `x[2]`) =#
+    local table::_Ev.EquationShapes = _Ev.EquationShapes()
+    local equation = (l::_IRM.Expression, r::_IRM.Expression) -> _IRM.SCALAR_EQUATION(l, r, _IRM.T_REAL(), _IRM.NO_SOURCE, _IRM.DEFAULT_ATTRIBUTES)
+    local (e1, e2, e3) = (equation(ref(:a), minus(ref(:x), ref(:y))), equation(ref(:b), minus(ref(:u), ref(:v))), equation(ref(:a), minus(ref(:x), ref(:x))))
+    local (s1, s2, s3) = (_Ev.shapeOf!(table, e1), _Ev.shapeOf!(table, e2), _Ev.shapeOf!(table, e3))
+    @test s1.class === s2.class && s1.class !== s3.class && s2.names == [:b, :u, :v] && _Ev.shapeOf!(table, e1) === s1
+    e1.rhs = minus(ref(:x), ref(:x))
+    @test _Ev.shapeOf!(table, e1).class === s3.class
+    local zeroTimes::_IRM.SCALAR_EQUATION = equation(ref(:a), _IRM.BINARY(_IRM.REAL(0.0), _IRM.MUL, ref(:x), _IRM.T_REAL()))
+    @test _Ev.foldsAlone!(s1.class) && !_Ev.foldsAlone!(_Ev.shapeOf!(table, zeroTimes).class) && !_Ev.hasDerivative!(s1.class)
+    @test _Ev.shapeOf!(table, _IRM.ARRAY_EQUATION(ref(:a), ref(:b), _IRM.T_ARRAY(_IRM.T_REAL(), _IRM.Dimension[_IRM.DIM_SIZE(2)]), _IRM.NO_SOURCE, _IRM.DEFAULT_ATTRIBUTES)) === nothing
+    local indexed = (array::Symbol, index::_IRM.Expression) ->
+      _IRM.CREF(_IRM.ComponentRef(_IRM.CrefPart[_IRM.CrefPart(array, _IRM.Subscript[_IRM.INDEX(index)], _IRM.T_REAL())]), _IRM.T_REAL())
+    local (hn, nn) = shape(indexed(:x, ref(:n)))
+    local (hm, nm) = shape(indexed(:y, ref(:m)))
+    local (h2, n2) = shape(indexed(:x, _IRM.INTEGER(2)))
+    @test hn == hm && length(nn) == 2 && _IRM.sameShape(indexed(:x, ref(:n)), indexed(:y, ref(:m)), nn, nm)
+    @test length(n2) == 1 && !_IRM.sameShape(indexed(:x, ref(:n)), indexed(:x, _IRM.INTEGER(2)), nn, n2)
   end
 
   @testset "element view: an element at known subscripts straight from the table (directElement)" begin

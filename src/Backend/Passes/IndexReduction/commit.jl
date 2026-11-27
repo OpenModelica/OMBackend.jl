@@ -101,14 +101,16 @@ Made on the partition with the values known before the simulation as literals
 function plan(model::IR.Model, partition::IR.Partition;
               known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(),
               trace::Union{Nothing, Vector{BlockTrace}} = nothing, indexOne::Bool = false,
-              initialDerivatives::Bool = false)::Union{Nothing, Plan}
+              initialDerivatives::Bool = false, shapes::EquationShapes = EquationShapes())::Union{Nothing, Plan}
   any(v -> v.ty isa IR.T_ARRAY && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT}), model.variables) &&
     throw(NotHandled("array variables (the arrays-kept path; scalarized models only)"))
   #= the structure the code generators see: the known values substituted =#
-  local (folded::IR.Partition, constants::Set{Symbol}) = withKnownValuesAndConstants(model, partition; known)
+  #= `shapes`: the equations' shapes, kept by the caller across its plans of one model (the fold, the der()s and
+     the structure once per shape) =#
+  local (folded::IR.Partition, constants::Set{Symbol}) = withKnownValuesAndConstants(model, partition; known, shapes)
   local functions = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
-  local derived::Vector{Symbol} = expandDerivatives!(folded.equations, continuousNames(model.variables, folded), model.variables, functions)
-  local s = Structure(model.variables, folded, model.functions; derived)
+  local derived::Vector{Symbol} = expandDerivatives!(folded.equations, continuousNames(model.variables, folded), model.variables, functions; shapes)
+  local s = Structure(model.variables, folded, model.functions; derived, shapes)
   local nRows = length(s.rows)
   nRows == unknownCount(s) ||
     throw(NotHandled("a continuous system of $(nRows) rows over $(unknownCount(s)) unknowns (not square as the structure reads it)"))
@@ -120,7 +122,7 @@ function plan(model::IR.Model, partition::IR.Partition;
     e isa NotHandled || rethrow()
     #= the artificial states of StateSelect.prefer given up where their equations do not differentiate, as
        OpenModelica's sanityCheckArtificialStates (all of them here) =#
-    local t = Structure(model.variables, folded, model.functions; derived)
+    local t = Structure(model.variables, folded, model.functions; derived, shapes)
     artificialStates!(t, folded, model.variables; prefer = false)
     return planStructure(t, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives)
   end
@@ -136,13 +138,14 @@ derivatives, without the choice of dummy derivatives; true where these throw Not
 as written where it applies (MSL EngineV6: 0.2 s instead of a plan's 0.6 s). NotHandled as `plan` for a system that is
 not square or has arrays.
 """
-function differentiates(model::IR.Model, partition::IR.Partition; initialDerivatives::Bool = false)::Bool
+function differentiates(model::IR.Model, partition::IR.Partition; initialDerivatives::Bool = false,
+                        shapes::EquationShapes = EquationShapes())::Bool
   any(v -> v.ty isa IR.T_ARRAY && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT}), model.variables) &&
     throw(NotHandled("array variables (the arrays-kept path; scalarized models only)"))
-  local (folded::IR.Partition, _) = withKnownValuesAndConstants(model, partition)
+  local (folded::IR.Partition, _) = withKnownValuesAndConstants(model, partition; shapes)
   local functions::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
-  local derived::Vector{Symbol} = expandDerivatives!(folded.equations, continuousNames(model.variables, folded), model.variables, functions)
-  local s::Structure = Structure(model.variables, folded, model.functions; derived)
+  local derived::Vector{Symbol} = expandDerivatives!(folded.equations, continuousNames(model.variables, folded), model.variables, functions; shapes)
+  local s::Structure = Structure(model.variables, folded, model.functions; derived, shapes)
   local nRows::Int = length(s.rows)
   nRows == unknownCount(s) ||
     throw(NotHandled("a continuous system of $(nRows) rows over $(unknownCount(s)) unknowns (not square as the structure reads it)"))
