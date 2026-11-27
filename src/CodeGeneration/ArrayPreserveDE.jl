@@ -126,6 +126,7 @@ include("arrayBlockSolve.jl")
 include("arrayInitialBlocks.jl")
 include("arraySharedCalls.jl")
 include("arrayStatementOrder.jl")
+include("arraySubexpressions.jl")
 
 """
 The array model's ODE `prob` (mass matrix I: its algebraic loops are solved in the right-hand side) as the problem
@@ -3316,23 +3317,25 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
      called as impure shared in each (`_shareCalls`) =#
   local pure::Set{Symbol} = Set{Symbol}(Symbol(nm) for nm::String in keys(g.functions) if !(nm in g.impure))
   local (eqDefs::Vector{Expr}, eqStmts::Vector{Any}) =
-    _splitStatements(:equations!, Symbol[:du, :a, :u, :p, :t, :z, :mode, :fire], Symbol[], paramLocals, _rollRuns(body);
-                     fired = true, pure, limit = COLD_CHUNK_NODES[])
+    _splitStatements(:equations!, Symbol[:du, :a, :u, :p, :t, :z, :mode, :fire], Symbol[], paramLocals,
+                     _shareSubexpressions(_rollRuns(body)); fired = true, pure, limit = COLD_CHUNK_NODES[])
   local (rhsDefs::Vector{Expr}, rhsStmts::Vector{Any}) =
     _splitStatements(:RHS!, Symbol[:du, :u, :p, :t], Symbol[:a, :z, :mode, :fire], paramLocals,
-                     _rollRuns(rhsBody; tables = false); fired = true, pure)
+                     _shareSubexpressions(_rollRuns(rhsBody; tables = false)); fired = true, pure)
   local (condDefs::Vector{Expr}, condStmts::Vector{Any}) =
     _splitStatements(:crossings!, Symbol[:du, :a, :u, :p, :t, :z, :mode], Symbol[:fire], paramLocals,
-                     _rollRuns(condBody; tables = false); fired = true, pure)
+                     _shareSubexpressions(_rollRuns(condBody; tables = false)); fired = true, pure)
   local (invDefs::Vector{Expr}, invStmts::Vector{Any}) =
-    _splitStatements(:invariants!, Symbol[:a, :p], Symbol[], paramLocals, _rollRuns(invariantBody); fired = false, pure,
-                     limit = COLD_CHUNK_NODES[])
+    _splitStatements(:invariants!, Symbol[:a, :p], Symbol[], paramLocals, _shareSubexpressions(_rollRuns(invariantBody));
+                     fired = false, pure, limit = COLD_CHUNK_NODES[])
   local (assertRowDefs::Vector{Expr}, assertRowStmts::Vector{Any}) =
     _splitStatements(:assertRows!, Symbol[:du, :a, :u, :p, :t], Symbol[:z, :mode, :fire], paramLocals,
-                     _rollRuns(assertRowBody); fired = true, pure, limit = COLD_CHUNK_NODES[])
+                     _shareSubexpressions(_rollRuns(assertRowBody)); fired = true, pure, limit = COLD_CHUNK_NODES[])
   local blockSplits::Vector{Tuple{Vector{Expr}, Vector{Any}}} =
-    Tuple{Vector{Expr}, Vector{Any}}[_splitStatements(Symbol("BLOCK_", k, "!"), Symbol[:res, :y, :du, :a, :u, :p, :t, :z, :mode, :fire],
-                                                      Symbol[], paramLocals, _rollRuns(code.args; tables = false);
+    Tuple{Vector{Expr}, Vector{Any}}[_splitStatements(Symbol("BLOCK_", k, "!"),
+                                                      Symbol[:res, :y, :du, :a, :u, :p, :t, :z, :mode, :fire], Symbol[],
+                                                      paramLocals,
+                                                      _shareSubexpressions(_rollRuns(code.args; tables = false));
                                                       fired = false, pure)
                                      for (k, code) in enumerate(blockBodies)]
   local splitDefs::Vector{Expr} = vcat(rhsDefs, condDefs, Expr[d for (defs, _) in blockSplits for d in defs])

@@ -571,6 +571,25 @@ end
     @test valuesOf(paired) == valuesOf(pairs)
   end
 
+  @testset "Emission: repeated subexpressions of an assignment shared" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local one(x::Expr)::Expr = Expr(:let, Expr(:block), x)
+    local valuesOf(stmts::Vector{Any})::Vector{Float64} =
+      Base.invokelatest(eval(:(a -> (@inbounds begin; $(stmts...); end; a))), collect(1.0:40.0))
+    local stmts::Vector{Any} = Any[one(:(a[10] = (a[1] * a[2] + a[3]) * a[4] - (a[1] * a[2] + a[3]) / a[5] + sin(a[1] * a[2] + a[3]))),
+                                   one(:(a[11] = a[1] * a[2])),
+                                   :(if a[1] > 0.0; a[12] = (a[6] * a[7] - a[8]) * (a[6] * a[7] - a[8]); end),
+                                   one(:(a[13] = identity(a[1] * a[2] + a[3]) + identity(a[1] * a[2] + a[3])))]
+    local shared::Vector{Any} = AG._shareSubexpressions(stmts)
+    @test Base.remove_linenums!(shared[1]) == Base.remove_linenums!(:(let; local _e1 = a[1] * a[2] + a[3];
+                                                                       a[10] = (_e1 * a[4] - _e1 / a[5]) + sin(_e1); end))
+    #= once: as it is; in a branch: shared in the branch; in a call that is no math: as it is =#
+    @test shared[2] == stmts[2] && shared[4] == stmts[4]
+    @test occursin("local _e2 = a[6] * a[7] - a[8]", string(shared[3])) && occursin("a[12] = _e2 * _e2", string(shared[3]))
+    @test valuesOf(shared) == valuesOf(stmts)
+    @test first.(AG._definitionOrder(Pair{Symbol, Any}[:_e2 => :(_e1 + 1.0), :_e1 => :(a[1] * a[2])])) == [:_e1, :_e2]
+  end
+
   @testset "Emission: repeating statements as loops (_rollRuns)" begin
     local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
     local one(x::Expr)::Expr = Expr(:let, Expr(:block), x)
