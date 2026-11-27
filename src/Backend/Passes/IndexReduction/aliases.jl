@@ -393,7 +393,8 @@ The variables of the partition whose equations alias substitution leaves as writ
 by a when-equation (`reinit`) or an algorithm, read as part of a whole record or array (`frame_a.R` passed to a
 function: a name of no variable, the variables under it), or read through a derivative by a when-equation.
 """
-function aliasBlocked(variables::IR.VariableSet, partition::IR.Partition)::Set{Symbol}
+function aliasBlocked(variables::IR.VariableSet, partition::IR.Partition;
+                      shapes::Union{Nothing, EquationShapes} = nothing)::Set{Symbol}
   local antiderivative::Dict{Symbol, Symbol} = antiderivatives(variables)
   local blocked::Set{Symbol} = Set{Symbol}()
   local resolve::Resolver = Resolver(Symbol[v.name for v in variables])
@@ -406,7 +407,17 @@ function aliasBlocked(variables::IR.VariableSet, partition::IR.Partition)::Set{S
       nothing
     end
   end
-  for eq in vcat(partition.equations, partition.initialEquations)
+  local equations::Vector{IR.Equation} = partition.equations
+  for i::Int in 1:(length(equations) + length(partition.initialEquations))
+    #= an equation not written (`RowSource`), a scalar one: its references are its shape's names =#
+    if i <= length(equations) && !isassigned(equations, i)
+      for n::Symbol in (shapeAt!(shapes::EquationShapes, equations, i)::EquationShape).names
+        (haskey(variables, n) || !haskey(resolve.under, n)) && continue
+        union!(blocked, resolve.under[n])
+      end
+      continue
+    end
+    local eq::IR.Equation = i <= length(equations) ? equations[i] : partition.initialEquations[i - length(equations)]
     if eq isa IR.ALGORITHM
       foreach(c -> union!(blocked, resolve(c.name)), eq.outputs)
     elseif eq isa IR.WHEN_EQUATION

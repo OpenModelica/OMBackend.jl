@@ -487,7 +487,6 @@ the equations it does not change: MSL EngineV6's first split round 0.36 s withou
 """
 function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol}, equations::Vector{Int};
                       cache::Union{Nothing, ScalarCache} = nothing)::Scalarized
-  materialize!(view)
   local E::Elements = view.elements
   local bases::Set{Symbol} = Set{Symbol}(familyBase(a, model.variables) for a in arrays)
   #= a rolled array of more dimensions than the instances' (rolled components): along its inner dimensions only =#
@@ -495,7 +494,7 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
   if !isempty(inner)
     splitInner!(model, inner)
     setdiff!(bases, inner)
-    view = materialize!(scalarizeArrays(model; cache, rows = E.rows))
+    view = scalarizeArrays(model; cache, rows = E.rows)
     (isempty(bases) && isempty(equations)) && return view
     E = view.elements
   end

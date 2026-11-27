@@ -73,8 +73,27 @@ function arrayAliasPairs(view::Scalarized, blocked::Set{Symbol})::Dict{Tuple{Sym
   end
   local noConstant = (::IR.Expression) -> false
   local pairs::Dict{Tuple{Symbol, Symbol}, ArrayPair} = Dict{Tuple{Symbol, Symbol}, ArrayPair}()
-  for (j::Int, eq::IR.Equation) in enumerate(partition.equations)
-    local a::Union{Nothing, Tuple} = aliasEquation(eq, isCandidate, noConstant)
+  #= an equation not written (`Scalarized`): an alias where the first equation of its shape is one of any two
+     variables (the positions of their names, the sign) and its own two are candidates =#
+  local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int, Bool}}} = IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int, Bool}}}()
+  local anyName = (::Symbol) -> true
+  for j::Int in eachindex(partition.equations)
+    local a::Union{Nothing, Tuple} = nothing
+    if isassigned(partition.equations, j)
+      a = aliasEquation(partition.equations[j], isCandidate, noConstant)
+    else
+      local shape::EquationShape = shapeAt!(E.rows::EquationShapes, partition.equations, j)::EquationShape
+      local class::ShapeClass = shape.class
+      if !haskey(forms, class)
+        local own::Union{Nothing, Tuple} = aliasEquation(IR.SCALAR_EQUATION(class.lhs, class.rhs, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES),
+                                                         anyName, noConstant)
+        forms[class] = (own === nothing || length(own) != 3) ? nothing :
+                       (IR.shapePosition(class.names, own[1]), IR.shapePosition(class.names, own[2]), own[3])
+      end
+      local form::Union{Nothing, Tuple{Int, Int, Bool}} = forms[class]
+      (form !== nothing && isCandidate(shape.names[form[1]]) && isCandidate(shape.names[form[2]])) &&
+        (a = (shape.names[form[1]], shape.names[form[2]], form[3]))
+    end
     (a === nothing || length(a) != 3) && continue
     local (A::Symbol, ia::Vector{Int}) = get(E.array, a[1], (a[1], Int[]))
     local (B::Symbol, ib::Vector{Int}) = get(E.array, a[2], (a[2], Int[]))
@@ -235,7 +254,6 @@ a set with two fixed starts too. The alias equations stay as written (each array
 states substituted become algebraic, their derivative arrays removed. Returns what to restore (`undoAliases!`).
 """
 function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
-  materialize!(view)
   local variables::IR.VariableSet = model.variables
   local partition::IR.Partition = model.continuous[1]
   local E::Elements = view.elements
@@ -244,7 +262,7 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
   local readBlocked::Union{Nothing, Set{Symbol}} = arrayAliasBlocked(model, E)
   readBlocked === nothing && return none
   local blocked::Set{Symbol} = Set{Symbol}(first(get(E.array, n, (n, Int[])))
-                                           for n in aliasBlocked(view.model.variables, view.model.continuous[1]))
+                                           for n in aliasBlocked(view.model.variables, view.model.continuous[1]; shapes = E.rows))
   union!(blocked, readBlocked)
   local pairs::Dict{Tuple{Symbol, Symbol}, ArrayPair} = arrayAliasPairs(view, blocked)
   isempty(pairs) && return none
@@ -252,7 +270,7 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
   local sets::AliasSets = AliasSets()
   local kept::Set{EquationLeaf} = Set{EquationLeaf}()
   for ((a, b), p) in pairs
-    joinAliases!(sets, a, b, p.negated, view.model.continuous[1].equations[first(p.equations)])
+    joinAliases!(sets, a, b, p.negated, elementEquation!(view, first(p.equations)))
     foreach(j -> push!(kept, (view.origins[j].equation, view.origins[j].path)), p.equations)
   end
   local members::Dict{Symbol, Vector{AliasSign}} = Dict{Symbol, Vector{AliasSign}}()
