@@ -483,21 +483,45 @@ SimCode of the model through the evaluation of constant function outputs
 made before: 0.11 GiB and 0.19 s of MSL EngineV6's element view, 18985 variables and 11185 equations).
 """
 function knownValues(model::OMJLIR.Model)::Dict{Symbol, OMJLIR.Expression}
-  local out = Dict{Symbol, OMJLIR.Expression}()
   local sc = try
     redirect_stdout(devnull) do
       SimCode.simulationCodeThroughFunctionOutputs(model)
     end
   catch err
     _fallback(err, :knownValues)
-    return out
+    return Dict{Symbol, OMJLIR.Expression}()
   end
+  return _literalValues(sc, model)
+end
+
+"""
+    functionOutputValues(model) -> Dict{Symbol, OMJLIR.Expression}
+
+`knownValues` of a model of the equations that call a function and those that set a variable to a literal
+(`Passes.IndexReduction.simulationValues` makes it of the equations as index reduction folds them): the simulation
+code through the passes that read the calls alone (`SimCode.simulationCodeOfFunctionOutputs`). What index reduction
+plans with (`Passes.IndexReduction.KNOWN_VALUES`): it reads the values of the variables a function call defines only.
+"""
+function functionOutputValues(model::OMJLIR.Model)::Dict{Symbol, OMJLIR.Expression}
+  local sc = try
+    redirect_stdout(devnull) do
+      SimCode.simulationCodeOfFunctionOutputs(model)
+    end
+  catch err
+    _fallback(err, :functionOutputValues)
+    return Dict{Symbol, OMJLIR.Expression}()
+  end
+  return _literalValues(sc, model)
+end
+
+"The algebraic variables of `model` the simulation code `sc` has as a literal (`v - c`: eliminated, or a residual a later pass would eliminate), by their OMJLIR names."
+function _literalValues(sc::SimCode.SIM_CODE, model::OMJLIR.Model)::Dict{Symbol, OMJLIR.Expression}
+  local out = Dict{Symbol, OMJLIR.Expression}()
   #= OMJLIR's names by SimCode's keys (the references' flat names: the same) =#
   local byName::Dict{String, Symbol} = Dict{String, Symbol}()
   for v in model.variables
     v.kind isa Union{OMJLIR.ALGEBRAIC, OMJLIR.ALGEBRAIC_DER} && (byName[String(v.name)] = v.name)
   end
-  #= `v - c`: eliminated, or a residual a later pass would eliminate =#
   for eq in Iterators.flatten((sc.eliminatedEquations, sc.residualEquations))
     local e = eq.exp
     (e isa SimCode.BINARY && e.op === SimCode.OP_SUB && e.exp1 isa SimCode.EXP_CREF && e.exp2 isa SimCode.RCONST) || continue
@@ -508,7 +532,7 @@ function knownValues(model::OMJLIR.Model)::Dict{Symbol, OMJLIR.Expression}
   return out
 end
 
-Passes.IndexReduction.KNOWN_VALUES[] = knownValues
+Passes.IndexReduction.KNOWN_VALUES[] = functionOutputValues
 
 
 

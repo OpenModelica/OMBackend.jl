@@ -61,10 +61,10 @@ end
 """
     KNOWN_VALUES
 
-The values the simulation code's passes find for the model's variables (OMBackend sets it once
-the simulation code is loaded: `knownValues(model)`, SimCode's folding of the model without index
-reduction, a record function's constant outputs among them: MSL Spice3's `capbx`, which takes a
-capacitance's der() out of the system). `nothing` when not set.
+The values the simulation code's passes find for a model's variables (OMBackend sets it once the simulation code is
+loaded: `functionOutputValues(model)`, of the model `simulationValues` makes of the equations with calls; a record
+function's constant outputs among them: MSL Spice3's `capbx`, which takes a capacitance's der() out of the system).
+`nothing` when not set.
 """
 const KNOWN_VALUES = Ref{Union{Nothing, Function}}(nothing)
 
@@ -73,9 +73,15 @@ const KNOWN_VALUES = Ref{Union{Nothing, Function}}(nothing)
 
 The simulation code's values of the model's variables (`KNOWN_VALUES`), for a plan. A plan reads them only for the
 variables a call of a Modelica function defines (`functionDefinedValues`: `v = f(...)`), so there are none to get
-where the continuous equations call no such function, nor will index reduction put one in. The run is the simulation
-code's lowering and first passes over every scalar equation: a heated rod of 3200 cells in one for-equation, 262 of
-the 475 MiB of its reduction, for one value nothing reads.
+where the continuous equations call no such function, nor will index reduction put one in. Whether a call's output
+is constant follows from the call alone, its arguments literals or not (the simulation code's abstract interpretation
+starts from an empty environment), so the simulation code is made of the equations that call a function and those
+that set a variable to a literal only, as this pass folds them (`functionCallModel`: the parameters' values and the
+constants carried through the equations), not of every scalar equation: MSL EngineV6, 709 MiB of the 1937 MiB of its
+reduction for 11185 equations, and no constant function output among them. Against the full first passes, of 38 MSL
+models 35 have the same values for the variables a function defines (all 12 Spice3 examples, whose MOSFET and diode
+capacitances are what they are for); the others differ where the full passes read the whole system (a variable they
+had eliminated as an alias, a value they inferred from another equation), with the same simulation results.
 """
 function simulationValues(model::IR.Model; shapes::Union{Nothing, EquationShapes} = nothing)::Dict{Symbol, IR.Expression}
   KNOWN_VALUES[] === nothing && return Dict{Symbol, IR.Expression}()
@@ -93,8 +99,45 @@ function simulationValues(model::IR.Model; shapes::Union{Nothing, EquationShapes
     called && break
   end
   called || return Dict{Symbol, IR.Expression}()
-  foreach(p::IR.Partition -> writeRows!(shapes, p.equations), model.continuous)
-  return KNOWN_VALUES[](model)
+  return KNOWN_VALUES[](functionCallModel(model, shapes))
+end
+
+"""
+    functionCallModel(model, shapes) -> IR.Model
+
+`model` with, of each continuous partition, only the scalar equations that call a Modelica function and those that
+set a variable to a literal, as the fold of this pass leaves them (`withKnownValuesAndConstants`: a parameter by its
+known value, a variable an equation sets to a literal by that literal); no initial equations. What the simulation
+code tells the constant function outputs from (`simulationValues`). An equation not written (`shapes`) is written
+only where it is one of these.
+"""
+function functionCallModel(model::IR.Model, shapes::Union{Nothing, EquationShapes})::IR.Model
+  local calls::Function = (x::IR.Expression) -> x isa IR.CALL && !x.attributes.builtin
+  local table::EquationShapes = shapes === nothing ? EquationShapes() : shapes
+  local partitions::Vector{IR.Partition} = IR.Partition[]
+  for p::IR.Partition in model.continuous
+    local folded::IR.Partition = first(withKnownValuesAndConstants(model, p; shapes = table))
+    local rows::Vector{IR.Equation} = IR.Equation[]
+    local wanted::IdDict{ShapeClass, Bool} = IdDict{ShapeClass, Bool}()
+    local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}} =
+      IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}}()
+    for i::Int in eachindex(folded.equations)
+      if !isassigned(folded.equations, i)
+        local shape::EquationShape = shapeAt!(table, folded.equations, i)::EquationShape
+        local class::ShapeClass = shape.class
+        (get!(() -> IR.anyExp(calls, class.lhs) || IR.anyExp(calls, class.rhs), wanted, class) ||
+         setsConstant(shape, model.variables, forms) !== nothing) || continue
+        push!(rows, equationAt!(table, folded.equations, i))
+        continue
+      end
+      local eq::IR.Equation = folded.equations[i]
+      (eq isa IR.SCALAR_EQUATION && (IR.anyExp(calls, eq) || setsConstant(eq, model.variables) !== nothing)) || continue
+      push!(rows, eq)
+    end
+    push!(partitions, IR.Partition(p.index, p.association, p.unknowns, rows, IR.Equation[]))
+  end
+  return IR.Model(model.name, model.variables, partitions, model.clocked, model.baseClocks, model.functions, model.initialMode,
+                  model.modes, model.transitions, model.frontendModel)
 end
 
 """

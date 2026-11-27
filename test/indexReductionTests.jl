@@ -682,7 +682,26 @@ end
     local (fm, cache) = OMFrontend.instantiateSCodeToFM("TupleKnownValues.Clamp", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
     local clamp::_IRM.Model = OMBackend.Passes.runPasses!(OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache));
                                                         through = "unrollConstantReductions")
-    @test _IRd.simulationValues(clamp) == OMBackend.knownValues(clamp) && haskey(_IRd.simulationValues(clamp), :c)
+    @test haskey(_IRd.simulationValues(clamp), :c)
+    local defined = (m::_IRM.Model, known::Dict{Symbol, _IRM.Expression}) -> _Ev.functionDefinedValues(m.continuous[1], known)
+    @test defined(clamp, _IRd.simulationValues(clamp)) == defined(clamp, OMBackend.knownValues(clamp))
+    #= the simulation code of the equations with calls and those that set a literal only (`functionCallModel`), not
+       of every equation: the values of the variables a function defines that the full first passes give, for every
+       model of Models/IndexReduction.mo; and one more where those passes had dropped the variable before they looked
+       (AlgorithmRecordOverwrite: `p.a = initPair(3.0)[1]`, 3, nothing but observed). The clamp diode's model: 1 of
+       its 3 equations =#
+    @test length(_IRd.functionCallModel(clamp, nothing).continuous[1].equations) == 1 && length(clamp.continuous[1].equations) == 3
+    local same::Int = 0
+    local more::Vector{String} = String[]
+    for name in String[String(x.captures[1]) for x in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+      local unreduced::_IRM.Model = _irUnreduced(name)
+      local (narrowed, full) = (defined(unreduced, _IRd.simulationValues(unreduced)), defined(unreduced, OMBackend.knownValues(unreduced)))
+      @test all(k -> haskey(narrowed, k) && narrowed[k] == full[k], keys(full))
+      narrowed == full ? (same += 1) : push!(more, name)
+    end
+    @test same >= 55 && more == ["AlgorithmRecordOverwrite"]
+    local overwrite::_IRM.Model = _irUnreduced("AlgorithmRecordOverwrite")
+    @test _IRd.simulationValues(overwrite)[Symbol("p.a")] == _IRM.REAL(3.0)
   end
 
   @testset "equations by shape: the fold, the der()s and the reads once per shape (EquationShapes)" begin
