@@ -226,20 +226,22 @@ sides of a scalar equation are plain (`isPlain`), by the equation (its identity)
 `rows`: the shape table of a view that leaves the element equations of a for-equation's regular body unwritten
 (`LazyBody`, kept per body in `lazy`; `nothing` for a body that is not regular); the view stands there for its
 equations (`Evaluation.RowSource`). `nothing`: every equation written. `shared`: the elements and element variables
-the views of one reduction share (`ElementCache`).
+the views of one reduction share (`ElementCache`). An object of its own (mutable, its fields constant): passed to a
+call chosen at run time (an equation's kind, a closure) an immutable one of 11 fields was copied to the heap at each
+(a heated rod: 1.2 KB a cell).
 """
-struct Elements
-  elements::Dict{Symbol, Vector{Symbol}}
-  sizes::Dict{Symbol, Vector{Int}}
-  array::Dict{Symbol, Tuple{Symbol, Int}}
-  arrays::Dict{Symbol, ArrayElements}
-  structural::Dict{Symbol, Int}
-  passesFollow::Bool
-  arrayNames::IdDict{Vector{IR.CrefPart}, Symbol}
-  plain::IdDict{IR.Equation, Tuple{Bool, Bool}}
-  rows::Union{Nothing, EquationShapes}
-  lazy::IdDict{IR.Equation, Union{Nothing, LazyBody}}
-  shared::Union{Nothing, ElementCache}
+mutable struct Elements
+  const elements::Dict{Symbol, Vector{Symbol}}
+  const sizes::Dict{Symbol, Vector{Int}}
+  const array::Dict{Symbol, Tuple{Symbol, Int}}
+  const arrays::Dict{Symbol, ArrayElements}
+  const structural::Dict{Symbol, Int}
+  const passesFollow::Bool
+  const arrayNames::IdDict{Vector{IR.CrefPart}, Symbol}
+  const plain::IdDict{IR.Equation, Tuple{Bool, Bool}}
+  const rows::Union{Nothing, EquationShapes}
+  const lazy::IdDict{IR.Equation, Union{Nothing, LazyBody}}
+  const shared::Union{Nothing, ElementCache}
 end
 
 "The reference of the element `name` of `E` as the scalarized model names it (its array's `ArrayElements`)."
@@ -1525,7 +1527,9 @@ function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrig
     inner[eq.iterator.name] = k
     local iteration = vcat(origin.iteration, k)
     for (b, body) in enumerate(eq.body)
-      scalarEquations!(out, origins, body, EquationOrigin(origin.equation, paths[b], iteration, NO_ELEMENT), inner, E)
+      local at::EquationOrigin = EquationOrigin(origin.equation, paths[b], iteration, NO_ELEMENT)
+      #= a scalar body by a call known here (one chosen at run time copies the origin to the heap, a row) =#
+      body isa IR.SCALAR_EQUATION ? scalarEquations!(out, origins, body, at, inner, E) : scalarEquations!(out, origins, body, at, inner, E)
     end
   end
   return nothing
