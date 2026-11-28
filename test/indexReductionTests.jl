@@ -1142,6 +1142,19 @@ end
     @test _IRd.plainSides(first, E) == (true, true) && haskey(E.plain, first)
   end
 
+  @testset "a view that writes every row takes no unwritten rows from the cache" begin
+    #= the rows a view with a shape table leaves unwritten are kept (`ScalarCache`); a later view without one (every
+       row written: the reduction's view after `dropFunctionZeroTerms!`) writes them itself. It took them unwritten,
+       and its readers had no shape table for them (MSL Spice3's Oscillator: a TypeError in the array form) =#
+    local m::_IRM.Model = _irArrayUnreduced("InertiaArray")
+    local cache::_IRd.ScalarCache = _IRd.ScalarCache()
+    local lazy::_IRd.Scalarized = _IRd.scalarizeArrays(m; cache, rows = _Ev.EquationShapes())
+    @test !_Ev.allWritten(lazy.model.continuous[1].equations)
+    local written::_IRd.Scalarized = _IRd.scalarizeArrays(m; cache)
+    @test _Ev.allWritten(written.model.continuous[1].equations)
+    @test string.(written.model.continuous[1].equations) == string.(_IRd.scalarizeArrays(m).model.continuous[1].equations)
+  end
+
   @testset "element view after a split: made from the view before (splitView)" begin
     #= splitArrays! returns the split model's view: the view it split on, without the split arrays (their elements
        variables of their own, in the arrays' places: the element variables kept), the equations taken again. What
@@ -1238,6 +1251,22 @@ end
     local permuted::Vector{String} = solvedLines("RodsPermuted")
     @test "for \$i1 in 1:3 loop \$DER.r.b.s[\$i1] = \$DER.r.a.s[\$i1]; end for" in permuted
     @test "\$DER.m[3].v = \$DER.\$DER.r.b.s[3]" in permuted && readers(permuted, "\$DER.r.a.s") == 1
+    #= without the compact forms (`SolveForms`: what the array code's caller asks for where it does not take their
+       result): an array solved from several bodies is split into its elements, no piece left; with them, their use
+       is recorded =#
+    local solvedWith = (name::String, forms::_IRd.SolveForms) -> begin
+      local (fm, cache) = OMFrontend.instantiateSCodeToFM(name, OMFrontend.translateToSCode(chains); scalarize = false)
+      local reduced::_IRM.Model = OMBackend.reducedArrayModel(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+      first(_IRd.solvedInArrays(_IRd.workingModel(reduced); forms))
+    end
+    local compact::_IRd.SolveForms = _IRd.SolveForms()
+    solvedWith("RodsPermuted", compact)
+    @test compact.used[]
+    local plain::_IRd.SolveForms = _IRd.SolveForms(false, Ref(false))
+    local unpieced::_IRM.Model = solvedWith("RodsPermuted", plain)
+    @test !plain.used[]
+    @test !haskey(unpieced.variables, Symbol("\$DER.r.a.s")) && haskey(unpieced.variables, Symbol("\$DER.r[1].a.s"))
+    @test readers(String[replace(string(eq), r"\s+" => " ") for eq in unpieced.continuous[1].equations], "\$DER.r") == 0
     local x::Float64 = 1 + 0.5 * cos(sqrt(100 / 4))
     for name in ("RodsInOrder", "RodsPermuted")
       @test _irSimulateOf(chains, name, ["m[1].s", "m[4].s", "sp.f"], 1.0; kept = true) ≈ [x, x + 3, 100 * (x - 1)] rtol = 1e-8

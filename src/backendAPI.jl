@@ -706,12 +706,32 @@ mode's: the model of the modes).
 """
 function _arrayModuleCode(reduced::OMJLIR.Model, moduleName::String;
                           owner::String = moduleName)::Tuple{Union{Nothing, String}, Union{String, Expr}}
+  #= what is solved unevenly is taken in the compact forms first (`Passes.IndexReduction.SolveForms`: arrays in
+     pieces, for-equations over runs of their iterations, literal subscripts beside iterators). Where the array code
+     does not take the result and such a form was used, once more without them (those arrays split, those
+     for-equations unrolled, as before these forms): a body that stays inside a for-equation can be one the array code
+     declines (a scalar product of one-element vectors: MSL 4.1.0's thyristor bridges with DC drives, which then went
+     the scalarized route and stopped at MaxIters) =#
+  local forms::Passes.IndexReduction.SolveForms = Passes.IndexReduction.SolveForms()
+  local taken::Union{Nothing, Tuple{Union{Nothing, String}, Union{String, Expr}}} = try
+    _arrayModuleCodeOf(reduced, moduleName, owner, forms)
+  catch err
+    (isFatal(err) || !forms.used[]) && rethrow()
+    nothing
+  end
+  (taken !== nothing && (taken[1] !== nothing || !forms.used[])) && return taken
+  return _arrayModuleCodeOf(reduced, moduleName, owner, Passes.IndexReduction.SolveForms(false, Ref(false)))
+end
+
+"`_arrayModuleCode` with what is solved unevenly taken in the forms `forms`."
+function _arrayModuleCodeOf(reduced::OMJLIR.Model, moduleName::String, owner::String,
+                            forms::Passes.IndexReduction.SolveForms)::Tuple{Union{Nothing, String}, Union{String, Expr}}
   #= solvedInArrays splits arrays in place (splitArrays!), a split that throws part-way leaves its model half split:
      a copy, so the scalarized fallback reads `reduced` as reduced =#
   local working::OMJLIR.Model = Passes.IndexReduction.workingModel(reduced)
   #= the elements the reduction made (`REDUCED_ELEMENTS`), for the solve's first view =#
   local shared::Passes.IndexReduction.ElementCache = Passes.IndexReduction.takeReducedElements!(reduced, working)
-  local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working; shared)
+  local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working; shared, forms)
   Passes.arrayCodeForm!(solved)
   local sc::SimCode.SIM_CODE = @BACKEND_PERFLOG "[backendAPI] array simulation code" SimCode.lowerArraySystem(solved; shared)
   return @BACKEND_PERFLOG "[backendAPI] array code (after index reduction)" CodeGeneration.ArrayPreserveDE.generateArrayPreserveDECode(sc, moduleName; owner)

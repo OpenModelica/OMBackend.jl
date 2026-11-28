@@ -41,6 +41,23 @@
    element), NotHandled: the caller takes the scalarized path. =#
 
 """
+    SolveForms(compact, used)
+
+How `solvedInArrays` takes what is solved unevenly. `compact` (the default): an array solved from several bodies stays
+whole, in pieces (`arrayTemplates`); a for-equation solved at some iterations only is taken over the runs of its
+iterations (`solvedRanges`); a body may be solved for a reference with literal subscripts beside its iterators
+(`solvedTemplate`). Not `compact`: such an array is split into its elements and such a for-equation unrolled, as before
+these forms. `used`: set where a compact form was taken: the caller solves again without them where the array code
+does not take the result (`_arrayModuleCode`): their bodies stay inside for-equations, and can be ones it declines.
+"""
+struct SolveForms
+  compact::Bool
+  used::Base.RefValue{Bool}
+end
+
+SolveForms() = SolveForms(true, Ref(false))
+
+"""
     SolvedTemplate(cref, iterators, value)
 
 A derivative unknown solved in array form: its reference in the body it is solved from (`\$DER.x[\$i1]`, or a
@@ -249,7 +266,7 @@ rows solve for references the body does not have alike.
 """
 function solvedTemplate(body::IR.SCALAR_EQUATION, iterators::Vector{Symbol}, rows::Vector{Pair{Int, Symbol}},
                         view::Scalarized, E::Elements, model::IR.Model,
-                        functions::Dict{Symbol, IR.ModelicaFunction})::SolvedTemplate
+                        functions::Dict{Symbol, IR.ModelicaFunction}, forms::SolveForms = SolveForms())::SolvedTemplate
   local canonical::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION(canonicalReferences(body.lhs, E, model.variables), canonicalReferences(body.rhs, E, model.variables),
                                        body.ty, body.source, body.attributes)
   #= the iterators' values at a row: one table filled again at each row (read before the next is asked for) =#
@@ -292,6 +309,11 @@ function solvedTemplate(body::IR.SCALAR_EQUATION, iterators::Vector{Symbol}, row
   (length(named) == length(kept) && allunique(named) &&
    all(s::IR.Subscript -> IR.literalIndex(s) !== nothing || any(it::Symbol -> isIterator(s, it), kept), own)) ||
     throw(NotHandled("a derivative solved through $(cref.cref.name), not subscripted by its iterators $(kept)"))
+  #= a reference by its iterators alone where the compact forms are off (`SolveForms`) =#
+  if !isempty(fixed) || length(own) != length(kept)
+    forms.compact || throw(NotHandled("a derivative solved through $(cref.cref.name), not subscripted by its iterators $(iterators) alone"))
+    forms.used[] = true
+  end
   #= the fixed iterators' values put into the body, the elements their literals pick picked (`({a, b} * L)[\$i1]` at
      `\$i1 = 1`: `a * L`, as the element view's row has it), before it is solved =#
   local solvedBody::IR.SCALAR_EQUATION = isempty(fixed) ? canonical :
@@ -797,11 +819,13 @@ pieces (`arrayTemplates`). Checked: the result scalarized is the element view so
 solved from an element of an array equation, or where the check fails. A derivative the element view solved with
 the values of others put into its equation (`solveThroughSolved!`:
 a stray inductance in series with a main one, MSL Machines' air gaps) is solved from its body with the others'
-values put in (`withTemplateValues`). `shared`: the elements of its index reduction (`takeReducedElements!`).
+values put in (`withTemplateValues`). `shared`: the elements of its index reduction (`takeReducedElements!`). `forms`:
+whether the compact forms are taken (`SolveForms`).
 """
 function solvedInArrays(model::IR.Model;
                         known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(),
-                        shared::ElementCache = ElementCache())::Tuple{IR.Model, Vector{Symbol}}
+                        shared::ElementCache = ElementCache(),
+                        forms::SolveForms = SolveForms())::Tuple{IR.Model, Vector{Symbol}}
   envSwitch("OMBACKEND_SOLVE_DERIVATIVES") || return (model, Symbol[])
   #= the element equations of the equations a split keeps (`ScalarCache`): the views of the split rounds share them;
      the view after the solve is new (the solve puts the derivatives into its view's) =#
@@ -825,22 +849,23 @@ function solvedInArrays(model::IR.Model;
   local templates::TemplateCache = TemplateCache()
   for _ in 1:64
     try
-      stale || return solvedInArraysOnce(model, view, solution, cache, arrayTemplates(model, view, solution; templates))
+      stale || return solvedInArraysOnce(model, view, solution, cache, arrayTemplates(model, view, solution; templates, forms))
       #= after a split only the splits asked for (`arrayTemplates`), then the view solved: the stale view's values
          and check were made and dropped (EngineV6: 0.8 s). `view` is the model's view already (made after the last
          split; neither call changes the model or the view): scalarized again, 0.22 s. The templates are kept where
          the view solved made the same decisions (`sameDecisions`; EngineV6: 0.21 s) =#
-      local found::TemplatesAndBodies = arrayTemplates(model, view, solution; templates)
+      local found::TemplatesAndBodies = arrayTemplates(model, view, solution; templates, forms)
       local fresh::Union{Nothing, DerivativeSolution} =
         derivativeSolution(view.model, view.model.continuous[1]; known, literalCoefficients = false, shapes = view.elements.rows)
       fresh === nothing && return (model, Symbol[])
-      sameDecisions(solution, fresh) || return solvedInArraysOnce(model, view, fresh, cache, arrayTemplates(model, view, fresh; templates))
+      sameDecisions(solution, fresh) || return solvedInArraysOnce(model, view, fresh, cache, arrayTemplates(model, view, fresh; templates, forms))
       return solvedInArraysOnce(model, view, fresh, cache, found)
     catch err
       (err isa NotHandled && needsSplit(err)) || rethrow()
       #= a for-equation solved from at some iterations only: over the runs of those that solve alike, not unrolled =#
       local ranges::Dict{Int, Vector{IR.Equation}} =
-        isempty(err.arrays) ? solvedRanges(model, view, solution, err.equations) : Dict{Int, Vector{IR.Equation}}()
+        (forms.compact && isempty(err.arrays)) ? solvedRanges(model, view, solution, err.equations) : Dict{Int, Vector{IR.Equation}}()
+      isempty(ranges) || (forms.used[] = true)
       view = splitArrays!(model, view, err.arrays, err.equations; cache, ranges)
       stale = true
     end
@@ -1038,7 +1063,7 @@ a piece reads another's elements at only some iterations: the only place `solved
 `templates`: those made in the rounds before (`TemplateCache`), taken and added to.
 """
 function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeSolution;
-                        templates::TemplateCache = TemplateCache())::TemplatesAndBodies
+                        templates::TemplateCache = TemplateCache(), forms::SolveForms = SolveForms())::TemplatesAndBodies
   local E::Elements = view.elements
   local partition::IR.Partition = model.continuous[1]
   local rowsOf::Dict{Tuple{Int, Vector{Int}}, Vector{Int}} = Dict{Tuple{Int, Vector{Int}}, Vector{Int}}()
@@ -1072,6 +1097,17 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
     (length(bodies) > 1 || (haskey(E.elements, target) && length(solvedRows[bodies[1]]) != length(E.elements[target]))) &&
       push!(pieced, target)
   end
+  #= without the compact forms (`SolveForms`): those arrays split, the for-equations that read them unrolled =#
+  if !forms.compact && !(isempty(pieced) && isempty(splitEquations))
+    for (target, bodies) in keysOf
+      bodyOf[target] = bodies[1]
+    end
+    union!(splitArrays, pieced)
+    splitClosure!(splitArrays, splitEquations, model, E, bodyOf)
+    throw(NotHandled("derivative arrays solved element by element differently ($(length(splitArrays)) arrays, " *
+                     "$(length(splitEquations)) for-equations: slicing)", sort!(collect(splitArrays)), sort!(collect(splitEquations))))
+  end
+  isempty(pieced) || (forms.used[] = true)
   local pieceOf::Dict{Symbol, Symbol} = Dict{Symbol, Symbol}()
   local namesOf::Dict{Symbol, Vector{Symbol}} = Dict{Symbol, Vector{Symbol}}()
   local ownerOf::Dict{Symbol, Symbol} = Dict{Symbol, Symbol}()
@@ -1111,7 +1147,7 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
     end
     #= a body its iterations solve for different references, or not in array form: unrolled (slicing) =#
     try
-      made[target] = solvedTemplate(body, iterators, rows, view, E, model, functions)
+      made[target] = solvedTemplate(body, iterators, rows, view, E, model, functions, forms)
       ofEquation[rowsKey] = made[target]
     catch err
       (err isa NotHandled && !isempty(iterators)) || rethrow()
@@ -1137,7 +1173,7 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
       continue
     end
     try
-      made[target] = solvedTemplate(substituted, iterators, solvedRows[key], view, E, model, functions)
+      made[target] = solvedTemplate(substituted, iterators, solvedRows[key], view, E, model, functions, forms)
     catch err
       (err isa NotHandled && !isempty(iterators)) || rethrow()
       push!(splitEquations, key[1])

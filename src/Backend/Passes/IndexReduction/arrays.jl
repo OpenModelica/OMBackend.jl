@@ -2043,6 +2043,13 @@ function scalarEquationsOf!(out::Vector{IR.Equation}, origins::Vector{EquationOr
     return nothing
   end
   local entry::Union{Nothing, Tuple{Vector{IR.Equation}, Vector{EquationOrigin}}} = get(cache, eq, nothing)
+  #= a view that writes every row (no `E.rows`) takes no kept rows another view left unwritten: its readers have no
+     shape table to read them by (MSL Spice3's Oscillator: the view after `dropFunctionZeroTerms!` is written, a split
+     then took the first view's rows from the cache, and `functionDefinedValues` met an unwritten one) =#
+  if entry !== nothing && E.rows === nothing && !allWritten(entry[1])
+    scalarEquations!(out, origins, eq, EquationOrigin(i), NO_ITERATORS, E)
+    return nothing
+  end
   if entry === nothing
     local mine::Vector{IR.Equation} = IR.Equation[]
     local where::Vector{EquationOrigin} = EquationOrigin[]
