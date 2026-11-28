@@ -195,16 +195,30 @@ function replaceBody!(eq::IR.FOR_EQUATION, path::Vector{Int}, new::IR.Equation):
   return nothing
 end
 
+"Whether every subscript of `cref` is an Integer literal (none: true)."
+function hasLiteralSubscripts(cref::IR.ComponentRef)::Bool
+  for p::IR.CrefPart in cref.parts, s::IR.Subscript in IR.partSubscripts(p)
+    (s isa IR.INDEX && s.exp isa IR.INTEGER) || return false
+  end
+  return true
+end
+
 """
 Whether the body's reference `x` is the element `d` at the iterators' values `values` (`equationExpression`); one
 without subscripts by its name (a scalar variable's, an element variable's: its own element; a whole array none), one
-into an array of `E` by known subscripts by the table (`directPosition`).
+into an array of `E` by known subscripts by the table (`directPosition`), one by literal subscripts by its element
+reference (`elementReference`: what `equationExpression` makes of it at any values; MSL EngineV6: 5028 of the 7705
+references of its templates' bodies, elements split into variables of their own, `R.T[2,3]`).
 """
 function isElementAt(x::IR.CREF, values::Dict{Symbol, Int}, d::Symbol, E::Elements)::Bool
   IR.hasSubscripts(x.cref) || return x.cref.name === d
   local array::Symbol = arrayNameOf(x.cref, E)
   local k::Int = directPosition(x, array, values, E)
   k == 0 || return E.elements[array][k] === d
+  if hasLiteralSubscripts(x.cref)
+    local element::IR.Expression = elementReference(x, E)
+    return element isa IR.CREF && element.cref.name === d
+  end
   local scalar::IR.Expression = equationExpression(x, values, E)
   return scalar isa IR.CREF && scalar.cref.name === d
 end
