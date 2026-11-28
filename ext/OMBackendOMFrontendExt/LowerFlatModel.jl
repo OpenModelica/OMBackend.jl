@@ -122,23 +122,49 @@ recursed without end.
 """
 function complexType(ty::F.ModelicaType)::IR.ModelicaType
   local cls = ty.cls
-  local name = pathName(F.scopePath(cls; includeRoot = true))
-  isvariant(ty.complexTy, F.COMPLEX_EXTERNAL_OBJECT) && return IR.T_EXTERNAL_OBJECT(name)
-  isvariant(ty.complexTy, F.COMPLEX_RECORD) || return IR.T_CLASS(name)
-  local inProgress = get!(() -> Set{Symbol}(), task_local_storage(), :omjlir_records_lowering)::Set{Symbol}
-  name in inProgress && return IR.T_RECORD(name, IR.Field[])
-  push!(inProgress, name)
-  try
-    local fields = IR.Field[]
-    for c in F.getComponents(F.getClass(cls).elements)
-      F.isOnlyOuter(c) && continue
-      push!(fields, IR.Field(Symbol(F.name(c)), lowerType(F.getType(F.component(c)))))
-    end
-    return IR.T_RECORD(name, fields)
-  finally
-    delete!(inProgress, name)
+  #= the class's type as lowered before in this model (`COMPLEX_TYPES`): every part of every reference asks it. By
+     the node's class pointer: the node itself is immutable, and its identity a hash of all it holds (60 ms) =#
+  local pointer = cls.cls
+  local known::Union{Nothing, IdDict{Any, IR.ModelicaType}} = pointer isa Base.RefValue ?
+    get(task_local_storage(), COMPLEX_TYPES, nothing)::Union{Nothing, IdDict{Any, IR.ModelicaType}} : nothing
+  if known !== nothing
+    local before::Union{Nothing, IR.ModelicaType} = get(known, pointer, nothing)
+    before === nothing || return before
   end
+  local name = pathName(F.scopePath(cls; includeRoot = true))
+  local made::IR.ModelicaType
+  if isvariant(ty.complexTy, F.COMPLEX_EXTERNAL_OBJECT)
+    made = IR.T_EXTERNAL_OBJECT(name)
+  elseif !isvariant(ty.complexTy, F.COMPLEX_RECORD)
+    made = IR.T_CLASS(name)
+  else
+    local inProgress = get!(() -> Set{Symbol}(), task_local_storage(), :omjlir_records_lowering)::Set{Symbol}
+    name in inProgress && return IR.T_RECORD(name, IR.Field[])
+    #= a record lowered inside another may have a field's record cut short (the one in progress): not kept =#
+    local outermost::Bool = isempty(inProgress)
+    push!(inProgress, name)
+    try
+      local fields = IR.Field[]
+      for c in F.getComponents(F.getClass(cls).elements)
+        F.isOnlyOuter(c) && continue
+        push!(fields, IR.Field(Symbol(F.name(c)), lowerType(F.getType(F.component(c)))))
+      end
+      made = IR.T_RECORD(name, fields)
+    finally
+      delete!(inProgress, name)
+    end
+    outermost || return made
+  end
+  known === nothing || (known[pointer] = made)
+  return made
 end
+
+"""
+The key, in the task's storage, of the complex types lowered for the model being lowered (`lowerFlatModel`), by
+class: `complexType` made a class's path, its name and a record's fields again for every part of every reference
+(MSL EngineV6: 35 MiB of the lowering).
+"""
+const COMPLEX_TYPES = :omjlir_complex_types
 
 "The type of a function value: its name, its inputs' and its outputs' types."
 function functionType(fn::F.MODELICA_FUNCTION)::IR.T_FUNCTION
@@ -809,6 +835,16 @@ frontend's function list). The frontend model to translate again at a structural
 is the SCode class the frontend kept for a model with recompilations (`nothing` for another).
 """
 function lowerFlatModel(fm::F.FLAT_MODEL; functions::FunctionList = MetaModelica.nil)::IR.Model
+  task_local_storage(COMPLEX_TYPES, IdDict{Any, IR.ModelicaType}())
+  try
+    return loweredFlatModel(fm, functions)
+  finally
+    delete!(task_local_storage(), COMPLEX_TYPES)
+  end
+end
+
+"`lowerFlatModel`, the complex types lowered once per class (`COMPLEX_TYPES`)."
+function loweredFlatModel(fm::F.FLAT_MODEL, functions::FunctionList)::IR.Model
   local variables = lowerVariables(fm)
   local initialMode = nothing
   local transitions = IR.StructuralTransition[]

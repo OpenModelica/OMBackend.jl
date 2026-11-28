@@ -281,29 +281,36 @@ abstract type TermForm end
 
 struct LeafForm <: TermForm
   e::IR.Expression
+  hash::UInt
+  LeafForm(e::IR.Expression) = new(e, IR.formHash(e, hash(:LeafForm)))
 end
 
 struct SumForm <: TermForm
   terms::Vector{Tuple{Bool, TermForm}}
+  hash::UInt
+  SumForm(terms::Vector{Tuple{Bool, TermForm}}) = new(terms, hash(terms, hash(:SumForm)))
 end
 
 struct ProductForm <: TermForm
   factors::Vector{TermForm}
+  hash::UInt
+  ProductForm(factors::Vector{TermForm}) = new(factors, hash(factors, hash(:ProductForm)))
 end
 
 "An equation other than a scalar one as written (`IR.sameForm`)."
 struct EquationForm
   eq::IR.Equation
+  hash::UInt
+  EquationForm(eq::IR.Equation) = new(eq, IR.formHash(eq, hash(:EquationForm)))
 end
 
-Base.:(==)(a::LeafForm, b::LeafForm)::Bool = IR.sameForm(a.e, b.e)
-Base.:(==)(a::SumForm, b::SumForm)::Bool = a.terms == b.terms
-Base.:(==)(a::ProductForm, b::ProductForm)::Bool = a.factors == b.factors
-Base.:(==)(a::EquationForm, b::EquationForm)::Bool = IR.sameForm(a.eq, b.eq)
-Base.hash(a::LeafForm, h::UInt)::UInt = IR.formHash(a.e, hash(:LeafForm, h))
-Base.hash(a::SumForm, h::UInt)::UInt = hash(a.terms, hash(:SumForm, h))
-Base.hash(a::ProductForm, h::UInt)::UInt = hash(a.factors, hash(:ProductForm, h))
-Base.hash(a::EquationForm, h::UInt)::UInt = IR.formHash(a.eq, hash(:EquationForm, h))
+#= A form's hash is made once, with the form (`hash`): the normal orders sort by it, and a table hashes its keys
+   again as it grows; hashed from the expression each time, MSL EngineV6's rolling spent 50 MiB of 430 hashing =#
+Base.:(==)(a::LeafForm, b::LeafForm)::Bool = a.hash == b.hash && IR.sameForm(a.e, b.e)
+Base.:(==)(a::SumForm, b::SumForm)::Bool = a.hash == b.hash && a.terms == b.terms
+Base.:(==)(a::ProductForm, b::ProductForm)::Bool = a.hash == b.hash && a.factors == b.factors
+Base.:(==)(a::EquationForm, b::EquationForm)::Bool = a.hash == b.hash && IR.sameForm(a.eq, b.eq)
+Base.hash(a::Union{LeafForm, SumForm, ProductForm, EquationForm}, h::UInt)::UInt = hash(a.hash, h)
 
 "An equation's form (`equationForm`): a scalar equation's terms (`SumForm`), another equation as written."
 const RolledForm = Union{SumForm, EquationForm}
@@ -775,11 +782,11 @@ function aliasClasses(equations::Vector{IR.Equation}, memberOf::Dict{Symbol, Tup
     ra == rb || (parent[ra] = rb)
   end
   local classes::Dict{Tuple{Int, Symbol}, Vector{Tuple{Int, Symbol}}} = Dict{Tuple{Int, Symbol}, Vector{Tuple{Int, Symbol}}}()
-  for x in sort!(collect(keys(reference)); by = classOrder)
+  for x in sortedByText(classOrder, collect(keys(reference)))
     push!(get!(() -> Tuple{Int, Symbol}[], classes, findRoot!(parent, x)), x)
   end
   local equalities::Vector{IR.Equation} = IR.Equation[]
-  for root in sort!(collect(keys(classes)); by = classOrder)
+  for root in sortedByText(classOrder, collect(keys(classes)))
     #= the class's references by instance (0: the other components'), each part in the order of its names past the member =#
     local byInstance::Dict{Int, Vector{Tuple{Int, Symbol}}} = Dict{Int, Vector{Tuple{Int, Symbol}}}()
     for x in classes[root]
@@ -789,7 +796,8 @@ function aliasClasses(equations::Vector{IR.Equation}, memberOf::Dict{Symbol, Tup
     local chain::Function = (a::Tuple{Int, Symbol}, b::Tuple{Int, Symbol}) -> equalityEquation(reference[a][1], reference[b][1], reference[a][2])
     local representatives::Vector{Tuple{Int, Symbol}} = Tuple{Int, Symbol}[]
     for k in sort!(collect(keys(byInstance)))
-      local members::Vector{Tuple{Int, Symbol}} = sort(byInstance[k]; by = x::Tuple{Int, Symbol} -> memberOrder(x[1], reference[x][1].cref, memberOf))
+      local members::Vector{Tuple{Int, Symbol}} =
+        sortedByText((x::Tuple{Int, Symbol}) -> memberOrder(x[1], reference[x][1].cref, memberOf), byInstance[k])
       for j in 1:length(members) - 1
         push!(equalities, chain(members[j], members[j + 1]))
       end
@@ -800,6 +808,15 @@ function aliasClasses(equations::Vector{IR.Equation}, memberOf::Dict{Symbol, Tup
     end
   end
   return (kept, equalities)
+end
+
+"""
+`v` sorted by the text `by` gives of each element (a new vector, stable as `sort` by it): the text made once an
+element, where a sort's `by` makes it at each comparison (MSL EngineV6's alias classes: 14 MiB of names).
+"""
+function sortedByText(by::F, v::Vector{T})::Vector{T} where {F, T}
+  local texts::Vector{String} = String[by(x) for x in v]
+  return v[sortperm(texts)]
 end
 
 "The root of `x`'s class in the union-find `parent` (the path compressed)."
