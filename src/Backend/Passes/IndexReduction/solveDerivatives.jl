@@ -573,9 +573,9 @@ turn (in dependency order, no recursion: alias chains can be long): a value in v
 not solved derivatives. Derivatives that depend on each other in a cycle (`der(a) + der(b) = f`,
 `der(a) - der(b) = g` solved one each), and those that read one, are not resolved: left out,
 they stay unknowns. A value larger than `SUBSTITUTED_VALUE_NODE_LIMIT` nodes stays a reference
-in the values that read it.
+in the values that read it, as does one of `kept`.
 """
-function resolvedValues(values::Dict{Symbol, IR.Expression})::Dict{Symbol, IR.Expression}
+function resolvedValues(values::Dict{Symbol, IR.Expression}; kept::Set{Symbol} = Set{Symbol}())::Dict{Symbol, IR.Expression}
   local reads = Dict{Symbol, Set{Symbol}}()
   for (d, value) in values
     local r = Set{Symbol}()
@@ -589,7 +589,7 @@ function resolvedValues(values::Dict{Symbol, IR.Expression})::Dict{Symbol, IR.Ex
   local resolved = Dict{Symbol, IR.Expression}()
   while !isempty(ready)
     local d = popfirst!(ready)
-    resolved[d] = foldTree(IR.mapExp(x -> (x isa IR.CREF && haskey(resolved, x.cref.name)) ?
+    resolved[d] = foldTree(IR.mapExp(x -> (x isa IR.CREF && haskey(resolved, x.cref.name) && !(x.cref.name in kept)) ?
                                           substitutable(x, resolved[x.cref.name]) : x, values[d]))
     for r in readers[d]
       pending[r] -= 1
@@ -745,16 +745,30 @@ function readsFreeParameter(e::IR.Expression, variables::IR.VariableSet, seen::S
 end
 
 """
-    DerivativeSolution(resolved, equationOf, through)
+    DerivativeSolution(resolved, equationOf, through, solved)
 
 What `solveDerivatives!` substitutes: each solved derivative unknown's value (`resolvedValues`), the equation it is
 solved from (its index in the partition), and the unknowns `solveThroughSolved!` solved, or solved again, from an
-equation with the values of others put in, each with those others.
+equation with the values of others put in, each with those others. `solved`: the values before they were resolved,
+for `withKept`.
 """
 struct DerivativeSolution
   resolved::Dict{Symbol, IR.Expression}
   equationOf::Dict{Symbol, Int}
   through::Dict{Symbol, Set{Symbol}}
+  solved::Dict{Symbol, IR.Expression}
+end
+
+"""
+    withKept(solution, kept) -> DerivativeSolution
+
+`solution` with the derivatives `kept` defined by their equations but their values not put into the others' values
+(`resolvedValues` with `kept`): what `substituteDerivatives!` with `kept` puts in. `solution` itself where `kept` is
+empty.
+"""
+function withKept(solution::DerivativeSolution, kept::Set{Symbol})::DerivativeSolution
+  isempty(kept) && return solution
+  return DerivativeSolution(resolvedValues(solution.solved; kept), solution.equationOf, solution.through, solution.solved)
 end
 
 """
@@ -802,7 +816,7 @@ function derivativeSolution(model::IR.Model, partition::IR.Partition;
   isempty(solved) && return nothing
   local resolved = resolvedValues(solved)
   isempty(resolved) && return nothing
-  return DerivativeSolution(resolved, equationOf, through)
+  return DerivativeSolution(resolved, equationOf, through, solved)
 end
 
 """
@@ -811,13 +825,17 @@ end
 The solved derivatives of `solution` substituted into the partition: each one's equation `d = value` (`d` by its
 reference in `variables`), its value in the other equations; the unknowns so solved for, in order. `shapes`: the
 shape table of the partition's unwritten equations: one that reads no solved derivative stays unwritten (its
-substitution changes nothing), a definition takes its row's source and attributes (`rowHead`).
+substitution changes nothing), a definition takes its row's source and attributes (`rowHead`). `kept`: derivatives
+defined by their equations whose values are not put in (`withKept`; the array form's pieces, `arrayTemplates`).
 """
 function substituteDerivatives!(partition::IR.Partition, solution::DerivativeSolution, variables::IR.VariableSet;
                                 shapes::Union{Nothing, EquationShapes} = nothing,
-                                substituted::BitVector = falses(0))::Vector{Symbol}
-  local resolved::Dict{Symbol, IR.Expression} = solution.resolved
-  local definitions::Dict{Int, Symbol} = Dict{Int, Symbol}(solution.equationOf[d] => d for d in keys(resolved))
+                                substituted::BitVector = falses(0), kept::Set{Symbol} = Set{Symbol}())::Vector{Symbol}
+  local definedValues::Dict{Symbol, IR.Expression} = solution.resolved
+  local definitions::Dict{Int, Symbol} = Dict{Int, Symbol}(solution.equationOf[d] => d for d in keys(definedValues))
+  #= the values put into the other equations: all but the kept ones' =#
+  local resolved::Dict{Symbol, IR.Expression} =
+    isempty(kept) ? definedValues : Dict{Symbol, IR.Expression}(d => v for (d, v) in definedValues if !(d in kept))
   local substitute = (@nospecialize(x::IR.Expression)) ->
                        (x isa IR.CREF && haskey(resolved, x.cref.name)) ? substitutable(x, resolved[x.cref.name]) : x
   local equations::Vector{IR.Equation} = partition.equations
@@ -831,9 +849,9 @@ function substituteDerivatives!(partition::IR.Partition, solution::DerivativeSol
     if !isassigned(equations, i)
       local head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes} = rowHead(source::RowSource, i)
       if d !== nothing
-        key = head[1] isa IR.T_REAL ? substitutionKey(rows::SubstitutedRows, nothing, Symbol[d], d, resolved, variables, shapes::EquationShapes, head) : nothing
+        key = head[1] isa IR.T_REAL ? substitutionKey(rows::SubstitutedRows, nothing, Symbol[d], d, definedValues, variables, shapes::EquationShapes, head) : nothing
         (key !== nothing && keptSubstituted!(rows::SubstitutedRows, key, i)) && (substituted[i] = true; continue)
-        equations[i] = IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), resolved[d], IR.T_REAL(), head[2], head[3])
+        equations[i] = IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), definedValues[d], IR.T_REAL(), head[2], head[3])
         key === nothing || learnSubstituted!(rows::SubstitutedRows, key, equations[i], shapes::EquationShapes)
         continue
       end
@@ -850,13 +868,13 @@ function substituteDerivatives!(partition::IR.Partition, solution::DerivativeSol
     end
     local eq::IR.Equation = equations[i]
     equations[i] = d === nothing ? IR.mapEquation!(substitute, eq) :
-      IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), resolved[d], IR.T_REAL(), eq.source, eq.attributes)
+      IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), definedValues[d], IR.T_REAL(), eq.source, eq.attributes)
     key === nothing || learnSubstituted!(rows::SubstitutedRows, key, equations[i], shapes::EquationShapes)
   end
   #= the rows kept unwritten stood for by their substituted shapes (`DerivedRows`) =#
   rows === nothing || allWritten(equations) ||
     rowsOf!(shapes::EquationShapes, equations, DerivedRows(source::RowSource, (rows::SubstitutedRows).shapes, variables))
-  return sort(collect(keys(resolved)))
+  return sort(collect(keys(definedValues)))
 end
 
 """

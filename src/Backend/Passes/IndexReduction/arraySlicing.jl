@@ -120,6 +120,136 @@ end
 "The origin of an unrolled equation's one element equation, relative to it (`ScalarCache`): a scalar equation's."
 const UNROLLED_ORIGIN = EquationOrigin(0)
 
+"The array (or scalar) each row of an equation solves an element of, with the reference of its body it is solved through, by the row's (path, iteration) (`solvedRanges`)."
+const SolvedAt = Dict{Tuple{Vector{Int}, Vector{Int}}, Symbol}
+
+"A row that solves no derivative (`solvedFlags!`)."
+const NOT_SOLVED = Symbol("")
+
+"The place (in `IR.foreachExp`'s order) of the first reference of `body` that is the element `d` at the iterators' `values`; 0 for none."
+function solvedReference(body::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, d::Symbol, E::Elements)::Int
+  local k::Base.RefValue{Int} = Ref(0)
+  local found::Base.RefValue{Int} = Ref(0)
+  for side in (body.lhs, body.rhs)
+    IR.foreachExp(side) do x::IR.Expression
+      x isa IR.CREF || return nothing
+      k[] += 1
+      (found[] == 0 && isElementAt(x, values, d, E)) && (found[] = k[])
+      nothing
+    end
+  end
+  return found[]
+end
+
+"""
+    solvedRanges(model, view, solution, equations) -> Dict{Int, Vector{IR.Equation}}
+
+Of the for-equations `equations` (indices in `model`'s partition), those whose bodies the element view `view` solves
+a derivative from at some iterations only, or solves elements of different arrays from (`solution`; MSL EngineV6: a
+cylinder's frame in the crankshaft's loop, cylinders 3 and 6 of 6), each as the for-equations over the runs of its
+iterations that solve alike (`solvedRuns`): a split round takes them in place of unrolling them (`splitEquations`).
+"""
+function solvedRanges(model::IR.Model, view::Scalarized, solution::DerivativeSolution,
+                      equations::Vector{Int})::Dict{Int, Vector{IR.Equation}}
+  local out::Dict{Int, Vector{IR.Equation}} = Dict{Int, Vector{IR.Equation}}()
+  isempty(equations) && return out
+  local wanted::Set{Int} = Set{Int}(equations)
+  local E::Elements = view.elements
+  local partition::IR.Partition = model.continuous[1]
+  #= each row's solved array (or scalar) and the reference of its body it is solved through, by (path, iteration) =#
+  local solved::Dict{Int, SolvedAt} = Dict{Int, SolvedAt}()
+  for d in keys(solution.resolved)
+    local o::EquationOrigin = view.origins[solution.equationOf[d]]
+    (o.equation in wanted && isempty(o.element)) || continue
+    local eq::IR.Equation = partition.equations[o.equation]
+    eq isa IR.FOR_EQUATION || continue
+    local (body::IR.Equation, iterators::Vector{Symbol}) = bodyAt(eq, o.path)
+    body isa IR.SCALAR_EQUATION || continue
+    local at::Int = solvedReference(body, Dict{Symbol, Int}(zip(iterators, o.iteration)), d, E)
+    get!(() -> SolvedAt(), solved, o.equation)[(o.path, o.iteration)] = Symbol(haskey(E.array, d) ? E.array[d][1] : d, "#", at)
+  end
+  for (i, rows) in solved
+    local eq::IR.Equation = partition.equations[i]
+    eq isa IR.FOR_EQUATION || continue
+    local runs::Union{Nothing, Vector{IR.Equation}} = solvedRuns(eq, rows, Int[], Int[])
+    (runs === nothing || (length(runs) == 1 && runs[1] === eq)) && continue
+    out[i] = runs
+  end
+  return out
+end
+
+"""
+    solvedRuns(eq, solved, path, iteration) -> Union{Nothing, Vector{IR.Equation}}
+
+The for-equation `eq` (at `path` in its equation, inside the iterations `iteration`) as for-equations over the runs
+of its iterator's values at which its bodies solve a derivative alike (`solved`: the array each row solves an element
+of, by (path, iteration)): in each, a body solves elements of one array at all of its iterations or none at any, a
+for-equation in it split the same way. In the order of the iterations: the element view's rows keep theirs. `[eq]` where it solves alike throughout;
+`nothing` for a range that is not of literals or a body that is neither a scalar nor a for-equation.
+"""
+function solvedRuns(eq::IR.FOR_EQUATION, solved::SolvedAt, path::Vector{Int},
+                    iteration::Vector{Int})::Union{Nothing, Vector{IR.Equation}}
+  local range::Union{Nothing, StepRange{Int, Int}} = literalRange(foldTree(eq.iterator.range))
+  range === nothing && return nothing
+  #= the rows' solved arrays at each value, by body =#
+  local flags::Vector{Vector{Vector{Symbol}}} = Vector{Vector{Symbol}}[]
+  for v in range
+    local at::Vector{Vector{Symbol}} = Vector{Symbol}[]
+    for (b, body) in enumerate(eq.body)
+      local f::Vector{Symbol} = Symbol[]
+      solvedFlags!(f, body, solved, vcat(path, b), vcat(iteration, v)) || return nothing
+      push!(at, f)
+    end
+    push!(flags, at)
+  end
+  #= runs of positions that solve alike =#
+  local out::Vector{IR.Equation} = IR.Equation[]
+  local start::Int = 1
+  for k in 1:length(range)
+    (k == length(range) || flags[k + 1] != flags[start]) || continue
+    local values::StepRange{Int, Int} = range[start]:step(range):range[k]
+    local whole::Bool = start == 1 && k == length(range)
+    local iterator::IR.Iterator = whole ? eq.iterator :
+      IR.Iterator(eq.iterator.name, IR.RANGE(IR.INTEGER(first(values)), step(values) == 1 ? nothing : IR.INTEGER(step(values)),
+                                             IR.INTEGER(last(values)), IR.T_ARRAY(IR.T_INTEGER(), IR.Dimension[IR.DIM_SIZE(length(values))])))
+    local body::Vector{IR.Equation} = IR.Equation[]
+    local changed::Bool = !whole
+    for (b, inner) in enumerate(eq.body)
+      local f::Vector{Symbol} = flags[start][b]
+      if inner isa IR.FOR_EQUATION && !allequal(f)
+        local split::Union{Nothing, Vector{IR.Equation}} = solvedRuns(inner, solved, vcat(path, b), vcat(iteration, range[start]))
+        split === nothing && return nothing
+        append!(body, split)
+        changed = true
+      else
+        push!(body, inner)
+      end
+    end
+    push!(out, changed ? IR.FOR_EQUATION(iterator, IR.Equation[IR.copyEquation(x) for x in body], eq.source, eq.attributes) : eq)
+    start = k + 1
+  end
+  return out
+end
+
+"""
+The arrays the rows of `eq` at `path` and `iteration` solve an element of (`solvedRuns`; `NOT_SOLVED` for none), in
+their order, into `f`; false for an equation of another kind than a scalar or a for-equation over literals.
+"""
+function solvedFlags!(f::Vector{Symbol}, eq::IR.Equation, solved::SolvedAt, path::Vector{Int},
+                      iteration::Vector{Int})::Bool
+  if eq isa IR.SCALAR_EQUATION
+    push!(f, get(solved, (path, iteration), NOT_SOLVED))
+    return true
+  end
+  eq isa IR.FOR_EQUATION || return false
+  local range::Union{Nothing, StepRange{Int, Int}} = literalRange(foldTree(eq.iterator.range))
+  range === nothing && return false
+  for v in range, (b, body) in enumerate(eq.body)
+    solvedFlags!(f, body, solved, vcat(path, b), vcat(iteration, v)) || return false
+  end
+  return true
+end
+
 """
     splitEquations(equations, E, split, unroll, variables; cache) -> Vector{IR.Equation}
 
@@ -127,14 +257,22 @@ The equations of a partition with the arrays `split` split: an equation that rea
 whose index is in `unroll`, a for-equation differentiated unequally) unrolled into the element view's equations
 (`scalarEquations!`; copies of those `cache` has of it, all written: the view's), its references then in the split
 model's form (`splitReference`); another as it is. An unrolled scalar equation's element equation in the next view is
-the row it was made of, put into `cache` (EngineV6: 8.5k rows not scalarized again over 5 rounds).
+the row it was made of, put into `cache` (EngineV6: 8.5k rows not scalarized again over 5 rounds). `ranges`: the
+for-equations an equation of `unroll` is taken as instead (`solvedRanges`), where it reads no split array.
 """
 function splitEquations(equations::Vector{IR.Equation}, E::Elements, split::Set{Symbol}, unroll::Set{Int},
-                        variables::IR.VariableSet; cache::Union{Nothing, ScalarCache} = nothing)::Vector{IR.Equation}
+                        variables::IR.VariableSet; cache::Union{Nothing, ScalarCache} = nothing,
+                        ranges::Dict{Int, Vector{IR.Equation}} = Dict{Int, Vector{IR.Equation}}())::Vector{IR.Equation}
   local out::Vector{IR.Equation} = IR.Equation[]
   local containers::Set{Symbol} = arrayContainers(split)
   for (i, eq) in enumerate(equations)
-    if !(i in unroll) && !readsArrays(eq, split, containers, E.arrayNames)
+    local reads::Bool = readsArrays(eq, split, containers, E.arrayNames)
+    #= a for-equation over the runs of its iterations that solve alike (`solvedRanges`), not unrolled =#
+    if haskey(ranges, i) && !reads
+      append!(out, ranges[i])
+      continue
+    end
+    if !(i in unroll) && !reads
       push!(out, eq)
       continue
     end
@@ -663,10 +801,12 @@ the arrays of their families (`familyBase`), and the equations that read them un
 for-equations `equations` (indices in the partition); the initial equations likewise. The model changed in place;
 its element view then is returned (`splitView`: made from the view the split was made on; after an inner split
 alone, a new one). `cache`: the caller's element equations (`ScalarCache`), for the views made (`splitInner!` keeps
-the equations it does not change: MSL EngineV6's first split round 0.36 s without).
+the equations it does not change: MSL EngineV6's first split round 0.36 s without). `ranges`: for-equations of
+`equations` split into runs of their iterations instead (`solvedRanges`, made of the model as it is: with no `arrays`).
 """
 function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol}, equations::Vector{Int};
-                      cache::Union{Nothing, ScalarCache} = nothing)::Scalarized
+                      cache::Union{Nothing, ScalarCache} = nothing,
+                      ranges::Dict{Int, Vector{IR.Equation}} = Dict{Int, Vector{IR.Equation}}())::Scalarized
   local E::Elements = view.elements
   local bases::Set{Symbol} = Set{Symbol}(familyBase(a, model.variables) for a in arrays)
   #= a rolled array of more dimensions than the instances' (rolled components): along its inner dimensions only =#
@@ -681,7 +821,7 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
   end
   local split::Set{Symbol} = Set{Symbol}(n for n in keys(E.elements) if familyBase(n, model.variables) in bases)
   local partition::IR.Partition = model.continuous[1]
-  local newEquations::Vector{IR.Equation} = splitEquations(partition.equations, E, split, Set{Int}(equations), model.variables; cache)
+  local newEquations::Vector{IR.Equation} = splitEquations(partition.equations, E, split, Set{Int}(equations), model.variables; cache, ranges)
   local newInitial::Vector{IR.Equation} = splitEquations(partition.initialEquations, E, split, Set{Int}(), model.variables)
   empty!(partition.equations); append!(partition.equations, newEquations)
   empty!(partition.initialEquations); append!(partition.initialEquations, newInitial)
