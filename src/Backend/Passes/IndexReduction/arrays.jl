@@ -425,6 +425,8 @@ function elements(variables::IR.VariableSet; passesFollow::Bool = false,
                      (passesFollow || shared === nothing) ? IdDict{IR.Equation, Union{Nothing, LazyBody}}() : shared.lazy,
                      passesFollow ? nothing : shared)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
+  #= room for the elements (the table grown an element at a time: 11 of 41 MiB of a heated rod's view) =#
+  sizehint!(E.array, sum(elementCountHint, variables; init = 0))
   #= the arrays of rolled components first (their elements may be another array's, kept beside them: rollComponents!) =#
   local rolledFirst::Vector{IR.Variable} = IR.Variable[v for v in variables if IR.isRolled(v.cref.parts[1].ty)]
   append!(rolledFirst, IR.Variable[v for v in variables if !IR.isRolled(v.cref.parts[1].ty)])
@@ -448,6 +450,18 @@ function elements(variables::IR.VariableSet; passesFollow::Bool = false,
   end
   addDerivedArrays!(E, derived)
   return E
+end
+
+"The number of elements of the array variable `v` where its dimensions are sizes (0 for another): for size hints."
+function elementCountHint(v::IR.Variable)::Int
+  local ty::IR.ModelicaType = v.ty
+  ty isa IR.T_ARRAY || return 0
+  local n::Int = 1
+  for d::IR.Dimension in ty.dimensions
+    d isa IR.DIM_SIZE || return 0
+    n *= d.size
+  end
+  return n
 end
 
 """
@@ -1375,6 +1389,8 @@ becomes the model's is a copy (`splitArrays!`: the commit changes the model's).
 """
 function scalarVariables(variables::IR.VariableSet, E::Elements)::IR.VariableSet
   local out = IR.VariableSet()
+  #= room for all (a heated rod's view: 12 of 41 MiB were this set growing) =#
+  sizehint!(out, length(variables) + length(E.array))
   local shared::Union{Nothing, ElementCache} = E.shared
   for v in variables
     #= as an earlier view of the reduction made them, where the variable and what it reads are as then =#
@@ -1950,6 +1966,14 @@ function scalarPartition(p::IR.Partition, E::Elements,
   local equations::Vector{IR.Equation} = IR.Equation[]
   local origins::Vector{EquationOrigin} = EquationOrigin[]
   local starts::Vector{Int} = Vector{Int}(undef, length(p.equations))
+  #= room for the rows (`rowsHint`) =#
+  local rows::Int = 0
+  for eq in p.equations
+    local known::Union{Nothing, Tuple{Vector{IR.Equation}, Vector{EquationOrigin}}} = cache === nothing ? nothing : get(cache, eq, nothing)
+    rows += known === nothing ? rowsHint(eq, E) : length(known[1])
+  end
+  sizehint!(equations, rows)
+  sizehint!(origins, rows)
   for (i, eq) in enumerate(p.equations)
     starts[i] = length(equations) + 1
     scalarEquationsOf!(equations, origins, eq, i, E, cache)
@@ -2018,6 +2042,9 @@ function scalarEquationsOf!(out::Vector{IR.Equation}, origins::Vector{EquationOr
   if entry === nothing
     local mine::Vector{IR.Equation} = IR.Equation[]
     local where::Vector{EquationOrigin} = EquationOrigin[]
+    local hint::Int = rowsHint(eq, E)
+    sizehint!(mine, hint)
+    sizehint!(where, hint)
     scalarEquations!(mine, where, eq, EquationOrigin(i), NO_ITERATORS, E)
     entry = cache[eq] = (mine, where)
   end
@@ -2027,6 +2054,20 @@ function scalarEquationsOf!(out::Vector{IR.Equation}, origins::Vector{EquationOr
     push!(origins, o.equation == i ? o : EquationOrigin(i, o.path, o.iteration, o.element))
   end
   return nothing
+end
+
+"""
+The number of element equations of `eq` as far as it is told without unrolling it, for size hints: a for-equation
+over a range known outside it (`iterationRange`) by its bodies', another equation 1.
+"""
+function rowsHint(@nospecialize(eq::IR.Equation), E::Elements)::Int
+  eq isa IR.FOR_EQUATION || return 1
+  local range::Union{Nothing, StepRange{Int, Int}} = iterationRange(eq.iterator.range, NO_ITERATORS, E)
+  local inner::Int = 0
+  for body::IR.Equation in eq.body
+    inner += rowsHint(body, E)
+  end
+  return (range === nothing ? 1 : length(range)) * inner
 end
 
 #= Rows not written: the element equations of a for-equation's regular body =#

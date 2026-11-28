@@ -331,20 +331,21 @@ function plan(model::IR.Model, partition::IR.Partition;
 end
 
 """
-    differentiates(model, partition; initialDerivatives = false) -> Bool
+    undifferentiatedPlan(model, partition; initialDerivatives = false) -> Union{Nothing, Plan}
 
-Whether `plan(model, partition; initialDerivatives)` differentiates equations (index above 1, artificial states, or
-derivatives the initial equations read): its structure through Pantelides' algorithm and the initial equations'
-derivatives, without the choice of dummy derivatives; true where these throw NotHandled (the plan decides then). What
-`reduceIndex!` and `reduceIndexArrays!` decide by before they plan with the aliases substituted, which replaces the plan
-as written where it applies (MSL EngineV6: 0.2 s instead of a plan's 0.6 s). NotHandled as `plan` for a system that is
-not square or has arrays.
+The plan `plan(model, partition; indexOne = true, initialDerivatives)` makes without known values where it
+differentiates nothing (index 1, no artificial states, no derivatives the initial equations read): its structure
+through Pantelides' algorithm and the initial equations' derivatives. `nothing` where the plan differentiates
+equations, or where these throw NotHandled (the plan decides then). The test of `differentiates`, with what it built:
+the caller that plans the same partition without known values next takes this plan (`knownPlan`), where the fold,
+the structure and the matching were made a second time (a heated rod: 33 of 222 MiB of its reduction). NotHandled as
+`plan` for a system that is not square or has arrays.
 """
-function differentiates(model::IR.Model, partition::IR.Partition; initialDerivatives::Bool = false,
-                        shapes::EquationShapes = EquationShapes())::Bool
+function undifferentiatedPlan(model::IR.Model, partition::IR.Partition; initialDerivatives::Bool = false,
+                              shapes::EquationShapes = EquationShapes())::Union{Nothing, Plan}
   any(v -> v.ty isa IR.T_ARRAY && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT}), model.variables) &&
     throw(NotHandled("array variables (the arrays-kept path; scalarized models only)"))
-  local (folded::IR.Partition, _) = withKnownValuesAndConstants(model, partition; shapes)
+  local (folded::IR.Partition, constants::Set{Symbol}) = withKnownValuesAndConstants(model, partition; shapes)
   local functions::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
   local derived::Vector{Symbol} = expandDerivatives!(folded.equations, continuousNames(model.variables, folded), model.variables, functions; shapes)
   local s::Structure = Structure(model.variables, folded, model.functions; derived, shapes)
@@ -354,14 +355,28 @@ function differentiates(model::IR.Model, partition::IR.Partition; initialDerivat
   try
     artificialStates!(s, folded, model.variables; prefer = envSwitch("OMBACKEND_PREFER_STATES"), shapes)
     local m::PantelidesMatching = pantelides!(s)
-    length(s.rows) > nRows && return true
+    length(s.rows) > nRows && return nothing
     initialDerivatives && initialDerivatives!(s, m, initialDerivativeReads(folded.initialEquations))
-    return length(s.rows) > nRows
+    length(s.rows) > nRows && return nothing
   catch err
     err isa NotHandled || rethrow()
-    return true
+    return nothing
   end
+  return Plan(s, Dict{Int, Vector{IR.Equation}}(), Set{Int}(), DynamicSet[], Dict{Symbol, IR.Expression}(), CarriedStarts(), constants)
 end
+
+"""
+    differentiates(model, partition; initialDerivatives = false) -> Bool
+
+Whether `plan(model, partition; initialDerivatives)` differentiates equations (index above 1, artificial states, or
+derivatives the initial equations read; `undifferentiatedPlan` makes none), without the choice of dummy derivatives;
+true where its structure or Pantelides' algorithm throw NotHandled (the plan decides then). What `reduceIndex!`
+decides by before it plans with the aliases substituted, which replaces the plan as written where it applies (MSL
+EngineV6: 0.2 s instead of a plan's 0.6 s). NotHandled as `plan` for a system that is not square or has arrays.
+"""
+differentiates(model::IR.Model, partition::IR.Partition; initialDerivatives::Bool = false,
+               shapes::EquationShapes = EquationShapes())::Bool =
+  undifferentiatedPlan(model, partition; initialDerivatives, shapes) === nothing
 
 """
     planStructure(s, nRows, partition, model; trace, known, indexOne) -> Union{Nothing, Plan}

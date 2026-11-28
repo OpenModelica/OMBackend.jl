@@ -1208,6 +1208,13 @@ function Base.push!(set::VariableSet, v::Variable)::VariableSet
   return set
 end
 
+"Room for `n` variables (a set filled one by one grows its table and its vector again and again)."
+function Base.sizehint!(set::VariableSet, n::Int)::VariableSet
+  sizehint!(set.index, n)
+  sizehint!(set.variables, n)
+  return set
+end
+
 "Remove all the variables."
 function Base.empty!(set::VariableSet)::VariableSet
   empty!(set.variables)

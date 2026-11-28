@@ -1415,16 +1415,19 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
   exposeArrayLinearConstraints!(model, view; cache) && (view = scalarizeArrays(model; cache, rows = shapes, shared))
   local partition::IR.Partition = view.model.continuous[1]
   #= the arrays of aliases read through representatives (`arrayAliasPlan`) where the plan differentiates anything
-     (`differentiates`): MSL EngineV6 differentiates 4974 element rows instead of 7132, translated and first simulated
+     (`undifferentiatedPlan`): MSL EngineV6 differentiates 4974 element rows instead of 7132, translated and first simulated
      5 s faster. The plan of the model as written only where that does not apply (EngineV6: a plan fewer, 0.4 s). Both
      made with the simulation code's values (`knownPlan`). =#
   local aliased::Union{Nothing, Plan} = nothing
-  if envSwitch("OMBACKEND_ALIAS_SUBSTITUTION") && differentiates(view.model, partition; initialDerivatives = true, shapes)
-    (view, aliased) = arrayAliasPlan(model, view, cache, shapes)
+  #= the test's own plan where it differentiates nothing: the plan of the model as written without known values =#
+  local plain::Union{Nothing, Plan} = nothing
+  if envSwitch("OMBACKEND_ALIAS_SUBSTITUTION")
+    plain = undifferentiatedPlan(view.model, partition; initialDerivatives = true, shapes)
+    plain === nothing && ((view, aliased) = arrayAliasPlan(model, view, cache, shapes))
   end
   local written::Plan
   if aliased === nothing
-    (view, written) = knownPlan(model, view, shapes)
+    (view, written) = knownPlan(model, view, shapes; plain)
   else
     written = aliased
   end
@@ -1499,10 +1502,14 @@ indexReduced(model::IR.Model)::Bool = any(v::IR.Variable -> v.kind isa Union{IR.
 The plan of the element view `view` of `model` made with the simulation code's values (`KNOWN_VALUES`, of `view`), on
 the model as the plan with these values reads it: without the terms a function's zero output takes out
 (`dropFunctionZeroTerms!`; `model` changed, its view made again: another view than `view`). The plan without values
-where there are none (the simulation code not loaded).
+where there are none (the simulation code not loaded): `plain` where given, that plan of `view` made before
+(`undifferentiatedPlan`).
 """
-function knownPlan(model::IR.Model, view::Scalarized, shapes::EquationShapes = EquationShapes())::Tuple{Scalarized, Plan}
+function knownPlan(model::IR.Model, view::Scalarized, shapes::EquationShapes = EquationShapes();
+                   plain::Union{Nothing, Plan} = nothing)::Tuple{Scalarized, Plan}
   local known::Dict{Symbol, IR.Expression} = simulationValues(view.model; shapes)
+  #= no values: the plan of `view` without them, made before (`plain`) =#
+  (plain !== nothing && isempty(known)) && return (view, plain)
   local v::Scalarized = (!isempty(known) && dropFunctionZeroTerms!(model, view, known)) ?
                         scalarizeArrays(model; shared = view.elements.shared) : view
   return (v, plan(v.model, v.model.continuous[1]; known, indexOne = true, initialDerivatives = true, shapes)::Plan)
