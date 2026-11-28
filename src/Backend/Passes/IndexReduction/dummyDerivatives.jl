@@ -236,7 +236,7 @@ end
 The partial derivative of a scalar equation's residual (`lhs - rhs`) by the variable `name`;
 `nothing` for an if-equation or where differentiation does not handle the equation.
 """
-function partialDerivative(eq::IR.Equation, name::Symbol, functions::Dict{Symbol, IR.ModelicaFunction};
+function partialDerivative(@nospecialize(eq::IR.Equation), name::Symbol, functions::Dict{Symbol, IR.ModelicaFunction};
                            derivativeCalls::Bool = false)::Union{Nothing, IR.Expression}
   eq isa IR.SCALAR_EQUATION || return nothing
   local seeds = Seeds(n -> n === name ? ONE : nothing, 0.0, functions, Symbol[], derivativeCalls)

@@ -52,7 +52,7 @@ types are its function's, `Real[size(e, 1), 1]`): an array literal's, a referenc
 element-wise operation's, a matrix product's, promote's, transpose's, identity's; `Int[]` for a
 scalar; `nothing` where not known.
 """
-function shapeOf(e::IR.Expression)::Union{Nothing, Vector{Int}}
+function shapeOf(@nospecialize(e::IR.Expression))::Union{Nothing, Vector{Int}}
   local ty = IR.typeOf(e)
   ty isa IR.T_ARRAY || return Int[]
   local typed = Int[]

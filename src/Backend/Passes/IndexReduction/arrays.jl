@@ -474,7 +474,7 @@ end
 The values of a loop's `range` at the iterators `values`: literal once the iterators and the structural parameters
 (`E.structural`) are replaced (`1:N`); `nothing` where it is not.
 """
-function iterationRange(range::IR.Expression, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, StepRange{Int, Int}}
+function iterationRange(@nospecialize(range::IR.Expression), values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, StepRange{Int, Int}}
   # a range of Integer literals as it is (`literalRange` of it)
   if range isa IR.RANGE && range.start isa IR.INTEGER && range.stop isa IR.INTEGER && (range.step === nothing || range.step isa IR.INTEGER)
     local step::Int = range.step === nothing ? 1 : (range.step::IR.INTEGER).value
@@ -608,7 +608,7 @@ isEmptyArrayType(ty::IR.ModelicaType)::Bool = ty isa IR.T_ARRAY && any(d -> IR.d
 A tuple of targets (the left-hand side of an equation or an assignment of a call with several outputs) with each
 array without elements discarded (`_`), as the frontend's scalarization writes it; another expression as it is.
 """
-function withoutEmptyTargets(e::IR.Expression)::IR.Expression
+function withoutEmptyTargets(@nospecialize(e::IR.Expression))::IR.Expression
   (e isa IR.TUPLE && any(isEmptyArray, e.elements)) || return e
   return IR.TUPLE(IR.Expression[isEmptyArray(x) ? IR.WILD() : x for x in e.elements], e.ty)
 end
@@ -747,7 +747,7 @@ end
 The values of a range of Integer literals (`1:n - 1` once `n` is folded; `1:n` with a parameter `n` is not);
 `nothing` for another expression. `rangeValues` without the vector.
 """
-function literalRange(e::IR.Expression)::Union{Nothing, StepRange{Int, Int}}
+function literalRange(@nospecialize(e::IR.Expression))::Union{Nothing, StepRange{Int, Int}}
   e isa IR.RANGE || return nothing
   local start = foldInteger(e.start)
   local stop = foldInteger(e.stop)
@@ -790,7 +790,7 @@ function pickElement(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subs
 end
 
 "An operand of an element-wise `and` or `or`: its element where it is an array, the scalar otherwise."
-logicalOperand(e::IR.Expression, subscripts::Vector{IR.Subscript}, ty::IR.ModelicaType, E::Elements)::IR.Expression =
+logicalOperand(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscript}, @nospecialize(ty::IR.ModelicaType), E::Elements)::IR.Expression =
   isArrayValued(e) ? pickElement(e, subscripts, ty, E) : e
 
 """
@@ -1088,7 +1088,7 @@ end
 that is not literal (`danglingReference`): NotHandled for one, unless the scalar passes follow (`E.passesFollow`).
 `plain`: `e` is plain (`isPlain`), scalarized in one walk (`plainScalarExpression`).
 """
-function equationExpression(e::IR.Expression, values::Dict{Symbol, Int}, E::Elements; plain::Bool = false)::IR.Expression
+function equationExpression(@nospecialize(e::IR.Expression), values::Dict{Symbol, Int}, E::Elements; plain::Bool = false)::IR.Expression
   if plain
     local (mapped::IR.Expression, direct::Bool) = plainScalarExpression(e, values, E)
     (direct || E.passesFollow) && return mapped

@@ -95,7 +95,7 @@ isArrayTyped(e::IR.Expression)::Bool = IR.typeOf(e) isa IR.T_ARRAY
 `a op b` for an additive operator (`+`, `-` and their element-wise and scalar-array forms) of
 result type `ty`, a zero term dropped where the other has the result's shape.
 """
-function sumOf(a::IR.Expression, op::IR.Op, b::IR.Expression, ty::IR.ModelicaType)::IR.Expression
+function sumOf(@nospecialize(a::IR.Expression), op::IR.Op, @nospecialize(b::IR.Expression), @nospecialize(ty::IR.ModelicaType))::IR.Expression
   local subtracting = op in (IR.SUB, IR.SUB_EW, IR.SUB_SCALAR_ARRAY, IR.SUB_ARRAY_SCALAR)
   local zeroA = isZeroExp(a)
   local zeroB = isZeroExp(b)

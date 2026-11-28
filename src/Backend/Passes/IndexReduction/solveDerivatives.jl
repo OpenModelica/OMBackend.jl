@@ -65,7 +65,7 @@ Whether `e` is 0 by its form: a literal 0, an array (or a concatenation) of such
 one, its negation, a product with one, a sum of them (`-cat(1, cat(2, {{0.0}}, ...), ...)[1, 1]`,
 the derivative of a record's field that does not read the variable).
 """
-function isZeroConstant(e::IR.Expression)::Bool
+function isZeroConstant(@nospecialize(e::IR.Expression))::Bool
   e isa Union{IR.REAL, IR.INTEGER} && return e.value == 0
   e isa IR.ARRAY && return all(isZeroConstant, e.elements)
   e isa IR.SUBSCRIPTED && return isZeroConstant(e.exp)
@@ -300,7 +300,7 @@ end
 The edge of the derivative unknown `d` to an equation, which reads it with the partial derivative `c` (`nothing`:
 none), as `derivativeEdges` takes it, not placed (`placedEdge`); `nothing` for no edge.
 """
-function derivativeEdgeOf(c::Union{Nothing, IR.Expression}, d::Symbol,
+function derivativeEdgeOf(@nospecialize(c::Union{Nothing, IR.Expression}), d::Symbol,
                           variables::IR.VariableSet, known::StartValues, start::StartValues,
                           simValues::Dict{Symbol, Tuple{IR.Expression, Int}}, literalCoefficients::Bool)::Union{Nothing, DerivativeEdge}
   (c === nothing || isZeroConstant(c)) && return nothing
@@ -328,7 +328,7 @@ classEquation(class::ShapeClass, head::Tuple{IR.ModelicaType, IR.Source, IR.Equa
 
 "The partial derivative of the first equation of `class` by its `k`-th reference (`partialDerivative`), made once (`ShapeSolutions`)."
 function classCoefficient!(byShape::ShapeSolutions, class::ShapeClass, k::Int,
-                           head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes},
+                           @nospecialize(head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes}),
                            functions::Dict{Symbol, IR.ModelicaFunction})::Union{Nothing, IR.Expression}
   local key::Tuple{ShapeClass, Int} = (class, k)
   haskey(byShape.coefficients, key) && return byShape.coefficients[key]
@@ -346,7 +346,7 @@ The edges of the unwritten `i`-th equation, of the shape `shape` and the type, s
 False where a reference of it has no reference to name it by (`referenceOf`): it is written then, and read as such.
 """
 function shapeEdges!(made::Vector{DerivativeEdge}, reads::Vector{Int}, i::Int, shape::EquationShape,
-                     head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes}, names::Vector{Symbol},
+                     @nospecialize(head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes}), names::Vector{Symbol},
                      ids::Dict{Symbol, Int}, functions::Dict{Symbol, IR.ModelicaFunction}, variables::IR.VariableSet,
                      known::StartValues, start::StartValues, simValues::Dict{Symbol, Tuple{IR.Expression, Int}},
                      literalCoefficients::Bool, shapes::EquationShapes, byShape::ShapeSolutions, row::Vector{Int})::Bool
@@ -552,7 +552,7 @@ The equation `eq`, affine in `d` (its residual `r = c * d + r0`), solved for `d`
 a literal `c` as the product with its reciprocal (no integer division for the code generators'
 symbolic arithmetic to make rationals of).
 """
-function solvedValue(eq::IR.SCALAR_EQUATION, d::Symbol, coefficient::IR.Expression)::IR.Expression
+function solvedValue(eq::IR.SCALAR_EQUATION, d::Symbol, @nospecialize(coefficient::IR.Expression))::IR.Expression
   local zero = x -> (x isa IR.CREF && x.cref.name === d) ? ZERO : x
   local r0 = minus(foldTree(IR.mapExp(zero, eq.lhs)), foldTree(IR.mapExp(zero, eq.rhs)))
   if isLiteral(coefficient)
