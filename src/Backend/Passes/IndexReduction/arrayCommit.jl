@@ -93,11 +93,12 @@ function arrayElementRef(name::Symbol, E::Elements, variables::IR.VariableSet)::
     v === nothing && throw(NotHandled("the element view's variable $(name), of no array and not of the model"))
     return v.cref
   end
-  local (array::Symbol, index::Vector{Int}) = element
+  local array::Symbol = element[1]
+  local index::Vector{Int} = E.arrays[array].indices[element[2]]
   local arrayVariable::Union{Nothing, IR.Variable} = get(variables, array, nothing)
   (arrayVariable !== nothing && IR.isDerivativeCref(arrayVariable.cref)) &&
     return IR.withLastSubscripts(arrayVariable.cref, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index])
-  local cref = E.crefs[name]
+  local cref::IR.ComponentRef = E.arrays[array].crefs[element[2]]
   IR.hasSubscripts(cref) && return cref
   #= another backend-made array of one part, its elements named by flat names: the element of its one part =#
   local part = variables[array].cref.parts[1]

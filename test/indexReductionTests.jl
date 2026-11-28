@@ -1099,18 +1099,18 @@ end
     local byName::Dict{String, _IRM.CREF} = Dict{String, _IRM.CREF}()
     foreach(eq -> _IRM.foreachExp(x -> ((x isa _IRM.CREF && _IRM.hasSubscripts(x.cref)) && (byName[string(x.cref.name)] = x); nothing), eq), equations)
     local before::_IRM.CREF = byName["x[(i - 1)]"]
-    @test _IRd.directElement(before, Dict(:i => 3), E).cref === E.crefs[Symbol("x[2]")]
+    @test _IRd.directElement(before, Dict(:i => 3), E).cref === _IRd.elementCrefOf(E, Symbol("x[2]"))
     @test _IRd.directElement(before, Dict(:i => 1), E) === nothing        # x[0]
     @test _IRd.directElement(before, Dict(:k => 1), E) === nothing        # i not known
     @test_throws _IRd.NotHandled _IRd.equationExpression(before, Dict(:i => 1), E)
-    @test _IRd.directElement(byName["y[i,j]"], Dict(:i => 2, :j => 2), E).cref === E.crefs[Symbol("y[2,2]")]
+    @test _IRd.directElement(byName["y[i,j]"], Dict(:i => 2, :j => 2), E).cref === _IRd.elementCrefOf(E, Symbol("y[2,2]"))
     @test _IRd.directElement(byName["y[i,j]"], Dict(:i => 2), E) === nothing
     @test _IRd.iteratorIndex(before.cref.parts[1].subscripts[1].exp, Dict(:i => 3)) == 2
     @test _IRd.iteratorIndex(_IRM.REAL(1.0), Dict(:i => 3)) === nothing
     #= a reference of several parts: its array's name made once, kept by its parts =#
     local field::_IRM.CREF = byName["m[i].v"]
     @test _IRd.arrayNameOf(field.cref, E) === Symbol("m.v") && length(E.arrayNames) == 1
-    @test _IRd.directElement(field, Dict(:i => 3), E).cref === E.crefs[Symbol("m[3].v")]
+    @test _IRd.directElement(field, Dict(:i => 3), E).cref === _IRd.elementCrefOf(E, Symbol("m[3].v"))
     @test length(E.arrayNames) == 1
     local general = (e::_IRM.Expression, values::Dict{Symbol, Int}) ->
       _IRM.mapExp(x -> x isa _IRM.CREF ? _IRd.elementReference(x, E) : x, _IRd.selectedParts(_IRd.withIterators(e, values)))
@@ -1159,7 +1159,7 @@ end
       @test [(o.equation, o.path, o.iteration, o.element) for o in after.origins] ==
             [(o.equation, o.path, o.iteration, o.element) for o in new.origins]
       @test after.elements.elements == new.elements.elements && after.elements.sizes == new.elements.sizes &&
-            after.elements.array == new.elements.array && keys(after.elements.crefs) == keys(new.elements.crefs)
+            after.elements.array == new.elements.array && keys(after.elements.arrays) == keys(new.elements.arrays)
       @test after.model.continuous[1].unknowns == new.model.continuous[1].unknowns
     end
   end

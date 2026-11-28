@@ -106,7 +106,7 @@ position vector: a scalar set whose equations read the arrays). NotHandled for s
 """
 function setLevels(set::DynamicSet, s::Structure, E::Elements)::Union{Nothing, Tuple{Vector{SetLevel}, Vector{Int}}}
   local levels = SetLevel[]
-  local index = nothing
+  local index::Union{Nothing, Vector{Int}} = nothing
   local scalars = 0
   local elementCount = 0
   for candidates in vcat([set.candidates], set.linked)
@@ -120,8 +120,9 @@ function setLevels(set::DynamicSet, s::Structure, E::Elements)::Union{Nothing, T
           continue
         end
         elementCount += 1
-        index === nothing && (index = element[2])
-        element[2] == index || return nothing
+        local at::Vector{Int} = elementIndexOf(E, name)
+        index === nothing && (index = at)
+        at == index || return nothing
         push!(out, element[1])
       end
     end
@@ -167,8 +168,8 @@ function rolledPivot(pivot::IR.Expression, index::Vector{Int}, subscripts::Vecto
                      variables::IR.VariableSet)::IR.Expression
   return IR.mapExp(pivot) do x
     (x isa IR.CREF && haskey(E.array, x.cref.name)) || return x
-    local (array, at) = E.array[x.cref.name]
-    at == index || return IR.CREF(arrayElementRef(x.cref.name, E, variables), x.ty)
+    local array::Symbol = E.array[x.cref.name][1]
+    elementIndexOf(E, x.cref.name) == index || return IR.CREF(arrayElementRef(x.cref.name, E, variables), x.ty)
     return IR.CREF(distributedCref(variables[array], subscripts), x.ty)
   end
 end

@@ -96,9 +96,9 @@ reference into that array (`arrayReference`); a whole split array (a call's argu
 """
 function splitReference(x::IR.Expression, E::Elements, split::Set{Symbol}, variables::IR.VariableSet)::IR.Expression
   x isa IR.CREF || return x
-  local element::Union{Nothing, Tuple{Symbol, Vector{Int}}} = get(E.array, x.cref.name, nothing)
+  local element::Union{Nothing, Tuple{Symbol, Int}} = get(E.array, x.cref.name, nothing)
   element === nothing && return wholeSplitArray(x, E, split)
-  element[1] in split && return IR.CREF(E.crefs[x.cref.name], x.ty)
+  element[1] in split && return IR.CREF(E.arrays[element[1]].crefs[element[2]], x.ty)
   return arrayReference(x, E, variables)
 end
 
@@ -113,7 +113,7 @@ function wholeSplitArray(x::IR.CREF, E::Elements, split::Set{Symbol})::IR.Expres
   local sizes::Vector{Int} = E.sizes[x.cref.name]
   length(sizes) == 1 || throw(NotHandled("the whole split array $(x.cref.name) of $(length(sizes)) dimensions"))
   local element::IR.ModelicaType = IR.elementType(x.ty)
-  return IR.ARRAY(IR.Expression[IR.CREF(E.crefs[n], element) for n in E.elements[x.cref.name]],
+  return IR.ARRAY(IR.Expression[IR.CREF(c, element) for c in E.arrays[x.cref.name].crefs],
                   IR.T_ARRAY(element, IR.Dimension[IR.DIM_SIZE(sizes[1])]))
 end
 
@@ -530,16 +530,16 @@ equations are taken again (`scalarPartition`, from `cache` but for the unrolled 
 """
 function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache::Union{Nothing, ScalarCache})::Scalarized
   local old::Elements = view.elements
-  local E::Elements = Elements(old.elements, old.sizes, old.array, old.crefs, old.structural,
+  local E::Elements = Elements(old.elements, old.sizes, old.array, old.arrays, old.structural,
                                old.passesFollow, old.arrayNames, old.plain, old.rows, old.lazy, old.shared)
   local splitElements::Vector{Vector{Symbol}} = Vector{Symbol}[old.elements[a] for a in split]
   for names::Vector{Symbol} in splitElements, n::Symbol in names
     delete!(E.array, n)
-    delete!(E.crefs, n)
   end
   for a::Symbol in split
     delete!(E.elements, a)
     delete!(E.sizes, a)
+    delete!(E.arrays, a)
   end
   local (partition::IR.Partition, origins::Vector{EquationOrigin}, starts::Vector{Int}) = scalarPartition(model.continuous[1], E, cache)
   local scalar::IR.Model = IR.Model(model.name, view.model.variables, IR.Partition[partition], model.clocked, model.baseClocks,
@@ -620,14 +620,15 @@ function innerSplitView(model::IR.Model, view::Scalarized, slices::Dict{Symbol, 
   for a::Symbol in keys(slices)
     delete!(E.elements, a)
     delete!(E.sizes, a)
+    delete!(E.arrays, a)
   end
   for (s::Symbol, names::Vector{Symbol}) in S.elements
     E.elements[s] = names
     E.sizes[s] = S.sizes[s]
     for e::Symbol in names
       E.array[e] = S.array[e]
-      E.crefs[e] = S.crefs[e]
     end
+    E.arrays[s] = S.arrays[s]
   end
   local made::IR.VariableSet = scalarVariables(sliceSet, E)
   local mine::IR.VariableSet = view.model.variables

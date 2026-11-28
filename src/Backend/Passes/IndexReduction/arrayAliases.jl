@@ -95,8 +95,8 @@ function arrayAliasPairs(view::Scalarized, blocked::Set{Symbol})::Dict{Tuple{Sym
         (a = (shape.names[form[1]], shape.names[form[2]], form[3]))
     end
     (a === nothing || length(a) != 3) && continue
-    local (A::Symbol, ia::Vector{Int}) = get(E.array, a[1], (a[1], Int[]))
-    local (B::Symbol, ib::Vector{Int}) = get(E.array, a[2], (a[2], Int[]))
+    local (A::Symbol, ia::Vector{Int}) = haskey(E.array, a[1]) ? (E.array[a[1]][1], elementIndexOf(E, a[1])) : (a[1], Int[])
+    local (B::Symbol, ib::Vector{Int}) = haskey(E.array, a[2]) ? (E.array[a[2]][1], elementIndexOf(E, a[2])) : (a[2], Int[])
     (ia == ib && A != B && !(A in blocked) && !(B in blocked)) || continue
     local pair::ArrayPair = get!(() -> ArrayPair(a[3], false, Set{Vector{Int}}(), Int[]), pairs, A < B ? (A, B) : (B, A))
     pair.negated == a[3] || (pair.conflicting = true)
@@ -261,7 +261,7 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
                                     Pair{Symbol, IR.VariableAttributes}[])
   local readBlocked::Union{Nothing, Set{Symbol}} = arrayAliasBlocked(model, E)
   readBlocked === nothing && return none
-  local blocked::Set{Symbol} = Set{Symbol}(first(get(E.array, n, (n, Int[])))
+  local blocked::Set{Symbol} = Set{Symbol}(first(get(E.array, n, (n, 0)))
                                            for n in aliasBlocked(view.model.variables, view.model.continuous[1]; shapes = E.rows))
   union!(blocked, readBlocked)
   local pairs::Dict{Tuple{Symbol, Symbol}, ArrayPair} = arrayAliasPairs(view, blocked)

@@ -208,9 +208,10 @@ const REDUCED_ELEMENTS = WeakKeyDict{IR.Partition, ElementCache}()
 
 The element variables of the array variables of a model (`elements(variables)`): `elements[a]` the elements of
 the array `a` in row-major order (the last subscript fastest, as the frontend scalarizes: `x[1,1]`, `x[1,2]`,
-...), `sizes[a]` its dimensions, `array[e]` the array of the element `e` and its subscripts, `crefs[e]` the
-element's reference as the scalarized model names it (`c[2].p.T` of the array `c.p.T`, whose dimension is the
-record array's; `\$DER.c[2].T` of the backend's `\$DER.c.T`). `passesFollow`: the view is of a model as lowered, for
+...), `sizes[a]` its dimensions, `array[e]` the array of the element `e` and its position there (row-major, from
+1), `arrays[a]` the array's own table (`ArrayElements`): per element its subscripts (`elementIndexOf`) and its
+reference as the scalarized model names it (`elementCrefOf`: `c[2].p.T` of the array `c.p.T`, whose dimension is
+the record array's; `\$DER.c[2].T` of the backend's `\$DER.c.T`). An element holds no table of its own. `passesFollow`: the view is of a model as lowered, for
 the scalar passes (`scalarizeArrays(model; passesFollow = true)`), and keeps what they take as the frontend's
 scalarization does: a reference by a subscript known at run time only (`chooseRuntimeIndices!`), a record equation
 of a call (`fieldEquations`). The view the array form's index reduction plans on does not. `structural[p]` the value
@@ -226,8 +227,8 @@ the views of one reduction share (`ElementCache`).
 struct Elements
   elements::Dict{Symbol, Vector{Symbol}}
   sizes::Dict{Symbol, Vector{Int}}
-  array::Dict{Symbol, Tuple{Symbol, Vector{Int}}}
-  crefs::Dict{Symbol, IR.ComponentRef}
+  array::Dict{Symbol, Tuple{Symbol, Int}}
+  arrays::Dict{Symbol, ArrayElements}
   structural::Dict{Symbol, Int}
   passesFollow::Bool
   arrayNames::IdDict{Vector{IR.CrefPart}, Symbol}
@@ -235,6 +236,18 @@ struct Elements
   rows::Union{Nothing, EquationShapes}
   lazy::IdDict{IR.Equation, Union{Nothing, LazyBody}}
   shared::Union{Nothing, ElementCache}
+end
+
+"The reference of the element `name` of `E` as the scalarized model names it (its array's `ArrayElements`)."
+function elementCrefOf(E::Elements, name::Symbol)::IR.ComponentRef
+  local (array::Symbol, k::Int) = E.array[name]
+  return E.arrays[array].crefs[k]
+end
+
+"The subscripts of the element `name` of `E` in its array (its array's `ArrayElements`)."
+function elementIndexOf(E::Elements, name::Symbol)::Vector{Int}
+  local (array::Symbol, k::Int) = E.array[name]
+  return E.arrays[array].indices[k]
 end
 
 """
@@ -374,11 +387,11 @@ end
 function addElements!(E::Elements, v::IR.Variable, made::ArrayElements)::Nothing
   for (k::Int, name::Symbol) in enumerate(made.names)
     haskey(E.array, name) && throw(NotHandled("the element $(name) of two arrays"))
-    E.array[name] = (v.name, made.indices[k])
-    E.crefs[name] = made.crefs[k]
+    E.array[name] = (v.name, k)
   end
   E.elements[v.name] = made.names
   E.sizes[v.name] = made.sizes
+  E.arrays[v.name] = made
   return nothing
 end
 
@@ -401,8 +414,8 @@ already (a record field array of a parameter, `expandRecordFieldArrays`). `passe
 function elements(variables::IR.VariableSet; passesFollow::Bool = false,
                   rows::Union{Nothing, EquationShapes} = nothing,
                   shared::Union{Nothing, ElementCache} = nothing)::Elements
-  local E = Elements(Dict{Symbol, Vector{Symbol}}(), Dict{Symbol, Vector{Int}}(), Dict{Symbol, Tuple{Symbol, Vector{Int}}}(),
-                     Dict{Symbol, IR.ComponentRef}(), structuralValues(variables), passesFollow,
+  local E = Elements(Dict{Symbol, Vector{Symbol}}(), Dict{Symbol, Vector{Int}}(), Dict{Symbol, Tuple{Symbol, Int}}(),
+                     Dict{Symbol, ArrayElements}(), structuralValues(variables), passesFollow,
                      shared === nothing ? IdDict{Vector{IR.CrefPart}, Symbol}() : shared.arrayNames,
                      IdDict{IR.Equation, Tuple{Bool, Bool}}(), rows,
                      (passesFollow || shared === nothing) ? IdDict{IR.Equation, Union{Nothing, LazyBody}}() : shared.lazy,
@@ -500,7 +513,7 @@ function addDerivedElements!(E::Elements, v::IR.Variable, operators::Vector{IR.C
     return nothing
   end
   local operated = (c::IR.ComponentRef) -> foldr(IR.withOperator, operators; init = c)
-  addElements!(E, v, sizes, IR.ComponentRef[operated(E.crefs[e]) for e in base], base)
+  addElements!(E, v, sizes, IR.ComponentRef[operated(elementCrefOf(E, e)) for e in base], base)
   return nothing
 end
 
@@ -522,7 +535,7 @@ end
 made of), a new `Elements`; `E` not changed. NotHandled for an added array that is no backend-made one.
 """
 function extendedElements(E::Elements, added::Vector{IR.Variable}, variables::IR.VariableSet)::Elements
-  local out = Elements(copy(E.elements), copy(E.sizes), copy(E.array), copy(E.crefs), E.structural, E.passesFollow,
+  local out = Elements(copy(E.elements), copy(E.sizes), copy(E.array), copy(E.arrays), E.structural, E.passesFollow,
                        E.arrayNames, E.plain, E.rows, E.lazy, E.shared)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   for v in added
@@ -569,7 +582,7 @@ function selectedElements(array::Symbol, index::Vector{Int}, selection::Vector{U
     local sizes = E.sizes[array]
     all(k -> 1 <= index[k] <= sizes[k], eachindex(index)) ||
       throw(NotHandled("the element $(array)$(index) outside the array's dimensions $(sizes)"))
-    return IR.CREF(E.crefs[E.elements[array][rowMajorIndex(index, sizes)]], element)
+    return IR.CREF(E.arrays[array].crefs[rowMajorIndex(index, sizes)], element)
   end
   local picked = selection[d]
   picked isa Int && return selectedElements(array, push!(copy(index), picked), selection, E, element)
@@ -588,7 +601,7 @@ loop) leaves the reference as it is; `danglingReference` finds those where they 
 """
 function elementReference(e::IR.CREF, E::Elements)::IR.Expression
   #= an element variable's reference already (`directElement`'s; an unrolled equation's): the table's =#
-  (IR.hasSubscripts(e.cref) && haskey(E.array, e.cref.name)) && return IR.CREF(E.crefs[e.cref.name], IR.elementType(e.ty))
+  (IR.hasSubscripts(e.cref) && haskey(E.array, e.cref.name)) && return IR.CREF(elementCrefOf(E, e.cref.name), IR.elementType(e.ty))
   local array = IR.hasSubscripts(e.cref) ? unsubscriptedName(e.cref) : e.cref.name
   local sizes = get(E.sizes, array, nothing)
   #= an array without elements has no variables: the empty array literal, as the frontend's scalarization writes it =#
@@ -907,7 +920,7 @@ end
     directElement(x, values, E) -> Union{Nothing, CREF}
 
 The element variable the subscripted reference `x` reads at the iterators `values`, straight from the table
-(`E.crefs`): where `x` is into an array of `E` by as many subscripts as it has dimensions, each an index known
+(`E.arrays`): where `x` is into an array of `E` by as many subscripts as it has dimensions, each an index known
 there (`iteratorIndex`) inside its dimension. What `withIterators` and `elementReference` give for it, without the
 reference `x[2]` between them, built twice with its name (MSL EngineV6: 1.2 us and 3.3 KB per reference, 47752
 of them a view; 76 ns so). `nothing` for another reference: those two take it.
@@ -916,7 +929,7 @@ function directElement(x::IR.CREF, values::Dict{Symbol, Int}, E::Elements)::Unio
   local array::Symbol = arrayNameOf(x.cref, E)
   local k::Int = directPosition(x, array, values, E)
   k == 0 && return nothing
-  return IR.CREF(E.crefs[E.elements[array][k]], IR.elementType(x.ty))
+  return IR.CREF(E.arrays[array].crefs[k], IR.elementType(x.ty))
 end
 
 """
@@ -1369,12 +1382,13 @@ function elementVariables(v::IR.Variable, E::Elements)::Vector{IR.Variable}
   local (binding, start, fixed, nominal, low, high) =
     (elementValue(v.binding, v, E), elementValue(a.start, v, E), elementValue(a.fixed, v, E), elementValue(a.nominal, v, E),
      elementValue(a.min, v, E), elementValue(a.max, v, E))
-  for name in E.elements[v.name]
-    local index = E.array[name][2]
+  local own::ArrayElements = E.arrays[v.name]
+  for (k::Int, name::Symbol) in enumerate(own.names)
+    local index::Vector{Int} = own.indices[k]
     local attributes = IR.VariableAttributes(valueAt(start, index, E), valueAt(fixed, index, E), valueAt(nominal, index, E),
                                              valueAt(low, index, E), valueAt(high, index, E), a.unit, a.displayUnit,
                                              a.quantity, a.stateSelect)
-    push!(out, IR.Variable(E.crefs[name], element, elementKind(v.kind, index, E), valueAt(binding, index, E), attributes,
+    push!(out, IR.Variable(own.crefs[k], element, elementKind(v.kind, index, E), valueAt(binding, index, E), attributes,
                            v.direction, v.isProtected, v.connector, v.source, v.origin))
   end
   return out
@@ -1425,7 +1439,7 @@ end
 "`E` for equations all written (no `Elements.rows`), its tables shared."
 written(E::Elements)::Elements =
   E.rows === nothing ? E :
-  Elements(E.elements, E.sizes, E.array, E.crefs, E.structural, E.passesFollow, E.arrayNames, E.plain, nothing, E.lazy, E.shared)
+  Elements(E.elements, E.sizes, E.array, E.arrays, E.structural, E.passesFollow, E.arrayNames, E.plain, nothing, E.lazy, E.shared)
 
 "An equation's attributes `a` without the link to its derivative (an equation of the array model)."
 unlinked(a::IR.EquationAttributes)::IR.EquationAttributes = IR.EquationAttributes(a.kind, a.differentiated, nothing, a.derivativeLink)
@@ -2260,7 +2274,7 @@ function learnRenaming!(lazy::LazyBody, made::IR.SCALAR_EQUATION, values::Dict{S
   local learning::Union{Nothing, RowLearning} = get(lazy.learning, key, nothing)
   if learning === nothing
     local arrays::Vector{Symbol} = Symbol[haskey(E.array, n) ? E.array[n][1] : NO_ARRAY for n in shape.names]
-    local indices::Vector{Vector{Int}} = Vector{Int}[haskey(E.array, n) ? E.array[n][2] : Int[] for n in shape.names]
+    local indices::Vector{Vector{Int}} = Vector{Int}[haskey(E.array, n) ? elementIndexOf(E, n) : Int[] for n in shape.names]
     #= the references that are no elements, by their nodes in the equation (one node each, else not told) =#
     local nodes::Union{Nothing, Vector{IR.Expression}} = ownReferences(made, shape.names)
     local crefs::Vector{Union{Nothing, IR.ComponentRef}} =
@@ -2295,7 +2309,8 @@ function learnRenaming!(lazy::LazyBody, made::IR.SCALAR_EQUATION, values::Dict{S
         end
       else
         local index::Vector{Int} = learning.indices[p]
-        local (array::Symbol, mine::Vector{Int}) = get(E.array, n, (NO_ARRAY, Int[]))
+        local array::Symbol = haskey(E.array, n) ? E.array[n][1] : NO_ARRAY
+        local mine::Vector{Int} = array === NO_ARRAY ? Int[] : elementIndexOf(E, n)
         fits = array === learning.arrays[p] && length(mine) == length(index)
         local changed::Vector{Int} = fits ? Int[d for d in eachindex(index) if mine[d] != index[d]] : Int[]
         fits = fits && all(d::Int -> index[d] == learning.values[c] && mine[d] == at[c], changed)
