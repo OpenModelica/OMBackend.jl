@@ -247,13 +247,7 @@ written where it is the first of its class and key); `nothing` where it is not l
 function templateRow!(templates::LinearTemplates, shape::EquationShape, i::Int, equations::Vector{IR.Equation},
                       index::Dict{Symbol, Int}, resolve::Resolver, values::StartValues, shapes::EquationShapes,
                       variables::IR.VariableSet)::Union{Nothing, LinearRow}
-  local byKey::Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, LinearTemplate}} =
-    get!(() -> Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, LinearTemplate}}(), templates, shape.class)
-  local key::Vector{Tuple{UInt8, Float64}} = linearKey(shape.names, index, resolve, values)
-  if !haskey(byKey, key)
-    byKey[key] = linearTemplate(writtenRow(shapes, shapes.sources[equations], i), shape, index, resolve, values)
-  end
-  local template::Union{Nothing, LinearTemplate} = byKey[key]
+  local template::Union{Nothing, LinearTemplate} = rowTemplate!(templates, shape, i, equations, index, resolve, values, shapes)
   if template === nothing
     #= read as written: a new equation, the row stays unwritten =#
     local eq::IR.SCALAR_EQUATION = writtenRow(shapes, shapes.sources[equations], i)
@@ -270,6 +264,135 @@ function templateRow!(templates::LinearTemplates, shape::EquationShape, i::Int, 
     push!(row.known, (c, e))
   end
   return row
+end
+
+"""
+The template of the unwritten `i`-th of `equations`, of the shape `shape`: of its class and key (`linearKey`), made
+of this equation written where it is their first (`linearTemplate`). `nothing`: read equation by equation.
+"""
+function rowTemplate!(templates::LinearTemplates, shape::EquationShape, i::Int, equations::Vector{IR.Equation},
+                      index::Dict{Symbol, Int}, resolve::Resolver, values::StartValues,
+                      shapes::EquationShapes)::Union{Nothing, LinearTemplate}
+  local byKey::Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, LinearTemplate}} =
+    get!(() -> Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, LinearTemplate}}(), templates, shape.class)
+  local key::Vector{Tuple{UInt8, Float64}} = linearKey(shape.names, index, resolve, values)
+  if !haskey(byKey, key)
+    byKey[key] = linearTemplate(writtenRow(shapes, shapes.sources[equations], i), shape, index, resolve, values)
+  end
+  return byKey[key]
+end
+
+"""
+    linearRow!(templates, partition, i, index, isState, resolve, values, shapes, variables) -> Union{Nothing, LinearRow}
+
+The linear row of the `i`-th equation of `partition` (`linearConstraints`): of an equation not written (`RowSource`)
+from the first of its shape whose references are alike to the terms (`templateRow!`), by its own names; of a written
+scalar Real equation by its sides (`linearTerms!`). `nothing` where it is not linear with known coefficients, its
+reads are not handled (an array constructor over a range that is not constant: MSL Media's ideal gas mixtures), or it
+reads states only (a constraint the structure shows).
+"""
+function linearRow!(templates::LinearTemplates, partition::IR.Partition, i::Int, index::Dict{Symbol, Int}, isState::BitVector,
+                    resolve::Resolver, values::StartValues, shapes::Union{Nothing, EquationShapes},
+                    variables::IR.VariableSet)::Union{Nothing, LinearRow}
+  local row::Union{Nothing, LinearRow} = nothing
+  if !isassigned(partition.equations, i)
+    local shape::EquationShape = shapeAt!(shapes::EquationShapes, partition.equations, i)::EquationShape
+    isassigned(partition.equations, i) ||
+      (row = templateRow!(templates, shape, i, partition.equations, index, resolve, values, shapes::EquationShapes, variables);
+       row === nothing && return nothing)
+  end
+  if row === nothing
+    local eq::IR.Equation = partition.equations[i]
+    (eq isa IR.SCALAR_EQUATION && eq.ty isa IR.T_REAL && !(eq.lhs isa IR.TUPLE)) || return nothing
+    local written::LinearRow = LinearRow()
+    linearSides!(written, eq, index, resolve, values) || return nothing
+    row = written
+  end
+  filter!(((_, a),) -> !iszero(a), row.coefficients)
+  any(v::Int -> !isState[v], keys(row.coefficients)) || return nothing
+  return row
+end
+
+"""
+    linearCore!(made, templates, partition, index, isState, resolve, values, shapes, variables) -> Bool
+
+Whether a combination of the linear rows of `partition` can cancel every variable that is no state: false where
+taking out, again and again, a row with such a variable that no other row left reads (it is in no such combination)
+leaves no row (`rowsLeft`). Then `eliminate!` finds no dependent row, and `linearConstraints` none. An unwritten row's
+variables come from its template (`rowTemplate!`) without its row made; the rows read equation by equation
+(`linearRow!`) into `made`, by equation. A heated rod of N cells: 3.3 KB a cell for its rows, their matching and
+their elimination, to find none.
+"""
+function linearCore!(made::Dict{Int, Union{Nothing, LinearRow}}, templates::LinearTemplates, partition::IR.Partition,
+                     index::Dict{Symbol, Int}, isState::BitVector, resolve::Resolver, values::StartValues,
+                     shapes::Union{Nothing, EquationShapes}, variables::IR.VariableSet)::Bool
+  #= each row's variables that are no states, flat: the row r's are entries[starts[r]:(starts[r + 1] - 1)] =#
+  local starts::Vector{Int} = Int[1]
+  local entries::Vector{Int} = Int[]
+  local own::Vector{Int} = Int[]
+  local coefficients::Vector{Rational{Int}} = Rational{Int}[]
+  for i::Int in eachindex(partition.equations)
+    if !isassigned(partition.equations, i)
+      local shape::EquationShape = shapeAt!(shapes::EquationShapes, partition.equations, i)::EquationShape
+      local template::Union{Nothing, LinearTemplate} = isassigned(partition.equations, i) ? nothing :
+        rowTemplate!(templates, shape, i, partition.equations, index, resolve, values, shapes::EquationShapes)
+      if template !== nothing
+        template.linear || continue
+        empty!(own); empty!(coefficients)
+        for (k::Int, a::Rational{Int}) in template.terms
+          local v::Int = index[shape.names[k]]
+          local at::Union{Nothing, Int} = findfirst(==(v), own)
+          at === nothing ? (push!(own, v); push!(coefficients, a)) : (coefficients[at] += a)
+        end
+        local before::Int = length(entries)
+        for (k::Int, v::Int) in enumerate(own)
+          (iszero(coefficients[k]) || isState[v]) || push!(entries, v)
+        end
+        length(entries) > before && push!(starts, length(entries) + 1)
+        continue
+      end
+    end
+    local row::Union{Nothing, LinearRow} = linearRow!(templates, partition, i, index, isState, resolve, values, shapes, variables)
+    made[i] = row
+    row === nothing && continue
+    for v::Int in keys(row.coefficients)
+      isState[v] || push!(entries, v)
+    end
+    push!(starts, length(entries) + 1)
+  end
+  return rowsLeft(starts, entries, length(isState)) > 0
+end
+
+"""
+    rowsLeft(starts, entries, nColumns) -> Int
+
+The number of rows left of those of the columns `entries` (the row r's: `entries[starts[r]:(starts[r + 1] - 1)]`, each
+column once) after taking out, until there is none, a row with a column no other row left has. Linear in the entries:
+per column the number of rows left with it and their indices combined by xor, which is the row of a column with one.
+"""
+function rowsLeft(starts::Vector{Int}, entries::Vector{Int}, nColumns::Int)::Int
+  local nRows::Int = length(starts) - 1
+  local count::Vector{Int} = zeros(Int, nColumns)
+  local rows::Vector{Int} = zeros(Int, nColumns)
+  for r::Int in 1:nRows, k::Int in starts[r]:(starts[r + 1] - 1)
+    count[entries[k]] += 1
+    rows[entries[k]] ⊻= r
+  end
+  local left::Int = nRows
+  local queue::Vector{Int} = Int[v for v in 1:nColumns if count[v] == 1]
+  while !isempty(queue)
+    local v::Int = pop!(queue)
+    count[v] == 1 || continue
+    local r::Int = rows[v]
+    left -= 1
+    for k::Int in starts[r]:(starts[r + 1] - 1)
+      local w::Int = entries[k]
+      count[w] -= 1
+      rows[w] ⊻= r
+      count[w] == 1 && push!(queue, w)
+    end
+  end
+  return left
 end
 
 "Both sides of `eq` added to `row` (`linearTerms!`); false where it is not linear or its reads are not handled."
@@ -316,12 +439,15 @@ function maximumMatching(rows::Vector{Vector{Int}}, nColumns::Int)::Int
   end
   local visited = zeros(Int, nColumns)
   local stamp = 0
+  #= the path as (row, next entry to try) frames; via[c] the row that reached column c in this search (`visited`):
+     both kept over the searches (a Dict a root was 0.6 KB a row of a heated rod) =#
+  local stack = Tuple{Int, Int}[]
+  local via = zeros(Int, nColumns)
   for root in eachindex(rows)
     colOf[root] == 0 || continue
     stamp += 1
-    #= the path as (row, next entry to try) frames; parent[c] the row that reached column c =#
-    local stack = Tuple{Int, Int}[(root, 1)]
-    local via = Dict{Int, Int}()
+    empty!(stack)
+    push!(stack, (root, 1))
     local found = 0
     while !isempty(stack) && found == 0
       local (r, k) = stack[end]
@@ -456,39 +582,14 @@ function linearConstraints(model::IR.Model, partition::IR.Partition;
   local values = StartValues(model.variables, model.functions; parametersOnly = true)
   local rows = LinearRow[]
   local origin = Int[]
-  #= an equation not written (`RowSource`): its linear row from the first of its shape whose references are alike
-     to the terms (`LinearTemplates`), by its own names =#
   local templates::LinearTemplates = LinearTemplates()
+  #= no combination of the rows cancels every variable that is no state: none (`linearCore!`), their rows not made =#
+  local made::Dict{Int, Union{Nothing, LinearRow}} = Dict{Int, Union{Nothing, LinearRow}}()
+  linearCore!(made, templates, partition, index, isState, resolve, values, shapes, model.variables) || return none
   for i::Int in eachindex(partition.equations)
-    if !isassigned(partition.equations, i)
-      local shape::EquationShape = shapeAt!(shapes::EquationShapes, partition.equations, i)::EquationShape
-      if !isassigned(partition.equations, i)
-        local made::Union{Nothing, LinearRow} = templateRow!(templates, shape, i, partition.equations, index, resolve, values,
-                                                             shapes::EquationShapes, model.variables)
-        made === nothing && continue
-        filter!(((_, a),) -> !iszero(a), made.coefficients)
-        any(v -> !isState[v], keys(made.coefficients)) || continue
-        push!(rows, made)
-        push!(origin, i)
-        continue
-      end
-    end
-    local eq::IR.Equation = partition.equations[i]
-    (eq isa IR.SCALAR_EQUATION && eq.ty isa IR.T_REAL && !(eq.lhs isa IR.TUPLE)) || continue
-    local row = LinearRow()
-    #= an equation whose reads the structure does not handle (an array constructor over a range that is not
-       constant: MSL Media's ideal gas mixtures) is no linear row; reduceIndex! decides about it =#
-    local linear = try
-      linearTerms!(row, eq.lhs, 1 // 1, index, resolve, values, ContinuousReads(eq.lhs, resolve), 1) &&
-        linearTerms!(row, eq.rhs, -1 // 1, index, resolve, values, ContinuousReads(eq.rhs, resolve), 1)
-    catch err
-      err isa NotHandled || rethrow()
-      false
-    end
-    linear || continue
-    filter!(((_, a),) -> !iszero(a), row.coefficients)
-    #= a row of states only is a constraint the structure shows =#
-    any(v -> !isState[v], keys(row.coefficients)) || continue
+    local row::Union{Nothing, LinearRow} = haskey(made, i) ? made[i] :
+      linearRow!(templates, partition, i, index, isState, resolve, values, shapes, model.variables)
+    row === nothing && continue
     push!(rows, row)
     push!(origin, i)
   end

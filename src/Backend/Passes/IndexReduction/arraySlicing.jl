@@ -830,8 +830,9 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
   for v in model.variables
     if v.name in split
       #= a loop, not a closure: it would box the reassigned view =#
+      #= copies: the model's variables are changed in place (the commit), the views' shared (`scalarVariables`) =#
       for n::Symbol in E.elements[v.name]
-        push!(kept, view.model.variables[n])
+        push!(kept, variableCopy(view.model.variables[n]))
       end
     else
       push!(kept, v)

@@ -65,12 +65,14 @@ ShapeClass(lhs::IR.Expression, rhs::IR.Expression, names::Vector{Symbol}) =
 
 An equation's shape: its class and its own references `names` (the k-th is the class's k-th renamed), of the sides
 `lhs`, `rhs` it had when asked: an equation changed in place since has other sides, and its shape is taken again.
+An object of its own (mutable, its fields constant): asked for through `Union{Nothing, EquationShape}` about 20 times
+a row over the passes, an immutable one was boxed at each (a heated rod: 1.9 KB a cell).
 """
-struct EquationShape
-  class::ShapeClass
-  names::Vector{Symbol}
-  lhs::IR.Expression
-  rhs::IR.Expression
+mutable struct EquationShape
+  const class::ShapeClass
+  const names::Vector{Symbol}
+  const lhs::IR.Expression
+  const rhs::IR.Expression
 end
 
 """

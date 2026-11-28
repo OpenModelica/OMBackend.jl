@@ -94,9 +94,11 @@ A body that is not `regular` (a whole record or array passed to a function, a si
 iterators instead (`namingIterators`; `others`: the rest, both sorted): its iterations that differ only in those are
 one another renamed (`RenamedRows`, by the others' values in `renamed`; `learning`: being found, `nothing`: written).
 `specializes`: whether its renamings are still tried from the body (`specializedRenaming`; false once one is not).
+`head`: the type, source and attributes of its element equations (`rowHead`), made once.
 """
 mutable struct LazyBody
   const body::IR.SCALAR_EQUATION
+  const head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes}
   const fixed::Vector{Symbol}
   const arrays::Vector{Symbol}
   const sizes::Vector{Vector{Int}}
@@ -157,7 +159,7 @@ The element variables an element view made of a variable (`scalarVariables`; of 
 between the views of one reduction (`ElementCache`) with what they were made of: the variable's type, kind, binding,
 attributes, direction, protection and connector kind; its elements then (`own`); and, of every name its binding,
 attributes and kind read, the elements of the array of that name then and its structural value then (`arrays`,
-`structural`). Another view takes copies of `made` where all of that is the same (`sameAsMade`): scalarizing the
+`structural`). Another view takes `made` where all of that is the same (`sameAsMade`): scalarizing the
 attributes of each element was 56 MiB a view of EngineV6.
 """
 struct ElementVariables
@@ -898,7 +900,7 @@ The value of the Integer subscript expression `e` at the iterators `values`, whe
 `+`, `-` and `*` (`i`, `i + 1`, `2 * j - 1`): what `substituteIterators` and `foldInteger` give, without building the
 expression. `nothing` for another (a range's element, a parameter).
 """
-function iteratorIndex(e::IR.Expression, values::IteratorValues)::Union{Nothing, Int}
+function iteratorIndex(@nospecialize(e::IR.Expression), values::IteratorValues)::Union{Nothing, Int}
   e isa IR.INTEGER && return e.value
   if e isa IR.CREF
     (length(e.cref.parts) == 1 && !IR.hasSubscripts(e.cref)) || return nothing
@@ -1367,7 +1369,9 @@ scalarOptional(e::IR.Expression, E::Elements)::IR.Expression = scalarExpression(
 The variables with each array variable as its elements, in its place: of the element's type, kind
 (`elementKind`), binding and attributes (`ElementValue`, scalarized once per array); the scalar variables, and the
 arrays whose elements are variables already, as new variables of the same fields (their bindings and attributes
-reading arrays by the elements).
+reading arrays by the elements). The views that share an `ElementCache` share the element variables themselves (a
+heated rod: 22 variables made a cell, as copies; 9 so): nothing changes a view's variable in place, and one that
+becomes the model's is a copy (`splitArrays!`: the commit changes the model's).
 """
 function scalarVariables(variables::IR.VariableSet, E::Elements)::IR.VariableSet
   local out = IR.VariableSet()
@@ -1376,15 +1380,12 @@ function scalarVariables(variables::IR.VariableSet, E::Elements)::IR.VariableSet
     #= as an earlier view of the reduction made them, where the variable and what it reads are as then =#
     local kept::Union{Nothing, ElementVariables} = shared === nothing ? nothing : get(shared.variables, v, nothing)
     if kept !== nothing && sameAsMade(kept, v, E)
-      for x::IR.Variable in kept.made
-        push!(out, variableCopy(x))
-      end
+      foreach((x::IR.Variable) -> push!(out, x), kept.made)
       continue
     end
     local made::Vector{IR.Variable} = elementVariables(v, E)
     foreach((x::IR.Variable) -> push!(out, x), made)
-    #= kept as copies: a view's variables can become the model's (`splitArrays!`), which the commit changes =#
-    shared === nothing || (shared.variables[v] = madeOf(v, E, IR.Variable[variableCopy(x) for x in made]))
+    shared === nothing || (shared.variables[v] = madeOf(v, E, made))
   end
   return out
 end
@@ -2051,7 +2052,7 @@ function renamedBody(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Eleme
   local naming::Vector{Symbol} = namingIterators(eq, values)
   isempty(naming) && return nothing
   local others::Vector{Symbol} = sort!(Symbol[n for n in keys(values) if !(n in naming)])
-  return LazyBody(eq, Symbol[], Symbol[], Vector{Int}[], Vector{IR.Expression}[],
+  return LazyBody(eq, (eq.ty, eq.source, unlinked(eq.attributes)), Symbol[], Symbol[], Vector{Int}[], Vector{IR.Expression}[],
                   Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(), nothing, false, naming, others,
                   Dict{Vector{Int}, Union{Nothing, RenamedRows}}(), Dict{Vector{Int}, RowLearning}(), true)
 end
@@ -2122,7 +2123,8 @@ function regularBody(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Eleme
   IR.mapExpTopDown(reference, eq.lhs)
   IR.mapExpTopDown(reference, eq.rhs)
   regular[] || return nothing
-  return LazyBody(eq, fixed, arrays, sizes, subscripts, Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(), nothing,
+  return LazyBody(eq, (eq.ty, eq.source, unlinked(eq.attributes)), fixed, arrays, sizes, subscripts,
+                  Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(), nothing,
                   true, Symbol[], Symbol[], Dict{Vector{Int}, Union{Nothing, RenamedRows}}(), Dict{Vector{Int}, RowLearning}(), false)
 end
 
@@ -2633,8 +2635,7 @@ function rowHead(view::Scalarized, j::Int)::Tuple{IR.ModelicaType, IR.Source, IR
     local eq::IR.SCALAR_EQUATION = equations[j]::IR.SCALAR_EQUATION
     return (eq.ty, eq.source, eq.attributes)
   end
-  local body::IR.SCALAR_EQUATION = first(lazyRow(view, j)).body
-  return (body.ty, body.source, unlinked(body.attributes))
+  return first(lazyRow(view, j)).head
 end
 
 "Whether `model` has a continuous-time array variable (not a parameter's or a constant's)."
