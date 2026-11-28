@@ -2320,25 +2320,69 @@ expression as written; a slice's part (`T_SLICE`) with its inner subscripts firs
 """
 function flatName(parts::Vector{CrefPart})::Symbol
   length(parts) == 1 && isempty(parts[1].subscripts) && !(parts[1].ty isa T_SLICE) && return parts[1].name
-  #= sized for most names (`unsubscriptedFlatName`), the bytes made a Symbol as they are =#
-  local io::IOBuffer = IOBuffer(; sizehint = 128)
-  for (i::Int, p::CrefPart) in enumerate(parts)
-    i > 1 && write(io, '.')
-    print(io, p.name)
-    if p.ty isa T_SLICE
-      write(io, '[')
-      join(io, (p.ty::T_SLICE).inner, ',')
-      write(io, ']')
+  #= the bytes written into the task's buffer and made a Symbol as they are (`NameBytes`) =#
+  local io::NameBytes = nameBytes()
+  io.busy = true
+  try
+    for (i::Int, p::CrefPart) in enumerate(parts)
+      i > 1 && write(io, UInt8('.'))
+      write(io, p.name)
+      local ty::ModelicaType = p.ty
+      ty isa T_SLICE && _writeInner(io, ty.inner)
+      isempty(p.subscripts) && continue
+      write(io, UInt8('['))
+      for (j::Int, sub::Subscript) in enumerate(p.subscripts)
+        j > 1 && write(io, UInt8(','))
+        _printSubscriptInName(io, sub)
+      end
+      write(io, UInt8(']'))
     end
-    isempty(p.subscripts) && continue
-    write(io, '[')
-    for (j::Int, sub::Subscript) in enumerate(p.subscripts)
-      j > 1 && write(io, ',')
-      _printSubscriptInName(io, sub)
-    end
-    write(io, ']')
+    return Symbol(io.bytes)
+  finally
+    io.busy = false
   end
-  return Symbol(take!(io))
+end
+
+"""
+    NameBytes
+
+The bytes of a name being written (`flatName`, `unsubscriptedFlatName`): an IO over a byte vector kept per task
+(`nameBytes`) and written again for the next name, the bytes made a Symbol as they are. An IOBuffer a name was its
+object and its memory, 250 B (a heated rod: 1.3 KB a cell for its elements' names; a rod chain: 34 KB a mass).
+`busy`: a name is being written into it (a name written while another is takes a buffer of its own).
+"""
+mutable struct NameBytes <: IO
+  const bytes::Vector{UInt8}
+  busy::Bool
+end
+
+Base.write(io::NameBytes, b::UInt8)::Int = (push!(io.bytes, b); 1)
+
+function Base.unsafe_write(io::NameBytes, p::Ptr{UInt8}, n::UInt)::UInt
+  local bytes::Vector{UInt8} = io.bytes
+  local at::Int = length(bytes)
+  resize!(bytes, at + Int(n))
+  GC.@preserve bytes unsafe_copyto!(pointer(bytes, at + 1), p, n)
+  return n
+end
+
+"The task's `NameBytes`, emptied; a new one while that is being written into."
+function nameBytes()::NameBytes
+  local io::NameBytes = get!(() -> NameBytes(sizehint!(UInt8[], 256), false), task_local_storage(), :OMJLIR_NameBytes)::NameBytes
+  io.busy && return NameBytes(sizehint!(UInt8[], 128), false)
+  empty!(io.bytes)
+  return io
+end
+
+"The inner subscripts of a slice's part into a name: `[2,1]`."
+function _writeInner(io::NameBytes, inner::Vector{Int})::Nothing
+  write(io, UInt8('['))
+  for (j::Int, k::Int) in enumerate(inner)
+    j > 1 && write(io, UInt8(','))
+    _writeDecimal(io, k)
+  end
+  write(io, UInt8(']'))
+  return nothing
 end
 
 """
@@ -2349,23 +2393,24 @@ group's name, a slice's part with its inner subscripts), written from the parts 
 asks it of most references it meets: MSL EngineV6, 22878 a walk of its equations, 1.1 KB each made, 355 B written).
 """
 function unsubscriptedFlatName(parts::Vector{CrefPart})::Symbol
-  #= EngineV6: 86 bytes a name on average; the bytes made a Symbol as they are (no String) =#
-  local io::IOBuffer = IOBuffer(; sizehint = 128)
-  for (i::Int, p::CrefPart) in enumerate(parts)
-    i > 1 && write(io, '.')
-    local ty::ModelicaType = p.ty
-    if ty isa T_MEMBER
-      print(io, ty.group)
-      continue
+  #= EngineV6: 86 bytes a name on average; the bytes made a Symbol as they are (no String, `NameBytes`) =#
+  local io::NameBytes = nameBytes()
+  io.busy = true
+  try
+    for (i::Int, p::CrefPart) in enumerate(parts)
+      i > 1 && write(io, UInt8('.'))
+      local ty::ModelicaType = p.ty
+      if ty isa T_MEMBER
+        write(io, ty.group)
+        continue
+      end
+      write(io, p.name)
+      ty isa T_SLICE && _writeInner(io, ty.inner)
     end
-    print(io, p.name)
-    if ty isa T_SLICE
-      write(io, '[')
-      join(io, ty.inner, ',')
-      write(io, ']')
-    end
+    return Symbol(io.bytes)
+  finally
+    io.busy = false
   end
-  return Symbol(take!(io))
 end
 
 function _printSubscriptInName(io::IO, s::INDEX)

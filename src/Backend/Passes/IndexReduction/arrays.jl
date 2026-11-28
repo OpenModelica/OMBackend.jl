@@ -1424,11 +1424,17 @@ function elementVariables(v::IR.Variable, E::Elements)::Vector{IR.Variable}
     (elementValue(v.binding, v, E), elementValue(a.start, v, E), elementValue(a.fixed, v, E), elementValue(a.nominal, v, E),
      elementValue(a.min, v, E), elementValue(a.max, v, E))
   local own::ArrayElements = E.arrays[v.name]
+  sizehint!(out, length(own.names))
+  #= the attributes of the element before, where this one's are the same values (`each start = 0`): one object =#
+  local before::Union{Nothing, IR.VariableAttributes} = nothing
   for (k::Int, name::Symbol) in enumerate(own.names)
     local index::Vector{Int} = own.indices[k]
-    local attributes = IR.VariableAttributes(valueAt(start, index, E), valueAt(fixed, index, E), valueAt(nominal, index, E),
-                                             valueAt(low, index, E), valueAt(high, index, E), a.unit, a.displayUnit,
-                                             a.quantity, a.stateSelect)
+    local (s, f, n, l, h) = (valueAt(start, index, E), valueAt(fixed, index, E), valueAt(nominal, index, E),
+                             valueAt(low, index, E), valueAt(high, index, E))
+    local attributes::IR.VariableAttributes =
+      (before !== nothing && before.start === s && before.fixed === f && before.nominal === n && before.min === l && before.max === h) ?
+      before : IR.VariableAttributes(s, f, n, l, h, a.unit, a.displayUnit, a.quantity, a.stateSelect)
+    before = attributes
     push!(out, IR.Variable(own.crefs[k], element, elementKind(v.kind, index, E), valueAt(binding, index, E), attributes,
                            v.direction, v.isProtected, v.connector, v.source, v.origin))
   end
@@ -2016,8 +2022,9 @@ function scalarEquationsOf!(out::Vector{IR.Equation}, origins::Vector{EquationOr
     entry = cache[eq] = (mine, where)
   end
   append!(out, entry[1])
+  #= the origins as kept where the equation is the `i`-th as it was then (no object a row a view) =#
   for o::EquationOrigin in entry[2]
-    push!(origins, EquationOrigin(i, o.path, o.iteration, o.element))
+    push!(origins, o.equation == i ? o : EquationOrigin(i, o.path, o.iteration, o.element))
   end
   return nothing
 end

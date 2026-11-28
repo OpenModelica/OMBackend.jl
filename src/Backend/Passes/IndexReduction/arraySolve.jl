@@ -252,10 +252,18 @@ function solvedTemplate(body::IR.SCALAR_EQUATION, iterators::Vector{Symbol}, row
                         functions::Dict{Symbol, IR.ModelicaFunction})::SolvedTemplate
   local canonical::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION(canonicalReferences(body.lhs, E, model.variables), canonicalReferences(body.rhs, E, model.variables),
                                        body.ty, body.source, body.attributes)
-  local valuesAt::Function = (r::Int) -> Dict{Symbol, Int}(zip(iterators, view.origins[r].iteration))
+  #= the iterators' values at a row: one table filled again at each row (read before the next is asked for) =#
+  local rowValues::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  local valuesAt::Function = (r::Int) -> begin
+    local iteration::Vector{Int} = view.origins[r].iteration
+    for (k::Int, it::Symbol) in enumerate(iterators)
+      rowValues[it] = iteration[k]
+    end
+    return rowValues
+  end
   local (r1::Int, d1::Symbol) = rows[1]
   local candidates::Dict{Symbol, IR.CREF} = Dict{Symbol, IR.CREF}()
-  local values1::Dict{Symbol, Int} = valuesAt(r1)
+  local values1::Dict{Symbol, Int} = Dict{Symbol, Int}(zip(iterators, view.origins[r1].iteration))
   for side in (canonical.lhs, canonical.rhs)
     IR.foreachExp(x::IR.Expression -> ((x isa IR.CREF && isElementAt(x, values1, d1, E)) && (candidates[x.cref.name] = x); nothing), side)
   end
