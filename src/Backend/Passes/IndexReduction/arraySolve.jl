@@ -729,16 +729,14 @@ function shareLazyBodies!(lazy::IdDict{IR.Equation, Union{Nothing, LazyBody}}, c
 end
 
 """
-    sameUnwrittenRow(shapes, a, b, j) -> Bool
-
-Whether the `j`-th equations of `a` and `b` are both unwritten and of one shape with the same names (`shapeAt!`): the
-same equation, not written to be compared.
+Whether the `j`-th equations of `a` and `b`, not both written, are of one shape with the same names (`shapeAt!`):
+the same equation (each its class's first renamed by those names), compared without writing an unwritten one.
 """
-function sameUnwrittenRow(shapes::Union{Nothing, EquationShapes}, a::Vector{IR.Equation}, b::Vector{IR.Equation}, j::Int)::Bool
-  (shapes === nothing || isassigned(a, j) || isassigned(b, j)) && return false
+function sameRowShape(shapes::Union{Nothing, EquationShapes}, a::Vector{IR.Equation}, b::Vector{IR.Equation}, j::Int)::Bool
+  (shapes === nothing || (isassigned(a, j) && isassigned(b, j))) && return false
   local sa::Union{Nothing, EquationShape} = shapeAt!(shapes, a, j)
   local sb::Union{Nothing, EquationShape} = shapeAt!(shapes, b, j)
-  (isassigned(a, j) || isassigned(b, j) || sa === nothing || sb === nothing) && return false
+  (sa === nothing || sb === nothing) && return false
   return sa.class === sb.class && sa.names == sb.names
 end
 
@@ -805,7 +803,9 @@ function solvedInArraysOnce(model::IR.Model, view::Scalarized, solution::Derivat
     E.rows === nothing || shareLazyBodies!(E.lazy, eq, partition.equations[i])
   end
   local shapes::Union{Nothing, EquationShapes} = E.rows
-  substituteDerivatives!(elementPartition, solution, view.model.variables; shapes)
+  #= the rows of the element view kept unwritten with values put in (by shape: `SubstitutedRows`) =#
+  local substitutedRows::BitVector = falses(length(elementPartition.equations))
+  substituteDerivatives!(elementPartition, solution, view.model.variables; shapes, substituted = substitutedRows)
   #= the solved model has the model's variables: the view's tables are its own; its unwritten rows stood for by a
      view of their own (`scalarized`, the element view's variables) =#
   local (minePartition::IR.Partition, mineOrigins::Vector{EquationOrigin}, mineStarts::Vector{Int}) =
@@ -819,11 +819,11 @@ function solvedInArraysOnce(model::IR.Model, view::Scalarized, solution::Derivat
     throw(NotHandled("derivatives solved in array form: $(length(mine)) element equations, the element view $(length(elementPartition.equations))"))
   #= scalar and if-equations folded (`sameEquation`: a whole array's value written out per element, `{0, 0, 0}[1] * r`);
      two unwritten rows of an equation left as it was are the view's row (`shareLazyBodies!`), of another by their
-     shapes (`sameUnwrittenRow`) =#
+     shapes (`sameRowShape`; written or not) =#
   local viewRows::Vector{IR.Equation} = elementPartition.equations
   for j::Int in eachindex(mine)
-    (!isassigned(mine, j) && !isassigned(viewRows, j) && left[view.origins[j].equation]) && continue
-    sameUnwrittenRow(shapes, mine, viewRows, j) && continue
+    (!isassigned(mine, j) && !isassigned(viewRows, j) && left[view.origins[j].equation] && !substitutedRows[j]) && continue
+    sameRowShape(shapes, mine, viewRows, j) && continue
     local a::IR.Equation = equationAt!(shapes, mine, j)
     local b::IR.Equation = equationAt!(shapes, elementPartition.equations, j)
     (a isa Union{IR.SCALAR_EQUATION, IR.IF_EQUATION} ? sameEquation(a, b) : string(a) == string(b)) ||

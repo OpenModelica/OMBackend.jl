@@ -814,27 +814,168 @@ shape table of the partition's unwritten equations: one that reads no solved der
 substitution changes nothing), a definition takes its row's source and attributes (`rowHead`).
 """
 function substituteDerivatives!(partition::IR.Partition, solution::DerivativeSolution, variables::IR.VariableSet;
-                                shapes::Union{Nothing, EquationShapes} = nothing)::Vector{Symbol}
+                                shapes::Union{Nothing, EquationShapes} = nothing,
+                                substituted::BitVector = falses(0))::Vector{Symbol}
   local resolved::Dict{Symbol, IR.Expression} = solution.resolved
   local definitions::Dict{Int, Symbol} = Dict{Int, Symbol}(solution.equationOf[d] => d for d in keys(resolved))
   local substitute = (@nospecialize(x::IR.Expression)) ->
                        (x isa IR.CREF && haskey(resolved, x.cref.name)) ? substitutable(x, resolved[x.cref.name]) : x
   local equations::Vector{IR.Equation} = partition.equations
+  local source::Union{Nothing, RowSource} = rowSource(shapes, equations)
+  local rows::Union{Nothing, SubstitutedRows} = source === nothing ? nothing :
+    SubstitutedRows(Vector{EquationShape}(undef, length(equations)), Dict{SubstitutionKey, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(),
+                    Dict{Symbol, Union{Nothing, EquationShape}}(), EquationShapes())
   for i::Int in eachindex(equations)
     local d::Union{Nothing, Symbol} = get(definitions, i, nothing)
+    local key::Union{Nothing, Tuple{SubstitutionKey, Vector{Symbol}}} = nothing
     if !isassigned(equations, i)
+      local head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes} = rowHead(source::RowSource, i)
       if d !== nothing
-        local head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes} = rowHead((shapes::EquationShapes).sources[equations], i)
+        key = head[1] isa IR.T_REAL ? substitutionKey(rows::SubstitutedRows, nothing, Symbol[d], d, resolved, variables, shapes::EquationShapes, head) : nothing
+        (key !== nothing && keptSubstituted!(rows::SubstitutedRows, key, i)) && (substituted[i] = true; continue)
         equations[i] = IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), resolved[d], IR.T_REAL(), head[2], head[3])
+        key === nothing || learnSubstituted!(rows::SubstitutedRows, key, equations[i], shapes::EquationShapes)
         continue
       end
       local shape::EquationShape = shapeAt!(shapes::EquationShapes, equations, i)::EquationShape
-      (isassigned(equations, i) || any(n::Symbol -> haskey(resolved, n), shape.names)) || continue
+      if !isassigned(equations, i)
+        if !any(n::Symbol -> haskey(resolved, n), shape.names)
+          (rows::SubstitutedRows).shapes[i] = shape
+          continue
+        end
+        key = substitutionKey(rows::SubstitutedRows, shape.class, shape.names, nothing, resolved, variables, shapes::EquationShapes, head)
+        (key !== nothing && keptSubstituted!(rows::SubstitutedRows, key, i)) && (substituted[i] = true; continue)
+      end
       equationAt!(shapes, equations, i)
     end
     local eq::IR.Equation = equations[i]
     equations[i] = d === nothing ? IR.mapEquation!(substitute, eq) :
       IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), resolved[d], IR.T_REAL(), eq.source, eq.attributes)
+    key === nothing || learnSubstituted!(rows::SubstitutedRows, key, equations[i], shapes::EquationShapes)
   end
+  #= the rows kept unwritten stood for by their substituted shapes (`DerivedRows`) =#
+  rows === nothing || allWritten(equations) ||
+    rowsOf!(shapes::EquationShapes, equations, DerivedRows(source::RowSource, (rows::SubstitutedRows).shapes, variables))
   return sort(collect(keys(resolved)))
+end
+
+"""
+The key of a row's substituted shape (`substituteDerivatives!` by shape): the row's class (`nothing`: a definition
+`d = value`), the class positions of its solved derivatives (a definition: none), the classes of their values (their
+shapes in `SubstitutedRows.values`; a value too large to put in, `substitutable`, by its class too: it is so for the
+class), and the pattern of equal names among the substituted row's names (`substitutedNames`: each name's first
+position). Two rows of one key are one another renamed: the first written fixes the class.
+"""
+const SubstitutionKey = Tuple{Union{Nothing, ShapeClass}, Vector{Int}, Vector{ShapeClass}, Vector{Int}}
+
+"""
+    SubstitutedRows(shapes, classes, valueShapes, values)
+
+The rows `substituteDerivatives!` keeps unwritten: by row its shape (`shapes`: substituted, or the row's own where it
+reads no solved derivative), the class and the slots of each key (`SubstitutionKey`; `nothing`: its rows written),
+the shapes of the solved derivatives' values (`valueShapes`, by name; `nothing`: none), in a table of their own
+(`values`). MSL EngineV6: the final check wrote 1152 rows to put values in, one element at a time.
+"""
+struct SubstitutedRows
+  shapes::Vector{EquationShape}
+  classes::Dict{SubstitutionKey, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}
+  valueShapes::Dict{Symbol, Union{Nothing, EquationShape}}
+  values::EquationShapes
+end
+
+"The shape of the solved value of `n` (as the right side of `0 = value`), once; `nothing` for none."
+function valueShape!(rows::SubstitutedRows, n::Symbol, resolved::Dict{Symbol, IR.Expression},
+                     head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes})::Union{Nothing, EquationShape}
+  haskey(rows.valueShapes, n) && return rows.valueShapes[n]
+  local shape::Union{Nothing, EquationShape} =
+    shapeOf!(rows.values, IR.SCALAR_EQUATION(IR.REAL(0.0), resolved[n], IR.T_REAL(), head[2], head[3]))
+  rows.valueShapes[n] = shape
+  return shape
+end
+
+"""
+    substitutionKey(rows, class, names, d, resolved, variables, shapes, head) -> Union{Nothing, Tuple{SubstitutionKey, Vector{Symbol}}}
+
+The key of a row of the class `class` and the names `names` with the solved derivatives' values put in (`d`: the
+definition of `d` instead), and the substituted row's names (`substitutedNames`): a name that is no solved
+derivative, then a value's names where it is put in, its own where not (`substitutable`). `nothing` where a value has
+no shape or a name no reference to name it by (`referenceOf`): the row is written.
+"""
+function substitutionKey(rows::SubstitutedRows, class::Union{Nothing, ShapeClass}, names::Vector{Symbol},
+                         d::Union{Nothing, Symbol}, resolved::Dict{Symbol, IR.Expression}, variables::IR.VariableSet,
+                         shapes::EquationShapes, head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes})::Union{Nothing, Tuple{SubstitutionKey, Vector{Symbol}}}
+  local positions::Vector{Int} = Int[]
+  local classes::Vector{ShapeClass} = ShapeClass[]
+  local list::Vector{Symbol} = Symbol[]
+  for (k::Int, n::Symbol) in enumerate(names)
+    (haskey(variables, n) || haskey(shapes.crefs, n)) || return nothing
+    if !haskey(resolved, n)
+      push!(list, n)
+      continue
+    end
+    local value::Union{Nothing, EquationShape} = valueShape!(rows, n, resolved, head)
+    value === nothing && return nothing
+    push!(positions, k)
+    push!(classes, value.class)
+    #= a definition reads its value whole; another row the value put in where it is small enough =#
+    if d !== nothing
+      push!(list, n)
+      append!(list, value.names)
+    elseif expressionLargerThan(resolved[n], SUBSTITUTED_VALUE_NODE_LIMIT)
+      push!(list, n)
+    else
+      append!(list, value.names)
+    end
+  end
+  for n::Symbol in list
+    (haskey(variables, n) || haskey(shapes.crefs, n)) || return nothing
+  end
+  local pattern::Vector{Int} = Vector{Int}(undef, length(list))
+  for t::Int in eachindex(list)
+    local first::Int = t
+    for m::Int in 1:(t - 1)
+      list[m] === list[t] && (first = m; break)
+    end
+    pattern[t] = first
+  end
+  return ((class, positions, classes, pattern), list)
+end
+
+"""
+    keptSubstituted!(rows, key, i) -> Bool
+
+Whether the `i`-th row, of the key `key` (`substitutionKey`), stays unwritten: its key's class known, its shape that
+class with the row's own names in the class's order (by the key's slots). False for a key not met yet (the row is
+written, `learnSubstituted!`) or one whose rows are written.
+"""
+function keptSubstituted!(rows::SubstitutedRows, key::Tuple{SubstitutionKey, Vector{Symbol}}, i::Int)::Bool
+  local found::Union{Nothing, Tuple{ShapeClass, Vector{Int}}} = get(rows.classes, key[1], nothing)
+  found === nothing && return false
+  local (class::ShapeClass, slots::Vector{Int}) = found
+  local own::Vector{Symbol} = Vector{Symbol}(undef, length(class.names))
+  for (t::Int, n::Symbol) in enumerate(key[2])
+    own[slots[t]] = n
+  end
+  rows.shapes[i] = EquationShape(class, own, class.lhs, class.rhs)
+  return true
+end
+
+"""
+    learnSubstituted!(rows, key, eq, shapes)
+
+The class of the key `key` from its first row `eq`, written with the values put in: its shape, and the position
+among the shape's names of each of the row's substituted names (slots). A key whose written row does not name exactly
+those names (one to one) has its rows written (`nothing`).
+"""
+function learnSubstituted!(rows::SubstitutedRows, key::Tuple{SubstitutionKey, Vector{Symbol}}, @nospecialize(eq::IR.Equation),
+                           shapes::EquationShapes)::Nothing
+  haskey(rows.classes, key[1]) && return nothing
+  local shape::Union{Nothing, EquationShape} = shapeOf!(shapes, eq)
+  if shape === nothing
+    rows.classes[key[1]] = nothing
+    return nothing
+  end
+  local slots::Vector{Int} = Int[IR.shapePosition(shape.names, n) for n in key[2]]
+  rows.classes[key[1]] = (all(>(0), slots) && length(unique(slots)) == length(shape.names)) ? (shape.class, slots) : nothing
+  return nothing
 end
