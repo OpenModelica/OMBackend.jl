@@ -218,18 +218,24 @@ into an array of `E` by known subscripts by the table (`directPosition`), one by
 reference (`elementReference`: what `equationExpression` makes of it at any values; MSL EngineV6: 5028 of the 7705
 references of its templates' bodies, elements split into variables of their own, `R.T[2,3]`).
 """
-function isElementAt(x::IR.CREF, values::Dict{Symbol, Int}, d::Symbol, E::Elements)::Bool
-  IR.hasSubscripts(x.cref) || return x.cref.name === d
+isElementAt(x::IR.CREF, values::Dict{Symbol, Int}, d::Symbol, E::Elements)::Bool = elementNameAt(x, values, E) === d
+
+"The element (or scalar) the body's reference `x` is at the iterators' values `values` (`isElementAt`); `NO_ELEMENT_NAME` for none."
+function elementNameAt(x::IR.CREF, values::Dict{Symbol, Int}, E::Elements)::Symbol
+  IR.hasSubscripts(x.cref) || return x.cref.name
   local array::Symbol = arrayNameOf(x.cref, E)
   local k::Int = directPosition(x, array, values, E)
-  k == 0 || return E.elements[array][k] === d
+  k == 0 || return E.elements[array][k]
   if hasLiteralSubscripts(x.cref)
     local element::IR.Expression = elementReference(x, E)
-    return element isa IR.CREF && element.cref.name === d
+    return element isa IR.CREF ? element.cref.name : NO_ELEMENT_NAME
   end
   local scalar::IR.Expression = equationExpression(x, values, E)
-  return scalar isa IR.CREF && scalar.cref.name === d
+  return scalar isa IR.CREF ? scalar.cref.name : NO_ELEMENT_NAME
 end
+
+"No element (`elementNameAt`)."
+const NO_ELEMENT_NAME = Symbol("")
 
 """
     solvedTemplate(body, iterators, rows, view, E, model, functions) -> SolvedTemplate
@@ -319,40 +325,412 @@ function rowLiteral(c::IR.Expression, rows::Vector{Pair{Int, Symbol}}, valuesAt:
 end
 
 """
-    resolvedTemplates(templates, E, small) -> Dict{Symbol, IR.Expression}
+    PieceReads(equations, templates)
+
+The references into arrays solved in pieces whose piece's value is put in (`pieceReads`), each with its piece: by the
+partition's equation they are in, and by the template whose value they are in.
+"""
+struct PieceReads
+  equations::Dict{Tuple{Int, IR.CREF}, Symbol}
+  templates::Dict{Tuple{Symbol, IR.CREF}, Symbol}
+end
+
+PieceReads() = PieceReads(Dict{Tuple{Int, IR.CREF}, Symbol}(), Dict{Tuple{Symbol, IR.CREF}, Symbol}())
+
+"""
+    RolledReads(equations, templates)
+
+The references that read another one-element piece of an array at each iteration (`pieceReads`), by array: those of
+the partition's equations (by equation) and those of the templates' values (by template). Their array's value is
+rolled (`rolledTemplate!`) and put in there.
+"""
+struct RolledReads
+  equations::Dict{Symbol, Vector{Tuple{Int, IR.CREF}}}
+  templates::Dict{Symbol, Vector{Tuple{Symbol, IR.CREF}}}
+end
+
+RolledReads() = RolledReads(Dict{Symbol, Vector{Tuple{Int, IR.CREF}}}(), Dict{Symbol, Vector{Tuple{Symbol, IR.CREF}}}())
+
+"The arrays of `rolling`, sorted."
+rolledArrays(rolling::RolledReads)::Vector{Symbol} = sort!(collect(union(keys(rolling.equations), keys(rolling.templates))))
+
+"The array `a` out of `rolling`, its references out of `pieces` (`rolledSolution`: an array that does not roll)."
+function dropRolled!(rolling::RolledReads, pieces::PieceReads, a::Symbol)::Nothing
+  foreach(k::Tuple{Int, IR.CREF} -> delete!(pieces.equations, k), get(rolling.equations, a, Tuple{Int, IR.CREF}[]))
+  foreach(k::Tuple{Symbol, IR.CREF} -> delete!(pieces.templates, k), get(rolling.templates, a, Tuple{Symbol, IR.CREF}[]))
+  delete!(rolling.equations, a)
+  delete!(rolling.templates, a)
+  return nothing
+end
+
+"""
+    resolvedTemplates(templates, E, small, pieces, rolling, pieceOf, rolled) -> Dict{Symbol, IR.Expression}
 
 Each template's value with the solved derivatives it reads replaced by theirs, in dependency order (`resolvedValues`
 in array form: a value read at its reference's subscripts, `instantiated`); those in a cycle, and those that read one,
 left out. A value stays a reference where the element view's values are larger than `SUBSTITUTED_VALUE_NODE_LIMIT`
 nodes (`small`: the solved derivatives whose values are put in): the template's size counts the iterators'
-subscripts, which the elements do not have.
+subscripts, which the elements do not have. A piece's value where `pieces` has the reference (`templateRead`). An
+array of `rolling` is rolled once its elements' pieces (`pieceOf`) have their values (`rolledTemplate!`, into
+`rolled`: its template with its value), before the templates that read it (`pieces`: under `rolledPieceName`); one
+that does not roll is not in `rolled`, and its readers are left out.
 """
-function resolvedTemplates(templates::Dict{Symbol, SolvedTemplate}, E::Elements, small::Set{Symbol})::Dict{Symbol, IR.Expression}
+function resolvedTemplates(templates::Dict{Symbol, SolvedTemplate}, E::Elements, small::Set{Symbol},
+                           pieces::PieceReads, rolling::RolledReads = RolledReads(),
+                           pieceOf::Dict{Symbol, Symbol} = Dict{Symbol, Symbol}(),
+                           rolled::Dict{Symbol, SolvedTemplate} = Dict{Symbol, SolvedTemplate}())::Dict{Symbol, IR.Expression}
   local reads::Dict{Symbol, Set{Symbol}} = Dict{Symbol, Set{Symbol}}()
   for (target, t) in templates
     local r::Set{Symbol} = Set{Symbol}()
-    IR.foreachExp(x::IR.Expression -> (local s::Union{Nothing, Symbol} = solvedTarget(x, E, templates); s === nothing || push!(r, s); nothing),
+    IR.foreachExp(x::IR.Expression -> (local s::Union{Nothing, Symbol} = templateRead(x, target, E, templates, pieces); s === nothing || push!(r, s); nothing),
                   t.value)
     reads[target] = r
   end
-  local readers::Dict{Symbol, Vector{Symbol}} = Dict{Symbol, Vector{Symbol}}(t => Symbol[] for t in keys(templates))
+  #= a rolled array reads its elements' pieces =#
+  local arrayOf::Dict{Symbol, Symbol} = Dict{Symbol, Symbol}(rolledPieceName(a) => a for a in rolledArrays(rolling))
+  for (name, a) in arrayOf
+    reads[name] = Set{Symbol}(pieceOf[d] for d in E.elements[a])
+  end
+  local readers::Dict{Symbol, Vector{Symbol}} = Dict{Symbol, Vector{Symbol}}(t => Symbol[] for t in keys(reads))
   foreach(((t, r)::Pair{Symbol, Set{Symbol}},) -> foreach(x::Symbol -> push!(readers[x], t), r), reads)
   local pending::Dict{Symbol, Int} = Dict{Symbol, Int}(t => length(r) for (t, r) in reads)
   local ready::Vector{Symbol} = sort!(Symbol[t for (t, n) in pending if n == 0])
   local resolved::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
   while !isempty(ready)
     local t::Symbol = popfirst!(ready)
-    resolved[t] = foldTree(IR.mapExp(templates[t].value) do x::IR.Expression
-      local s::Union{Nothing, Symbol} = solvedTarget(x, E, templates)
-      (s === nothing || !haskey(resolved, s)) && return x
-      return s in small ? instantiated(templates[s], x, resolved[s]) : x
-    end)
+    if haskey(arrayOf, t)
+      rolledTemplate!(rolled, arrayOf[t], templates, resolved, small, pieceOf, E) || continue
+    else
+      resolved[t] = foldTree(IR.mapExp(templates[t].value) do x::IR.Expression
+        local s::Union{Nothing, Symbol} = templateRead(x, t, E, templates, pieces)
+        s === nothing && return x
+        haskey(rolled, s) && return instantiated(rolled[s], x, rolled[s].value)
+        return (haskey(resolved, s) && s in small) ? instantiated(templates[s], x, resolved[s]) : x
+      end)
+    end
     for r in readers[t]
       pending[r] -= 1
       pending[r] == 0 && push!(ready, r)
     end
   end
   return resolved
+end
+
+"""
+    rolledSolution(whole, kept, templates, namesOf, pieceOf, pieces, rolling, rolled, E)
+        -> Tuple{DerivativeSolution, Set{Symbol}, Dict{Symbol, IR.Expression}}
+
+The solution `whole` with the elements `kept` not put in (`withKept`), the solved derivatives small in it
+(`smallTargets`) and the templates' values (`resolvedTemplates`); into `rolled` the arrays of `rolling` rolled
+(`rolledTemplate!`), the references `rolling` names read through them (`pieces`). A piece that is not small is kept
+too, and an array that does not roll (their elements added to `kept`, the array's references out of `pieces`), then
+all again: more kept leaves the others' values as small as they were.
+"""
+function rolledSolution(whole::DerivativeSolution, kept::Set{Symbol}, templates::Dict{Symbol, SolvedTemplate},
+                        namesOf::Dict{Symbol, Vector{Symbol}}, pieceOf::Dict{Symbol, Symbol}, pieces::PieceReads,
+                        rolling::RolledReads, rolled::Dict{Symbol, SolvedTemplate},
+                        E::Elements)::Tuple{DerivativeSolution, Set{Symbol}, Dict{Symbol, IR.Expression}}
+  for (a, references) in rolling.equations, k in references
+    pieces.equations[k] = rolledPieceName(a)
+  end
+  for (a, references) in rolling.templates, k in references
+    pieces.templates[k] = rolledPieceName(a)
+  end
+  while true
+    local solution::DerivativeSolution = withKept(whole, kept)
+    local small::Set{Symbol} = smallTargets(templates, namesOf, kept, solution, E)
+    local grown::Vector{Symbol} = Symbol[d for (d, p) in pieceOf if !(d in kept) && !(p in small)]
+    local arrays::Vector{Symbol} = rolledArrays(rolling)
+    if !isempty(grown) && isempty(arrays)
+      union!(kept, grown)
+      continue
+    end
+    empty!(rolled)
+    local resolved::Dict{Symbol, IR.Expression} = resolvedTemplates(templates, E, small, pieces, rolling, pieceOf, rolled)
+    local failed::Vector{Symbol} = Symbol[a for a in arrays if !haskey(rolled, rolledPieceName(a))]
+    (isempty(grown) && isempty(failed)) && return (solution, small, resolved)
+    union!(kept, grown)
+    for a in failed
+      dropRolled!(rolling, pieces, a)
+      union!(kept, E.elements[a])
+    end
+  end
+end
+
+"The name of the template of the array `a` rolled from its one-element pieces (`rolledTemplate!`)."
+rolledPieceName(a::Symbol)::Symbol = Symbol("#rolled ", a)
+
+"The iterator of a rolled template (`rolledTemplate!`)."
+const ROLLED_ITERATOR = Symbol("\$rolled")
+
+"""
+    rolledTemplate!(into, a, templates, resolved, small, pieceOf, E) -> Bool
+
+The value of the vector `a`, each of whose elements is a piece of its own (`pieceOf`), over one iterator
+(`ROLLED_ITERATOR`), into `into` (`rolledPieceName`): its first element's value, each Integer literal subscript that
+changes from element to element an affine function of the element's index (`m[k].v`, `m[k + 1].v` of
+`\$DER.r.a.s[k]`: `m[\$rolled].v`, `m[\$rolled + 1].v`), checked at every element. False where an element's value is
+not small, the values differ in more than such subscripts, or `a` is no vector.
+"""
+function rolledTemplate!(into::Dict{Symbol, SolvedTemplate}, a::Symbol, templates::Dict{Symbol, SolvedTemplate},
+                         resolved::Dict{Symbol, IR.Expression}, small::Set{Symbol}, pieceOf::Dict{Symbol, Symbol},
+                         E::Elements)::Bool
+  (haskey(E.sizes, a) && length(E.sizes[a]) == 1) || return false
+  local elements::Vector{Symbol} = E.elements[a]
+  length(elements) >= 2 || return false
+  local values::Vector{IR.Expression} = Vector{IR.Expression}(undef, length(elements))
+  local indices::Vector{Int} = Vector{Int}(undef, length(elements))
+  for (j, d) in enumerate(elements)
+    local p::Symbol = pieceOf[d]
+    (p in small && haskey(resolved, p)) || return false
+    local index::Vector{Int} = elementIndexOf(E, d)
+    local own::Vector{IR.Subscript} = allSubscripts(templates[p].cref.cref)
+    (length(own) == 1 && length(index) == 1) || return false
+    local o::IR.Subscript = own[1]
+    local at::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
+    if IR.literalIndex(o) === nothing
+      (o isa IR.INDEX && o.exp isa IR.CREF) || return false
+      at[o.exp.cref.name] = IR.INTEGER(index[1])
+    end
+    values[j] = foldTree(withIteratorExpressions(resolved[p], at))
+    indices[j] = index[1]
+  end
+  local first::Vector{Int} = Int[]
+  local second::Vector{Int} = Int[]
+  maskedSubscripts(values[1], first) == maskedSubscripts(values[2], second) || return false
+  local step::Int = indices[2] - indices[1]
+  (step != 0 && length(first) == length(second)) || return false
+  local slopes::Vector{Int} = Vector{Int}(undef, length(first))
+  local offsets::Vector{Int} = Vector{Int}(undef, length(first))
+  for j in eachindex(first)
+    local change::Int = second[j] - first[j]
+    change % step == 0 || return false
+    slopes[j] = change ÷ step
+    offsets[j] = first[j] - slopes[j] * indices[1]
+  end
+  local value::IR.Expression = withAffineSubscripts(values[1], slopes, offsets)
+  for j in eachindex(values)
+    local at::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(ROLLED_ITERATOR => IR.INTEGER(indices[j]))
+    foldTree(withIteratorExpressions(value, at)) == values[j] || return false
+  end
+  local head::SolvedTemplate = templates[pieceOf[elements[1]]]
+  local iterator::IR.Subscript = IR.INDEX(IR.CREF(IR.ComponentRef(ROLLED_ITERATOR, IR.T_INTEGER()), IR.T_INTEGER()))
+  local parts::Vector{IR.CrefPart} = IR.CrefPart[IR.CrefPart(q.name, IR.Subscript[s isa IR.INDEX ? iterator : s for s in q.subscripts], q.ty)
+                                                 for q in head.cref.cref.parts]
+  into[rolledPieceName(a)] = SolvedTemplate(IR.CREF(IR.ComponentRef(parts), head.cref.ty), Symbol[ROLLED_ITERATOR], value)
+  return true
+end
+
+"`e` with the Integer literal subscripts of its references 0, their values into `literals` (in `IR.mapExp`'s order)."
+function maskedSubscripts(e::IR.Expression, literals::Vector{Int})::IR.Expression
+  return IR.mapExp(e) do x::IR.Expression
+    (x isa IR.CREF && IR.hasSubscripts(x.cref)) || return x
+    local parts::Vector{IR.CrefPart} = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[maskedSubscript(s, literals) for s in p.subscripts], p.ty)
+                                                   for p in x.cref.parts]
+    return IR.CREF(IR.ComponentRef(parts), x.ty)
+  end
+end
+
+"The subscript `s`, 0 for an Integer literal, its value into `literals` (`maskedSubscripts`)."
+function maskedSubscript(s::IR.Subscript, literals::Vector{Int})::IR.Subscript
+  local k::Union{Nothing, Int} = IR.literalIndex(s)
+  k === nothing && return s
+  push!(literals, k)
+  return IR.INDEX(IR.INTEGER(0))
+end
+
+"""
+`e` with its Integer literal subscripts (in `IR.mapExp`'s order, as `maskedSubscripts`) `slopes[j] * \$rolled +
+offsets[j]`; those of slope 0 as they are.
+"""
+function withAffineSubscripts(e::IR.Expression, slopes::Vector{Int}, offsets::Vector{Int})::IR.Expression
+  local next::Base.RefValue{Int} = Ref(0)
+  return IR.mapExp(e) do x::IR.Expression
+    (x isa IR.CREF && IR.hasSubscripts(x.cref)) || return x
+    local parts::Vector{IR.CrefPart} = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[affineSubscript(s, next, slopes, offsets) for s in p.subscripts], p.ty)
+                                                   for p in x.cref.parts]
+    return IR.CREF(IR.ComponentRef(parts), x.ty)
+  end
+end
+
+"The subscript `s`, an Integer literal the `next` affine one of `withAffineSubscripts`."
+function affineSubscript(s::IR.Subscript, next::Base.RefValue{Int}, slopes::Vector{Int}, offsets::Vector{Int})::IR.Subscript
+  IR.literalIndex(s) === nothing && return s
+  next[] += 1
+  local j::Int = next[]
+  slopes[j] == 0 && return s
+  local k::IR.Expression = IR.CREF(IR.ComponentRef(ROLLED_ITERATOR, IR.T_INTEGER()), IR.T_INTEGER())
+  local scaled::IR.Expression = slopes[j] == 1 ? k : IR.BINARY(IR.INTEGER(slopes[j]), IR.MUL, k, IR.T_INTEGER())
+  return IR.INDEX(offsets[j] == 0 ? scaled : IR.BINARY(IR.INTEGER(offsets[j]), IR.ADD, scaled, IR.T_INTEGER()))
+end
+
+"""
+    smallTargets(templates, namesOf, kept, solution, E) -> Set{Symbol}
+
+The solved derivatives (arrays, scalars, pieces: their elements `namesOf`) whose elements' values in `solution` are
+all at most `SUBSTITUTED_VALUE_NODE_LIMIT` nodes, put in where the element view puts them in; not a piece with an
+element `kept`.
+"""
+function smallTargets(templates::Dict{Symbol, SolvedTemplate}, namesOf::Dict{Symbol, Vector{Symbol}}, kept::Set{Symbol},
+                      solution::DerivativeSolution, E::Elements)::Set{Symbol}
+  local small::Set{Symbol} = Set{Symbol}()
+  for target in keys(templates)
+    local piece::Bool = haskey(namesOf, target)
+    local elementNames::Vector{Symbol} = piece ? namesOf[target] : haskey(E.elements, target) ? E.elements[target] : Symbol[target]
+    (piece && any(d::Symbol -> d in kept, elementNames)) && continue
+    all(d::Symbol -> haskey(solution.resolved, d) && !expressionLargerThan(solution.resolved[d], SUBSTITUTED_VALUE_NODE_LIMIT), elementNames) &&
+      push!(small, target)
+  end
+  return small
+end
+
+"The solved derivative (array, scalar or piece: `pieces`) the reference `x` in the value of the template `target` reads; `nothing` for none."
+function templateRead(x::IR.Expression, target::Symbol, E::Elements, templates::Dict{Symbol, SolvedTemplate},
+                      pieces::PieceReads)::Union{Nothing, Symbol}
+  local s::Union{Nothing, Symbol} = solvedTarget(x, E, templates)
+  (s !== nothing || !(x isa IR.CREF) || isempty(pieces.templates)) && return s
+  return get(pieces.templates, (target, x), nothing)
+end
+
+"The solved derivative (array, scalar or piece: `pieces`) the reference `x` in the `i`-th equation reads; `nothing` for none."
+function equationRead(x::IR.Expression, i::Int, E::Elements, templates::Dict{Symbol, SolvedTemplate},
+                      pieces::PieceReads)::Union{Nothing, Symbol}
+  local s::Union{Nothing, Symbol} = solvedTarget(x, E, templates)
+  (s !== nothing || !(x isa IR.CREF) || isempty(pieces.equations)) && return s
+  return get(pieces.equations, (i, x), nothing)
+end
+
+"""
+    pieceReads(partition, view, templates, bodyOf, pieceOf) -> Tuple{PieceReads, Set{Symbol}, RolledReads}
+
+The references into arrays solved in pieces (`pieceOf`: each piece's element => the piece) of the equations of
+`partition` and of the templates' values that read elements of one piece at all the iterations of their equation or
+template: that piece's value is put in there (`instantiated`). And the elements kept (`withKept`: defined by their
+bodies, their values not put in): those of an array another reference reads (elements of several pieces, one not
+solved, the whole array, or inside an equation that is neither a scalar nor a for-equation of them). And the
+references, of equations and of templates' values, to arrays each of whose elements is a piece of its own, by array,
+that read another piece at another iteration (rodChain's flanges, `\$DER.r.b.s[\$i1] = \$DER.r.a.s[\$i1]` with
+`\$DER.r.a.s[k] = m[k].v`): their array's value is rolled (`rolledTemplate!`). The bodies the templates are made of
+are not looked at: their definitions replace them.
+"""
+function pieceReads(partition::IR.Partition, view::Scalarized, templates::Dict{Symbol, SolvedTemplate},
+                    bodyOf::Dict{Symbol, Tuple{Int, Vector{Int}}},
+                    pieceOf::Dict{Symbol, Symbol})::Tuple{PieceReads, Set{Symbol}, RolledReads}
+  local reads::PieceReads = PieceReads()
+  local rolling::RolledReads = RolledReads()
+  isempty(pieceOf) && return (reads, Set{Symbol}(), rolling)
+  local E::Elements = view.elements
+  local pieced::Set{Symbol} = Set{Symbol}(E.array[d][1] for d in keys(pieceOf))
+  #= the iterations of each body; the equations of an array equation's elements =#
+  local iterationsOf::Dict{Tuple{Int, Vector{Int}}, Vector{Vector{Int}}} = Dict{Tuple{Int, Vector{Int}}, Vector{Vector{Int}}}()
+  local elementwise::Set{Int} = Set{Int}()
+  for o in view.origins
+    isempty(o.element) || (push!(elementwise, o.equation); continue)
+    push!(get!(() -> Vector{Int}[], iterationsOf, (o.equation, o.path)), o.iteration)
+  end
+  local definitions::Set{Tuple{Int, Vector{Int}}} = Set{Tuple{Int, Vector{Int}}}(values(bodyOf))
+  local keptArrays::Set{Symbol} = Set{Symbol}()
+  for (i, eq) in enumerate(partition.equations)
+    if i in elementwise
+      keepPiecedReads!(keptArrays, eq, pieced, E)
+      continue
+    end
+    equationPieceReads!(reads, keptArrays, rolling.equations, eq, i, Int[], Symbol[], iterationsOf, definitions, pieced, pieceOf, E)
+  end
+  for (target, t) in templates
+    local key::Tuple{Int, Vector{Int}} = bodyOf[target]
+    local iterations::Vector{Vector{Int}} = get(iterationsOf, key, Vector{Int}[])
+    local iterators::Vector{Symbol} = templateBody(partition, key)[2]
+    IR.foreachExp(x::IR.Expression -> (x isa IR.CREF && uniformPieceRead!(reads.templates, keptArrays, rolling.templates, (target, x), x, iterations, iterators, pieced, pieceOf, E); nothing),
+                  t.value)
+  end
+  #= rolled: a vector of one-element pieces, not kept, not read at the same reference alike =#
+  local pieceSize::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  foreach(p::Symbol -> (pieceSize[p] = get(pieceSize, p, 0) + 1), values(pieceOf))
+  for a in rolledArrays(rolling)
+    (a in keptArrays || !(haskey(E.sizes, a) && length(E.sizes[a]) == 1) ||
+     !all(d::Symbol -> haskey(pieceOf, d) && pieceSize[pieceOf[d]] == 1, E.elements[a]) ||
+     any(k::Tuple{Int, IR.CREF} -> haskey(reads.equations, k), get(rolling.equations, a, Tuple{Int, IR.CREF}[])) ||
+     any(k::Tuple{Symbol, IR.CREF} -> haskey(reads.templates, k), get(rolling.templates, a, Tuple{Symbol, IR.CREF}[]))) || continue
+    push!(keptArrays, a)
+    dropRolled!(rolling, reads, a)
+  end
+  local kept::Set{Symbol} = Set{Symbol}(d for d in keys(pieceOf) if E.array[d][1] in keptArrays)
+  return (reads, kept, rolling)
+end
+
+"The references of `eq` (the `i`-th equation, at `path` inside the `iterators`) into the arrays `pieced` (`pieceReads`)."
+function equationPieceReads!(reads::PieceReads, keptArrays::Set{Symbol}, rolling::Dict{Symbol, Vector{Tuple{Int, IR.CREF}}}, eq::IR.Equation, i::Int, path::Vector{Int},
+                             iterators::Vector{Symbol}, iterationsOf::Dict{Tuple{Int, Vector{Int}}, Vector{Vector{Int}}},
+                             definitions::Set{Tuple{Int, Vector{Int}}}, pieced::Set{Symbol}, pieceOf::Dict{Symbol, Symbol},
+                             E::Elements)::Nothing
+  if eq isa IR.FOR_EQUATION
+    local inner::Vector{Symbol} = vcat(iterators, eq.iterator.name)
+    for (b, body) in enumerate(eq.body)
+      equationPieceReads!(reads, keptArrays, rolling, body, i, vcat(path, b), inner, iterationsOf, definitions, pieced, pieceOf, E)
+    end
+    return nothing
+  end
+  eq isa IR.SCALAR_EQUATION || (keepPiecedReads!(keptArrays, eq, pieced, E); return nothing)
+  (i, path) in definitions && return nothing
+  local iterations::Union{Nothing, Vector{Vector{Int}}} = get(iterationsOf, (i, path), nothing)
+  iterations === nothing && return nothing
+  for side in (eq.lhs, eq.rhs)
+    IR.foreachExp(x::IR.Expression -> (x isa IR.CREF && uniformPieceRead!(reads.equations, keptArrays, rolling, (i, x), x, iterations, iterators, pieced, pieceOf, E); nothing),
+                  side)
+  end
+  return nothing
+end
+
+"The arrays of `pieced` that `eq` reads, kept (`pieceReads`)."
+function keepPiecedReads!(keptArrays::Set{Symbol}, eq::IR.Equation, pieced::Set{Symbol}, E::Elements)::Nothing
+  IR.foreachExp(eq) do x::IR.Expression
+    x isa IR.CREF || return nothing
+    local array::Symbol = readName(x, E.arrayNames)
+    array in pieced && push!(keptArrays, array)
+    nothing
+  end
+  return nothing
+end
+
+"""
+The piece the reference `x` reads at all its `iterations` (values of `iterators`) into `into` under `key`; where it
+reads an element that is not a piece's (the whole array), its array kept (`pieceReads`); elements of several pieces:
+`key` into `rolling` under its array.
+"""
+function uniformPieceRead!(into::Dict{K, Symbol}, keptArrays::Set{Symbol}, rolling::Dict{Symbol, Vector{K}},
+                           key::K, x::IR.CREF, iterations::Vector{Vector{Int}}, iterators::Vector{Symbol}, pieced::Set{Symbol},
+                           pieceOf::Dict{Symbol, Symbol}, E::Elements)::Nothing where {K}
+  local array::Symbol = readName(x, E.arrayNames)
+  (array in pieced && !(array in keptArrays)) || return nothing
+  local piece::Symbol = NO_ELEMENT_NAME
+  local mixed::Bool = false
+  #= the whole array: no element's piece =#
+  if !IR.hasSubscripts(x.cref)
+    push!(keptArrays, array)
+    return nothing
+  end
+  local values::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  for iteration in iterations
+    for (k::Int, iterator::Symbol) in enumerate(iterators)
+      values[iterator] = iteration[k]
+    end
+    local n::Symbol = elementNameAt(x, values, E)
+    local p::Symbol = get(pieceOf, n, NO_ELEMENT_NAME)
+    if p === NO_ELEMENT_NAME
+      push!(keptArrays, array)
+      return nothing
+    end
+    piece === NO_ELEMENT_NAME ? (piece = p) : (mixed = mixed || p !== piece)
+  end
+  piece === NO_ELEMENT_NAME && return nothing
+  if mixed
+    push!(get!(() -> K[], rolling, array), key)
+    return nothing
+  end
+  local before::Symbol = get(into, key, piece)
+  before === piece ? (into[key] = piece) : push!(keptArrays, array)
+  return nothing
 end
 
 """
@@ -464,15 +842,15 @@ end
 
 """
 The solved derivatives' templates and their bodies (equation, path) by derivative array, scalar or piece
-(`arrayTemplates`), and the elements the pieces solve (their values not put in: `withKept`).
+(`arrayTemplates`), and the elements the pieces solve, each with its piece.
 """
-const TemplatesAndBodies = Tuple{Dict{Symbol, SolvedTemplate}, Dict{Symbol, Tuple{Int, Vector{Int}}}, Set{Symbol}}
+const TemplatesAndBodies = Tuple{Dict{Symbol, SolvedTemplate}, Dict{Symbol, Tuple{Int, Vector{Int}}}, Dict{Symbol, Symbol}}
 
 """
     pieceName(target, key) -> Symbol
 
 The name of the piece of the derivative array `target` its body `key` (equation, path) solves (`arrayTemplates`): a
-name no reference has (`solvedTarget` finds none), so a piece's value is not put in.
+name no reference has (`solvedTarget` finds none): a piece's value is put in where `pieceReads` names its reference.
 """
 pieceName(target::Symbol, key::Tuple{Int, Vector{Int}})::Symbol = Symbol("#piece ", target, " ", key[1], " ", join(key[2], ","))
 
@@ -644,8 +1022,8 @@ The solved derivatives (arrays or scalars) of `model` in array form, of its elem
 solution `solution`: each one's template (`solvedTemplate`) and its body (equation, path). A derivative array whose
 elements are solved from several bodies (MSL EngineV6: each cylinder's frame from its own connection to the
 crankshaft), or only some of them from one: a piece per body (`pieceName`), each body the definition of the elements
-it solves; their values are not put in (the elements returned, `withKept`). The array stays whole, no for-equation that
-reads it unrolled. A piece solved through the values of another piece's elements takes that piece's value
+it solves (the elements returned, each with its piece; their values put in by `pieceReads`). The array stays whole,
+no for-equation that reads it unrolled. A piece solved through the values of another piece's elements takes that piece's value
 (`pieceRead`). NotHandled, naming the for-equations to split (iterations solved differently, or only some of them: a
 split round takes them over runs of their iterations, `solvedRanges`, or unrolls them), and the arrays to split where
 a piece reads another's elements at only some iterations: the only place `solvedInArraysOnce` asks for splits.
@@ -686,7 +1064,6 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
     (length(bodies) > 1 || (haskey(E.elements, target) && length(solvedRows[bodies[1]]) != length(E.elements[target]))) &&
       push!(pieced, target)
   end
-  local kept::Set{Symbol} = Set{Symbol}()
   local pieceOf::Dict{Symbol, Symbol} = Dict{Symbol, Symbol}()
   local namesOf::Dict{Symbol, Vector{Symbol}} = Dict{Symbol, Vector{Symbol}}()
   local ownerOf::Dict{Symbol, Symbol} = Dict{Symbol, Symbol}()
@@ -702,7 +1079,6 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
       local names::Vector{Symbol} = Symbol[d for (_, d) in solvedRows[key]]
       namesOf[piece] = names
       for d in names
-        push!(kept, d)
         pieceOf[d] = piece
       end
     end
@@ -767,7 +1143,7 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
   isempty(splitEquations) ||
     throw(NotHandled("for-equations whose iterations are solved differently ($(length(splitEquations)): slicing)",
                      Symbol[], sort!(collect(splitEquations))))
-  return (made, bodyOf, kept)
+  return (made, bodyOf, pieceOf)
 end
 
 """
@@ -884,30 +1260,40 @@ function solvedInArraysOnce(model::IR.Model, view::Scalarized, whole::Derivative
   local elementPartition::IR.Partition = view.model.continuous[1]
   local E::Elements = view.elements
   local partition::IR.Partition = model.continuous[1]
-  local (templates::Dict{Symbol, SolvedTemplate}, bodyOf::Dict{Symbol, Tuple{Int, Vector{Int}}}, kept::Set{Symbol}) = found
-  #= the pieces' elements defined by their equations, their values not put into others' =#
-  local solution::DerivativeSolution = withKept(whole, kept)
-  #= a solved derivative put in where the element view puts its elements' values in (all of them small) =#
-  local small::Set{Symbol} = Set{Symbol}()
-  for target in keys(templates)
-    local elementNames::Vector{Symbol} = haskey(E.elements, target) ? E.elements[target] : Symbol[target]
-    all(d::Symbol -> haskey(solution.resolved, d) && !expressionLargerThan(solution.resolved[d], SUBSTITUTED_VALUE_NODE_LIMIT), elementNames) &&
-      push!(small, target)
+  local (templates::Dict{Symbol, SolvedTemplate}, bodyOf::Dict{Symbol, Tuple{Int, Vector{Int}}}, pieceOf::Dict{Symbol, Symbol}) = found
+  #= a piece's value put in where a reference reads that piece alone (`pieceReads`); the elements of the others kept:
+     defined by their equations, their values not put into others' (`withKept`) =#
+  local (pieces::PieceReads, kept::Set{Symbol}, rolling::RolledReads) =
+    pieceReads(partition, view, templates, bodyOf, pieceOf)
+  local namesOf::Dict{Symbol, Vector{Symbol}} = Dict{Symbol, Vector{Symbol}}()
+  for (d, p) in pieceOf
+    push!(get!(() -> Symbol[], namesOf, p), d)
   end
-  local resolved::Dict{Symbol, IR.Expression} = resolvedTemplates(templates, E, small)
+  #= a solved derivative put in where the element view puts its elements' values in (all of them small); an array of
+     one-element pieces read at another piece per iteration by its value rolled (`rolledSolution`) =#
+  local rolled::Dict{Symbol, SolvedTemplate} = Dict{Symbol, SolvedTemplate}()
+  local (solution::DerivativeSolution, small::Set{Symbol}, resolved::Dict{Symbol, IR.Expression}) =
+    rolledSolution(whole, kept, templates, namesOf, pieceOf, pieces, rolling, rolled, E)
+  local readTemplates::Dict{Symbol, SolvedTemplate} = isempty(rolled) ? templates : merge(templates, rolled)
+  local readValues::Dict{Symbol, IR.Expression} =
+    isempty(rolled) ? resolved : merge(resolved, Dict{Symbol, IR.Expression}(n => t.value for (n, t) in rolled))
+  local readSmall::Set{Symbol} = isempty(rolled) ? small : union(small, keys(rolled))
   #= the values put in (a copy: the model with its arrays stays the scalarized path's), the bodies their definitions =#
   local equations::Vector{IR.Equation} = IR.Equation[IR.copyEquation(eq) for eq in partition.equations]
   #= whether a value was put into the equation mapped (the ones left keep their element equations for the check) =#
   local putIn::Base.RefValue{Bool} = Ref(false)
+  #= the equation mapped (`equationRead`) =#
+  local current::Base.RefValue{Int} = Ref(0)
   local substitute::Function = (x::IR.Expression) -> begin
-    local s::Union{Nothing, Symbol} = solvedTarget(x, E, templates)
-    (s === nothing || !haskey(resolved, s) || !(s in small)) && return x
+    local s::Union{Nothing, Symbol} = equationRead(x, current[], E, readTemplates, pieces)
+    (s === nothing || !haskey(readValues, s) || !(s in readSmall)) && return x
     putIn[] = true
-    return instantiated(templates[s], x, resolved[s])
+    return instantiated(readTemplates[s], x, readValues[s])
   end
   local left::Vector{Bool} = fill(true, length(equations))
   for (i, eq) in enumerate(equations)
     putIn[] = false
+    current[] = i
     equations[i] = IR.mapEquation!(substitute, eq)
     left[i] = !putIn[]
   end
@@ -963,8 +1349,8 @@ function solvedInArraysOnce(model::IR.Model, view::Scalarized, whole::Derivative
   end
   #= the solved derivatives: a piece by its array =#
   local names::Set{Symbol} = Set{Symbol}(t for t in keys(resolved) if !startswith(String(t), "#piece "))
-  for d in kept
-    push!(names, haskey(E.array, d) ? E.array[d][1] : d)
+  for d in keys(pieceOf)
+    push!(names, E.array[d][1])
   end
   return (solved, sort!(collect(names)))
 end

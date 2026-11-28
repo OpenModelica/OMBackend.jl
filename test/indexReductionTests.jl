@@ -1164,6 +1164,60 @@ end
     end
   end
 
+  @testset "derivative arrays solved in pieces: a piece's value put in, one-element pieces rolled (rolledTemplate!)" begin
+    #= a chain of 4 masses on rigid rods: the rods' flange derivatives are solved one element per connection equation
+       (`\$DER.r.a.s[k] = m[k].v`), a piece each, and read by for-equations at another piece per iteration. Rods in
+       order: the pieces' values are one value over the element's index, put in there (no derivative array left as
+       an unknown of the torn block). Rods permuted (r[3] between m[2] and m[3]): no such value, the arrays stay
+       defined by their equations. Both: x = 1 + 0.5 cos(sqrt(100 / 4) t) =#
+    local chains = Modelica"""
+      connector Flange Real s; flow Real f; end Flange;
+      model Mass parameter Real m = 1; Real s, v; Flange a, b;
+      equation a.s = s; b.s = s; der(s) = v; m * der(v) = a.f + b.f; end Mass;
+      model Rod parameter Real L = 1; Flange a, b; equation b.s = a.s + L; a.f + b.f = 0; end Rod;
+      model Spring parameter Real c = 100; Flange a, b; Real f;
+      equation f = c * (b.s - a.s - 1); a.f = -f; b.f = f; end Spring;
+      model Fixed Flange a; equation a.s = 0; end Fixed;
+      partial model Chain
+        parameter Integer N = 4;
+        Mass m[N](s(start = {i + 0.5 for i in 1:N}), v(each start = 0));
+        Rod r[N - 1]; Spring sp; Fixed fx;
+      equation
+        connect(fx.a, sp.a); connect(sp.b, m[1].a);
+      end Chain;
+      model RodsInOrder extends Chain;
+      equation
+        for i in 1:N - 1 loop connect(m[i].b, r[i].a); connect(r[i].b, m[i + 1].a); end for;
+      end RodsInOrder;
+      model RodsPermuted extends Chain;
+      equation
+        connect(m[1].b, r[1].a); connect(r[1].b, m[2].a);
+        connect(m[2].b, r[3].a); connect(r[3].b, m[3].a);
+        connect(m[3].b, r[2].a); connect(r[2].b, m[4].a);
+      end RodsPermuted;
+      """
+    local solvedLines = (name::String) -> begin
+      local (fm, cache) = OMFrontend.instantiateSCodeToFM(name, OMFrontend.translateToSCode(chains); scalarize = false)
+      local reduced::_IRM.Model = OMBackend.reducedArrayModel(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+      String[replace(string(eq), r"\s+" => " ") for eq in first(_IRd.solvedInArrays(_IRd.workingModel(reduced))).continuous[1].equations]
+    end
+    #= the lines that read a name on their right side =#
+    local readers = (lines::Vector{String}, name::String) -> count(l::String -> occursin(name, last(split(l, " = "; limit = 2))), lines)
+    local inOrder::Vector{String} = solvedLines("RodsInOrder")
+    @test "for \$i1 in 1:3 loop \$DER.r.b.s[\$i1] = m[\$i1].v; end for" in inOrder
+    @test "for \$i1 in 2:3 loop \$DER.\$DER.r.a.s[\$i1] = ((m[(1 + \$i1)].a.f + m[(1 + \$i1)].b.f) / m[(1 + \$i1)].m); end for" in inOrder
+    @test readers(inOrder, "\$DER.r.a.s") == 0 && readers(inOrder, "\$DER.\$DER.r.b.s") == 0
+    @test "\$DER.m[3].v = ((m[3].a.f + m[3].b.f) / m[3].m)" in inOrder
+    local permuted::Vector{String} = solvedLines("RodsPermuted")
+    @test "for \$i1 in 1:3 loop \$DER.r.b.s[\$i1] = \$DER.r.a.s[\$i1]; end for" in permuted
+    @test "\$DER.m[3].v = \$DER.\$DER.r.b.s[3]" in permuted && readers(permuted, "\$DER.r.a.s") == 1
+    local x::Float64 = 1 + 0.5 * cos(sqrt(100 / 4))
+    for name in ("RodsInOrder", "RodsPermuted")
+      @test _irSimulateOf(chains, name, ["m[1].s", "m[4].s", "sp.f"], 1.0; kept = true) ≈ [x, x + 3, 100 * (x - 1)] rtol = 1e-8
+      @test OMBackend.canonicalName(name) in OMBackend.ARRAY_PRESERVE_DE_MODELS
+    end
+  end
+
   @testset "arrays kept: reduced in array form (OMBACKEND_ARRAY_INDEX_REDUCTION)" begin
     #= rigid pairs as array equations: the arrays phi1 and w1 states (omc's), phi2 read through phi1 (its array alias,
        `arrayAliasPlan`: phi1 = phi2), w2 a dummy state, the derivatives of the derivatives whole arrays, the states'
