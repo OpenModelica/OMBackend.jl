@@ -1079,19 +1079,57 @@ function plainScalarExpression(e::IR.Expression, values::Dict{Symbol, Int}, E::E
   local direct::Base.RefValue{Bool} = Ref(true)
   local scalar::IR.Expression = IR.mapExpTopDown(e) do x
     x isa IR.CREF || return (x, true)
-    (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
-      return (IR.INTEGER(values[x.cref.name]), false)
-    IR.hasSubscripts(x.cref) || return (elementReference(x, E), false)
-    local element::Union{Nothing, IR.CREF} = directElement(x, values, E)
-    element === nothing || return (element, false)
-    direct[] = false
-    isempty(values) && return (elementReference(x, E), false)
-    local parts::Vector{IR.CrefPart} =
-      IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
-                                                   for s in p.subscripts], p.ty) for p in x.cref.parts]
-    return (elementReference(IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), E), false)
+    local (mapped::IR.Expression, fromTable::Bool) = plainReference(x, values, E)
+    fromTable || (direct[] = false)
+    return (mapped, false)
   end
   return (scalar, direct[])
+end
+
+"""
+    plainReference(x, values, E) -> Tuple{Expression, Bool}
+
+The reference `x` of a plain expression at the iterators' `values`, as `plainScalarExpression` maps it, and whether
+it was not one by subscripts that are not in the table (`directElement`).
+"""
+function plainReference(x::IR.CREF, values::Dict{Symbol, Int}, E::Elements)::Tuple{IR.Expression, Bool}
+  (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
+    return (IR.INTEGER(values[x.cref.name]), true)
+  IR.hasSubscripts(x.cref) || return (elementReference(x, E), true)
+  local element::Union{Nothing, IR.CREF} = directElement(x, values, E)
+  element === nothing || return (element, true)
+  isempty(values) && return (elementReference(x, E), false)
+  local parts::Vector{IR.CrefPart} =
+    IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
+                                                 for s in p.subscripts], p.ty) for p in x.cref.parts]
+  return (elementReference(IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), E), false)
+end
+
+"""
+    BodyReferences(values, E)
+
+The map of a regular body's references to its row's at the iterators' `values` (`plainReference`): for
+`IR.mappedShapeHash`, its row's shape without the row. The references are mapped once, in the order the hash meets
+them (`mapped`); a comparison after it (`IR.mappedSameShape`, the same walk) reads them in that order from `next`.
+"""
+mutable struct BodyReferences
+  const values::Dict{Symbol, Int}
+  const E::Elements
+  const mapped::Vector{IR.Expression}
+  hashed::Bool
+  next::Int
+end
+
+BodyReferences(values::Dict{Symbol, Int}, E::Elements) = BodyReferences(values, E, IR.Expression[], false, 0)
+
+function IR.mapReference(map::BodyReferences, x::IR.CREF)::IR.Expression
+  if !map.hashed
+    local mapped::IR.Expression = first(plainReference(x, map.values, map.E))
+    push!(map.mapped, mapped)
+    return mapped
+  end
+  map.next += 1
+  return map.mapped[map.next]
 end
 
 """
@@ -2454,11 +2492,8 @@ function rowShape!(shapes::EquationShapes, view::Scalarized, j::Int)::Union{Noth
   #= the pattern met before, found without making its key (a key a row) =#
   local pattern::Union{Nothing, Vector{Int}} = knownPattern(lazy.classes, names)
   if pattern === nothing
-    local written::EquationShape = shapeOf!(shapes, elementEquation!(view, j))::EquationShape
-    local slots::Vector{Int} = Int[IR.shapePosition(written.names, n) for n in names]
-    lazy.classes[Int[something(findfirst(==(n), names)) for n in names]] =
-      (all(>(0), slots) && length(unique(slots)) == length(written.names)) ? (written.class, slots) : nothing
-    return written
+    pattern = Int[something(findfirst(==(n), names)) for n in names]
+    lazy.classes[pattern] = bodyClass!(shapes, lazy, at, names, view.elements)
   end
   local found::Union{Nothing, Tuple{ShapeClass, Vector{Int}}} = lazy.classes[pattern]
   found === nothing && return shapeOf!(shapes, elementEquation!(view, j))::EquationShape
@@ -2474,6 +2509,37 @@ function rowShape!(shapes::EquationShapes, view::Scalarized, j::Int)::Union{Noth
   local shape::EquationShape = EquationShape(class, own, class.lhs, class.rhs)
   view.rowShapes[j] = shape
   return shape
+end
+
+"""
+    bodyClass!(shapes, lazy, at, names, E) -> Union{Nothing, Tuple{ShapeClass, Vector{Int}}}
+
+The class of the rows of the regular body of `lazy` of the pattern of its references' names `names` at the
+iteration `at` (`lazyNames`), and each reference's position among the class's names: found without the row
+(`IR.mappedShapeHash`, `IR.mappedSameShape` with the body's references mapped, `BodyReferences`); a new class made of
+the row's sides (`bodyRow`), the row not kept. `nothing` where the row's names are not exactly the body's references:
+its rows written.
+"""
+function bodyClass!(shapes::EquationShapes, lazy::LazyBody, at::IterationValues, names::Vector{Symbol},
+                    E::Elements)::Union{Nothing, Tuple{ShapeClass, Vector{Int}}}
+  local values::Dict{Symbol, Int} = Dict{Symbol, Int}(zip(at.names, at.values))
+  local map::BodyReferences = BodyReferences(values, E)
+  local body::IR.SCALAR_EQUATION = lazy.body
+  local rowNames::Vector{Symbol} = Symbol[]
+  local h::UInt = IR.mappedShapeHash(body.rhs, IR.mappedShapeHash(body.lhs, zero(UInt), rowNames, map), rowNames, map)
+  map.hashed = true
+  local slots::Vector{Int} = Int[IR.shapePosition(rowNames, n) for n in names]
+  (all(>(0), slots) && length(unique(slots)) == length(rowNames)) || return nothing
+  local classes::Vector{ShapeClass} = get!(() -> ShapeClass[], shapes.byHash, h)
+  for c::ShapeClass in classes
+    map.next = 0
+    IR.mappedSameShape(c.lhs, body.lhs, c.names, rowNames, map) || continue
+    IR.mappedSameShape(c.rhs, body.rhs, c.names, rowNames, map) && return (c, slots)
+  end
+  local row::IR.SCALAR_EQUATION = bodyRow(body, values, E)
+  local class::ShapeClass = ShapeClass(row.lhs, row.rhs, rowNames)
+  push!(classes, class)
+  return (class, slots)
 end
 
 "The `j`-th element equation of `view` as a new equation (`Evaluation.writtenRow`): an unwritten one made of its body, a written one's sides shared."

@@ -1760,6 +1760,75 @@ end
 shapeFieldHash(x::Any, h::UInt, ::Vector{Symbol})::UInt = fieldHash(x, h)
 
 """
+    mapReference(map, x) -> Expression
+
+The reference `x` mapped by `map` (`mappedShapeHash`, `mappedSameShape`): a method per kind of map.
+"""
+function mapReference end
+
+"""
+    mappedShapeHash(a, h, names, map) -> UInt
+
+`shapeHash` of the value `a` with each reference `x` replaced by `mapReference(map, x)`, without that value: the shape
+of a value made of `a` by mapping its references alone (a for-equation's regular body at an iteration, its references
+the elements the iteration reads), the value not built.
+"""
+@generated function mappedShapeHash(a::T, h::UInt, names::Vector{Symbol}, map::M)::UInt where {T <: Node, M}
+  local ex::Expr = :(hash($(QuoteNode(nameof(T))), h))
+  for f in fieldnames(T)
+    ex = :(mappedFieldHash(getfield(a, $(QuoteNode(f))), $ex, names, map))
+  end
+  return ex
+end
+mappedShapeHash(a::CREF, h::UInt, names::Vector{Symbol}, map::M) where {M} = shapeHash(mapReference(map, a), h, names)
+mappedShapeHash(a::ComponentRef, h::UInt, ::Vector{Symbol}, ::M) where {M} = hash(a, h)
+mappedShapeHash(a::ModelicaType, h::UInt, ::Vector{Symbol}, ::M) where {M} = hash(a, h)
+
+"A field's value hashed for `mappedShapeHash`: as `shapeFieldHash`, its references mapped."
+mappedFieldHash(x::Node, h::UInt, names::Vector{Symbol}, map::M) where {M} = mappedShapeHash(x, h, names, map)
+function mappedFieldHash(xs::Vector{<:Node}, h::UInt, names::Vector{Symbol}, map::M)::UInt where {M}
+  local out::UInt = hash(length(xs), h)
+  for x in xs
+    out = mappedShapeHash(x, out, names, map)
+  end
+  return out
+end
+mappedFieldHash(x::Any, h::UInt, ::Vector{Symbol}, ::M) where {M} = fieldHash(x, h)
+
+"""
+    mappedSameShape(a, b, namesA, namesB, map) -> Bool
+
+`sameShape` of `a` and the value made of `b` by mapping its references (`mappedShapeHash`; `namesB` its names), that
+value not built.
+"""
+@generated function mappedSameShape(a::T, b::T, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M)::Bool where {T <: Node, M}
+  local ex::Union{Bool, Expr} = true
+  for f in reverse(fieldnames(T))
+    ex = :(mappedSameField(getfield(a, $(QuoteNode(f))), getfield(b, $(QuoteNode(f))), namesA, namesB, map) && $ex)
+  end
+  return ex
+end
+mappedSameShape(::Node, ::Node, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {M} = false
+mappedSameShape(a::Node, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M) where {M} =
+  sameShape(a, mapReference(map, b), namesA, namesB)
+mappedSameShape(a::CREF, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M) where {M} =
+  sameShape(a, mapReference(map, b), namesA, namesB)
+mappedSameShape(a::ComponentRef, b::ComponentRef, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {M} = isequal(a, b)
+mappedSameShape(a::T, b::T, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {T <: ModelicaType, M} = isequal(a, b)
+
+"Two fields' values compared for `mappedSameShape`: as `sameShapeField`, the second's references mapped."
+mappedSameField(a::Node, b::Node, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M) where {M} =
+  mappedSameShape(a, b, namesA, namesB, map)
+function mappedSameField(a::Vector{<:Node}, b::Vector{<:Node}, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M)::Bool where {M}
+  length(a) == length(b) || return false
+  for k::Int in eachindex(a)
+    mappedSameShape(a[k], b[k], namesA, namesB, map) || return false
+  end
+  return true
+end
+mappedSameField(a::Any, b::Any, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {M} = isequal(a, b)
+
+"""
     sameShape(a, b, namesA, namesB) -> Bool
 
 Whether `a` and `b` are the same up to the names of their references: field by field as `isequal`, a reference of
