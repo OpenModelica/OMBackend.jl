@@ -117,13 +117,17 @@ function wholeSplitArray(x::IR.CREF, E::Elements, split::Set{Symbol})::IR.Expres
                   IR.T_ARRAY(element, IR.Dimension[IR.DIM_SIZE(sizes[1])]))
 end
 
+"The origin of an unrolled equation's one element equation, relative to it (`ScalarCache`): a scalar equation's."
+const UNROLLED_ORIGIN = EquationOrigin(0)
+
 """
     splitEquations(equations, E, split, unroll, variables; cache) -> Vector{IR.Equation}
 
 The equations of a partition with the arrays `split` split: an equation that reads one or a record around one (or
 whose index is in `unroll`, a for-equation differentiated unequally) unrolled into the element view's equations
 (`scalarEquations!`; copies of those `cache` has of it, all written: the view's), its references then in the split
-model's form (`splitReference`); another as it is.
+model's form (`splitReference`); another as it is. An unrolled scalar equation's element equation in the next view is
+the row it was made of, put into `cache` (EngineV6: 8.5k rows not scalarized again over 5 rounds).
 """
 function splitEquations(equations::Vector{IR.Equation}, E::Elements, split::Set{Symbol}, unroll::Set{Int},
                         variables::IR.VariableSet; cache::Union{Nothing, ScalarCache} = nothing)::Vector{IR.Equation}
@@ -141,12 +145,17 @@ function splitEquations(equations::Vector{IR.Equation}, E::Elements, split::Set{
       #= the rows a view left unwritten (a body's) written from the body =#
       local rows::Vector{IR.Equation} = entry[1]
       for k::Int in eachindex(rows)
-        push!(unrolled, isassigned(rows, k) ? IR.copyEquation(rows[k]) : rowOfBody(eq::IR.FOR_EQUATION, entry[2][k], E))
+        push!(unrolled, isassigned(rows, k) ? rows[k] : rowOfBody(eq::IR.FOR_EQUATION, entry[2][k], E))
       end
     else
       scalarEquations!(unrolled, EquationOrigin[], eq, EquationOrigin(i), NO_ITERATORS, written(E))
     end
-    foreach(u::IR.Equation -> push!(out, IR.mapEquation!(x::IR.Expression -> splitReference(x, E, split, variables), u)), unrolled)
+    for u::IR.Equation in unrolled
+      local made::IR.Equation = IR.mapEquation!(x::IR.Expression -> splitReference(x, E, split, variables), IR.copyEquation(u))
+      push!(out, made)
+      #= its element equation in the next view: the row it is made of (`splitReference` undone by the scalarization) =#
+      (cache === nothing || !(made isa IR.SCALAR_EQUATION)) || (cache[made] = (IR.Equation[u], EquationOrigin[UNROLLED_ORIGIN]))
+    end
   end
   return out
 end
