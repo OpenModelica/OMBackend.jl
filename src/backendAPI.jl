@@ -438,9 +438,7 @@ function translate(model::OMJLIR.Model;
                    warnMissingStartValues::Union{Nothing, Bool} = nothing,
                    eliminateNonDynamic::SimCode.EliminationSetting = nothing,
                    observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing,
-                   checkSimCode::Bool = true,
-                   BackendMode::Union{Nothing, OMBackend.BackendMode} = nothing)
-  mode = _deprecatedKeyword(:translate, :BackendMode, BackendMode, :mode, mode)
+                   checkSimCode::Bool = true)
   local previousWarnSetting = WARN_MISSING_START_VALUES[]
   local runId = createLogRunId(model.name)
   MODEL_RUN_DIRS[canonicalName(model.name)] = runId

@@ -67,11 +67,7 @@ function translate(fm::F.FLAT_MODEL;
                    warnMissingStartValues::Union{Nothing, Bool} = nothing,
                    eliminateNonDynamic::SimCode.EliminationSetting = nothing,
                    observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing,
-                   checkSimCode::Bool = true,
-                   BackendMode::Union{Nothing, OMBackend.BackendMode} = nothing,
-                   scalarized::Union{Nothing, Bool} = nothing)::Union{Nothing, Tuple{String, Expr}}
-  mode = OMBackend._deprecatedKeyword(:translate, :BackendMode, BackendMode, :mode, mode)
-  scalarize = OMBackend._deprecatedKeyword(:translate, :scalarized, scalarized, :scalarize, scalarize)
+                   checkSimCode::Bool = true)::Union{Nothing, Tuple{String, Expr}}
   local options::TranslateOptions = (; functionList, mode, warnMissingStartValues, eliminateNonDynamic, observedFilter,
                                      checkSimCode)
   return scalarize ? _translateScalar(fm, nothing; options...) : _translateArraysKept(fm; options...)

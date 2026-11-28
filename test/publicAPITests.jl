@@ -30,10 +30,10 @@ const PUBLIC_API_NAMES = Symbol[
   @test all(n -> occursin("OMBackend.$n\n", apiPage), PUBLIC_API_NAMES)
 end
 
-#= The names of OMBackend 0.x that 1.0 renamed: they still work in 1.x, with a deprecation warning. =#
-@testset "Deprecated names" begin
-  @test all(n -> isdefined(OMBackend, n) && !Base.ispublic(OMBackend, n),
-            [:simulateModel, :resimulateModel, :getVariableValues, :translateReducedArrays])
-  @test OMBackend._deprecatedKeyword(:f, :old, nothing, :new, 1) == 1
-  @test (@test_deprecated OMBackend._deprecatedKeyword(:f, :old, 2, :new, 1)) == 2
+#= The names of OMBackend 0.x that 1.0 renamed (deprecated through 1.x): removed in 2.0, with the keywords
+   `BackendMode` and `scalarized` of `translate`. =#
+@testset "Names removed in 2.0" begin
+  @test all(n -> !isdefined(OMBackend, n),
+            [:simulateModel, :resimulateModel, :getVariableValues, :translateReducedArrays, :_deprecatedKeyword])
+  @test all(m -> isempty(intersect(Base.kwarg_decl(m), [:BackendMode, :scalarized])), methods(OMBackend.translate))
 end
