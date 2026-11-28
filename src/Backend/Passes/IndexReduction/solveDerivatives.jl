@@ -107,20 +107,79 @@ function readsHomotopy(eq::IR.Equation)::Bool
 end
 
 """
-    DerivativeEdge(equation, coefficient, constant, pivot, others)
+    DerivativeEdge(equation, unknown, coefficient, constant, pivot, reads)
 
-An equation reading a derivative unknown linearly: the equation's index, the partial derivative
-of its residual by the unknown (`nothing` for an if-equation; its value, a literal, where it
-reads no unknown), whether that coefficient is such a constant, its magnitude at the start
-values (`Inf` for a constant or an if-equation; 0 where it does not evaluate, or reads a
-variable without a given start), the other derivative unknowns the equation reads.
+An equation reading a derivative unknown linearly: the equation's index, the unknown's number in its
+`DerivativeGraph`, the partial derivative of its residual by the unknown (`nothing` for an if-equation; its value,
+a literal, where it reads no unknown), whether that coefficient is such a constant, its magnitude at the start values
+(`Inf` for a constant or an if-equation; 0 where it does not evaluate, or reads a variable without a given start),
+the derivative unknowns the equation reads (`reads`: their range in the graph's `reads`, the unknown among them).
+A class's edge (`ShapeSolutions.edges`) has no equation, unknown or reads (0, 0, `1:0`).
 """
 struct DerivativeEdge
   equation::Int
+  unknown::Int
   coefficient::Union{Nothing, IR.Expression}
   constant::Bool
   pivot::Float64
-  others::Vector{Symbol}
+  reads::UnitRange{Int}
+end
+
+"`e` as the edge of the `equation`-th equation to the unknown `unknown`, which reads the unknowns `reads`."
+placedEdge(e::DerivativeEdge, equation::Int, unknown::Int, reads::UnitRange{Int})::DerivativeEdge =
+  DerivativeEdge(equation, unknown, e.coefficient, e.constant, e.pivot, reads)
+
+"""
+    DerivativeGraph
+
+The derivative solve's bipartite graph on integers (as Abdelhak's scalar integer graph): the derivative unknowns
+numbered in the order of their names (`names`, `ids`: the matching's order), the edges by unknown (`edgesOf`), each
+unknown's in the order of their equations, then by pivot, the largest first (`matchDerivatives` tries them so); the
+unknowns each equation reads in `reads` (sorted, once an equation).
+"""
+struct DerivativeGraph
+  names::Vector{Symbol}
+  ids::Dict{Symbol, Int}
+  edges::Vector{DerivativeEdge}
+  first::Vector{Int}
+  reads::Vector{Int}
+  equations::Int
+end
+
+"The edges of the unknown `u` (their indices in `g.edges`)."
+edgesOf(g::DerivativeGraph, u::Int)::UnitRange{Int} = g.first[u]:(g.first[u + 1] - 1)
+
+"The names of the derivative unknowns the equation of `e` reads but its own."
+othersOf(g::DerivativeGraph, e::DerivativeEdge)::Vector{Symbol} =
+  Symbol[g.names[v] for v in @view(g.reads[e.reads]) if v != e.unknown]
+
+"""
+    DerivativeGraph(unknowns, made, reads, equations) -> DerivativeGraph
+
+The graph of the edges `made` (in the order of their equations; each equation's unknowns in order) of the unknowns
+numbered by `ids`: grouped by unknown, keeping that order, then each unknown's sorted by pivot (stable).
+"""
+function DerivativeGraph(names::Vector{Symbol}, ids::Dict{Symbol, Int}, made::Vector{DerivativeEdge}, reads::Vector{Int},
+                         equations::Int)::DerivativeGraph
+  local n::Int = length(names)
+  local first::Vector{Int} = zeros(Int, n + 1)
+  for e::DerivativeEdge in made
+    first[e.unknown + 1] += 1
+  end
+  first[1] = 1
+  for u::Int in 1:n
+    first[u + 1] += first[u]
+  end
+  local next::Vector{Int} = first[1:n]
+  local edges::Vector{DerivativeEdge} = Vector{DerivativeEdge}(undef, length(made))
+  for e::DerivativeEdge in made
+    edges[next[e.unknown]] = e
+    next[e.unknown] += 1
+  end
+  for u::Int in 1:n
+    sort!(@view(edges[first[u]:(first[u + 1] - 1)]); by = (e::DerivativeEdge) -> -e.pivot)
+  end
+  return DerivativeGraph(names, ids, edges, first, reads, equations)
 end
 
 """
@@ -147,7 +206,7 @@ ShapeSolutions() = ShapeSolutions(IdDict{ShapeClass, Bool}(), Dict{Tuple{ShapeCl
 const ZERO_PIVOT = 1e-12
 
 """
-    derivativeEdges(model, partition, unknowns, functions, known, start; simValues) -> Dict{Symbol, Vector{DerivativeEdge}}
+    derivativeEdges(model, partition, unknowns, functions, known, start; simValues) -> DerivativeGraph
 
 For each derivative unknown the equations that can determine it: those reading it linearly (a
 partial derivative that does not read it, not 0); an if-equation reading it as one with a
@@ -168,7 +227,8 @@ variables it reads: MSL Spice3's diodes without a junction capacitance, `icap = 
 `(cc, m_dCap) = diodeNoBypassCode(...)` 0, solved for der(v), divided by 0. `literalCoefficients` false: a coefficient
 that reads only parameters stays an expression (its value still decides the edge), as the array form's, whose
 coefficient differs per element (`solvedInArrays`). `shapes`: the shape table of the partition's unwritten equations
-(an element view's regular bodies' rows): those by their shape (`shapeEdges!`, `byShape`), not written.
+(an element view's regular bodies' rows): those by their shape (`shapeEdges!`, `byShape`), not written. The edges
+on integers (`DerivativeGraph`): an unknown is a number, an edge holds no names.
 """
 function derivativeEdges(model::IR.Model, partition::IR.Partition, unknowns::Set{Symbol},
                          functions::Dict{Symbol, IR.ModelicaFunction}, known::StartValues,
@@ -176,19 +236,21 @@ function derivativeEdges(model::IR.Model, partition::IR.Partition, unknowns::Set
                          simValues::Dict{Symbol, Tuple{IR.Expression, Int}} = Dict{Symbol, Tuple{IR.Expression, Int}}(),
                          literalCoefficients::Bool = true,
                          shapes::Union{Nothing, EquationShapes} = nothing,
-                         byShape::ShapeSolutions = ShapeSolutions())::Dict{Symbol, Vector{DerivativeEdge}}
-  local edges::Dict{Symbol, Vector{DerivativeEdge}} = Dict{Symbol, Vector{DerivativeEdge}}(d => DerivativeEdge[] for d in unknowns)
-  #= the derivative unknowns an equation reads, one set for all of them (emptied), in order once =#
-  local read::Set{Symbol} = Set{Symbol}()
-  local readInOrder::Vector{Symbol} = Symbol[]
+                         byShape::ShapeSolutions = ShapeSolutions())::DerivativeGraph
+  local names::Vector{Symbol} = sort!(collect(unknowns))
+  local ids::Dict{Symbol, Int} = Dict{Symbol, Int}(n => k for (k, n) in enumerate(names))
+  local made::Vector{DerivativeEdge} = DerivativeEdge[]
+  local reads::Vector{Int} = Int[]
+  #= the unknowns an equation reads, in order (one vector for all equations, emptied) =#
+  local row::Vector{Int} = Int[]
   local equations::Vector{IR.Equation} = partition.equations
   for i::Int in eachindex(equations)
     #= an unwritten equation by its shape; written where asking for its shape wrote it, or it cannot be read so =#
     if !isassigned(equations, i)
       local shape::EquationShape = shapeAt!(shapes::EquationShapes, equations, i)::EquationShape
       if !isassigned(equations, i)
-        shapeEdges!(edges, i, shape, rowHead(shapes.sources[equations], i), unknowns, functions, model.variables, known,
-                    start, simValues, literalCoefficients, shapes, byShape, read, readInOrder) && continue
+        shapeEdges!(made, reads, i, shape, rowHead(shapes.sources[equations], i), names, ids, functions, model.variables,
+                    known, start, simValues, literalCoefficients, shapes, byShape, row) && continue
         equationAt!(shapes, equations, i)
       end
     end
@@ -197,36 +259,48 @@ function derivativeEdges(model::IR.Model, partition::IR.Partition, unknowns::Set
     if shapes !== nothing && eq isa IR.SCALAR_EQUATION
       local own::Union{Nothing, EquationShape} = shapeOf!(shapes, eq)
       own === nothing ||
-        shapeEdges!(edges, i, own, (eq.ty, eq.source, eq.attributes), unknowns, functions, model.variables, known, start,
-                    simValues, literalCoefficients, shapes, byShape, read, readInOrder) && continue
+        shapeEdges!(made, reads, i, own, (eq.ty, eq.source, eq.attributes), names, ids, functions, model.variables, known,
+                    start, simValues, literalCoefficients, shapes, byShape, row) && continue
     end
     (isDerivativeLink(eq) || !(eq isa Union{IR.SCALAR_EQUATION, IR.IF_EQUATION}) || readsHomotopy(eq)) && continue
-    empty!(read)
-    IR.foreachExp(x -> (x isa IR.CREF && x.cref.name in unknowns && push!(read, x.cref.name); nothing), eq)
-    isempty(read) && continue
-    empty!(readInOrder); append!(readInOrder, read); sort!(readInOrder)
-    for d::Symbol in readInOrder
-      local others::Vector{Symbol} = Symbol[o for o in readInOrder if o !== d]
+    empty!(row)
+    IR.foreachExp(eq) do x::IR.Expression
+      x isa IR.CREF || return nothing
+      local u::Int = get(ids, x.cref.name, 0)
+      (u == 0 || u in row) || push!(row, u)
+      nothing
+    end
+    isempty(row) && continue
+    local at::UnitRange{Int} = rowReads!(reads, row)
+    for u::Int in row
       if !(eq isa IR.SCALAR_EQUATION)
-        push!(edges[d], DerivativeEdge(i, nothing, true, Inf, others))
+        push!(made, DerivativeEdge(i, u, nothing, true, Inf, at))
         continue
       end
       local edge::Union{Nothing, DerivativeEdge} =
-        derivativeEdgeOf(partialDerivative(eq, d, functions; derivativeCalls = true), i, d, others, model.variables,
+        derivativeEdgeOf(partialDerivative(eq, names[u], functions; derivativeCalls = true), names[u], model.variables,
                          known, start, simValues, literalCoefficients)
-      edge === nothing || push!(edges[d], edge)
+      edge === nothing || push!(made, placedEdge(edge, i, u, at))
     end
   end
-  return edges
+  return DerivativeGraph(names, ids, made, reads, length(equations))
+end
+
+"The unknowns `row` an equation reads, sorted, onto `reads`: their range there."
+function rowReads!(reads::Vector{Int}, row::Vector{Int})::UnitRange{Int}
+  sort!(row)
+  local from::Int = length(reads) + 1
+  append!(reads, row)
+  return from:length(reads)
 end
 
 """
-    derivativeEdgeOf(c, i, d, others, variables, known, start, simValues, literalCoefficients) -> Union{Nothing, DerivativeEdge}
+    derivativeEdgeOf(c, d, variables, known, start, simValues, literalCoefficients) -> Union{Nothing, DerivativeEdge}
 
-The edge of the derivative unknown `d` to the `i`-th equation, which reads it with the partial derivative `c` (`nothing`:
-none) and the other derivative unknowns `others`, as `derivativeEdges` takes it; `nothing` for no edge.
+The edge of the derivative unknown `d` to an equation, which reads it with the partial derivative `c` (`nothing`:
+none), as `derivativeEdges` takes it, not placed (`placedEdge`); `nothing` for no edge.
 """
-function derivativeEdgeOf(c::Union{Nothing, IR.Expression}, i::Int, d::Symbol, others::Vector{Symbol},
+function derivativeEdgeOf(c::Union{Nothing, IR.Expression}, d::Symbol,
                           variables::IR.VariableSet, known::StartValues, start::StartValues,
                           simValues::Dict{Symbol, Tuple{IR.Expression, Int}}, literalCoefficients::Bool)::Union{Nothing, DerivativeEdge}
   (c === nothing || isZeroConstant(c)) && return nothing
@@ -234,7 +308,7 @@ function derivativeEdgeOf(c::Union{Nothing, IR.Expression}, i::Int, d::Symbol, o
   IR.anyExp((x::IR.Expression) -> x isa IR.CREF && x.cref.name === d, c) && return nothing
   local value::Union{Nothing, Float64} = readsNoUnknown(c, variables) ? evaluate(c, known) : nothing
   (value !== nothing && (value == 0 || !isfinite(value))) && return nothing
-  value === nothing || return DerivativeEdge(i, literalCoefficients ? real(value) : c, true, Inf, others)
+  value === nothing || return DerivativeEdge(0, 0, literalCoefficients ? real(value) : c, true, Inf, 1:0)
   isPiecewise(c) && return nothing
   if !isempty(simValues)
     local withValues::IR.Expression = IR.mapExp((@nospecialize(x::IR.Expression)) ->
@@ -245,7 +319,7 @@ function derivativeEdgeOf(c::Union{Nothing, IR.Expression}, i::Int, d::Symbol, o
   local atStart::Union{Nothing, Float64} = evaluate(c, start)
   local given::Bool = atStart !== nothing && isfinite(atStart) && readsGivenStarts(c, variables)
   (given && abs(atStart) <= ZERO_PIVOT) && return nothing
-  return DerivativeEdge(i, c, false, given ? abs(atStart) : 0.0, others)
+  return DerivativeEdge(0, 0, c, false, given ? abs(atStart) : 0.0, 1:0)
 end
 
 "The first equation of the class `class`, with the type, source and attributes `head` (of a row of it)."
@@ -264,50 +338,51 @@ function classCoefficient!(byShape::ShapeSolutions, class::ShapeClass, k::Int,
 end
 
 """
-    shapeEdges!(edges, i, shape, head, unknowns, functions, variables, known, start, simValues, literalCoefficients,
-                shapes, byShape, read, readInOrder) -> Bool
+    shapeEdges!(made, reads, i, shape, head, names, ids, functions, variables, known, start, simValues,
+                literalCoefficients, shapes, byShape, row) -> Bool
 
 The edges of the unwritten `i`-th equation, of the shape `shape` and the type, source and attributes `head`, onto
-`edges` (`derivativeEdges` by its shape): its class's partial derivatives (`classCoefficient!`) with its own names.
+`made` (`derivativeEdges` by its shape): its class's partial derivatives (`classCoefficient!`) with its own names.
 False where a reference of it has no reference to name it by (`referenceOf`): it is written then, and read as such.
 """
-function shapeEdges!(edges::Dict{Symbol, Vector{DerivativeEdge}}, i::Int, shape::EquationShape,
-                     head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes}, unknowns::Set{Symbol},
-                     functions::Dict{Symbol, IR.ModelicaFunction}, variables::IR.VariableSet, known::StartValues,
-                     start::StartValues, simValues::Dict{Symbol, Tuple{IR.Expression, Int}}, literalCoefficients::Bool,
-                     shapes::EquationShapes, byShape::ShapeSolutions, read::Set{Symbol}, readInOrder::Vector{Symbol})::Bool
+function shapeEdges!(made::Vector{DerivativeEdge}, reads::Vector{Int}, i::Int, shape::EquationShape,
+                     head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes}, names::Vector{Symbol},
+                     ids::Dict{Symbol, Int}, functions::Dict{Symbol, IR.ModelicaFunction}, variables::IR.VariableSet,
+                     known::StartValues, start::StartValues, simValues::Dict{Symbol, Tuple{IR.Expression, Int}},
+                     literalCoefficients::Bool, shapes::EquationShapes, byShape::ShapeSolutions, row::Vector{Int})::Bool
   head[3].derivativeLink && return true
   local class::ShapeClass = shape.class
   local homotopy::Bool = haskey(byShape.homotopy, class) ? byShape.homotopy[class] :
                          (byShape.homotopy[class] = readsHomotopy(classEquation(class, head)))
   homotopy && return true
-  empty!(read)
+  empty!(row)
   for n::Symbol in shape.names
-    n in unknowns && push!(read, n)
+    local u::Int = get(ids, n, 0)
+    (u == 0 || u in row) || push!(row, u)
   end
-  isempty(read) && return true
+  isempty(row) && return true
   for n::Symbol in shape.names
     (haskey(variables, n) || haskey(shapes.crefs, n)) || return false
   end
-  empty!(readInOrder); append!(readInOrder, read); sort!(readInOrder)
-  for d::Symbol in readInOrder
+  local at::UnitRange{Int} = rowReads!(reads, row)
+  for u::Int in row
+    local d::Symbol = names[u]
     local k::Int = IR.shapePosition(shape.names, d)
     local key::Tuple{ShapeClass, Int} = (class, k)
     local c::Union{Nothing, IR.Expression} = classCoefficient!(byShape, class, k, head, functions)
     #= of a coefficient that reads no reference, the class's edge: the same at every row =#
     if c === nothing || !IR.anyExp((x::IR.Expression) -> x isa IR.CREF, c)
       if !haskey(byShape.edges, key)
-        byShape.edges[key] = derivativeEdgeOf(c, 0, class.names[k], Symbol[], variables, known, start, simValues, literalCoefficients)
+        byShape.edges[key] = derivativeEdgeOf(c, class.names[k], variables, known, start, simValues, literalCoefficients)
       end
-      local made::Union{Nothing, DerivativeEdge} = byShape.edges[key]
-      made === nothing ||
-        push!(edges[d], DerivativeEdge(i, made.coefficient, made.constant, made.pivot, Symbol[o for o in readInOrder if o !== d]))
+      local classEdge::Union{Nothing, DerivativeEdge} = byShape.edges[key]
+      classEdge === nothing || push!(made, placedEdge(classEdge, i, u, at))
       continue
     end
     local edge::Union{Nothing, DerivativeEdge} =
-      derivativeEdgeOf(renamed(c, class.names, shape.names, shapes, variables), i, d, Symbol[o for o in readInOrder if o !== d],
-                       variables, known, start, simValues, literalCoefficients)
-    edge === nothing || push!(edges[d], edge)
+      derivativeEdgeOf(renamed(c, class.names, shape.names, shapes, variables), d, variables, known, start, simValues,
+                       literalCoefficients)
+    edge === nothing || push!(made, placedEdge(edge, i, u, at))
   end
   return true
 end
@@ -343,9 +418,21 @@ function matchedValue(equations::Vector{IR.Equation}, e::DerivativeEdge, d::Symb
 end
 
 """
-    matchDerivatives(edges) -> Dict{Symbol, DerivativeEdge}
+    DerivativeMatching
 
-A matching of the derivative unknowns to equations (each equation for one unknown): first over
+A matching of `matchDerivatives`: by unknown its edge (an index into the graph's `edges`, 0: none), and the unknowns
+in the order they were first matched (`order`: the matching's Dict of old was filled so, and the values are made in
+its order; `coefficientParameter!` numbers its parameters by it).
+"""
+struct DerivativeMatching
+  edgeOf::Vector{Int}
+  order::Vector{Int}
+end
+
+"""
+    matchDerivatives(g) -> DerivativeMatching
+
+A matching of the derivative unknowns of the graph `g` to equations (each equation for one unknown): first over
 the edges with constant coefficients, then augmented, so an equation is solved through a
 coefficient that reads unknowns only for an unknown no constant one can determine, and only an
 equation whose other derivative unknowns the first matching determined (not a block of
@@ -355,54 +442,94 @@ those tried by their magnitude at the start values, the largest first (pivoting)
 with such a coefficient in more than one equation is not solved through any of them
 (`pivotsMove`): which one is not 0 changes during the simulation (a mass that slides along a
 turning axis, `T[2, i] * der(der(s))` in the three force equations, `T[2, :]` a row of a
-rotation: every component passes 0); it stays an unknown of the solver's linear system.
+rotation: every component passes 0); it stays an unknown of the solver's linear system. The unknowns in the order of
+their numbers (their names').
 """
-function matchDerivatives(edges::Dict{Symbol, Vector{DerivativeEdge}})::Dict{Symbol, DerivativeEdge}
-  local unknownOf = Dict{Int, Symbol}()
-  local matched = Dict{Symbol, DerivativeEdge}()
-  local determined = Set{Symbol}()
-  foreach(list -> sort!(list; by = e -> -e.pivot), values(edges))
-  local order = sort(collect(keys(edges)))
-  local pivotsMove = Set{Symbol}(d for (d, list) in edges if count(e -> !e.constant, list) > 1)
-  foreach(d -> augmentDerivative!(d, edges, unknownOf, matched, determined, pivotsMove, true), order)
-  union!(determined, keys(matched))
-  foreach(d -> haskey(matched, d) || augmentDerivative!(d, edges, unknownOf, matched, determined, pivotsMove, false),
-          order)
-  return matched
+function matchDerivatives(g::DerivativeGraph)::DerivativeMatching
+  local n::Int = length(g.names)
+  local unknownOf::Vector{Int} = zeros(Int, g.equations)
+  local matching::DerivativeMatching = DerivativeMatching(zeros(Int, n), Int[])
+  local pivotsMove::BitVector = falses(n)
+  for u::Int in 1:n
+    local moving::Int = 0
+    for k::Int in edgesOf(g, u)
+      g.edges[k].constant || (moving += 1)
+    end
+    pivotsMove[u] = moving > 1
+  end
+  local determined::BitVector = falses(n)
+  local search::AugmentingSearch = AugmentingSearch(zeros(Int, g.equations), 0, Tuple{Int, Int}[], Tuple{Int, Int}[])
+  for u::Int in 1:n
+    augmentDerivative!(u, g, unknownOf, matching, determined, pivotsMove, true, search)
+  end
+  for u::Int in 1:n
+    determined[u] = matching.edgeOf[u] != 0
+  end
+  for u::Int in 1:n
+    matching.edgeOf[u] == 0 && augmentDerivative!(u, g, unknownOf, matching, determined, pivotsMove, false, search)
+  end
+  return matching
 end
 
 """
-    augmentDerivative!(d, edges, unknownOf, matched, determined, pivotsMove, constantOnly) -> Bool
-
-An augmenting path from the unknown `d` (depth first, with an explicit stack: alias chains can be
-long), over constant edges only or over the edges `matchDerivatives` allows (of an unknown in
-`pivotsMove` the constant ones); the matching
-(`unknownOf`, `matched`) flipped along it. Whether one was found.
+The state of the augmenting path searches of a matching (`augmentDerivative!`), kept over them: the equations a
+search visited (`visited[i] == stamp`; `stamp` a new number a search), its stack (unknown, next edge position) and
+its path (unknown, edge).
 """
-function augmentDerivative!(d::Symbol, edges::Dict{Symbol, Vector{DerivativeEdge}}, unknownOf::Dict{Int, Symbol},
-                            matched::Dict{Symbol, DerivativeEdge}, determined::Set{Symbol}, pivotsMove::Set{Symbol},
-                            constantOnly::Bool)::Bool
-  local allowed = (u::Symbol, e::DerivativeEdge) ->
-    e.constant || (!constantOnly && !(u in pivotsMove) && all(in(determined), e.others))
-  local visited = Set{Int}()
-  local stack = Tuple{Symbol, Int}[(d, 1)]
-  local path = Tuple{Symbol, DerivativeEdge}[]
+mutable struct AugmentingSearch
+  const visited::Vector{Int}
+  stamp::Int
+  const stack::Vector{Tuple{Int, Int}}
+  const path::Vector{Tuple{Int, Int}}
+end
+
+"Whether `matchDerivatives` may take the edge `e` of the unknown `u` (`augmentDerivative!`)."
+function allowedEdge(g::DerivativeGraph, u::Int, e::DerivativeEdge, determined::BitVector, pivotsMove::BitVector,
+                     constantOnly::Bool)::Bool
+  e.constant && return true
+  (constantOnly || pivotsMove[u]) && return false
+  for v::Int in @view g.reads[e.reads]
+    (v == e.unknown || determined[v]) || return false
+  end
+  return true
+end
+
+"""
+    augmentDerivative!(u, g, unknownOf, matching, determined, pivotsMove, constantOnly, search) -> Bool
+
+An augmenting path from the unknown `u` (depth first, with an explicit stack: alias chains can be
+long), over constant edges only or over the edges `matchDerivatives` allows (of an unknown in
+`pivotsMove` the constant ones); the matching (`unknownOf` by equation, `matching`) flipped along it. Whether one was
+found.
+"""
+function augmentDerivative!(u0::Int, g::DerivativeGraph, unknownOf::Vector{Int}, matching::DerivativeMatching,
+                            determined::BitVector, pivotsMove::BitVector, constantOnly::Bool,
+                            search::AugmentingSearch)::Bool
+  search.stamp += 1
+  local stamp::Int = search.stamp
+  local visited::Vector{Int} = search.visited
+  local stack::Vector{Tuple{Int, Int}} = search.stack
+  local path::Vector{Tuple{Int, Int}} = search.path
+  empty!(stack); empty!(path)
+  push!(stack, (u0, 1))
   while !isempty(stack)
-    local (u, k) = stack[end]
-    local list = edges[u]
-    local advanced = false
-    while k <= length(list)
-      local e = list[k]
+    local (u::Int, k::Int) = stack[end]
+    local range::UnitRange{Int} = edgesOf(g, u)
+    local advanced::Bool = false
+    while k <= length(range)
+      local index::Int = range[k]
+      local e::DerivativeEdge = g.edges[index]
       k += 1
-      (allowed(u, e) && !(e.equation in visited)) || continue
-      push!(visited, e.equation)
+      (allowedEdge(g, u, e, determined, pivotsMove, constantOnly) && visited[e.equation] != stamp) || continue
+      visited[e.equation] = stamp
       stack[end] = (u, k)
-      push!(path, (u, e))
-      local other = get(unknownOf, e.equation, nothing)
-      if other === nothing
-        for (v, edge) in path
-          unknownOf[edge.equation] = v
-          matched[v] = edge
+      push!(path, (u, index))
+      local other::Int = unknownOf[e.equation]
+      if other == 0
+        for (v::Int, edge::Int) in path
+          unknownOf[g.edges[edge].equation] = v
+          matching.edgeOf[v] == 0 && push!(matching.order, v)
+          matching.edgeOf[v] = edge
         end
         return true
       end
@@ -477,7 +604,7 @@ substitutable(ref::IR.CREF, value::IR.Expression)::IR.Expression =
   expressionLargerThan(value, SUBSTITUTED_VALUE_NODE_LIMIT) ? ref : value
 
 """
-    solveThroughSolved!(solved, equationOf, edges, partition, unknowns, functions, start)
+    solveThroughSolved!(solved, equationOf, graph, partition, unknowns, functions, start)
 
 Two derivative unknowns whose solved values read each other (a cycle `resolvedValues` would leave the solver's)
 solved by substitution: the one whose equation, the other's value put in, reads neither the other nor another
@@ -493,7 +620,7 @@ the unknowns whose values were put into its equation (their values as matched, `
 the shape table of the partition's unwritten equations (`derivativeEdges`): those read are written.
 """
 function solveThroughSolved!(solved::Dict{Symbol, IR.Expression}, equationOf::Dict{Symbol, Int},
-                             edges::Dict{Symbol, Vector{DerivativeEdge}}, partition::IR.Partition, unknowns::Set{Symbol},
+                             graph::DerivativeGraph, partition::IR.Partition, unknowns::Set{Symbol},
                              functions::Dict{Symbol, IR.ModelicaFunction}, start::StartValues;
                              shapes::Union{Nothing, EquationShapes} = nothing)::Dict{Symbol, Set{Symbol}}
   local through::Dict{Symbol, Set{Symbol}} = Dict{Symbol, Set{Symbol}}()
@@ -529,12 +656,14 @@ function solveThroughSolved!(solved::Dict{Symbol, IR.Expression}, equationOf::Di
   #= unknowns left =#
   local used = Set{Int}(values(equationOf))
   for d in sort!([u for u in unknowns if !haskey(solved, u)])
-    for e in edges[d]
-      (e.coefficient === nothing || e.equation in used || !all(o -> haskey(solved, o), e.others)) && continue
-      local value = solveFrom(d, e.equation, Set(e.others))
+    for k::Int in edgesOf(graph, graph.ids[d])
+      local e::DerivativeEdge = graph.edges[k]
+      local others::Vector{Symbol} = othersOf(graph, e)
+      (e.coefficient === nothing || e.equation in used || !all(o -> haskey(solved, o), others)) && continue
+      local value = solveFrom(d, e.equation, Set(others))
       value === nothing && continue
       solved[d] = value
-      through[d] = Set{Symbol}(e.others)
+      through[d] = Set{Symbol}(others)
       equationOf[d] = e.equation
       push!(used, e.equation)
       break
@@ -650,18 +779,26 @@ function derivativeSolution(model::IR.Model, partition::IR.Partition;
     StartValues(model.variables, model.functions; equations = vcat(partition.equations, partition.initialEquations)) :
     StartValues(model.variables, model.functions; rows = partition.equations, shapes, equations = partition.initialEquations)
   local byShape::ShapeSolutions = ShapeSolutions()
-  local edges = derivativeEdges(model, partition, unknowns, functions, parameters, start;
-                                simValues = functionDefinedValues(partition, known; shapes), literalCoefficients, shapes, byShape)
-  local matched = matchDerivatives(edges)
+  local graph::DerivativeGraph = derivativeEdges(model, partition, unknowns, functions, parameters, start;
+                                                 simValues = functionDefinedValues(partition, known; shapes), literalCoefficients,
+                                                 shapes, byShape)
+  local matching::DerivativeMatching = matchDerivatives(graph)
+  #= the matched unknowns by name, in the order they were first matched: the values made in that Dict's order
+     (`coefficientParameter!` numbers its parameters so) =#
+  local matched::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  for u::Int in matching.order
+    matched[graph.names[u]] = matching.edgeOf[u]
+  end
   local solved = Dict{Symbol, IR.Expression}()
   local equationOf = Dict{Symbol, Int}()
-  for (d, e) in matched
+  for (d::Symbol, k::Int) in matched
+    local e::DerivativeEdge = graph.edges[k]
     e.coefficient === nothing && continue
     solved[d] = matchedValue(partition.equations, e, d, coefficient, literalCoefficients, shapes, byShape, model.variables, functions)
     equationOf[d] = e.equation
   end
   local through::Dict{Symbol, Set{Symbol}} =
-    solveThroughSolved!(solved, equationOf, edges, partition, unknowns, functions, start; shapes)
+    solveThroughSolved!(solved, equationOf, graph, partition, unknowns, functions, start; shapes)
   isempty(solved) && return nothing
   local resolved = resolvedValues(solved)
   isempty(resolved) && return nothing
