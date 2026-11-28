@@ -2,13 +2,10 @@
 
 ## Installation
 
-The packages are in the OpenModelica registry. Add it once per Julia depot, then
-install:
+From 2.0.0 OMBackend is in Julia's General registry:
 
 ```julia
 import Pkg
-Pkg.Registry.add("General")
-Pkg.Registry.add(Pkg.RegistrySpec(url = "https://github.com/OpenModelica/OpenModelicaRegistry.git"))
 Pkg.add("OMBackend")
 ```
 

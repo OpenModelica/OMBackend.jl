@@ -66,19 +66,22 @@ OMJL-workspace/
 └── OMRuntimeExternalC.jl/
 ```
 
-`OMRuntimeExternalC.jl` is not in the General registry. The others are served
-by the OpenModelica Julia registry, but the developed checkouts take precedence
+All five are in Julia's General registry; the developed checkouts take precedence
 and are used for development.
 
 # Installation
 
-Add the OpenModelica Julia registry once per Julia depot:
+From 2.0.0 OMBackend is in Julia's General registry:
 
 ```julia
 julia> import Pkg
-julia> Pkg.Registry.add("General")
-julia> Pkg.Registry.add(Pkg.RegistrySpec(url = "https://github.com/OpenModelica/OpenModelicaRegistry.git"))
+julia> Pkg.add("OMBackend")
 ```
+
+To translate Modelica source add OMFrontend as well (`Pkg.add("OMFrontend")`): loading it loads the
+extension that connects the two.
+
+# Development
 
 From the `OMBackend.jl` directory, activate the project and develop the sibling
 checkouts (nothing is built: the parser is written in Julia):
