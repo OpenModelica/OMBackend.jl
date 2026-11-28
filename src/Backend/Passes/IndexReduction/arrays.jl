@@ -255,6 +255,9 @@ end
 "The origin of a scalar equation outside a for-equation, the `i`-th of its partition."
 EquationOrigin(i::Int) = EquationOrigin(i, Int[], Int[], Int[])
 
+"The `element` of the origin of a row of a for-equation's scalar body: none, one vector for all (no origin's vectors are changed)."
+const NO_ELEMENT = Int[]
+
 """
     Scalarized(model, origins, elements)
 
@@ -471,8 +474,15 @@ end
 The values of a loop's `range` at the iterators `values`: literal once the iterators and the structural parameters
 (`E.structural`) are replaced (`1:N`); `nothing` where it is not.
 """
-iterationRange(range::IR.Expression, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, StepRange{Int, Int}} =
-  literalRange(withStructural(scalarExpression(range, values, E), E.structural))
+function iterationRange(range::IR.Expression, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, StepRange{Int, Int}}
+  # a range of Integer literals as it is (`literalRange` of it)
+  if range isa IR.RANGE && range.start isa IR.INTEGER && range.stop isa IR.INTEGER && (range.step === nothing || range.step isa IR.INTEGER)
+    local step::Int = range.step === nothing ? 1 : (range.step::IR.INTEGER).value
+    step == 0 && return nothing
+    return (range.start::IR.INTEGER).value:step:(range.stop::IR.INTEGER).value
+  end
+  return literalRange(withStructural(scalarExpression(range, values, E), E.structural))
+end
 
 """
     addDerivedElements!(E, v, operators, of)
@@ -1428,7 +1438,7 @@ function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrig
     inner[eq.iterator.name] = k
     local iteration = vcat(origin.iteration, k)
     for (b, body) in enumerate(eq.body)
-      scalarEquations!(out, origins, body, EquationOrigin(origin.equation, paths[b], iteration, Int[]), inner, E)
+      scalarEquations!(out, origins, body, EquationOrigin(origin.equation, paths[b], iteration, NO_ELEMENT), inner, E)
     end
   end
   return nothing
