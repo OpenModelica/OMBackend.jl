@@ -43,6 +43,13 @@ begin
 end
 ```
 
+`translate` also takes what `OMFrontend.instantiate` returns, the flat model with its functions:
+
+```julia
+fm = OMFrontend.instantiate(file = "BouncingBallReals.mo")
+OMBackend.translate(fm)
+```
+
 ## Translate once, simulate many times
 
 ![withTunableParameters around translate, then simulate and resimulate](assets/workflow.svg)
