@@ -1018,17 +1018,23 @@ function substituteDerivatives!(partition::IR.Partition, solution::DerivativeSol
   local rows::Union{Nothing, SubstitutedRows} = source === nothing ? nothing :
     SubstitutedRows(Vector{EquationShape}(undef, length(equations)), Dict{SubstitutionKey, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(),
                     Dict{Symbol, Union{Nothing, EquationShape}}(), EquationShapes(),
-                    IdDict{ClassValue, Union{Nothing, Tuple{EquationShape, Vector{Int}}}}())
+                    IdDict{ClassValue, Union{Nothing, Tuple{EquationShape, Vector{Int}}}}(),
+                    Int[], ShapeClass[], Symbol[], Int[], Symbol[Symbol("")])
   for i::Int in eachindex(equations)
     local d::Union{Nothing, Symbol} = get(definitions, i, nothing)
-    local key::Union{Nothing, Tuple{SubstitutionKey, Vector{Symbol}}} = nothing
+    #= whether the row's key is made (in the buffers of `rows`, `substitutionKey!`), and its class =#
+    local keyed::Bool = false
+    local keyClass::Union{Nothing, ShapeClass} = nothing
     if !isassigned(equations, i)
       local head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes} = rowHead(source::RowSource, i)
       if d !== nothing
-        key = head[1] isa IR.T_REAL ? substitutionKey(rows::SubstitutedRows, nothing, Symbol[d], d, definedValues, variables, shapes::EquationShapes, head) : nothing
-        (key !== nothing && keptSubstituted!(rows::SubstitutedRows, key, i)) && (substituted[i] = true; continue)
+        if head[1] isa IR.T_REAL
+          (rows::SubstitutedRows).single[1] = d
+          keyed = substitutionKey!(rows::SubstitutedRows, nothing, (rows::SubstitutedRows).single, d, definedValues, variables, shapes::EquationShapes, head)
+        end
+        (keyed && keptSubstituted!(rows::SubstitutedRows, nothing, i)) && (substituted[i] = true; continue)
         equations[i] = IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), valueExpression(definedValues[d]), IR.T_REAL(), head[2], head[3])
-        key === nothing || learnSubstituted!(rows::SubstitutedRows, key, equations[i], shapes::EquationShapes)
+        keyed && learnSubstituted!(rows::SubstitutedRows, nothing, equations[i], shapes::EquationShapes)
         continue
       end
       local shape::EquationShape = shapeAt!(shapes::EquationShapes, equations, i)::EquationShape
@@ -1037,15 +1043,16 @@ function substituteDerivatives!(partition::IR.Partition, solution::DerivativeSol
           (rows::SubstitutedRows).shapes[i] = shape
           continue
         end
-        key = substitutionKey(rows::SubstitutedRows, shape.class, shape.names, nothing, resolved, variables, shapes::EquationShapes, head)
-        (key !== nothing && keptSubstituted!(rows::SubstitutedRows, key, i)) && (substituted[i] = true; continue)
+        keyClass = shape.class
+        keyed = substitutionKey!(rows::SubstitutedRows, keyClass, shape.names, nothing, resolved, variables, shapes::EquationShapes, head)
+        (keyed && keptSubstituted!(rows::SubstitutedRows, keyClass, i)) && (substituted[i] = true; continue)
       end
       equationAt!(shapes, equations, i)
     end
     local eq::IR.Equation = equations[i]
     equations[i] = d === nothing ? IR.mapEquation!(substitute, eq) :
       IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), valueExpression(definedValues[d]), IR.T_REAL(), eq.source, eq.attributes)
-    key === nothing || learnSubstituted!(rows::SubstitutedRows, key, equations[i], shapes::EquationShapes)
+    keyed && learnSubstituted!(rows::SubstitutedRows, keyClass, equations[i], shapes::EquationShapes)
   end
   #= the rows kept unwritten stood for by their substituted shapes (`DerivedRows`) =#
   rows === nothing || allWritten(equations) ||
@@ -1070,7 +1077,9 @@ reads no solved derivative), the class and the slots of each key (`SubstitutionK
 the shapes of the solved derivatives' values (`valueShapes`, by name; `nothing`: none), in a table of their own
 (`values`); of a value not written (`ShapedValue`) its class's shape and the positions of that shape's names among
 the class's (`classValues`), so its own shape is those names of its row. MSL EngineV6: the final check wrote 1152
-rows to put values in, one element at a time.
+rows to put values in, one element at a time. `positions`, `keyClasses`, `pattern`, `list`: the key of the row at
+hand and its substituted names (`substitutionKey!` fills them again at each row: a heated rod made ten small vectors
+and tuples a row for them); `single`: the one name of a definition's row.
 """
 struct SubstitutedRows
   shapes::Vector{EquationShape}
@@ -1078,76 +1087,104 @@ struct SubstitutedRows
   valueShapes::Dict{Symbol, Union{Nothing, EquationShape}}
   values::EquationShapes
   classValues::IdDict{ClassValue, Union{Nothing, Tuple{EquationShape, Vector{Int}}}}
+  positions::Vector{Int}
+  keyClasses::Vector{ShapeClass}
+  list::Vector{Symbol}
+  pattern::Vector{Int}
+  single::Vector{Symbol}
 end
 
-"The shape of the solved value of `n` (as the right side of `0 = value`), once; `nothing` for none."
-function valueShape!(rows::SubstitutedRows, n::Symbol, resolved::Dict{Symbol, DerivativeValue},
+"The shape of the solved value of `n`, an expression (as the right side of `0 = value`), once; `nothing` for none."
+function valueShape!(rows::SubstitutedRows, n::Symbol, @nospecialize(value::IR.Expression),
                      head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes})::Union{Nothing, EquationShape}
   haskey(rows.valueShapes, n) && return rows.valueShapes[n]
-  local value::DerivativeValue = resolved[n]
-  local shape::Union{Nothing, EquationShape} = nothing
-  if value isa ShapedValue
-    #= its class's shape, once a class; the row's names at the positions of that shape's =#
-    local c::ClassValue = value.class
-    if !haskey(rows.classValues, c)
-      local of::Union{Nothing, EquationShape} =
-        shapeOf!(rows.values, IR.SCALAR_EQUATION(IR.REAL(0.0), c.value, IR.T_REAL(), head[2], head[3]))
-      rows.classValues[c] = of === nothing ? nothing : (of, Int[IR.shapePosition(c.names, m) for m in of.names])
-    end
-    local found::Union{Nothing, Tuple{EquationShape, Vector{Int}}} = rows.classValues[c]
-    if found !== nothing
-      local (classShape::EquationShape, positions::Vector{Int}) = found
-      local own::Vector{Symbol} = Vector{Symbol}(undef, length(positions))
-      for (t::Int, k::Int) in enumerate(positions)
-        own[t] = k == 0 ? classShape.names[t] : value.names[k]
-      end
-      shape = EquationShape(classShape.class, own, classShape.lhs, classShape.rhs)
-    end
-  else
-    shape = shapeOf!(rows.values, IR.SCALAR_EQUATION(IR.REAL(0.0), value::IR.Expression, IR.T_REAL(), head[2], head[3]))
-  end
+  local shape::Union{Nothing, EquationShape} =
+    shapeOf!(rows.values, IR.SCALAR_EQUATION(IR.REAL(0.0), value, IR.T_REAL(), head[2], head[3]))
   rows.valueShapes[n] = shape
   return shape
 end
 
 """
-    substitutionKey(rows, class, names, d, resolved, variables, shapes, head) -> Union{Nothing, Tuple{SubstitutionKey, Vector{Symbol}}}
+The shape of the class value `c` (as the right side of `0 = value`) and the positions of that shape's names among
+the class's (0: a name that is none of them), once a class (`SubstitutedRows.classValues`); `nothing` for none. A
+row's value of the class (`ShapedValue`) has that shape's class and, as names, the row's at those positions.
+"""
+function classValueShape!(rows::SubstitutedRows, c::ClassValue,
+                          head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes})::Union{Nothing, Tuple{EquationShape, Vector{Int}}}
+  haskey(rows.classValues, c) && return rows.classValues[c]
+  local of::Union{Nothing, EquationShape} =
+    shapeOf!(rows.values, IR.SCALAR_EQUATION(IR.REAL(0.0), c.value, IR.T_REAL(), head[2], head[3]))
+  local found::Union{Nothing, Tuple{EquationShape, Vector{Int}}} =
+    of === nothing ? nothing : (of, Int[IR.shapePosition(c.names, m) for m in of.names])
+  rows.classValues[c] = found
+  return found
+end
+
+"The names of the shaped value `v` in the order of its class's shape `found` (`classValueShape!`), onto `list`."
+function appendValueNames!(list::Vector{Symbol}, found::Tuple{EquationShape, Vector{Int}}, v::ShapedValue)::Nothing
+  local (shape::EquationShape, positions::Vector{Int}) = found
+  for (t::Int, k::Int) in enumerate(positions)
+    push!(list, k == 0 ? shape.names[t] : v.names[k])
+  end
+  return nothing
+end
+
+"""
+    substitutionKey!(rows, class, names, d, resolved, variables, shapes, head) -> Bool
 
 The key of a row of the class `class` and the names `names` with the solved derivatives' values put in (`d`: the
-definition of `d` instead), and the substituted row's names (`substitutedNames`): a name that is no solved
-derivative, then a value's names where it is put in, its own where not (`substitutable`). `nothing` where a value has
-no shape or a name no reference to name it by (`referenceOf`): the row is written.
+definition of `d` instead), into the buffers of `rows` (`positions`, `keyClasses`, `pattern`: with `class` its
+`SubstitutionKey`), and the substituted row's names (`rows.list`): a name that is no solved derivative, then a
+value's names where it is put in, its own where not (`substitutable`). A value not written by its class
+(`classValueShape!`). False where a value has no shape or a name no reference to name it by (`referenceOf`): the row
+is written.
 """
-function substitutionKey(rows::SubstitutedRows, class::Union{Nothing, ShapeClass}, names::Vector{Symbol},
-                         d::Union{Nothing, Symbol}, resolved::Dict{Symbol, DerivativeValue}, variables::IR.VariableSet,
-                         shapes::EquationShapes, head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes})::Union{Nothing, Tuple{SubstitutionKey, Vector{Symbol}}}
-  local positions::Vector{Int} = Int[]
-  local classes::Vector{ShapeClass} = ShapeClass[]
-  local list::Vector{Symbol} = Symbol[]
+function substitutionKey!(rows::SubstitutedRows, class::Union{Nothing, ShapeClass}, names::Vector{Symbol},
+                          d::Union{Nothing, Symbol}, resolved::Dict{Symbol, DerivativeValue}, variables::IR.VariableSet,
+                          shapes::EquationShapes, head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes})::Bool
+  local positions::Vector{Int} = empty!(rows.positions)
+  local classes::Vector{ShapeClass} = empty!(rows.keyClasses)
+  local list::Vector{Symbol} = empty!(rows.list)
   for (k::Int, n::Symbol) in enumerate(names)
-    (haskey(variables, n) || haskey(shapes.crefs, n)) || return nothing
-    if !haskey(resolved, n)
+    (haskey(variables, n) || haskey(shapes.crefs, n)) || return false
+    local value::Union{Nothing, DerivativeValue} = get(resolved, n, nothing)
+    if value === nothing
       push!(list, n)
       continue
     end
-    local value::Union{Nothing, EquationShape} = valueShape!(rows, n, resolved, head)
-    value === nothing && return nothing
-    push!(positions, k)
-    push!(classes, value.class)
     #= a definition reads its value whole; another row the value put in where it is small enough =#
+    if value isa ShapedValue
+      local found::Union{Nothing, Tuple{EquationShape, Vector{Int}}} = classValueShape!(rows, value.class, head)
+      found === nothing && return false
+      push!(positions, k)
+      push!(classes, found[1].class)
+      if d !== nothing
+        push!(list, n)
+        appendValueNames!(list, found, value)
+      elseif valueIsLarge(value)
+        push!(list, n)
+      else
+        appendValueNames!(list, found, value)
+      end
+      continue
+    end
+    local shape::Union{Nothing, EquationShape} = valueShape!(rows, n, value::IR.Expression, head)
+    shape === nothing && return false
+    push!(positions, k)
+    push!(classes, shape.class)
     if d !== nothing
       push!(list, n)
-      append!(list, value.names)
-    elseif valueIsLarge(resolved[n])
+      append!(list, shape.names)
+    elseif valueIsLarge(value)
       push!(list, n)
     else
-      append!(list, value.names)
+      append!(list, shape.names)
     end
   end
   for n::Symbol in list
-    (haskey(variables, n) || haskey(shapes.crefs, n)) || return nothing
+    (haskey(variables, n) || haskey(shapes.crefs, n)) || return false
   end
-  local pattern::Vector{Int} = Vector{Int}(undef, length(list))
+  local pattern::Vector{Int} = resize!(rows.pattern, length(list))
   for t::Int in eachindex(list)
     local first::Int = t
     for m::Int in 1:(t - 1)
@@ -1155,44 +1192,47 @@ function substitutionKey(rows::SubstitutedRows, class::Union{Nothing, ShapeClass
     end
     pattern[t] = first
   end
-  return ((class, positions, classes, pattern), list)
-end
-
-"""
-    keptSubstituted!(rows, key, i) -> Bool
-
-Whether the `i`-th row, of the key `key` (`substitutionKey`), stays unwritten: its key's class known, its shape that
-class with the row's own names in the class's order (by the key's slots). False for a key not met yet (the row is
-written, `learnSubstituted!`) or one whose rows are written.
-"""
-function keptSubstituted!(rows::SubstitutedRows, key::Tuple{SubstitutionKey, Vector{Symbol}}, i::Int)::Bool
-  local found::Union{Nothing, Tuple{ShapeClass, Vector{Int}}} = get(rows.classes, key[1], nothing)
-  found === nothing && return false
-  local (class::ShapeClass, slots::Vector{Int}) = found
-  local own::Vector{Symbol} = Vector{Symbol}(undef, length(class.names))
-  for (t::Int, n::Symbol) in enumerate(key[2])
-    own[slots[t]] = n
-  end
-  rows.shapes[i] = EquationShape(class, own, class.lhs, class.rhs)
   return true
 end
 
 """
-    learnSubstituted!(rows, key, eq, shapes)
+    keptSubstituted!(rows, class, i) -> Bool
 
-The class of the key `key` from its first row `eq`, written with the values put in: its shape, and the position
-among the shape's names of each of the row's substituted names (slots). A key whose written row does not name exactly
-those names (one to one) has its rows written (`nothing`).
+Whether the `i`-th row, of the key in the buffers of `rows` (`substitutionKey!`, with its class `class`), stays
+unwritten: its key's class known, its shape that class with the row's own names in the class's order (by the key's
+slots). False for a key not met yet (the row is written, `learnSubstituted!`) or one whose rows are written.
 """
-function learnSubstituted!(rows::SubstitutedRows, key::Tuple{SubstitutionKey, Vector{Symbol}}, @nospecialize(eq::IR.Equation),
+function keptSubstituted!(rows::SubstitutedRows, class::Union{Nothing, ShapeClass}, i::Int)::Bool
+  local found::Union{Nothing, Tuple{ShapeClass, Vector{Int}}} =
+    get(rows.classes, (class, rows.positions, rows.keyClasses, rows.pattern), nothing)
+  found === nothing && return false
+  local (of::ShapeClass, slots::Vector{Int}) = found
+  local own::Vector{Symbol} = Vector{Symbol}(undef, length(of.names))
+  for (t::Int, n::Symbol) in enumerate(rows.list)
+    own[slots[t]] = n
+  end
+  rows.shapes[i] = EquationShape(of, own, of.lhs, of.rhs)
+  return true
+end
+
+"""
+    learnSubstituted!(rows, class, eq, shapes)
+
+The class of the key in the buffers of `rows` (`substitutionKey!`, with its class `class`) from its first row `eq`,
+written with the values put in: its shape, and the position among the shape's names of each of the row's
+substituted names (slots); kept under a copy of the key. A key whose written row does not name exactly those names
+(one to one) has its rows written (`nothing`).
+"""
+function learnSubstituted!(rows::SubstitutedRows, class::Union{Nothing, ShapeClass}, @nospecialize(eq::IR.Equation),
                            shapes::EquationShapes)::Nothing
-  haskey(rows.classes, key[1]) && return nothing
+  haskey(rows.classes, (class, rows.positions, rows.keyClasses, rows.pattern)) && return nothing
+  local key::SubstitutionKey = (class, copy(rows.positions), copy(rows.keyClasses), copy(rows.pattern))
   local shape::Union{Nothing, EquationShape} = shapeOf!(shapes, eq)
   if shape === nothing
-    rows.classes[key[1]] = nothing
+    rows.classes[key] = nothing
     return nothing
   end
-  local slots::Vector{Int} = Int[IR.shapePosition(shape.names, n) for n in key[2]]
-  rows.classes[key[1]] = (all(>(0), slots) && length(unique(slots)) == length(shape.names)) ? (shape.class, slots) : nothing
+  local slots::Vector{Int} = Int[IR.shapePosition(shape.names, n) for n in rows.list]
+  rows.classes[key] = (all(>(0), slots) && length(unique(slots)) == length(shape.names)) ? (shape.class, slots) : nothing
   return nothing
 end
