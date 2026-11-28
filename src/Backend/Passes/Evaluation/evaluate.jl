@@ -37,7 +37,8 @@
    selection pivots on. Best effort: `nothing` where a value is not known here. =#
 
 """
-    StartValues(variables, functions; parametersOnly = false, generic = false, equations = Equation[])
+    StartValues(variables, functions; parametersOnly = false, generic = false, equations = Equation[], rows = Equation[],
+                shapes = nothing)
 
 A variable's value at the start (`values(name)`): a parameter's or constant's binding (or, of
 one without, the equation of `equations` that defines it or the record it is a field of,
@@ -48,6 +49,8 @@ does not fold into one expression by running its algorithm (`interpretScalar`). 
 binding, through other such bindings; not a tunable parameter's, not one of `fixed = false`.
 With `generic`, each unknown's start moved by its `genericOffset`: a point where the entries a
 special start makes vanish (currents and fluxes all 0: MSL SMEE_Generator's `psi × i`) are not 0.
+`rows`: equations read before `equations`, some not written (`shapes`, an element view's): an unwritten one that
+defines a parameter is written when its value is asked for (`definitionOf!`).
 """
 struct StartValues
   variables::IR.VariableSet
@@ -59,30 +62,85 @@ struct StartValues
   defined::Dict{Symbol, IR.Expression}
   "Pure function calls interpreted so far: (function, arguments) to their outputs (`callValue`)."
   calls::Dict{Tuple{Symbol, Vector{FlatValue}}, Union{Nothing, Vector{FlatValue}}}
+  "The unwritten equations of `rows` that define parameters by name: the position of each (`definitionOf!`)."
+  pending::Dict{Symbol, Int}
+  rows::Vector{IR.Equation}
+  shapes::Union{Nothing, EquationShapes}
 end
 
 function StartValues(variables::IR.VariableSet, functions::Vector{IR.ModelicaFunction}; parametersOnly::Bool = false,
-                     generic::Bool = false, equations::Vector{IR.Equation} = IR.Equation[])
-  local defined = Dict{Symbol, IR.Expression}()
-  for eq in equations
-    (eq isa IR.SCALAR_EQUATION && eq.lhs isa IR.CREF) || continue
-    local v = get(variables, eq.lhs.cref.name, nothing)
-    (v === nothing || v.kind isa Union{IR.PARAMETER, IR.CONSTANT}) && (defined[eq.lhs.cref.name] = eq.rhs)
+                     generic::Bool = false, equations::Vector{IR.Equation} = IR.Equation[],
+                     rows::Vector{IR.Equation} = IR.Equation[], shapes::Union{Nothing, EquationShapes} = nothing)
+  local defined::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
+  local pending::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  for j::Int in eachindex(rows)
+    if isassigned(rows, j)
+      define!(defined, pending, variables, rows[j])
+      continue
+    end
+    local shape::EquationShape = shapeAt!(shapes::EquationShapes, rows, j)::EquationShape
+    if isassigned(rows, j)
+      define!(defined, pending, variables, rows[j])
+      continue
+    end
+    local left::IR.Expression = shape.class.lhs
+    left isa IR.CREF || continue
+    local name::Symbol = shape.names[IR.shapePosition(shape.class.names, left.cref.name)]
+    if definesParameter(variables, name)
+      pending[name] = j
+      delete!(defined, name)
+    end
+  end
+  for eq::IR.Equation in equations
+    define!(defined, pending, variables, eq)
   end
   return StartValues(variables, Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in functions),
                      Dict{Symbol, Union{Nothing, Float64}}(), parametersOnly, generic, defined,
-                     Dict{Tuple{Symbol, Vector{FlatValue}}, Union{Nothing, Vector{FlatValue}}}())
+                     Dict{Tuple{Symbol, Vector{FlatValue}}, Union{Nothing, Vector{FlatValue}}}(), pending, rows, shapes)
+end
+
+"Whether an equation with `name` on its left defines it for `StartValues`: a parameter, a constant or a name no variable has."
+function definesParameter(variables::IR.VariableSet, name::Symbol)::Bool
+  local v::Union{Nothing, IR.Variable} = get(variables, name, nothing)
+  return v === nothing || v.kind isa Union{IR.PARAMETER, IR.CONSTANT}
+end
+
+"The right side of `eq` as the definition of its left side's name (`StartValues`), where it is one."
+function define!(defined::Dict{Symbol, IR.Expression}, pending::Dict{Symbol, Int}, variables::IR.VariableSet,
+                 @nospecialize(eq::IR.Equation))::Nothing
+  (eq isa IR.SCALAR_EQUATION && eq.lhs isa IR.CREF) || return nothing
+  local name::Symbol = eq.lhs.cref.name
+  definesParameter(variables, name) || return nothing
+  defined[name] = eq.rhs
+  delete!(pending, name)
+  return nothing
+end
+
+"""
+    definitionOf!(values, name) -> Union{Nothing, IR.Expression}
+
+The right side of the equation that defines `name` (`StartValues`); of an unwritten one, written first and kept.
+"""
+function definitionOf!(values::StartValues, name::Symbol)::Union{Nothing, IR.Expression}
+  local own::Union{Nothing, IR.Expression} = get(values.defined, name, nothing)
+  own === nothing || return own
+  local j::Int = get(values.pending, name, 0)
+  j == 0 && return nothing
+  local eq::IR.SCALAR_EQUATION = equationAt!(values.shapes::EquationShapes, values.rows, j)::IR.SCALAR_EQUATION
+  delete!(values.pending, name)
+  values.defined[name] = eq.rhs
+  return eq.rhs
 end
 
 "`values` at a generic point (`StartValues`' `generic`), a cache of its own (the pure calls' shared: their outputs depend on their arguments only)."
 genericValues(values::StartValues)::StartValues =
   StartValues(values.variables, values.functions, Dict{Symbol, Union{Nothing, Float64}}(), values.parametersOnly, true,
-              values.defined, values.calls)
+              values.defined, values.calls, values.pending, values.rows, values.shapes)
 
 "`values` with a cache of its own (the pure calls' shared): a point whose values a caller sets (`propagatedValues`)."
 ownValues(values::StartValues)::StartValues =
   StartValues(values.variables, values.functions, Dict{Symbol, Union{Nothing, Float64}}(), values.parametersOnly,
-              values.generic, values.defined, values.calls)
+              values.generic, values.defined, values.calls, values.pending, values.rows, values.shapes)
 
 """
     definedValue(values, name) -> Union{Nothing, Float64}
@@ -92,13 +150,13 @@ part of (`R0 = planarFrame(a)` for `R0.T[1,2]`: the wholes of its reference, the
 `nothing` where none does or it does not evaluate.
 """
 function definedValue(values::StartValues, name::Symbol)::Union{Nothing, Float64}
-  isempty(values.defined) && return nothing
-  local own::Union{Nothing, IR.Expression} = get(values.defined, name, nothing)
+  (isempty(values.defined) && isempty(values.pending)) && return nothing
+  local own::Union{Nothing, IR.Expression} = definitionOf!(values, name)
   own === nothing || return evaluate(own, values)
   local variable::Union{Nothing, IR.Variable} = get(values.variables, name, nothing)
   variable === nothing && return nothing
   for (whole::Symbol, path::Path) in wholesOf(variable.cref)
-    local definition::Union{Nothing, IR.Expression} = get(values.defined, whole, nothing)
+    local definition::Union{Nothing, IR.Expression} = definitionOf!(values, whole)
     definition === nothing && continue
     local v::Union{Nothing, FlatValue} = valueOf(definition, Interpretation(values))
     return v === nothing ? nothing : get(v, path, nothing)

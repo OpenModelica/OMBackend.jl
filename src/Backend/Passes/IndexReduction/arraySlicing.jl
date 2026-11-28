@@ -137,8 +137,12 @@ function splitEquations(equations::Vector{IR.Equation}, E::Elements, split::Set{
     local unrolled::Vector{IR.Equation} = IR.Equation[]
     local entry::Union{Nothing, Tuple{Vector{IR.Equation}, Vector{EquationOrigin}}} =
       cache === nothing ? nothing : get(cache, eq, nothing)
-    if entry !== nothing && allWritten(entry[1])
-      foreach(x::IR.Equation -> push!(unrolled, IR.copyEquation(x)), entry[1])
+    if entry !== nothing && (eq isa IR.FOR_EQUATION || allWritten(entry[1]))
+      #= the rows a view left unwritten (a body's) written from the body =#
+      local rows::Vector{IR.Equation} = entry[1]
+      for k::Int in eachindex(rows)
+        push!(unrolled, isassigned(rows, k) ? IR.copyEquation(rows[k]) : rowOfBody(eq::IR.FOR_EQUATION, entry[2][k], E))
+      end
     else
       scalarEquations!(unrolled, EquationOrigin[], eq, EquationOrigin(i), NO_ITERATORS, written(E))
     end
@@ -225,15 +229,16 @@ function sliceable(cref::IR.ComponentRef, t::Vector{Int})::Bool
 end
 
 """
-    splitInner!(model, bases, names)
+    splitInner!(model, bases, names) -> Dict{Symbol, Vector{Symbol}}
 
 The rolled arrays `bases`, with the arrays derived from them (`\$DER.`), split along their inner dimensions: one array
 over the instances per inner subscript (`G.b.T[1,2]`, its elements `cylinder3.b.T[1,2]` as before), its kind, binding
 and attributes the slice's; the references with literal inner subscripts the slices' elements, a reference by the
 instance only the array literal of the slices; the for-equations whose iterators subscript an inner dimension unrolled
-over them (`unrollIterators`). The model changed in place.
+over them (`unrollIterators`). The model changed in place. Returned: each split array's slices by name, in the
+row-major order of the inner subscripts.
 """
-function splitInner!(model::IR.Model, bases::Set{Symbol}, names::IdDict{Vector{IR.CrefPart}, Symbol})::Nothing
+function splitInner!(model::IR.Model, bases::Set{Symbol}, names::IdDict{Vector{IR.CrefPart}, Symbol})::Dict{Symbol, Vector{Symbol}}
   #= each family member's slices: name => inner sizes =#
   local family::Dict{Symbol, Vector{Int}} = Dict{Symbol, Vector{Int}}()
   for v in model.variables
@@ -245,6 +250,7 @@ function splitInner!(model::IR.Model, bases::Set{Symbol}, names::IdDict{Vector{I
   local sliceOf::Function = (name::Symbol, t::Vector{Int}) -> sliceCref(crefOf[name], t).name
   #= the variables: each member by its slices, in its place =#
   local out::Vector{IR.Variable} = IR.Variable[]
+  local slices::Dict{Symbol, Vector{Symbol}} = Dict{Symbol, Vector{Symbol}}()
   for v in model.variables
     if !haskey(family, v.name)
       push!(out, v)
@@ -253,8 +259,11 @@ function splitInner!(model::IR.Model, bases::Set{Symbol}, names::IdDict{Vector{I
     local sizes::Vector{Int} = family[v.name]
     local n::Int = knownSizes(v.ty, "the array $(v.name)")[1]
     local element::IR.ModelicaType = IR.elementType(v.ty)
+    local own::Vector{Symbol} = Symbol[]
+    slices[v.name] = own
     for t in rowMajor(sizes)
       local cref::IR.ComponentRef = sliceCref(v.cref, t)
+      push!(own, cref.name)
       local slice::Function = (x::Union{Nothing, IR.Expression}) -> sliceValue(x, n, t)
       local a::IR.VariableAttributes = v.attributes
       local attributes::IR.VariableAttributes = IR.VariableAttributes(slice(a.start), slice(a.fixed), slice(a.nominal), slice(a.min),
@@ -274,7 +283,7 @@ function splitInner!(model::IR.Model, bases::Set{Symbol}, names::IdDict{Vector{I
     haskey(family, u) ? append!(unknowns, Symbol[sliceOf(u, t) for t in rowMajor(family[u])]) : push!(unknowns, u)
   end
   empty!(partition.unknowns); append!(partition.unknowns, unknowns)
-  return nothing
+  return slices
 end
 
 """
@@ -501,6 +510,113 @@ function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache:
 end
 
 """
+    innerSplitKeeps(model, view, slices) -> Bool
+
+Whether the element view of `model` once arrays of its view `view` are split along their inner dimensions
+(`splitInner!`, `slices`: each array's slices) can be made from `view` (`innerSplitView`): each split array has
+elements in `view` (a slice's are its share of them, the same variables), and no other variable's element variables
+read one (its binding, attributes or kind: `ElementVariables.arrays`), or it is a variable of `view` itself.
+"""
+function innerSplitKeeps(model::IR.Model, view::Scalarized, slices::Dict{Symbol, Vector{Symbol}})::Bool
+  local E::Elements = view.elements
+  local shared::Union{Nothing, ElementCache} = E.shared
+  shared === nothing && return false
+  for (a::Symbol, own::Vector{Symbol}) in slices
+    (haskey(E.elements, a) && haskey(E.sizes, a)) || return false
+    local sizes::Vector{Int} = E.sizes[a]
+    (length(sizes) > 1 && prod(@view sizes[2:end]) == length(own)) || return false
+  end
+  local mine::IR.VariableSet = view.model.variables
+  for v in model.variables
+    local kept::Union{Nothing, ElementVariables} = get(shared.variables, v, nothing)
+    if kept === nothing
+      #= a slice, or a variable of the view itself (an element a split made the model's: its values the elements') =#
+      (haskey(mine, v.name) && mine[v.name] === v) && continue
+      haskey(E.elements, v.name) && return false
+      continue
+    end
+    for (n::Symbol, _) in kept.arrays
+      haskey(slices, n) && return false
+    end
+  end
+  return true
+end
+
+"""
+    innerSplitView(model, view, slices, cache) -> Scalarized
+
+The element view of `model` once arrays of its view `view` are split along their inner dimensions (`splitInner!`,
+`slices`; `innerSplitKeeps`): what `scalarizeArrays(model; cache)` gives, made from `view`. The slices' elements and
+element variables made (`elements`, `scalarVariables` of the slices alone: their elements are their arrays', named by
+the slices' references), the other variables' element variables and table entries `view`'s (its tables changed in
+place, as `splitView`'s); the equations taken again (`scalarPartition`). Where the slices' elements are not their
+arrays' (one by one), `scalarizeArrays`. MSL EngineV6: 18 of 31 MiB of the view after its first inner split.
+"""
+function innerSplitView(model::IR.Model, view::Scalarized, slices::Dict{Symbol, Vector{Symbol}},
+                        cache::Union{Nothing, ScalarCache})::Scalarized
+  local E::Elements = view.elements
+  local sliceNames::Set{Symbol} = Set{Symbol}()
+  for own::Vector{Symbol} in values(slices)
+    union!(sliceNames, own)
+  end
+  local sliceSet::IR.VariableSet = IR.VariableSet()
+  for v in model.variables
+    v.name in sliceNames && push!(sliceSet, v)
+  end
+  local S::Elements = elements(sliceSet; rows = E.rows, shared = E.shared)
+  length(S.elements) == length(sliceSet) || return scalarizeArrays(model; cache, rows = E.rows, shared = E.shared)
+  #= the slices' elements are their arrays', one by one =#
+  local before::Int = 0
+  for a::Symbol in keys(slices)
+    before += length(E.elements[a])
+  end
+  local after::Int = 0
+  for (s::Symbol, names::Vector{Symbol}) in S.elements
+    after += length(names)
+    for e::Symbol in names
+      (haskey(E.array, e) && haskey(slices, E.array[e][1])) ||
+        return scalarizeArrays(model; cache, rows = E.rows, shared = E.shared)
+    end
+  end
+  after == before || return scalarizeArrays(model; cache, rows = E.rows, shared = E.shared)
+  for a::Symbol in keys(slices)
+    delete!(E.elements, a)
+    delete!(E.sizes, a)
+  end
+  for (s::Symbol, names::Vector{Symbol}) in S.elements
+    E.elements[s] = names
+    E.sizes[s] = S.sizes[s]
+    for e::Symbol in names
+      E.array[e] = S.array[e]
+      E.crefs[e] = S.crefs[e]
+    end
+  end
+  local made::IR.VariableSet = scalarVariables(sliceSet, E)
+  local mine::IR.VariableSet = view.model.variables
+  local variables::IR.VariableSet = IR.VariableSet()
+  for v in model.variables
+    if haskey(sliceSet, v.name)
+      for e::Symbol in E.elements[v.name]
+        push!(variables, made[e])
+      end
+    else
+      local names::Union{Nothing, Vector{Symbol}} = get(E.elements, v.name, nothing)
+      if names === nothing
+        push!(variables, mine[v.name])
+      else
+        for e::Symbol in names
+          push!(variables, mine[e])
+        end
+      end
+    end
+  end
+  local (partition::IR.Partition, origins::Vector{EquationOrigin}, starts::Vector{Int}) = scalarPartition(model.continuous[1], E, cache)
+  local scalar::IR.Model = IR.Model(model.name, variables, IR.Partition[partition], model.clocked, model.baseClocks,
+                                    model.functions, model.initialMode, model.modes, model.transitions, model.frontendModel)
+  return scalarized(scalar, origins, E, copy(model.continuous[1].equations), starts, cache)
+end
+
+"""
     splitArrays!(model, view, arrays, equations; cache) -> Scalarized
 
 The arrays `arrays` of the arrays-kept `model` split into their element variables (the element view `view`'s), with
@@ -517,9 +633,10 @@ function splitArrays!(model::IR.Model, view::Scalarized, arrays::Vector{Symbol},
   #= a rolled array of more dimensions than the instances' (rolled components): along its inner dimensions only =#
   local inner::Set{Symbol} = Set{Symbol}(b for b in bases if innerSplittable(model, b))
   if !isempty(inner)
-    splitInner!(model, inner, E.arrayNames)
+    local slices::Dict{Symbol, Vector{Symbol}} = splitInner!(model, inner, E.arrayNames)
     setdiff!(bases, inner)
-    view = scalarizeArrays(model; cache, rows = E.rows, shared = E.shared)
+    view = innerSplitKeeps(model, view, slices) ? innerSplitView(model, view, slices, cache) :
+      scalarizeArrays(model; cache, rows = E.rows, shared = E.shared)
     (isempty(bases) && isempty(equations)) && return view
     E = view.elements
   end

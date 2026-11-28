@@ -236,13 +236,15 @@ function distributedCref(v::IR.Variable, subscripts::Vector{IR.Subscript})::IR.C
     n == length(subscripts) || throw(NotHandled("the array $(v.name), its reference of $(n) dimensions, subscripted by $(length(subscripts))"))
     return IR.withLastSubscripts(v.cref, subscripts)
   end
-  local parts = IR.CrefPart[]
-  local k = 0
-  for p in v.cref.parts
-    local n = length(IR.dimensions(p.ty))
+  local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(v.cref.parts))
+  local k::Int = 0
+  for (j::Int, p::IR.CrefPart) in enumerate(v.cref.parts)
+    local n::Int = length(IR.dimensions(p.ty))
     (n > 0 && !isempty(p.subscripts)) && throw(NotHandled("the array $(v.name), a part of its reference subscripted"))
     k + n <= length(subscripts) || throw(NotHandled("the array $(v.name), its reference of more dimensions than $(length(subscripts))"))
-    push!(parts, IR.CrefPart(p.name, subscripts[k + 1:k + n], p.ty))
+    #= a part without dimensions and subscripts as it is; one with all of them by `subscripts` itself (values, shared) =#
+    parts[j] = (n == 0 && isempty(p.subscripts)) ? p :
+      IR.CrefPart(p.name, (k == 0 && n == length(subscripts)) ? subscripts : subscripts[k + 1:k + n], p.ty)
     k += n
   end
   k == length(subscripts) || throw(NotHandled("the array $(v.name), its reference of $(k) dimensions, subscripted by $(length(subscripts))"))

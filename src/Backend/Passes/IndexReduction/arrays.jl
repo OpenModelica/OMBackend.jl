@@ -198,8 +198,8 @@ ElementCache() = ElementCache(IdDict{IR.Variable, ArrayElements}(), IdDict{IR.Va
 The elements and element variables (`ElementCache`) the index reduction in array form of a model left
 (`reduceIndexArrays!`), by its reduced partition: the derivatives' solve takes them for its first element view
 (`solvedInArrays`, `takeReducedElements!`: MSL EngineV6 65 MiB instead of 115). Taken once; the entry of a partition
-no longer reachable is dropped (a weak key). Not its element equations: the reduction leaves bodies unwritten
-(`rows`), and the solve's view writes them all.
+no longer reachable is dropped (a weak key). Not its element equations: the solve's view has a shape table of its
+own (`rows`), its regular bodies' rows not written.
 """
 const REDUCED_ELEMENTS = WeakKeyDict{IR.Partition, ElementCache}()
 
@@ -347,8 +347,16 @@ dimension (`IR.dimensionIndex`: the literal of an enumeration's, `t[Logic.'0']`)
 """
 function modelElementCref(v::IR.Variable, index::Vector{Int})::IR.ComponentRef
   local dims::Vector{IR.Dimension} = IR.dimensions(v.ty)
-  return distributedCref(v, IR.Subscript[IR.INDEX(IR.dimensionIndex(dims[d], k)) for (d, k) in enumerate(index)])
+  return distributedCref(v, IR.Subscript[indexSubscript(dims[d], k) for (d, k) in enumerate(index)])
 end
+
+"The subscript `[k]` of a dimension `d` (`IR.dimensionIndex`); of an integer up to 1024 one made once (`INTEGER_INDICES`)."
+indexSubscript(d::IR.Dimension, k::Int)::IR.Subscript =
+  (d isa Union{IR.DIM_ENUM, IR.DIM_BOOLEAN} || !(1 <= k <= length(INTEGER_INDICES))) ? IR.INDEX(IR.dimensionIndex(d, k)) :
+  INTEGER_INDICES[k]
+
+"The subscripts `[1]` to `[1024]`, made once: the element references share them (values; MSL EngineV6: 19318 references a first view)."
+const INTEGER_INDICES = IR.INDEX[IR.INDEX(IR.INTEGER(k)) for k in 1:1024]
 
 "The elements `crefs` (row-major) of the array `v` of `sizes` into `E`; kept for the views to come (`Elements.shared`), a derivative array's with the elements `base` it is made of."
 function addElements!(E::Elements, v::IR.Variable, sizes::Vector{Int}, crefs::Vector{IR.ComponentRef},
@@ -2057,11 +2065,48 @@ end
 
 "The names of the references of `lazy` at `values`: the fixed ones, then each array reference's element."
 function lazyNames(lazy::LazyBody, values::IteratorValues, E::Elements)::Vector{Symbol}
-  local names::Vector{Symbol} = copy(lazy.fixed)
+  local n::Int = length(lazy.fixed)
+  local names::Vector{Symbol} = Vector{Symbol}(undef, n + length(lazy.arrays))
+  copyto!(names, lazy.fixed)
   for t::Int in eachindex(lazy.arrays)
-    push!(names, E.elements[lazy.arrays[t]][lazyElement(lazy, t, values)])
+    names[n + t] = E.elements[lazy.arrays[t]][lazyElement(lazy, t, values)]
   end
   return names
+end
+
+"""
+    knownPattern(classes, names) -> Union{Nothing, Vector{Int}}
+
+The key of `classes` (`LazyBody.classes`) that is the pattern of equal names among `names` (each name's first
+position), without making it: `nothing` where none is.
+"""
+function knownPattern(classes::Dict{Vector{Int}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}},
+                      names::Vector{Symbol})::Union{Nothing, Vector{Int}}
+  for pattern::Vector{Int} in keys(classes)
+    isPatternOf(pattern, names) && return pattern
+  end
+  return nothing
+end
+
+"Whether `pattern` gives the first position of each name of `names` among them."
+function isPatternOf(pattern::Vector{Int}, names::Vector{Symbol})::Bool
+  length(pattern) == length(names) || return false
+  for k::Int in eachindex(names)
+    local first::Int = k
+    for m::Int in 1:(k - 1)
+      names[m] === names[k] && (first = m; break)
+    end
+    pattern[k] == first || return false
+  end
+  return true
+end
+
+"Whether `positions` is `1:length(positions)`."
+function isIdentity(positions::Vector{Int})::Bool
+  for k::Int in eachindex(positions)
+    positions[k] == k || return false
+  end
+  return true
 end
 
 "The values of the iterators `names` at `values`."
@@ -2264,13 +2309,27 @@ isLazyRow(view::Scalarized, j::Int)::Bool = !isassigned(view.model.continuous[1]
 "The body the unwritten `j`-th element equation of `view` is of, and its iteration's values."
 function lazyRow(view::Scalarized, j::Int)::Tuple{LazyBody, IterationValues}
   local origin::EquationOrigin = view.origins[j]
-  local (body::IR.Equation, iterators::Vector{Symbol}) = bodyAt(view.sources[origin.equation]::IR.FOR_EQUATION, origin.path)
+  local body::IR.Equation = bodyAlong(view.sources[origin.equation]::IR.FOR_EQUATION, origin.path)
   #= a view made of another's element equations (`ScalarCache`) has not met the body yet =#
   local known::Union{Nothing, LazyBody} = get(view.elements.lazy, body, nothing)
-  local lazy::LazyBody = known !== nothing ? known :
-    lazyBody(body::IR.SCALAR_EQUATION, Dict{Symbol, Int}(zip(iterators, origin.iteration)), view.elements)::LazyBody
-  lazy.iterators === nothing && (lazy.iterators = iterators)
+  if known === nothing || known.iterators === nothing
+    local iterators::Vector{Symbol} = last(bodyAt(view.sources[origin.equation]::IR.FOR_EQUATION, origin.path))
+    known === nothing &&
+      (known = lazyBody(body::IR.SCALAR_EQUATION, Dict{Symbol, Int}(zip(iterators, origin.iteration)), view.elements)::LazyBody)
+    known.iterators === nothing && (known.iterators = iterators)
+  end
+  local lazy::LazyBody = known::LazyBody
   return (lazy, IterationValues(lazy.iterators::Vector{Symbol}, origin.iteration))
+end
+
+"The body equation of `eq` at `path` (in nested for-equations), as `bodyAt` finds it, without its iterators."
+function bodyAlong(eq::IR.FOR_EQUATION, path::Vector{Int})::IR.Equation
+  local current::IR.Equation = eq.body[path[1]]
+  for k::Int in 2:length(path)
+    current isa IR.FOR_EQUATION || throw(NotHandled("an equation path through a $(nameof(typeof(current)))"))
+    current = (current::IR.FOR_EQUATION).body[path[k]]
+  end
+  return current
 end
 
 """
@@ -2307,12 +2366,25 @@ end
 "The unwritten `j`-th element equation of `view`, made of its body at its iteration: a new equation."
 function elementEquation(view::Scalarized, j::Int)::IR.SCALAR_EQUATION
   local (lazy::LazyBody, at::IterationValues) = lazyRow(view, j)
-  local values::Dict{Symbol, Int} = Dict{Symbol, Int}(zip(at.names, at.values))
-  local eq::IR.SCALAR_EQUATION = lazy.body
-  local E::Elements = view.elements
+  return bodyRow(lazy.body, Dict{Symbol, Int}(zip(at.names, at.values)), view.elements)
+end
+
+"The element equation of the for-equation body `eq` at the iterators' `values`, as `scalarEquations!` writes it."
+function bodyRow(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Elements)::IR.SCALAR_EQUATION
   local (plainLhs::Bool, plainRhs::Bool) = plainSides(eq, E)
   local lhs::IR.Expression = withoutEmptyTargets(equationExpression(eq.lhs, values, E; plain = plainLhs))
   return IR.SCALAR_EQUATION(lhs, equationExpression(eq.rhs, values, E; plain = plainRhs), eq.ty, eq.source, unlinked(eq.attributes))
+end
+
+"""
+    rowOfBody(eq, origin, E) -> SCALAR_EQUATION
+
+The element equation of the for-equation `eq` at `origin` (its body's path and iteration), an unwritten one: its body
+at its iteration (`bodyRow`).
+"""
+function rowOfBody(eq::IR.FOR_EQUATION, origin::EquationOrigin, E::Elements)::IR.SCALAR_EQUATION
+  local (body::IR.Equation, iterators::Vector{Symbol}) = bodyAt(eq, origin.path)
+  return bodyRow(body::IR.SCALAR_EQUATION, Dict{Symbol, Int}(zip(iterators, origin.iteration)), E)
 end
 
 "`view` with every element equation written (`elementEquation!`): as a view without a shape table (`Elements.rows`)."
@@ -2344,19 +2416,25 @@ function rowShape!(shapes::EquationShapes, view::Scalarized, j::Int)::Union{Noth
     return view.rowShapes[j]
   end
   local names::Vector{Symbol} = lazyNames(lazy, at, view.elements)
-  local pattern::Vector{Int} = Int[something(findfirst(==(n), names)) for n in names]
-  if !haskey(lazy.classes, pattern)
+  #= the pattern met before, found without making its key (a key a row) =#
+  local pattern::Union{Nothing, Vector{Int}} = knownPattern(lazy.classes, names)
+  if pattern === nothing
     local written::EquationShape = shapeOf!(shapes, elementEquation!(view, j))::EquationShape
     local slots::Vector{Int} = Int[IR.shapePosition(written.names, n) for n in names]
-    lazy.classes[pattern] = (all(>(0), slots) && length(unique(slots)) == length(written.names)) ? (written.class, slots) : nothing
+    lazy.classes[Int[something(findfirst(==(n), names)) for n in names]] =
+      (all(>(0), slots) && length(unique(slots)) == length(written.names)) ? (written.class, slots) : nothing
     return written
   end
   local found::Union{Nothing, Tuple{ShapeClass, Vector{Int}}} = lazy.classes[pattern]
   found === nothing && return shapeOf!(shapes, elementEquation!(view, j))::EquationShape
   local (class::ShapeClass, positions::Vector{Int}) = found
-  local own::Vector{Symbol} = Vector{Symbol}(undef, length(class.names))
-  for (k::Int, n::Symbol) in enumerate(names)
-    own[positions[k]] = n
+  #= the names in the class's order: those of the row where its references are the class's, in order =#
+  local own::Vector{Symbol} = names
+  if !(length(positions) == length(class.names) && isIdentity(positions))
+    own = Vector{Symbol}(undef, length(class.names))
+    for (k::Int, n::Symbol) in enumerate(names)
+      own[positions[k]] = n
+    end
   end
   local shape::EquationShape = EquationShape(class, own, class.lhs, class.rhs)
   view.rowShapes[j] = shape
