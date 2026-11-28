@@ -914,20 +914,30 @@ of them a view; 76 ns so). `nothing` for another reference: those two take it.
 """
 function directElement(x::IR.CREF, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, IR.CREF}
   local array::Symbol = arrayNameOf(x.cref, E)
+  local k::Int = directPosition(x, array, values, E)
+  k == 0 && return nothing
+  return IR.CREF(E.crefs[E.elements[array][k]], IR.elementType(x.ty))
+end
+
+"""
+The position (row-major, from 1) in the array `array` of `E` (`arrayNameOf` of `x`) of the element the subscripted
+reference `x` reads at `values` (`directElement`); 0 for none.
+"""
+function directPosition(x::IR.CREF, array::Symbol, values::Dict{Symbol, Int}, E::Elements)::Int
   local sizes::Union{Nothing, Vector{Int}} = get(E.sizes, array, nothing)
-  sizes === nothing && return nothing
+  sizes === nothing && return 0
   #= the element's position, row-major (`rowMajorIndex`) =#
   local k::Int = 0
   local d::Int = 0
   for p::IR.CrefPart in x.cref.parts, s::IR.Subscript in IR.partSubscripts(p)
     d += 1
-    (d <= length(sizes) && s isa IR.INDEX) || return nothing
+    (d <= length(sizes) && s isa IR.INDEX) || return 0
     local i::Union{Nothing, Int} = iteratorIndex(s.exp, values)
-    (i === nothing || !(1 <= i <= sizes[d])) && return nothing
+    (i === nothing || !(1 <= i <= sizes[d])) && return 0
     k = k * sizes[d] + (i - 1)
   end
-  d == length(sizes) || return nothing
-  return IR.CREF(E.crefs[E.elements[array][k + 1]], IR.elementType(x.ty))
+  d == length(sizes) || return 0
+  return k + 1
 end
 
 """

@@ -243,6 +243,21 @@ reference without subscripts, made once for its references (MSL EngineV6: 3324 r
 """
 const SliceReferences = Dict{Tuple{Symbol, Vector{Int}}, IR.ComponentRef}
 
+"The type of a reference's part without its subscripts (`IR.unsubscriptedPart`): a member's its group's."
+unsubscriptedType(t::IR.T_MEMBER)::IR.ModelicaType = t.components
+unsubscriptedType(t::IR.ModelicaType)::IR.ModelicaType = t
+
+"`sliceable` of `cref` without its subscripts (`IR.withoutSubscripts`), without making it."
+function unsubscriptedSliceable(cref::IR.ComponentRef, t::Vector{Int})::Bool
+  local start::Int = IR.isDerivativeCref(cref) ? IR.operandStart(cref) : 1
+  start == length(cref.parts) && return true
+  local n::Int = 0
+  for k::Int in (start + 1):length(cref.parts)
+    n += length(IR.dimensions(unsubscriptedType(cref.parts[k].ty)))
+  end
+  return n == length(t)
+end
+
 """
     splitInner!(model, bases, names) -> Dict{Symbol, Vector{Symbol}}
 
@@ -315,11 +330,13 @@ function slicedCref(cref::IR.ComponentRef, isVariable::Function)::Union{Nothing,
   #= a derivative's element, its subscripts all on its last part (`\$DER.line1|line2.L.i[\$c, 1]`): the derivative of
      the slice (`sliceCref`: `\$DER.line1|line2.L[1].i`) by the subscripts before the literal inner ones =#
   if IR.isDerivativeCref(cref)
-    local bare::IR.ComponentRef = IR.withoutSubscripts(cref)
+    #= the reference without subscripts made where it has a slice (MSL EngineV6: 7644 of 7839 references have none) =#
+    local bare::Union{Nothing, IR.ComponentRef} = nothing
     for j in 0:length(last.subscripts) - 1
       local innerOf::Union{Nothing, Vector{Int}} = IR.literalIndices(last.subscripts[j + 1:end])
       innerOf === nothing && continue
-      sliceable(bare, innerOf) || continue
+      unsubscriptedSliceable(cref, innerOf) || continue
+      bare === nothing && (bare = IR.withoutSubscripts(cref))
       local slice::IR.ComponentRef = sliceCref(bare, innerOf)
       isVariable(slice.name) && return IR.withLastSubscripts(slice, last.subscripts[1:j])
     end
@@ -328,18 +345,19 @@ function slicedCref(cref::IR.ComponentRef, isVariable::Function)::Union{Nothing,
   #= the parts after the first each by all of its dimensions' literal subscripts (`line[\$c].R[1].p.i`): a slice
      whose inner dimensions are those parts' (`sliceParts`) =#
   if length(cref.parts) > 1
-    local parts::Vector{IR.CrefPart} = IR.CrefPart[cref.parts[1]]
-    local sliced::Bool = false
-    for p::IR.CrefPart in @view cref.parts[2:end]
+    #= the parts made from the first one sliced (EngineV6: 6428 of 6626 references have none) =#
+    local parts::Union{Nothing, Vector{IR.CrefPart}} = nothing
+    for k::Int in 2:length(cref.parts)
+      local p::IR.CrefPart = cref.parts[k]
       local inner::Union{Nothing, Vector{Int}} = isempty(p.subscripts) ? nothing : IR.literalIndices(p.subscripts)
       if inner !== nothing && length(inner) == length(IR.dimensions(p.ty)) && !(p.ty isa IR.T_SLICE)
+        parts === nothing && (parts = cref.parts[1:(k - 1)])
         push!(parts, IR.CrefPart(p.name, IR.Subscript[], IR.T_SLICE(inner, p.ty)))
-        sliced = true
-      else
+      elseif parts !== nothing
         push!(parts, p)
       end
     end
-    if sliced
+    if parts !== nothing
       local byParts::IR.ComponentRef = IR.ComponentRef(parts)
       isVariable(unsubscriptedName(byParts)) && return byParts
     end

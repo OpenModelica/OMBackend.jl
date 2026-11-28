@@ -195,8 +195,16 @@ function replaceBody!(eq::IR.FOR_EQUATION, path::Vector{Int}, new::IR.Equation):
   return nothing
 end
 
-"Whether the body's reference `x` is the element `d` at the iterators' values `values` (`equationExpression`)."
+"""
+Whether the body's reference `x` is the element `d` at the iterators' values `values` (`equationExpression`); one
+without subscripts by its name (a scalar variable's, an element variable's: its own element; a whole array none), one
+into an array of `E` by known subscripts by the table (`directPosition`).
+"""
 function isElementAt(x::IR.CREF, values::Dict{Symbol, Int}, d::Symbol, E::Elements)::Bool
+  IR.hasSubscripts(x.cref) || return x.cref.name === d
+  local array::Symbol = arrayNameOf(x.cref, E)
+  local k::Int = directPosition(x, array, values, E)
+  k == 0 || return E.elements[array][k] === d
   local scalar::IR.Expression = equationExpression(x, values, E)
   return scalar isa IR.CREF && scalar.cref.name === d
 end
