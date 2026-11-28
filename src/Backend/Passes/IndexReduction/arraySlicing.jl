@@ -238,6 +238,12 @@ function sliceable(cref::IR.ComponentRef, t::Vector{Int})::Bool
 end
 
 """
+The slice references of a split (`splitInner!`) by array name and inner subscripts: `sliceCref` of the array's
+reference without subscripts, made once for its references (MSL EngineV6: 3324 references a round, 3 names made each).
+"""
+const SliceReferences = Dict{Tuple{Symbol, Vector{Int}}, IR.ComponentRef}
+
+"""
     splitInner!(model, bases, names) -> Dict{Symbol, Vector{Symbol}}
 
 The rolled arrays `bases`, with the arrays derived from them (`\$DER.`), split along their inner dimensions: one array
@@ -285,8 +291,9 @@ function splitInner!(model::IR.Model, bases::Set{Symbol}, names::IdDict{Vector{I
   empty!(model.variables)
   foreach(v::IR.Variable -> push!(model.variables, v), out)
   local partition::IR.Partition = model.continuous[1]
-  partition.equations = IR.Equation[slicedEquation(eq, family, names) for eq in partition.equations]
-  partition.initialEquations = IR.Equation[slicedEquation(eq, family, names) for eq in partition.initialEquations]
+  local sliceRefs::SliceReferences = SliceReferences()
+  partition.equations = IR.Equation[slicedEquation(eq, family, names, sliceRefs) for eq in partition.equations]
+  partition.initialEquations = IR.Equation[slicedEquation(eq, family, names, sliceRefs) for eq in partition.initialEquations]
   local unknowns::Vector{Symbol} = Symbol[]
   for u in partition.unknowns
     haskey(family, u) ? append!(unknowns, Symbol[sliceOf(u, t) for t in rowMajor(family[u])]) : push!(unknowns, u)
@@ -372,13 +379,13 @@ function slicedKind(kind::IR.VariableKind, family::Dict{Symbol, Vector{Int}}, t:
 end
 
 """
-    slicedEquation(eq, family, names) -> IR.Equation
+    slicedEquation(eq, family, names, sliceRefs) -> IR.Equation
 
 An equation reading the split arrays `family` by their slices (`slicedReference`); its for-equations whose iterators
 subscript an inner dimension unrolled first (`unrollIterators`). `names`: the references' array names (`arrayNameOf`).
 """
 function slicedEquation(@nospecialize(eq::IR.Equation), family::Dict{Symbol, Vector{Int}},
-                        names::IdDict{Vector{IR.CrefPart}, Symbol})::IR.Equation
+                        names::IdDict{Vector{IR.CrefPart}, Symbol}, sliceRefs::SliceReferences)::IR.Equation
   local iterators::Set{Symbol} = Set{Symbol}()
   #= a Ref: a flag the closure sets is boxed =#
   local reads::Base.RefValue{Bool} = Base.RefValue{Bool}(false)
@@ -398,7 +405,7 @@ function slicedEquation(@nospecialize(eq::IR.Equation), family::Dict{Symbol, Vec
   end
   reads[] || return eq
   local unrolled::Vector{IR.Equation} = isempty(iterators) ? IR.Equation[eq] : unrollIterators(eq, iterators)
-  local mapped::Vector{IR.Equation} = IR.Equation[IR.mapEquation!(x::IR.Expression -> slicedReference(x, family, names), IR.copyEquation(u)) for u in unrolled]
+  local mapped::Vector{IR.Equation} = IR.Equation[IR.mapEquation!(x::IR.Expression -> slicedReference(x, family, names, sliceRefs), IR.copyEquation(u)) for u in unrolled]
   length(mapped) == 1 && return mapped[1]
   #= several equations from one: kept together in a for-equation of one iteration =#
   return IR.FOR_EQUATION(IR.Iterator(Symbol("\$u"), IR.RANGE(IR.INTEGER(1), nothing, IR.INTEGER(1), IR.T_ARRAY(IR.T_INTEGER(), IR.Dimension[IR.DIM_SIZE(1)]))),
@@ -424,13 +431,15 @@ function unrollIterators(eq::IR.Equation, iterators::Set{Symbol})::Vector{IR.Equ
 end
 
 """
-    slicedReference(x, family, names) -> IR.Expression
+    slicedReference(x, family, names, sliceRefs) -> IR.Expression
 
 A reference to a split array by its slices: with literal inner subscripts the slice's element (the instance's
 subscript kept), by the instance's subscript only the array literal of the slices' elements (picked where literal
-subscripts follow); NotHandled for another (a whole array, an inner subscript not literal).
+subscripts follow); NotHandled for another (a whole array, an inner subscript not literal). The slices' references
+from `sliceRefs` (`SliceReferences`), made where missing.
 """
-function slicedReference(x::IR.Expression, family::Dict{Symbol, Vector{Int}}, names::IdDict{Vector{IR.CrefPart}, Symbol})::IR.Expression
+function slicedReference(x::IR.Expression, family::Dict{Symbol, Vector{Int}}, names::IdDict{Vector{IR.CrefPart}, Symbol},
+                         sliceRefs::SliceReferences)::IR.Expression
   #= the array literal of slices a part became, at literal subscripts (an unrolled `R.T[2, \$i1]`): the element =#
   (x isa IR.SUBSCRIPTED && x.exp isa IR.ARRAY && IR.literalIndices(x.subscripts) !== nothing) &&
     return foldTree(selectElement(x.exp, x.subscripts, x.ty))
@@ -443,14 +452,16 @@ function slicedReference(x::IR.Expression, family::Dict{Symbol, Vector{Int}}, na
   local instance::IR.Subscript = subscripts[1]
   local element::IR.ModelicaType = IR.elementType(x.ty)
   local sliceRef::Function = (t::Vector{Int}) -> begin
+    local key::Tuple{Symbol, Vector{Int}} = (name, t)
+    local slice::IR.ComponentRef =
+      haskey(sliceRefs, key) ? sliceRefs[key] : (sliceRefs[(name, copy(t))] = sliceCref(IR.withoutSubscripts(x.cref), t))
     #= a derivative's slice (the derivative of the slice's) and one of one part subscripted on its last part
        (`IR.withLastSubscripts`); another's on its first (the instance), the inner subscripts on the parts that carry
        the dimensions (`sliceParts`) =#
     (IR.isDerivativeCref(x.cref) || length(x.cref.parts) == 1) &&
-      return IR.CREF(IR.withLastSubscripts(sliceCref(IR.withoutSubscripts(x.cref), t), IR.Subscript[instance]), element)
-    local bare::Vector{IR.CrefPart} = IR.CrefPart[IR.unsubscriptedPart(p) for p in @view x.cref.parts[2:end]]
+      return IR.CREF(IR.withLastSubscripts(slice, IR.Subscript[instance]), element)
     local instances::IR.CrefPart = IR.withSubscripts(x.cref.parts[1], IR.Subscript[instance])
-    IR.CREF(IR.ComponentRef(IR.CrefPart[instances; sliceParts(bare, t)]), element)
+    IR.CREF(IR.ComponentRef(IR.CrefPart[instances; @view slice.parts[2:end]]), element)
   end
   if length(subscripts) == 1 + length(sizes)
     local inner::Vector{IR.Subscript} = subscripts[2:end]
