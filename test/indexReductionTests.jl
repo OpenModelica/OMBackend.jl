@@ -493,20 +493,33 @@ end
 
   @testset "the derivatives' matching: through unknown coefficients only outside coupled blocks" begin
     local c = _IRM.CREF(_IRM.ComponentRef(:x, _IRM.T_REAL()), _IRM.T_REAL())
-    local edge = (eq, constant, others) -> _IRd.DerivativeEdge(eq, c, constant, constant ? Inf : 1.0, others)
+    #= the graph of the unknowns `names` with the edges (equation, unknown, constant, the other unknowns its equation
+       reads), in the order of their equations =#
+    local graph = (names::Vector{Symbol}, specs, equations::Int) -> begin
+      local ids = Dict{Symbol, Int}(n => k for (k, n) in enumerate(names))
+      local reads = Int[]
+      local made = _IRd.DerivativeEdge[]
+      for (eq, u, constant, others) in specs
+        local from = length(reads) + 1
+        append!(reads, sort!(Int[ids[u]; Int[ids[o] for o in others]]))
+        push!(made, _IRd.DerivativeEdge(eq, ids[u], c, constant, constant ? Inf : 1.0, from:length(reads)))
+      end
+      _IRd.DerivativeGraph(names, ids, made, reads, equations)
+    end
+    local equationOf = (g, m, n::Symbol) -> (local k = m.edgeOf[g.ids[n]]; k == 0 ? 0 : g.edges[k].equation)
     #= a and b in two equations, each through a coefficient that reads unknowns: a coupled block, not solved =#
-    local coupled = Dict(:a => [edge(1, false, [:b]), edge(2, false, [:b])], :b => [edge(1, false, [:a]), edge(2, false, [:a])])
-    @test isempty(_IRd.matchDerivatives(coupled))
+    local coupled = graph([:a, :b], [(1, :a, false, [:b]), (1, :b, false, [:a]), (2, :a, false, [:b]), (2, :b, false, [:a])], 2)
+    @test all(==(0), _IRd.matchDerivatives(coupled).edgeOf)
     #= b determined by a constant coefficient (equation 3): a through equation 1 =#
-    local determined = Dict(:a => [edge(1, false, [:b])], :b => [edge(1, false, [:a]), edge(3, true, Symbol[])])
+    local determined = graph([:a, :b], [(1, :a, false, [:b]), (1, :b, false, [:a]), (3, :b, true, Symbol[])], 3)
     local m = _IRd.matchDerivatives(determined)
-    @test m[:b].equation == 3 && m[:a].equation == 1
+    @test equationOf(determined, m, :b) == 3 && equationOf(determined, m, :a) == 1
     #= a through a coefficient that reads unknowns in two equations (which one is not 0 changes): not solved =#
-    local moving = Dict(:a => [edge(1, false, Symbol[]), edge(2, false, Symbol[])])
-    @test isempty(_IRd.matchDerivatives(moving))
+    local moving = graph([:a], [(1, :a, false, Symbol[]), (2, :a, false, Symbol[])], 2)
+    @test all(==(0), _IRd.matchDerivatives(moving).edgeOf)
     #= with a constant coefficient in a third: through that one =#
-    push!(moving[:a], edge(3, true, Symbol[]))
-    @test _IRd.matchDerivatives(moving)[:a].equation == 3
+    local movingAndConstant = graph([:a], [(1, :a, false, Symbol[]), (2, :a, false, Symbol[]), (3, :a, true, Symbol[])], 3)
+    @test equationOf(movingAndConstant, _IRd.matchDerivatives(movingAndConstant), :a) == 3
   end
 
   @testset "review regressions: if-equation positions, recursion, array locals, Integer inputs, zero pivots" begin
