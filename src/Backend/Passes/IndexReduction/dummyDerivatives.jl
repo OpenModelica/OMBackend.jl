@@ -116,8 +116,10 @@ end
 Each structure variable's alias set, as a representative variable: the sets the alias equations
 of `partition` (`a = b`, `a = -b`) join.
 """
-function aliasRoots(s::Structure, partition::IR.Partition)::Vector{Int}
+function aliasRoots(s::Structure, partition::IR.Partition; shapes::Union{Nothing, EquationShapes} = nothing)::Vector{Int}
   local parent = collect(eachindex(s.variables))
+  #= an equation not written (`RowSource`): an alias where its shape's first equation is one, of its own names =#
+  local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int}}} = IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int}}}()
   local find = function (v::Int)
     while parent[v] != v
       parent[v] = parent[parent[v]]
@@ -125,8 +127,20 @@ function aliasRoots(s::Structure, partition::IR.Partition)::Vector{Int}
     end
     return v
   end
-  for eq in partition.equations
-    local pair = aliasPair(eq)
+  for i::Int in eachindex(partition.equations)
+    local pair::Union{Nothing, Tuple{Symbol, Symbol}} = nothing
+    if isassigned(partition.equations, i)
+      pair = aliasPair(partition.equations[i])
+    else
+      local shape::EquationShape = shapeAt!(shapes::EquationShapes, partition.equations, i)::EquationShape
+      local class::ShapeClass = shape.class
+      if !haskey(forms, class)
+        local own::Union{Nothing, Tuple{Symbol, Symbol}} = aliasPair(IR.SCALAR_EQUATION(class.lhs, class.rhs, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
+        forms[class] = own === nothing ? nothing : (IR.shapePosition(class.names, own[1]), IR.shapePosition(class.names, own[2]))
+      end
+      local form::Union{Nothing, Tuple{Int, Int}} = forms[class]
+      form === nothing || (pair = (shape.names[form[1]], shape.names[form[2]]))
+    end
     pair === nothing && continue
     local (a, b) = (get(s.index, first(pair), 0), get(s.index, last(pair), 0))
     (a == 0 || b == 0) && continue
@@ -177,7 +191,7 @@ function rowEquation(s::Structure, r::Int, partition::IR.Partition, differentiat
                      functions::Dict{Symbol, IR.ModelicaFunction})::IR.Equation
   local k = rowOrder(s, r)
   local eq = s.rows[r].equation
-  local e = k == 0 ? inlineEquation(partition.equations[eq], functions) : differentiated[eq][k]
+  local e = k == 0 ? inlinedEquation!(s, eq, partition, functions) : differentiated[eq][k]
   return e isa IR.IF_EQUATION ? ifPosition(e, positionIndex(s, r)) : e
 end
 
@@ -222,7 +236,7 @@ end
 The partial derivative of a scalar equation's residual (`lhs - rhs`) by the variable `name`;
 `nothing` for an if-equation or where differentiation does not handle the equation.
 """
-function partialDerivative(eq::IR.Equation, name::Symbol, functions::Dict{Symbol, IR.ModelicaFunction};
+function partialDerivative(@nospecialize(eq::IR.Equation), name::Symbol, functions::Dict{Symbol, IR.ModelicaFunction};
                            derivativeCalls::Bool = false)::Union{Nothing, IR.Expression}
   eq isa IR.SCALAR_EQUATION || return nothing
   local seeds = Seeds(n -> n === name ? ONE : nothing, 0.0, functions, Symbol[], derivativeCalls)
@@ -411,7 +425,11 @@ end
 
 `numericChoice`'s matrix, sparse: each row's nonzero entries by column, each column's rows with
 an entry, the rows still active and the columns taken as pivots; entries below `negligible`
-(cancelled by elimination) are dropped.
+(cancelled by elimination) are dropped. For the pivot search (`largestEntry`): each column's largest entry among
+the active rows and its row (`best`, `bestRow`: of a column taken or without such an entry -Inf and 0), kept in a
+tree of maxima over the columns (`tree`, `leaves` its width), made again for the columns a step changed (`stale`,
+`changed`). Searched entry by entry over every untaken column at each pivot, a block of n rows took n^2 steps: a
+chain of 1600 rods is one block of 9595, 0.42 s of the 1.2 s of its index reduction.
 """
 mutable struct Elimination
   rows::Vector{Dict{Int, Float64}}
@@ -419,10 +437,27 @@ mutable struct Elimination
   active::BitVector
   taken::BitVector
   negligible::Float64
+  best::Vector{Float64}
+  bestRow::Vector{Int}
+  stale::BitVector
+  changed::Vector{Int}
+  leaves::Int
+  tree::Vector{Float64}
 end
 
-Elimination(m::Int, n::Int) =
-  Elimination([Dict{Int, Float64}() for _ in 1:m], [Set{Int}() for _ in 1:n], trues(m), falses(n), 0.0)
+function Elimination(m::Int, n::Int)
+  local leaves::Int = max(1, nextpow(2, n))
+  return Elimination([Dict{Int, Float64}() for _ in 1:m], [Set{Int}() for _ in 1:n], trues(m), falses(n), 0.0,
+                     fill(-Inf, n), zeros(Int, n), falses(n), Int[], leaves, fill(-Inf, 2 * leaves))
+end
+
+"Column `j` of `A` changed (an entry, a row's activity, taken): its largest entry is found again at the next search."
+function staleColumn!(A::Elimination, j::Int)::Nothing
+  A.stale[j] && return nothing
+  A.stale[j] = true
+  push!(A.changed, j)
+  return nothing
+end
 
 "Entry (i, j) of `A` set to `x` (dropped where it is negligible)."
 function setEntry!(A::Elimination, i::Int, j::Int, x::Float64)::Nothing
@@ -432,21 +467,61 @@ function setEntry!(A::Elimination, i::Int, j::Int, x::Float64)::Nothing
     A.rows[i][j] = x
     push!(A.columns[j], i)
   end
+  staleColumn!(A, j)
   return nothing
 end
 
-"The largest entry above `tolerance` of the active rows in the untaken columns `js`: (its magnitude, row, column); row 0 where none is."
-function largestEntry(A::Elimination, js::UnitRange{Int}, tolerance::Float64)::Tuple{Float64, Int, Int}
-  local (best, bi, bj) = (tolerance, 0, 0)
-  for j in js
-    A.taken[j] && continue
-    for i in A.columns[j]
-      A.active[i] || continue
-      local x = abs(A.rows[i][j])
-      x > best && ((best, bi, bj) = (x, i, j))
+"The largest entries of the columns that changed found again, and the tree of maxima with them."
+function refreshColumns!(A::Elimination)::Nothing
+  for j::Int in A.changed
+    A.stale[j] = false
+    local (best::Float64, row::Int) = (-Inf, 0)
+    if !A.taken[j]
+      #= the first of the largest, in the column's own order: as the search entry by entry took it =#
+      for i::Int in A.columns[j]
+        A.active[i] || continue
+        local x::Float64 = abs(A.rows[i][j])
+        x > best && ((best, row) = (x, i))
+      end
+    end
+    A.best[j] = best
+    A.bestRow[j] = row
+    local node::Int = A.leaves + j - 1
+    A.tree[node] = best
+    node >>= 1
+    while node >= 1
+      A.tree[node] = max(A.tree[2 * node], A.tree[2 * node + 1])
+      node >>= 1
     end
   end
-  return (best, bi, bj)
+  empty!(A.changed)
+  return nothing
+end
+
+"The largest of the columns `lo:hi` in the subtree `node` of `A.tree` (over the columns `from:to`) and the first column that has it; (-Inf, 0) where there is none."
+function largestColumn(A::Elimination, node::Int, from::Int, to::Int, lo::Int, hi::Int)::Tuple{Float64, Int}
+  (hi < from || to < lo || A.tree[node] == -Inf) && return (-Inf, 0)
+  from == to && return (A.tree[node], from)
+  local middle::Int = (from + to) >> 1
+  if lo <= from && to <= hi
+    #= the whole subtree: down to the first leaf of its maximum =#
+    return A.tree[2 * node] >= A.tree[2 * node + 1] ? largestColumn(A, 2 * node, from, middle, lo, hi) :
+                                                      largestColumn(A, 2 * node + 1, middle + 1, to, lo, hi)
+  end
+  local (a::Float64, ja::Int) = largestColumn(A, 2 * node, from, middle, lo, hi)
+  local (b::Float64, jb::Int) = largestColumn(A, 2 * node + 1, middle + 1, to, lo, hi)
+  return (ja != 0 && (jb == 0 || a >= b)) ? (a, ja) : (b, jb)
+end
+
+"""
+The largest entry above `tolerance` of the active rows in the untaken columns `js`: (its magnitude, row, column); row 0
+where none is. Of equal ones the first column's, in it the first of the column's own order.
+"""
+function largestEntry(A::Elimination, js::UnitRange{Int}, tolerance::Float64)::Tuple{Float64, Int, Int}
+  refreshColumns!(A)
+  local (best::Float64, j::Int) = largestColumn(A, 1, 1, A.leaves, first(js), last(js))
+  (j == 0 || !(best > tolerance)) && return (tolerance, 0, 0)
+  return (best, A.bestRow[j], j)
 end
 
 """
@@ -459,6 +534,8 @@ function eliminate!(A::Elimination, bi::Int, bj::Int)::Nothing
   A.taken[bj] = true
   A.active[bi] = false
   local pivotRow = A.rows[bi]
+  #= the pivot's row is no candidate any more: in each of its columns =#
+  foreach((k::Int) -> staleColumn!(A, k), keys(pivotRow))
   local p = pivotRow[bj]
   for i in collect(A.columns[bj])
     (i == bi || !A.active[i]) && continue
@@ -708,40 +785,71 @@ function staticElimination(s::Structure, rows::Vector{Int}, equations::Vector{IR
                            values::StartValues)::Union{Nothing, Tuple{Vector{Int}, Vector{Int}, Vector{Dict{Int, IR.Expression}}}}
   local wanted = Set{Int}(columns)
   local M = [Dict{Int, IR.Expression}() for _ in rows]
+  #= the rows that have, or had, an entry in a column (one that has none any more is passed over) =#
+  local rowsOf::Dict{Int, Vector{Int}} = Dict{Int, Vector{Int}}()
   for (i, r) in enumerate(rows), c in s.incidence[r]
     c in wanted || continue
     local d = partialDerivative(equations[i], s.variables[c], functions)
     d === nothing && return nothing
-    isZeroExp(d) || (M[i][c] = d)
+    isZeroExp(d) && continue
+    M[i][c] = d
+    push!(get!(() -> Int[], rowsOf, c), i)
   end
   local active = trues(length(rows))
-  local pending = copy(order)
-  local progress = true
-  while progress
-    progress = false
-    for c in copy(pending)
-      local (pivot, value) = (0, 0.0)
-      for i in eachindex(rows)
-        (active[i] && haskey(M[i], c) && isConstantEntry(M[i][c], s)) || continue
-        local x = evaluate(M[i][c], values)
-        x === nothing && return nothing
-        abs(x) > max(abs(value), ZERO_PIVOT) && ((pivot, value) = (i, x))
-      end
-      pivot == 0 && continue
-      for i in eachindex(rows)
-        (i == pivot || !active[i] || !haskey(M[i], c)) && continue
-        local factor = times(real(1.0 / value), M[i][c])
-        for (j, e) in M[pivot]
-          local updated = j == c ? ZERO : minus(get(M[i], j, ZERO), times(factor, e))
-          isZero(updated) ? delete!(M[i], j) : (M[i][j] = updated)
-        end
-      end
-      active[pivot] = false
-      filter!(!=(c), pending)
-      progress = true
+  #= The dummies are tried in `order`, pass after pass while one more is eliminated. A dummy tried without a constant
+     pivot has none until an entry of its column changes (a row that is a pivot's only leaves), so only the dummies
+     whose column an elimination changed are tried again: in the same pass those later in the order, in the next the
+     earlier ones (`queue`: the pass and the place in the order, the next first). Every dummy against every row each
+     pass, a chain of 3200 rods took 1.6 s and 505 MiB here (one block of 19195 rows). =#
+  local place::Dict{Int, Int} = Dict{Int, Int}(c => k for (k, c) in enumerate(order))
+  local eliminated::BitVector = falses(length(order))
+  local queuedFor::Vector{Int} = fill(1, length(order))
+  local queue::DataStructures.BinaryMinHeap{Tuple{Int, Int}} = DataStructures.BinaryMinHeap{Tuple{Int, Int}}()
+  foreach((k::Int) -> push!(queue, (1, k)), eachindex(order))
+  local noRows::Vector{Int} = Int[]
+  while !isempty(queue)
+    local (pass::Int, k::Int) = pop!(queue)
+    #= queued again since, or eliminated =#
+    (queuedFor[k] == pass && !eliminated[k]) || continue
+    queuedFor[k] = 0
+    local c::Int = order[k]
+    #= the largest constant entry of the column, of equal ones the first row's =#
+    local (pivot, value) = (0, 0.0)
+    for i::Int in get(rowsOf, c, noRows)
+      (active[i] && haskey(M[i], c) && isConstantEntry(M[i][c], s)) || continue
+      local x = evaluate(M[i][c], values)
+      x === nothing && return nothing
+      (abs(x) > max(abs(value), ZERO_PIVOT) || (pivot != 0 && abs(x) == abs(value) && i < pivot)) && ((pivot, value) = (i, x))
     end
+    pivot == 0 && continue
+    for i::Int in rowsOf[c]
+      (i == pivot || !active[i] || !haskey(M[i], c)) && continue
+      local factor = times(real(1.0 / value), M[i][c])
+      for (j, e) in M[pivot]
+        if j == c
+          delete!(M[i], c)
+          continue
+        end
+        local updated = minus(get(M[i], j, ZERO), times(factor, e))
+        if isZero(updated)
+          delete!(M[i], j)
+        else
+          haskey(M[i], j) || push!(get!(() -> Int[], rowsOf, j), i)
+          M[i][j] = updated
+        end
+        #= the column's dummy tried again: later in this pass, or in the next =#
+        local kj::Int = get(place, j, 0)
+        (kj == 0 || kj == k || eliminated[kj]) && continue
+        local due::Int = kj > k ? pass : pass + 1
+        (queuedFor[kj] == 0 || due < queuedFor[kj]) || continue
+        queuedFor[kj] = due
+        push!(queue, (due, kj))
+      end
+    end
+    active[pivot] = false
+    eliminated[k] = true
   end
-  return (pending, findall(active), M)
+  return (Int[order[k] for k in eachindex(order) if !eliminated[k]], findall(active), M)
 end
 
 """

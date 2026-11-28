@@ -52,7 +52,9 @@ end
 
 The work arrays of the augmenting-path searches: a visit is marked with the search's number
 (`epoch`), so no array is cleared between searches; the rows and variables the last search
-visited, for differentiating them where it failed.
+visited, for differentiating them where it failed. `rows`, `position`, `through`: the path of the search under way
+(`augmentingPath!`), kept between searches: made anew for each, a chain of N rods allocated a path's length per row
+(index reduction of 1600 rods: 362 MiB in `pantelides!`).
 """
 mutable struct Search
   epoch::Int
@@ -60,9 +62,12 @@ mutable struct Search
   variableMark::Vector{Int}
   visitedRows::Vector{Int}
   visitedVariables::Vector{Int}
+  rows::Vector{Int}
+  position::Vector{Int}
+  through::Vector{Int}
 end
 
-Search() = Search(0, Int[], Int[], Int[], Int[])
+Search() = Search(0, Int[], Int[], Int[], Int[], Int[], Int[], Int[])
 
 "The search's marks grown to `nRows` rows and `nVariables` variables (differentiation adds both)."
 function growMarks!(search::Search, nRows::Int, nVariables::Int)::Search
@@ -90,9 +95,11 @@ function augmentingPath!(s::Structure, m::PantelidesMatching, search::Search, ro
   local epoch = search.epoch
   empty!(search.visitedRows)
   empty!(search.visitedVariables)
-  local rows = Int[root]          # the path's rows
-  local position = Int[0]         # the next neighbor to try of each row on the path; 0: not looked at yet
-  local through = Int[]           # through[k]: the variable leading from rows[k] to rows[k + 1]
+  local rows::Vector{Int} = empty!(search.rows)          # the path's rows
+  local position::Vector{Int} = empty!(search.position)  # the next neighbor to try of each row on the path; 0: not looked at yet
+  local through::Vector{Int} = empty!(search.through)    # through[k]: the variable leading from rows[k] to rows[k + 1]
+  push!(rows, root)
+  push!(position, 0)
   search.rowMark[root] = epoch
   push!(search.visitedRows, root)
   while !isempty(rows)
@@ -169,8 +176,9 @@ differentiated (RollingWheelSet's `x`, its prismatic joint's `s`): that alias is
 derivative of `x` would be a dummy (`der(x) = der(s)` read at different orders). The number of
 prefer variables given a derivative.
 """
-function artificialStates!(s::Structure, partition::IR.Partition, variables::IR.VariableSet; prefer::Bool = true)::Int
-  local root = aliasRoots(s, partition)
+function artificialStates!(s::Structure, partition::IR.Partition, variables::IR.VariableSet; prefer::Bool = true,
+                           shapes::Union{Nothing, EquationShapes} = nothing)::Int
+  local root = aliasRoots(s, partition; shapes)
   local differentiated = Set{Int}(root[v] for v in eachindex(s.variables) if s.derivative[v] != 0)
   local preferred = 0
   for v in 1:length(s.variables)
@@ -389,7 +397,7 @@ function differentiatedEquations(s::Structure, partition::IR.Partition, function
     n == 0 && continue
     local chain = IR.Equation[]
     #= the inlined form, as the structure read it =#
-    local current = inlineEquation(partition.equations[eq], seeds.functions)
+    local current = inlinedEquation!(s, eq, partition, seeds.functions)
     for j in 1:n
       local positions = Int[k for k in eachindex(byPosition) if byPosition[k] >= j]
       current = differentiateEquation(positionsOf(current, positions, byPosition, j), seeds)
@@ -398,6 +406,65 @@ function differentiatedEquations(s::Structure, partition::IR.Partition, function
     out[eq] = chain
   end
   return out
+end
+
+"""
+    derivedName(s, name, order) -> Union{Nothing, Symbol}
+
+The name of the `order`-th derivative variable of `name` in the structure `s` (`name` itself at order 0); `nothing`
+where the structure has none.
+"""
+function derivedName(s::Structure, name::Symbol, order::Int)::Union{Nothing, Symbol}
+  order == 0 && return name
+  local v::Int = get(s.index, name, 0)
+  for _ in 1:order
+    v == 0 && return nothing
+    v = s.derivative[v]
+  end
+  return v == 0 ? nothing : s.variables[v]
+end
+
+"The position among `names` and the order (at most `order`) of the derivative variable named `target` (`derivedName`); (0, 0) where it is none of them."
+function derivedSlot(s::Structure, names::Vector{Symbol}, target::Symbol, order::Int)::Tuple{Int, Int}
+  for (k::Int, n::Symbol) in enumerate(names), o::Int in 0:order
+    derivedName(s, n, o) === target && return (k, o)
+  end
+  return (0, 0)
+end
+
+"""
+    chainKey(s, names, order, constants) -> Vector{Int}
+
+What the references `names` of an equation are to its differentiation `order` times by the structure `s`
+(`derivativeSeeds` with `constants`): per name, -2 time, -3 a name outside the structure (no derivative), else the
+number of its derivative variables up to `order` (1000 more where the chain ends on one of `constants`); then which of
+those variables and derivative variables are the same ones. Two equations of one shape and one key have derivatives
+of one shape, their names the derivative variables at the same places (measured: making the derivatives by shape and
+renaming them saved nothing, EngineV6 85 MiB either way: the cost is the derivatives' size; the commit's check of each
+iteration needs none of them, `forDerivatives`).
+"""
+function chainKey(s::Structure, names::Vector{Symbol}, order::Int, constants::Set{Symbol})::Vector{Int}
+  local key::Vector{Int} = Int[]
+  local read::Vector{Int} = Int[]
+  for name::Symbol in names
+    local v::Int = get(s.index, name, 0)
+    if v == 0
+      push!(key, name === :time ? -2 : -3)
+      continue
+    end
+    local depth::Int = 0
+    push!(read, v)
+    while depth < order && s.derivative[v] != 0
+      v = s.derivative[v]
+      depth += 1
+      push!(read, v)
+    end
+    push!(key, depth + ((depth < order && s.variables[v] in constants) ? 1000 : 0))
+  end
+  for x::Int in read
+    push!(key, findfirst(==(x), read)::Int)
+  end
+  return key
 end
 
 """

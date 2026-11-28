@@ -524,7 +524,70 @@ end
     local one::Expr = AG._loopCode(2, [4; 7;;], [1], :(a[s1 + s2] = 0.0))
     @test one == Expr(:let, Expr(:block), :(a[11] = 0.0))
     local loop::Expr = AG._loopCode(2, [4 4; 7 8], [1, 2], :(a[s1 + s2] = 0.0))
-    @test loop.head === :for && !occursin("s1", string(loop)) && occursin("s2", string(loop))
+    @test Base.remove_linenums!(loop) == Base.remove_linenums!(:(for _k in 0:1; a[11 + _k] = 0.0; end))
+    #= a slot read outside a subscript keeps its local =#
+    local kept::Expr = AG._loopCode(1, [4 5], [1, 2], :(a[s1] = s1 * 0.5))
+    @test occursin("local s1 = 4 + _k", string(kept)) && occursin("a[4 + _k]", string(kept))
+  end
+
+  @testset "Emission: subscripts folded, column loops rolled, statements of a shape grouped" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local one(x::Expr)::Expr = Expr(:let, Expr(:block), x)
+    local valuesOf(stmts::Vector{Any})::Vector{Float64} =
+      Base.invokelatest(eval(:(a -> (@inbounds begin; $(stmts...); end; a))), collect(1.0:40.0))
+    #= integer arithmetic of a subscript as one affine form; other subscripts as they are =#
+    @test AG._foldIndices(:(a[529 + (1 - 1) + (s1 - 1) * 3] = P[1, 3 + -1 * _run])) == :(a[526 + 3 * s1] = P[1, 3 + -1 * _run])
+    @test AG._foldIndices(:(a[(7963 + 6 * _run) + (s1 - 1)])) == :(a[7962 + 6 * _run + s1])
+    @test AG._foldIndices(:(a[round(Int, x) + 1])) == :(a[round(Int, x) + 1])
+    #= a class's loops over its columns repeated with other literals: one loop around them =#
+    local loops::Vector{Any} = Any[Base.remove_linenums!(:(for _k in 0:2; a[$(10 + c) + 3 * _k] = a[$c] * 2.0; end))
+                                   for c::Int in 1:6]
+    local rolled::Vector{Any} = AG._rollRuns(loops; tables = false)
+    @test length(rolled) == 1 && rolled[1].args[1] == :(_run = 0:5) && rolled[1].args[2].args[1].head === :for
+    @test valuesOf(rolled) == valuesOf(loops)
+    #= statements of a shape next to each other where they depend on nothing between: S4 moves up to S1; S3 reads
+       what S2 writes and stays after it; S3' writes what S2' reads and stays after it; an unknown call keeps its place =#
+    local s1::Expr = one(:(a[2] = a[1] * 2.0))
+    local s2::Expr = one(:(a[5] = a[2] + 1.0))
+    @test AG._groupedOrder(Any[s1, s2, one(:(a[3] = a[5] * 2.0)), one(:(a[4] = a[1] * 2.0))], [1, 2, 1, 1]) == [1, 4, 2, 3]
+    @test AG._groupedOrder(Any[s1, one(:(a[6] = a[3] + 1.0)), one(:(a[3] = a[1] * 2.0))], [1, 2, 1]) == [1, 2, 3]
+    @test AG._groupedOrder(Any[s1, :(g!(a)), one(:(a[4] = a[1] * 2.0))], [1, 0, 1]) == [1, 2, 3]
+    @test AG._statementAccesses(rolled[1]).writes == [(:a, 10 + c + 3 * k) for c in 1:6 for k in 0:2]
+    #= in _rollRuns: a shape's statements apart (between them statements of other shapes) grouped, then rolled; a run
+       of period 2 (X Y X Y ...) stays one loop rather than two shorter ones =#
+    local apart::Vector{Any} = Any[]
+    for k::Int in 1:8
+      push!(apart, one(:(a[$(20 + k)] = a[$k] * 2.0)), one(:(a[$(30 + k)] = a[1] + $(k + 0.5))))
+    end
+    local grouped::Vector{Any} = AG._rollRuns(apart; tables = false)
+    @test length(grouped) == 9 && grouped[1].head === :for
+    @test valuesOf(grouped) == valuesOf(apart)
+    local pairs::Vector{Any} = Any[]
+    for k::Int in 1:8
+      push!(pairs, one(:(a[$(20 + k)] = a[$k] * 2.0)), one(:(a[$(30 + k)] = a[$(20 + k)] + 1.0)))
+    end
+    local paired::Vector{Any} = AG._rollRuns(pairs; tables = false)
+    @test length(paired) == 1 && length(paired[1].args[2].args) == 2
+    @test valuesOf(paired) == valuesOf(pairs)
+  end
+
+  @testset "Emission: repeated subexpressions of an assignment shared" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local one(x::Expr)::Expr = Expr(:let, Expr(:block), x)
+    local valuesOf(stmts::Vector{Any})::Vector{Float64} =
+      Base.invokelatest(eval(:(a -> (@inbounds begin; $(stmts...); end; a))), collect(1.0:40.0))
+    local stmts::Vector{Any} = Any[one(:(a[10] = (a[1] * a[2] + a[3]) * a[4] - (a[1] * a[2] + a[3]) / a[5] + sin(a[1] * a[2] + a[3]))),
+                                   one(:(a[11] = a[1] * a[2])),
+                                   :(if a[1] > 0.0; a[12] = (a[6] * a[7] - a[8]) * (a[6] * a[7] - a[8]); end),
+                                   one(:(a[13] = identity(a[1] * a[2] + a[3]) + identity(a[1] * a[2] + a[3])))]
+    local shared::Vector{Any} = AG._shareSubexpressions(stmts)
+    @test Base.remove_linenums!(shared[1]) == Base.remove_linenums!(:(let; local _e1 = a[1] * a[2] + a[3];
+                                                                       a[10] = (_e1 * a[4] - _e1 / a[5]) + sin(_e1); end))
+    #= once: as it is; in a branch: shared in the branch; in a call that is no math: as it is =#
+    @test shared[2] == stmts[2] && shared[4] == stmts[4]
+    @test occursin("local _e2 = a[6] * a[7] - a[8]", string(shared[3])) && occursin("a[12] = _e2 * _e2", string(shared[3]))
+    @test valuesOf(shared) == valuesOf(stmts)
+    @test first.(AG._definitionOrder(Pair{Symbol, Any}[:_e2 => :(_e1 + 1.0), :_e1 => :(a[1] * a[2])])) == [:_e1, :_e2]
   end
 
   @testset "Emission: repeating statements as loops (_rollRuns)" begin

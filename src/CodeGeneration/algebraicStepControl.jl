@@ -129,13 +129,16 @@ isStepControl(@nospecialize(cb)) = cb isa DiffEqBase.DiscreteCallback && cb.cond
 
 The condition `f` of a callback that is no event of the model: it changes no variable at an instant of the model's
 own (assert checks, a run's bookkeeping: its start state, its first step, the delays' histories, the loops' roots).
-Called as `f`. [`isEventCallback`](@ref) tells such callbacks from events.
+Called as `f`, specialized on the arguments' types: unspecialized (`args...`), its call of `f` was inferred on `Any`
+arguments, and with it what `f` calls (MSL EngineV6's assert crossings: the rows of the asserts, the solves of its
+algebraic loops and their residual functions, again for abstract arguments). [`isEventCallback`](@ref) tells such
+callbacks from events.
 """
 struct NotAnEvent{F} <: Function
   f::F
 end
 
-(c::NotAnEvent)(args...) = c.f(args...)
+(c::NotAnEvent)(args::Vararg{Any, N}) where {N} = c.f(args...)
 
 """
     isEventCallback(callback) -> Bool

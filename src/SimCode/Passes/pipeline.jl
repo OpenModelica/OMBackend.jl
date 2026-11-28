@@ -82,6 +82,31 @@ function simulationCodeThroughFunctionOutputs(model::IR.Model)::SIM_CODE
 end
 
 """
+    FUNCTION_OUTPUT_PASSES
+
+The first passes that tell which function outputs are constant from the calls alone (`simulationCodeOfFunctionOutputs`):
+those that make a call's arguments literals from the parameters and from the constants the equations set, and the
+evaluation of constant function outputs. Not the passes that read the whole system (alias elimination, equal
+right-hand sides, redundant residuals, dead states, observation-only variables, dead parameters).
+"""
+const FUNCTION_OUTPUT_PASSES = String["resolveIfExpInBindings", "pruneConstantConditions", "foldParameterClosure",
+                                      "inlinePreOfConstantParameters", "propagateConstants", "lowerComplexOperatorRecords",
+                                      "eliminateConstantParameters", "evaluateConstantFunctionOutputs"]
+
+"""
+    simulationCodeOfFunctionOutputs(model) -> SIM_CODE
+
+The simulation code of `model` through `FUNCTION_OUTPUT_PASSES`: for a model of the equations that call a function
+and those that set a variable to a literal (index reduction's `simulationValues`), where the full first passes
+(`simulationCodeThroughFunctionOutputs`) lowered and folded every equation to tell the same constants (MSL EngineV6:
+709 MiB of its index reduction for 11185 scalar equations, none of them a constant function output).
+"""
+function simulationCodeOfFunctionOutputs(model::IR.Model)::SIM_CODE
+  local simCode = runSimCodePass("flattenRecordCallSites", fromOMJLIR(model), flattenRecordCallSites)
+  return runPasses(simCode, Pair{String, Function}[p for p in FIRST_PASSES if first(p) in FUNCTION_OUTPUT_PASSES])
+end
+
+"""
     simulationCode(model; observedFilter = nothing, eliminateNonDynamic = nothing)
 
 The simulation code the MTK and IMTK code generators take, of the OMJLIR model `model` (after

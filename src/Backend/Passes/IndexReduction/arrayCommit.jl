@@ -93,11 +93,12 @@ function arrayElementRef(name::Symbol, E::Elements, variables::IR.VariableSet)::
     v === nothing && throw(NotHandled("the element view's variable $(name), of no array and not of the model"))
     return v.cref
   end
-  local (array::Symbol, index::Vector{Int}) = element
+  local array::Symbol = element[1]
+  local index::Vector{Int} = E.arrays[array].indices[element[2]]
   local arrayVariable::Union{Nothing, IR.Variable} = get(variables, array, nothing)
   (arrayVariable !== nothing && IR.isDerivativeCref(arrayVariable.cref)) &&
     return IR.withLastSubscripts(arrayVariable.cref, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index])
-  local cref = E.crefs[name]
+  local cref::IR.ComponentRef = E.arrays[array].crefs[element[2]]
   IR.hasSubscripts(cref) && return cref
   #= another backend-made array of one part, its elements named by flat names: the element of its one part =#
   local part = variables[array].cref.parts[1]
@@ -121,7 +122,7 @@ a scalar equation's sides mapped, another kind copied and mapped.
 arrayEquation(eq::IR.SCALAR_EQUATION, E::Elements, variables::IR.VariableSet)::IR.Equation =
   IR.SCALAR_EQUATION(arrayReferences(eq.lhs, E, variables), arrayReferences(eq.rhs, E, variables), eq.ty, eq.source, eq.attributes)
 arrayEquation(eq::IR.Equation, E::Elements, variables::IR.VariableSet)::IR.Equation =
-  IR.mapEquation!(x -> arrayReference(x, E, variables), deepcopy(eq))
+  IR.mapEquation!(x -> arrayReference(x, E, variables), IR.copyEquation(eq))
 
 """
     canonicalReferences(e, E, variables) -> Expression
@@ -473,8 +474,7 @@ function dropKnownZeroTerms!(model::IR.Model, view::Scalarized)::Bool
      split and their equations unrolled; the terms then go out of the scalar equations =#
   local sliced::Vector{Symbol} = derivativesZeroedInArrays(model, view, values)
   if !isempty(sliced)
-    splitArrays!(model, view, sliced, Int[])
-    view = scalarizeArrays(model)
+    view = splitArrays!(model, view, sliced, Int[])
     variables = view.model.variables
     values = StartValues(variables, view.model.functions; parametersOnly = true)
   end
@@ -535,7 +535,8 @@ class, their equations for-equations: Spice3's inverter chains); one of some zer
 Whether an equation changed.
 """
 function dropFunctionZeroTerms!(model::IR.Model, view::Scalarized, known::Dict{Symbol, IR.Expression})::Bool
-  local constants::Dict{Symbol, Tuple{IR.Expression, Int}} = functionDefinedValues(view.model.continuous[1], known)
+  local constants::Dict{Symbol, Tuple{IR.Expression, Int}} =
+    functionDefinedValues(view.model.continuous[1], known; shapes = view.elements.rows)
   local zeroElements::Set{Symbol} = Set{Symbol}()
   for (name::Symbol, c::Tuple{IR.Expression, Int}) in constants
     isZero(c[1]) && push!(zeroElements, name)
@@ -655,17 +656,71 @@ function derivativesZeroedInArrays(model::IR.Model, view::Scalarized, values::St
     arrayOf[element] = array
   end
   local arrays::Set{Symbol} = Set{Symbol}()
-  for (r::Int, row::IR.Equation) in enumerate(rows)
-    (row isa IR.SCALAR_EQUATION && !(equations[view.origins[r].equation] isa IR.SCALAR_EQUATION)) || continue
-    local folded::IR.SCALAR_EQUATION = withoutKnownZeros(row, variables, values, view.elements)
-    local before::Set{Symbol} = variableReads(row, variables)
-    local after::Set{Symbol} = variableReads(folded, variables)
-    (length(after) < length(before) && issubset(after, before)) || continue
-    for name::Symbol in setdiff(before, after)
+  #= by shape (the view's table): the variables the zeros take out of a row are those they take out of the first row
+     of its shape whose references are zeros and variables alike (`zeroKey`), by its own names; a row not written
+     (`Scalarized`) stays so =#
+  local shapes::Union{Nothing, EquationShapes} = view.elements.rows
+  local templates::IdDict{ShapeClass, Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}}} =
+    IdDict{ShapeClass, Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}}}()
+  for r::Int in eachindex(rows)
+    equations[view.origins[r].equation] isa IR.SCALAR_EQUATION && continue
+    (isassigned(rows, r) && !(rows[r] isa IR.SCALAR_EQUATION)) && continue
+    local dropped::Vector{Symbol}
+    local shape::Union{Nothing, EquationShape} = shapes === nothing ? nothing : shapeAt!(shapes, rows, r)
+    if shape !== nothing
+      local byKey::Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}} =
+        get!(() -> Dict{Vector{UInt8}, Union{Nothing, Vector{Int}}}(), templates, shape.class)
+      local key::Vector{UInt8} = zeroKey(shape.names, variables, values, view.elements)
+      if !haskey(byKey, key)
+        local taken::Vector{Symbol} = zeroedReads(readRow(view, r), variables, values, view.elements)
+        local positions::Vector{Int} = Int[IR.shapePosition(shape.names, n) for n in taken]
+        byKey[key] = all(>(0), positions) ? positions : nothing
+      end
+      local at::Union{Nothing, Vector{Int}} = byKey[key]
+      dropped = at === nothing ? zeroedReads(readRow(view, r), variables, values, view.elements) : Symbol[shape.names[k] for k in at]
+    else
+      dropped = zeroedReads(rows[r]::IR.SCALAR_EQUATION, variables, values, view.elements)
+    end
+    for name::Symbol in dropped
       (variables[name].kind isa IR.STATE_DER && haskey(arrayOf, name)) && push!(arrays, arrayOf[name])
     end
   end
   return sort!(collect(arrays))
+end
+
+"The `r`-th element equation of `view` to read: itself, or one not written as a new equation (the view's stays unwritten)."
+function readRow(view::Scalarized, r::Int)::IR.SCALAR_EQUATION
+  local rows::Vector{IR.Equation} = view.model.continuous[1].equations
+  return isassigned(rows, r) ? rows[r]::IR.SCALAR_EQUATION : writtenRow(view.elements.rows::EquationShapes, view, r)
+end
+
+"The variables the parameters known as zero take out of the scalar equation `row` (`withoutKnownZeros`); none where they take none out or put one in."
+function zeroedReads(row::IR.SCALAR_EQUATION, variables::IR.VariableSet, values::StartValues, E::Elements)::Vector{Symbol}
+  local folded::IR.SCALAR_EQUATION = withoutKnownZeros(row, variables, values, E)
+  local before::Set{Symbol} = variableReads(row, variables)
+  local after::Set{Symbol} = variableReads(folded, variables)
+  (length(after) < length(before) && issubset(after, before)) || return Symbol[]
+  return collect(setdiff(before, after))
+end
+
+"""
+What each of `names` is to `zeroedReads`: 1 a parameter known as zero (`isKnownZero`), 2 a variable that is no
+parameter or constant, 0 another; and of an array of the view (a whole array an element of which a subscripted value
+picks), after its own code, which of its elements are known as zero.
+"""
+function zeroKey(names::Vector{Symbol}, variables::IR.VariableSet, values::StartValues, E::Elements)::Vector{UInt8}
+  local key::Vector{UInt8} = UInt8[]
+  for n::Symbol in names
+    local v::Union{Nothing, IR.Variable} = get(variables, n, nothing)
+    push!(key, isKnownZero(n, variables, values) ? 0x01 : (v !== nothing && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT})) ? 0x02 : 0x00)
+    local elements::Union{Nothing, Vector{Symbol}} = get(E.elements, n, nothing)
+    elements === nothing && continue
+    push!(key, 0x03)
+    for element::Symbol in elements
+      push!(key, isKnownZero(element, variables, values) ? 0x01 : 0x00)
+    end
+  end
+  return key
 end
 
 """
@@ -763,7 +818,6 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
   local elementVariables::IR.VariableSet = view.model.variables
   local byPath = Dict{Vector{Int}, Vector{Int}}()
   foreach(r -> push!(get!(() -> Int[], byPath, view.origins[r].path), r), rows)
-  local viewEquations = view.model.continuous[1].equations
   local chains = Dict{Vector{Int}, Vector{IR.Equation}}()
   for (path, pathRows) in byPath
     local count = length(get(p.differentiated, pathRows[1], IR.Equation[]))
@@ -778,10 +832,43 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
       current = differentiateEquation(current, seeds)
       push!(chain, current)
     end
+    #= by shape (`CheckTemplates`): an iteration whose row is another's renamed, its references' derivatives alike
+       (`checkKey`), and whose element equations of the array form's derivatives name the same derivative variables
+       (`derivativesAlike`), is that one's check renamed, which held; its row and derivatives are not written =#
+    local shapes::Union{Nothing, EquationShapes} = view.elements.rows
+    local viewEquations::Vector{IR.Equation} = view.model.continuous[1].equations
+    local placeholders::Dict{Symbol, Int} = Dict{Symbol, Int}(it => 1 for it in iterators)
+    local bodies::Vector{Union{Nothing, LazyBody}} = Union{Nothing, LazyBody}[
+      (shapes !== nothing && d isa IR.SCALAR_EQUATION) ? regularBody(d, placeholders, E) : nothing for d in chain]
+    local templates::CheckTemplates = CheckTemplates()
+    #= a body that is not regular whose iterations are one another renamed by its naming iterators (`RenamedRows`),
+       its derivatives in array form reading those iterators as it does (as subscripts alone): the check of an
+       iteration is that of another of the same other iterators' values, renamed (the key says so; no references
+       to compare, `NO_REFERENCES`) =#
+    local renaming::Union{Nothing, LazyBody} = (shapes !== nothing && body isa IR.SCALAR_EQUATION) ? get(view.elements.lazy, body, nothing) : nothing
+    (renaming !== nothing && !renaming.regular &&
+     all(d -> d isa IR.SCALAR_EQUATION && issubset(renaming.naming, namingIterators(d, placeholders)), chain)) || (renaming = nothing)
     local values = Dict{Symbol, Int}()
     for r in pathRows
+      local shape::Union{Nothing, EquationShape} = shapes === nothing ? nothing : shapeAt!(shapes, viewEquations, r)
+      local key::Vector{Int} = shape === nothing ? Int[] : checkKey(p, shape.names, count, elementVariables, known)
+      local at::IterationValues = IterationValues(iterators, view.origins[r].iteration)
+      local renamedRow::Bool = false
+      if shape !== nothing && renaming !== nothing
+        local others::Vector{Int} = iteratorValues(renaming.others, at)
+        if get(renaming.renamed, others, nothing) !== nothing
+          renamedRow = true
+          push!(key, RENAMED_ROW)
+          append!(key, others)
+        end
+      end
+      if shape !== nothing
+        local byKey = get(templates, shape.class, nothing)
+        local alike::Union{Nothing, Vector{Vector{Tuple{Int, Int}}}} = byKey === nothing ? nothing : get(byKey, key, nothing)
+        (alike !== nothing && derivativesAlike(alike, shape.names, bodies, at, E, p.structure)) && continue
+      end
       foreach(((it, k),) -> (values[it] = k), zip(iterators, view.origins[r].iteration))
-      local own::IR.Equation = inlineEquation(viewEquations[r], functions)
+      local own::IR.Equation = inlineEquation(elementEquation!(view, r), functions)
       own = withoutKnownZeros(own, elementVariables, known, E)
       for derivative in chain
         own = differentiateEquation(own, planSeeds)
@@ -791,10 +878,91 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
           throw(NotHandled("a for-equation whose derivative in array form is not the element's at " *
                            "$(view.origins[r].iteration): $(firstDifference(foldedLine(mine), foldedLine(own)))"))
       end
+      if shape !== nothing
+        renamedRow ? keepRenamedCheck!(templates, shape, key) : keepCheck!(templates, shape, key, bodies, at, E, p.structure, count)
+      end
     end
     chains[path] = chain
   end
   return chains
+end
+
+"""
+    CheckTemplates()
+
+The iterations of a for-equation's body whose derivatives `forDerivatives` checked, by the shape class of the
+iteration's row and its key (`checkKey`): for each derivative of the array form and each reference of its element
+equation at that iteration (`lazyNames`), the position of a name of the row and the order of the derivative variable
+of it that the reference names. `nothing` for an iteration whose element equations name another reference, or are not
+those of a regular body.
+"""
+const CheckTemplates = IdDict{ShapeClass, Dict{Vector{Int}, Union{Nothing, Vector{Vector{Tuple{Int, Int}}}}}}
+
+"In a key of `CheckTemplates`: what follows are the other iterators' values of a row whose iterations are one another renamed."
+const RENAMED_ROW = -9
+
+"No references to compare (`CheckTemplates`): the check of a row that is a checked one renamed (`RenamedRows`)."
+const NO_REFERENCES = Vector{Tuple{Int, Int}}[]
+
+"The check of a row of the shape `shape` and the key `key` held, a row whose iterations are one another renamed: kept (`CheckTemplates`)."
+function keepRenamedCheck!(templates::CheckTemplates, shape::EquationShape, key::Vector{Int})::Nothing
+  local byKey = get!(() -> Dict{Vector{Int}, Union{Nothing, Vector{Vector{Tuple{Int, Int}}}}}(), templates, shape.class)
+  haskey(byKey, key) || (byKey[key] = NO_REFERENCES)
+  return nothing
+end
+
+"""
+What the references `names` of an iteration's row are to `forDerivatives`' check of its derivatives up to `order`:
+whether each is a parameter known as zero (`withoutKnownZeros`), and what each is to the plan's differentiation
+(`chainKey` with the plan's constants).
+"""
+function checkKey(p::Plan, names::Vector{Symbol}, order::Int, variables::IR.VariableSet, known::StartValues)::Vector{Int}
+  local key::Vector{Int} = Int[isKnownZero(n, variables, known) ? 1 : 0 for n in names]
+  append!(key, chainKey(p.structure, names, order, p.constants))
+  return key
+end
+
+"""
+Whether the element equations of the array form's derivatives (`bodies`, regular: `LazyBody`) at the iteration `at`
+name, reference by reference, the derivative variables of the row's `names` that `alike` tells (`CheckTemplates`).
+"""
+function derivativesAlike(alike::Vector{Vector{Tuple{Int, Int}}}, names::Vector{Symbol}, bodies::Vector{Union{Nothing, LazyBody}},
+                          at::IterationValues, E::Elements, s::Structure)::Bool
+  for (k::Int, slots::Vector{Tuple{Int, Int}}) in enumerate(alike)
+    local lazy::LazyBody = bodies[k]::LazyBody
+    local fixed::Int = length(lazy.fixed)
+    for (q::Int, (position::Int, order::Int)) in enumerate(slots)
+      local expected::Union{Nothing, Symbol} = derivedName(s, names[position], order)
+      expected === nothing && return false
+      local actual::Symbol
+      if q <= fixed
+        actual = lazy.fixed[q]
+      else
+        local element::Int = lazyElement(lazy, q - fixed, at)
+        element == 0 && return false
+        actual = E.elements[lazy.arrays[q - fixed]][element]
+      end
+      actual === expected || return false
+    end
+  end
+  return true
+end
+
+"The check of the iteration `at`, whose row has the shape `shape` and the key `key`, held: kept as the template of its class and key (`CheckTemplates`)."
+function keepCheck!(templates::CheckTemplates, shape::EquationShape, key::Vector{Int}, bodies::Vector{Union{Nothing, LazyBody}},
+                    at::IterationValues, E::Elements, s::Structure, order::Int)::Nothing
+  local byKey = get!(() -> Dict{Vector{Int}, Union{Nothing, Vector{Vector{Tuple{Int, Int}}}}}(), templates, shape.class)
+  haskey(byKey, key) && return nothing
+  byKey[key] = nothing
+  local alike::Vector{Vector{Tuple{Int, Int}}} = Vector{Tuple{Int, Int}}[]
+  for lazy::Union{Nothing, LazyBody} in bodies
+    (lazy !== nothing && lazyResolves(lazy, at)) || return nothing
+    local slots::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[derivedSlot(s, shape.names, n, order) for n in lazyNames(lazy, at, E)]
+    all(slot::Tuple{Int, Int} -> slot[1] > 0, slots) || return nothing
+    push!(alike, slots)
+  end
+  byKey[key] = alike
+  return nothing
 end
 
 """
@@ -913,7 +1081,9 @@ function sameRows(c::ForChains, p::Plan, rows::Vector{Int}, view::Scalarized)::B
   local equations::Vector{IR.Equation} = view.model.continuous[1].equations
   for (k::Int, r::Int) in enumerate(rows)
     local o::EquationOrigin = view.origins[r]
-    (c.rows[k] === equations[r] && c.origins[k][1] == o.path && c.origins[k][2] == o.iteration) || return false
+    #= a row not written then and now is the same: the for-equation, the same object, at the same iteration =#
+    local same::Bool = isassigned(c.rows, k) ? (isassigned(equations, r) && c.rows[k] === equations[r]) : !isassigned(equations, r)
+    (same && c.origins[k][1] == o.path && c.origins[k][2] == o.iteration) || return false
   end
   return true
 end
@@ -933,7 +1103,11 @@ function cachedForDerivatives!(cache::ForChainCache, eq::IR.FOR_EQUATION, rows::
   local chains::Dict{Vector{Int}, Vector{IR.Equation}} =
     forDerivatives(eq, rows, view, p, seeds, planSeeds, E, variables, functions, known)
   local equations::Vector{IR.Equation} = view.model.continuous[1].equations
-  cache[eq] = ForChains(p, IR.Equation[equations[r] for r in rows],
+  local checked::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(rows))
+  for (k::Int, r::Int) in enumerate(rows)
+    isassigned(equations, r) && (checked[k] = equations[r])
+  end
+  cache[eq] = ForChains(p, checked,
                         Tuple{Vector{Int}, Vector{Int}}[(view.origins[r].path, view.origins[r].iteration) for r in rows], chains)
   return chains
 end
@@ -975,8 +1149,8 @@ end
 hasSplits(pending::PendingSplits)::Bool = !(isempty(pending.arrays) && isempty(pending.equations))
 
 "Whether the splits `pending` change the `i`-th equation `eq` of the partition (`PendingSplits`)."
-touchedBySplits(pending::PendingSplits, eq::IR.Equation, i::Int)::Bool =
-  i in pending.equations || readsArrays(eq, pending.touched, pending.containers)
+touchedBySplits(pending::PendingSplits, eq::IR.Equation, i::Int, names::IdDict{Vector{IR.CrefPart}, Symbol})::Bool =
+  i in pending.equations || readsArrays(eq, pending.touched, pending.containers, names)
 
 """
     differentiatedArrayEquations(partition, view, p, E, variables, derivatives, functions; chains) -> Vector{IR.Equation}
@@ -1003,7 +1177,7 @@ function differentiatedArrayEquations(partition::IR.Partition, view::Scalarized,
   for i::Int in sort!(unique(Int[view.origins[r].equation for r in keys(p.differentiated)]))
     local eq::IR.Equation = partition.equations[i]
     if eq isa IR.FOR_EQUATION
-      (hasSplits(pending) && touchedBySplits(pending, eq, i)) && continue
+      (hasSplits(pending) && touchedBySplits(pending, eq, i, E.arrayNames)) && continue
       local body::Dict{Vector{Int}, Vector{IR.Equation}}
       try
         body = cachedForDerivatives!(chains, eq, rowsOf[i], view, p, seeds, planSeeds, E, variables, functionsByName, known)
@@ -1111,7 +1285,7 @@ A copy of the equation `eq` with der() of an expression replaced by its time der
 function derivativesExpanded(eq::IR.Equation, seeds::Seeds)::IR.Equation
   local expand::Function = (@nospecialize(e::IR.Expression)) ->
     IR.isBuiltinCall(e, :der) ? differentiate(only((e::IR.CALL).arguments), seeds) : e
-  return IR.mapEquation!(expand, deepcopy(eq))
+  return IR.mapEquation!(expand, IR.copyEquation(eq))
 end
 
 """
@@ -1149,7 +1323,7 @@ function initialDummyDerivatives(eq::IR.Equation, variables::IR.VariableSet)::IR
   IR.anyExp(isDummy, eq) || return eq
   local replace::Function = (@nospecialize(x::IR.Expression)) ->
     isDummy(x) ? IR.CREF(IR.derivativeCref(only((x::IR.CALL).arguments).cref), IR.T_REAL()) : x
-  return IR.mapEquation!(replace, deepcopy(eq))
+  return IR.mapEquation!(replace, IR.copyEquation(eq))
 end
 
 """
@@ -1170,7 +1344,8 @@ of `v[i] = p.v[i] - n.v[i]`; the run a Success at v = -3.7e16, its loop's least-
 function exposeArrayLinearConstraints!(model::IR.Model, view::Scalarized; cache::ScalarCache)::Bool
   envSwitch("OMBACKEND_LINEAR_CONSTRAINTS") || return false
   local partition::IR.Partition = model.continuous[1]
-  local constraints::Vector{Tuple{Int, IR.SCALAR_EQUATION}} = linearConstraints(view.model, view.model.continuous[1])
+  local shapes::Union{Nothing, EquationShapes} = view.elements.rows
+  local constraints::Vector{Tuple{Int, IR.SCALAR_EQUATION}} = linearConstraints(view.model, view.model.continuous[1]; shapes)
   local changed::Bool = false
   #= each round unrolls at least one equation: as many rounds as the partition has equations at most =#
   for _ in 1:length(partition.equations)
@@ -1186,8 +1361,8 @@ function exposeArrayLinearConstraints!(model::IR.Model, view::Scalarized; cache:
     empty!(partition.equations)
     append!(partition.equations, unrolled)
     changed = true
-    view = scalarizeArrays(model; cache)
-    constraints = linearConstraints(view.model, view.model.continuous[1])
+    view = scalarizeArrays(model; cache, rows = shapes, shared = view.elements.shared)
+    constraints = linearConstraints(view.model, view.model.continuous[1]; shapes)
   end
   for (i::Int, constraint::IR.SCALAR_EQUATION) in constraints
     local origin::EquationOrigin = view.origins[i]
@@ -1227,22 +1402,32 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
   #= the element equations of the equations the steps below keep (`ScalarCache`): each step replaces the equations
      it changes; the views share the others' (MSL EngineV6: 5 splits, re-scalarized in 0.27 s instead of 1.0 s) =#
   local cache::ScalarCache = ScalarCache()
-  local view::Scalarized = scalarizeArrays(model; cache)
+  #= the element equations' shapes (`EquationShapes`): the views share the element equations (`cache`), so a shape is
+     found once for the test below and the plans; their folds, der()s and structures are made per shape. The views
+     leave the element equations of regular for-equation bodies unwritten (`rows`): a step reads their shapes, or
+     writes those it reads one by one =#
+  local shapes::EquationShapes = EquationShapes()
+  #= and the elements and element variables of the arrays a step leaves as they are (`ElementCache`) =#
+  local shared::ElementCache = ElementCache()
+  local view::Scalarized = scalarizeArrays(model; cache, rows = shapes, shared)
   #= the equations as the plan's structure reads them (the terms of parameters known as zero) =#
-  dropKnownZeroTerms!(model, view) && (view = scalarizeArrays(model; cache))
-  exposeArrayLinearConstraints!(model, view; cache) && (view = scalarizeArrays(model; cache))
+  dropKnownZeroTerms!(model, view) && (view = scalarizeArrays(model; cache, rows = shapes, shared))
+  exposeArrayLinearConstraints!(model, view; cache) && (view = scalarizeArrays(model; cache, rows = shapes, shared))
   local partition::IR.Partition = view.model.continuous[1]
   #= the arrays of aliases read through representatives (`arrayAliasPlan`) where the plan differentiates anything
-     (`differentiates`): MSL EngineV6 differentiates 4974 element rows instead of 7132, translated and first simulated
+     (`undifferentiatedPlan`): MSL EngineV6 differentiates 4974 element rows instead of 7132, translated and first simulated
      5 s faster. The plan of the model as written only where that does not apply (EngineV6: a plan fewer, 0.4 s). Both
      made with the simulation code's values (`knownPlan`). =#
   local aliased::Union{Nothing, Plan} = nothing
-  if envSwitch("OMBACKEND_ALIAS_SUBSTITUTION") && differentiates(view.model, partition; initialDerivatives = true)
-    (view, aliased) = arrayAliasPlan(model, view, cache)
+  #= the test's own plan where it differentiates nothing: the plan of the model as written without known values =#
+  local plain::Union{Nothing, Plan} = nothing
+  if envSwitch("OMBACKEND_ALIAS_SUBSTITUTION")
+    plain = undifferentiatedPlan(view.model, partition; initialDerivatives = true, shapes)
+    plain === nothing && ((view, aliased) = arrayAliasPlan(model, view, cache, shapes))
   end
   local written::Plan
   if aliased === nothing
-    (view, written) = knownPlan(model, view)
+    (view, written) = knownPlan(model, view, shapes; plain)
   else
     written = aliased
   end
@@ -1262,9 +1447,9 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
     try
       local c::ArrayCommit = arrayCommit(model, model.continuous[1], view, written; chains)
       if afterSplit && dropFunctionZeroTerms!(model, view, written.known)
-        view = scalarizeArrays(model)
+        view = scalarizeArrays(model; shared)
         written = plan(view.model, view.model.continuous[1]; known = written.known, indexOne = true,
-                       initialDerivatives = true)::Plan
+                       initialDerivatives = true, shapes)::Plan
         empty!(chains)
         afterSplit = false
       else
@@ -1272,7 +1457,7 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
       end
     catch err
       (err isa NotHandled && needsSplit(err) && splits < 256) || rethrow()
-      splitArrays!(model, view, err.arrays, err.equations; cache)
+      local after::Scalarized = splitArrays!(model, view, err.arrays, err.equations; cache)
       splits += 1
       #= split down to no array equations, or most of the arrays' elements split: little the array form keeps, the
          scalarized path is the one (MSL EngineV6: its frames' vectors and rotations, 10877 elements split) =#
@@ -1280,11 +1465,13 @@ function reduceIndexArrays!(model::IR.Model; arrays::Bool = true)::Bool
       (hasArrayEquations(model) && 2 * kept >= arrayElements) ||
         throw(NotHandled("slicing that splits most of the arrays ($(arrayElements - kept) of $(arrayElements) elements, " *
                          "starting at $(err.reason))"))
-      view = scalarizeArrays(model; cache)
+      view = after
       afterSplit = true
     end
   end
-  return commitPlan!(model, view, written, taken::ArrayCommit)
+  local reduced::Bool = commitPlan!(model, view, written, taken::ArrayCommit)
+  REDUCED_ELEMENTS[model.continuous[1]] = shared
+  return reduced
 end
 
 """
@@ -1315,13 +1502,17 @@ indexReduced(model::IR.Model)::Bool = any(v::IR.Variable -> v.kind isa Union{IR.
 The plan of the element view `view` of `model` made with the simulation code's values (`KNOWN_VALUES`, of `view`), on
 the model as the plan with these values reads it: without the terms a function's zero output takes out
 (`dropFunctionZeroTerms!`; `model` changed, its view made again: another view than `view`). The plan without values
-where there are none (the simulation code not loaded).
+where there are none (the simulation code not loaded): `plain` where given, that plan of `view` made before
+(`undifferentiatedPlan`).
 """
-function knownPlan(model::IR.Model, view::Scalarized)::Tuple{Scalarized, Plan}
-  local known::Dict{Symbol, IR.Expression} =
-    KNOWN_VALUES[] === nothing ? Dict{Symbol, IR.Expression}() : KNOWN_VALUES[](view.model)
-  local v::Scalarized = (!isempty(known) && dropFunctionZeroTerms!(model, view, known)) ? scalarizeArrays(model) : view
-  return (v, plan(v.model, v.model.continuous[1]; known, indexOne = true, initialDerivatives = true)::Plan)
+function knownPlan(model::IR.Model, view::Scalarized, shapes::EquationShapes = EquationShapes();
+                   plain::Union{Nothing, Plan} = nothing)::Tuple{Scalarized, Plan}
+  local known::Dict{Symbol, IR.Expression} = simulationValues(view.model; shapes)
+  #= no values: the plan of `view` without them, made before (`plain`) =#
+  (plain !== nothing && isempty(known)) && return (view, plain)
+  local v::Scalarized = (!isempty(known) && dropFunctionZeroTerms!(model, view, known)) ?
+                        scalarizeArrays(model; shared = view.elements.shared) : view
+  return (v, plan(v.model, v.model.continuous[1]; known, indexOne = true, initialDerivatives = true, shapes)::Plan)
 end
 
 """

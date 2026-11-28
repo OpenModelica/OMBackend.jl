@@ -25,6 +25,25 @@ import OMBackend
     local element = IRp.ComponentRef(IRp.CrefPart[IRp.CrefPart(G.name, IRp.Subscript[IRp.INDEX(IRp.INTEGER(2))], G.ty); slice.parts[2:end]])
     @test element.name === Symbol("b.f.T[2,1]") && P.unsubscriptedName(element) === slice.name
     @test IRp.withLastSubscripts(IRp.derivativeCref(slice), IRp.Subscript[IRp.INDEX(IRp.INTEGER(2))]).name === Symbol("\$DER.a|b.f.T[2,1][2]")
+    #= the name without subscripts written from the parts: as the parts without them name it (a member's group, a
+       slice's inner subscripts, an element's own) =#
+    local plain = ref(part(:c, [2]), part(:p), part(:T, [1, 3], T))
+    for c in (element, slice, plain, IRp.withLastSubscripts(IRp.derivativeCref(slice), IRp.Subscript[IRp.INDEX(IRp.INTEGER(2))]))
+      @test IRp.unsubscriptedFlatName(c.parts) === IRp.withoutSubscripts(c).name
+    end
+    @test IRp.unsubscriptedFlatName(plain.parts) === Symbol("c.p.T")
+    #= a slice of a reference: one of the inner dimensions its parts after the first have (`sliceable`), else
+       NotHandled =#
+    local bare = ref(G, part(:f), part(:T, Int[], T))
+    @test P.IndexReduction.sliceable(bare, [2, 1]) && !P.IndexReduction.sliceable(bare, [2])
+    @test_throws P.IndexReduction.NotHandled P.IndexReduction.sliceCref(bare, [2])
+    @test P.IndexReduction.sliceable(IRp.derivativeCref(bare), [2, 1]) && !P.IndexReduction.sliceable(IRp.derivativeCref(bare), [1, 2, 3])
+    @test P.IndexReduction.sliceable(ref(part(:x, Int[], T)), [2])
+    #= the variables under a record or array name (`Resolver`), by its byte prefixes: a quoted name of characters
+       of several bytes =#
+    local resolve = P.IndexReduction.Resolver(Symbol[Symbol("'äö'.b[1]"), Symbol("'äö'.c"), :x])
+    @test collect(resolve(Symbol("'äö'"))) == Symbol[Symbol("'äö'.b[1]"), Symbol("'äö'.c")]
+    @test collect(resolve(Symbol("'äö'.b"))) == Symbol[Symbol("'äö'.b[1]")] && collect(resolve(:x)) == Symbol[:x]
   end
 
   @testset "references overlap by their parts" begin

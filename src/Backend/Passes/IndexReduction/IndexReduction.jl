@@ -83,15 +83,19 @@ module IndexReduction
 
 import ..OMJLIR
 import ..builtinCall
-import ..substituteIterators, ..foldSubscripts, ..expressionLargerThan, ..foldInteger, ..mapRoots, ..rowMajor,
+import ..substituteIterators, ..foldSubscripts, ..expressionLargerThan, ..nodesUpTo, ..foldInteger, ..mapRoots, ..rowMajor,
        ..unsubscriptedName, ..variableNameOf, ..allSubscripts, ..recordEquations, ..constantRecord,
        ..bodyRecordEquations
 import ...envSwitch
+import DataStructures
 import ...LowerUtil: assignedCrefs
 import ..Evaluation: asRecord, divide, elementOf, evaluate, foldScalar, genericOffset,
        genericValues, ifThenElse, inlineBody, isLiteral, isOne, isZero, isZeroExp, literalCondition,
        literalValue, minus, negate, ONE, ownValues, plus, power, real, selectElement, StartValues,
-       times, withKnownValues, withKnownValuesAndConstants, functionDefinedValues, ZERO, zeroOf
+       times, withKnownValues, withKnownValuesAndConstants, functionDefinedValues, ZERO, zeroOf,
+       EquationShapes, EquationShape, ShapeClass, shapeOf!, classesOf, hasDerivative!,
+       RowSource, DerivedRows, rowSource, rowsOf!, shapeAt!, equationAt!, writeRows!, allWritten, derivativeName!, renamed, referenceOf, InlinedShape
+import ..Evaluation: rowShape!, writtenRow, rowHead, keptRow!, setsConstant, knownParameter
 const IR = OMJLIR
 
 include("structure.jl")

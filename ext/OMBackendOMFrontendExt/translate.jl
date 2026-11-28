@@ -67,14 +67,36 @@ function translate(fm::F.FLAT_MODEL;
                    warnMissingStartValues::Union{Nothing, Bool} = nothing,
                    eliminateNonDynamic::SimCode.EliminationSetting = nothing,
                    observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing,
-                   checkSimCode::Bool = true,
-                   BackendMode::Union{Nothing, OMBackend.BackendMode} = nothing,
-                   scalarized::Union{Nothing, Bool} = nothing)::Union{Nothing, Tuple{String, Expr}}
-  mode = OMBackend._deprecatedKeyword(:translate, :BackendMode, BackendMode, :mode, mode)
-  scalarize = OMBackend._deprecatedKeyword(:translate, :scalarized, scalarized, :scalarize, scalarize)
+                   checkSimCode::Bool = true)::Union{Nothing, Tuple{String, Expr}}
   local options::TranslateOptions = (; functionList, mode, warnMissingStartValues, eliminateNonDynamic, observedFilter,
                                      checkSimCode)
   return scalarize ? _translateScalar(fm, nothing; options...) : _translateArraysKept(fm; options...)
+end
+
+"""
+    translate(fm::OMFrontend.FlatModelica; mode = DEFAULT_BACKEND_MODE[], scalarize = true,
+              warnMissingStartValues = nothing, eliminateNonDynamic = nothing, observedFilter = nothing,
+              checkSimCode = true) -> Union{Nothing, Tuple{String, Expr}}
+
+`translate` of what `OMFrontend.instantiate` returns: its flat model with the functions it carries (no `functionList`
+here). `scalarize` as `instantiate`'s: `false` for a model instantiated with its arrays kept.
+
+```julia
+fm = OMFrontend.instantiate(file = "HelloWorld.mo")
+OMBackend.translate(fm)
+sol = OMBackend.simulate("HelloWorld"; tspan = (0.0, 1.0))
+```
+"""
+function translate(fm::OMFrontend.FlatModelica;
+                   mode::OMBackend.BackendMode = DEFAULT_BACKEND_MODE[],
+                   scalarize::Bool = true,
+                   warnMissingStartValues::Union{Nothing, Bool} = nothing,
+                   eliminateNonDynamic::SimCode.EliminationSetting = nothing,
+                   observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing,
+                   checkSimCode::Bool = true)::Union{Nothing, Tuple{String, Expr}}
+  local functionList::FunctionList = OMFrontend.cacheToFunctionList(fm.functions)
+  return translate(fm.model; functionList, mode, scalarize, warnMissingStartValues, eliminateNonDynamic,
+                   observedFilter, checkSimCode)
 end
 
 """

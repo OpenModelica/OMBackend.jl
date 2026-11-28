@@ -79,7 +79,6 @@ precompile(Tuple{typeof(OMBackend.Passes.IndexReduction.scalarEquations!), Array
 precompile(Tuple{typeof(OMBackend.SimCode.Domains._argumentsIRx!), Array{OMBackend.SimCode.Domains.IR, 1}, OMBackend.SimCode.Domains.Gen, OMBackend.SimCode.ARRAY_EXP, OMBackend.SimCode.Domains.Ctx})
 precompile(Tuple{typeof(OMBackend.Passes.IndexReduction.nestedArray), Array{Int64, 1}, OMBackend.OMJLIR.T_STRING, Array{OMBackend.OMJLIR.Expression, 1}})
 precompile(Tuple{typeof(OMBackend.Passes.valueForm), OMBackend.OMJLIR.ARRAY, OMBackend.Passes.ElementContext})
-precompile(Tuple{typeof(OMBackend.SimCode.Domains._explicitDivisors), OMBackend.SimCode.Domains.Gen, OMBackend.SimCode.Domains.Lit, OMBackend.SimCode.Domains.Op, Int64})
 precompile(Tuple{typeof(OMBackend.Passes.bindingElement), OMBackend.OMJLIR.REAL, Array{Int64, 1}})
 precompile(Tuple{typeof(OMBackend.SimCode.Domains._iteratorIf), OMBackend.SimCode.Domains.Gen, OMBackend.SimCode.IFEXP, Base.Dict{String, Int64}})
 precompile(Tuple{typeof(OMBackend.Passes.recordEquations), OMBackend.OMJLIR.CREF, OMBackend.OMJLIR.RECORD, OMBackend.OMJLIR.Source})

@@ -493,20 +493,33 @@ end
 
   @testset "the derivatives' matching: through unknown coefficients only outside coupled blocks" begin
     local c = _IRM.CREF(_IRM.ComponentRef(:x, _IRM.T_REAL()), _IRM.T_REAL())
-    local edge = (eq, constant, others) -> _IRd.DerivativeEdge(eq, c, constant, constant ? Inf : 1.0, others)
+    #= the graph of the unknowns `names` with the edges (equation, unknown, constant, the other unknowns its equation
+       reads), in the order of their equations =#
+    local graph = (names::Vector{Symbol}, specs, equations::Int) -> begin
+      local ids = Dict{Symbol, Int}(n => k for (k, n) in enumerate(names))
+      local reads = Int[]
+      local made = _IRd.DerivativeEdge[]
+      for (eq, u, constant, others) in specs
+        local from = length(reads) + 1
+        append!(reads, sort!(Int[ids[u]; Int[ids[o] for o in others]]))
+        push!(made, _IRd.DerivativeEdge(eq, ids[u], c, constant, constant ? Inf : 1.0, from:length(reads)))
+      end
+      _IRd.DerivativeGraph(names, ids, made, reads, equations)
+    end
+    local equationOf = (g, m, n::Symbol) -> (local k = m.edgeOf[g.ids[n]]; k == 0 ? 0 : g.edges[k].equation)
     #= a and b in two equations, each through a coefficient that reads unknowns: a coupled block, not solved =#
-    local coupled = Dict(:a => [edge(1, false, [:b]), edge(2, false, [:b])], :b => [edge(1, false, [:a]), edge(2, false, [:a])])
-    @test isempty(_IRd.matchDerivatives(coupled))
+    local coupled = graph([:a, :b], [(1, :a, false, [:b]), (1, :b, false, [:a]), (2, :a, false, [:b]), (2, :b, false, [:a])], 2)
+    @test all(==(0), _IRd.matchDerivatives(coupled).edgeOf)
     #= b determined by a constant coefficient (equation 3): a through equation 1 =#
-    local determined = Dict(:a => [edge(1, false, [:b])], :b => [edge(1, false, [:a]), edge(3, true, Symbol[])])
+    local determined = graph([:a, :b], [(1, :a, false, [:b]), (1, :b, false, [:a]), (3, :b, true, Symbol[])], 3)
     local m = _IRd.matchDerivatives(determined)
-    @test m[:b].equation == 3 && m[:a].equation == 1
+    @test equationOf(determined, m, :b) == 3 && equationOf(determined, m, :a) == 1
     #= a through a coefficient that reads unknowns in two equations (which one is not 0 changes): not solved =#
-    local moving = Dict(:a => [edge(1, false, Symbol[]), edge(2, false, Symbol[])])
-    @test isempty(_IRd.matchDerivatives(moving))
+    local moving = graph([:a], [(1, :a, false, Symbol[]), (2, :a, false, Symbol[])], 2)
+    @test all(==(0), _IRd.matchDerivatives(moving).edgeOf)
     #= with a constant coefficient in a third: through that one =#
-    push!(moving[:a], edge(3, true, Symbol[]))
-    @test _IRd.matchDerivatives(moving)[:a].equation == 3
+    local movingAndConstant = graph([:a], [(1, :a, false, Symbol[]), (2, :a, false, Symbol[]), (3, :a, true, Symbol[])], 3)
+    @test equationOf(movingAndConstant, _IRd.matchDerivatives(movingAndConstant), :a) == 3
   end
 
   @testset "review regressions: if-equation positions, recursion, array locals, Integer inputs, zero pivots" begin
@@ -663,6 +676,604 @@ end
     end
   end
 
+  @testset "the simulation code's values only where a function call defines a variable (simulationValues)" begin
+    #= a plan reads them through functionDefinedValues alone: a model whose equations call no Modelica function has
+       none to read, and the simulation code is not run for it (a = 2 is known to it; nothing reads that) =#
+    local plain = Modelica"""
+    model NoCalls
+      Real a;
+      Real x(start = 1, fixed = true);
+    equation
+      a = 2;
+      der(x) = -a * x;
+    end NoCalls;
+    """
+    local m::_IRM.Model = _irUnreducedOf(plain, "NoCalls")
+    @test !isempty(OMBackend.knownValues(m)) && isempty(_IRd.simulationValues(m))
+    @test isempty(_Ev.functionDefinedValues(m.continuous[1], OMBackend.knownValues(m)))
+    local file::String = joinpath(@__DIR__, "Models", "TupleKnownValues.mo")
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("TupleKnownValues.Clamp", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+    local clamp::_IRM.Model = OMBackend.Passes.runPasses!(OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache));
+                                                        through = "unrollConstantReductions")
+    @test haskey(_IRd.simulationValues(clamp), :c)
+    local defined = (m::_IRM.Model, known::Dict{Symbol, _IRM.Expression}) -> _Ev.functionDefinedValues(m.continuous[1], known)
+    @test defined(clamp, _IRd.simulationValues(clamp)) == defined(clamp, OMBackend.knownValues(clamp))
+    #= the simulation code of the equations with calls and those that set a literal only (`functionCallModel`), not
+       of every equation: the values of the variables a function defines that the full first passes give, for every
+       model of Models/IndexReduction.mo; and one more where those passes had dropped the variable before they looked
+       (AlgorithmRecordOverwrite: `p.a = initPair(3.0)[1]`, 3, nothing but observed). The clamp diode's model: 1 of
+       its 3 equations =#
+    @test length(first(_IRd.functionCallModel(clamp, nothing)).continuous[1].equations) == 1 && length(clamp.continuous[1].equations) == 3
+    local same::Int = 0
+    local more::Vector{String} = String[]
+    for name in String[String(x.captures[1]) for x in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+      local unreduced::_IRM.Model = _irUnreduced(name)
+      local (narrowed, full) = (defined(unreduced, _IRd.simulationValues(unreduced)), defined(unreduced, OMBackend.knownValues(unreduced)))
+      @test all(k -> haskey(narrowed, k) && narrowed[k] == full[k], keys(full))
+      narrowed == full ? (same += 1) : push!(more, name)
+    end
+    @test same >= 55 && more == ["AlgorithmRecordOverwrite"]
+    local overwrite::_IRM.Model = _irUnreduced("AlgorithmRecordOverwrite")
+    @test _IRd.simulationValues(overwrite)[Symbol("p.a")] == _IRM.REAL(3.0)
+    #= one equation of each call shape goes to the simulation code, with the variables it reads; the others of the
+       shape take its value: the same values as with every defining equation and every variable, for every model =#
+    for name in String[String(x.captures[1]) for x in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+      local unreduced::_IRM.Model = _irUnreduced(name)
+      local every = OMBackend.functionOutputValues(first(_IRd.functionCallModel(unreduced, nothing; representatives = false)))
+      @test defined(unreduced, _IRd.simulationValues(unreduced)) == defined(unreduced, every)
+    end
+    local gains = Modelica"""
+      model Gains
+        function gain
+          input Real k;
+          input Real u;
+          output Real y;
+        protected
+          Real t;
+        algorithm
+          t := 0 * u;
+          if k > 0 then
+            y := k + t;
+          else
+            y := -k + t;
+          end if;
+        end gain;
+        parameter Real k1 = 2;
+        parameter Real k2 = 2;
+        parameter Real k3 = 3;
+        Real x(start = 1, fixed = true);
+        Real a;
+        Real b;
+        Real c;
+      equation
+        a = gain(k1, x);
+        b = gain(k2, x);
+        c = gain(k3, x);
+        der(x) = -(a + b + c);
+      end Gains;
+      """
+    local gainsModel::_IRM.Model = _irUnreducedOf(gains, "Gains")
+    local (callModel, alike) = _IRd.functionCallModel(gainsModel, nothing)
+    #= `a` and `b` are one shape with the same literal, `c` another: two equations, and the variables they read =#
+    @test length(callModel.continuous[1].equations) == 2 && Dict(alike) == Dict(:b => [:a], :c => Symbol[])
+    @test length(callModel.variables) < length(gainsModel.variables)
+    local gainValues = _IRd.simulationValues(gainsModel)
+    @test gainValues[:a] == _IRM.REAL(2.0) && gainValues[:b] == _IRM.REAL(2.0) && gainValues[:c] == _IRM.REAL(3.0)
+    #= the fold of `functionCallModel` is kept for the next fold of the same equations (`KeptFold`): not for one with
+       values from elsewhere (the calls' outputs), taken once by one without =#
+    local foldShapes::_Ev.EquationShapes = _Ev.EquationShapes()
+    _IRd.functionCallModel(gainsModel, foldShapes)
+    local keptFold::_Ev.KeptFold = foldShapes.folded[gainsModel.continuous[1].equations]
+    @test first(_Ev.withKnownValuesAndConstants(gainsModel, gainsModel.continuous[1]; known = gainValues, shapes = foldShapes)) !== keptFold[2]
+    @test first(_Ev.withKnownValuesAndConstants(gainsModel, gainsModel.continuous[1]; shapes = foldShapes)) === keptFold[2]
+    @test isempty(foldShapes.folded)
+    for kept in (false, true)
+      @test _irSimulateOf(gains, "Gains", ["x"], 1.0; kept = kept) ≈ [1.0 - 7.0] atol = 1e-7
+    end
+  end
+
+  @testset "equations by shape: the fold, the der()s and the reads once per shape (EquationShapes)" begin
+    #= the same shape: one is the other with its references renamed one to one =#
+    local ref = (name::Symbol) -> _IRM.CREF(_IRM.ComponentRef(name), _IRM.T_REAL())
+    local minus = (a::_IRM.Expression, b::_IRM.Expression) -> _IRM.BINARY(a, _IRM.SUB, b, _IRM.T_REAL())
+    local shape = (e::_IRM.Expression) -> (local names::Vector{Symbol} = Symbol[]; (_IRM.shapeHash(e, zero(UInt), names), names))
+    local (hxx, nxx) = shape(minus(ref(:x), ref(:x)))
+    local (hyy, nyy) = shape(minus(ref(:y), ref(:y)))
+    local (hxy, nxy) = shape(minus(ref(:x), ref(:y)))
+    @test hxx == hyy && nxx == [:x] && nyy == [:y] && nxy == [:x, :y]
+    @test _IRM.sameShape(minus(ref(:x), ref(:x)), minus(ref(:y), ref(:y)), nxx, nyy)
+    @test hxx != hxy && !_IRM.sameShape(minus(ref(:x), ref(:x)), minus(ref(:x), ref(:y)), nxx, nxy)
+    local times = (k::Float64) -> _IRM.BINARY(_IRM.REAL(k), _IRM.MUL, ref(:x), _IRM.T_REAL())
+    @test !_IRM.sameShape(times(2.0), times(3.0), [:x], [:x]) && _IRM.sameShape(times(2.0), times(2.0), [:x], [:x])
+    @test !_IRM.sameShape(ref(:x), _IRM.REAL(1.0), [:x], Symbol[])
+    #= a name asked for, by the reference it is named after: itself, a field or an element of it; not after none
+       (`x[2,3]` of `x[2]`) nor after two =#
+    @test _IRd.referencesByName([:a, Symbol("f.R.T[1,2]"), Symbol("f.R")], [:a, Symbol("f.R")]) == [(1, ""), (2, ".T[1,2]"), (2, "")]
+    @test _IRd.referencesByName([Symbol("x[2,3]")], [Symbol("x[2]")]) === nothing
+    @test _IRd.referencesByName([Symbol("f.R.T")], [:f, Symbol("f.R")]) === nothing
+    @test _IRd.referencesByName([Symbol("fR.T")], [:f]) === nothing
+    #= every model of Models/IndexReduction.mo, scalarized and as the element view of its arrays kept: the structure
+       with the reads shared is the one read equation by equation (rows, reads in their order, derivative links) =#
+    local names::Vector{String} = String[String(m.captures[1]) for m in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+    #= one by one: the fold, the der()s and the reads of every equation; by shape: one table (`EquationShapes`)
+       through the three, as a plan has it, a second fold and structure of the same equations with the table filled =#
+    local oneByOne = (model::_IRM.Model) -> begin
+      local (folded, constants) = _Ev.withKnownValuesAndConstants(model, model.continuous[1])
+      local functions = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in model.functions)
+      local derived = _IRd.expandDerivatives!(folded.equations, _IRd.continuousNames(model.variables, folded), model.variables, functions)
+      (_IRd.Structure(model.variables, folded, model.functions; derived, shared = false), folded, constants, derived)
+    end
+    local byShape = (model::_IRM.Model, shapes::_Ev.EquationShapes) -> begin
+      local (folded, constants) = _Ev.withKnownValuesAndConstants(model, model.continuous[1]; shapes)
+      local functions = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in model.functions)
+      local derived = _IRd.expandDerivatives!(folded.equations, _IRd.continuousNames(model.variables, folded), model.variables, functions; shapes)
+      (_IRd.Structure(model.variables, folded, model.functions; derived, shapes), folded, constants, derived)
+    end
+    local same = (a, b) -> a[1].variables == b[1].variables && a[1].rows == b[1].rows && a[1].incidence == b[1].incidence &&
+                           a[1].derivative == b[1].derivative && a[1].antiderivative == b[1].antiderivative &&
+                           string.(a[2].equations) == string.(b[2].equations) && a[3] == b[3] && a[4] == b[4]
+    local built::Int = 0
+    local sharedShapes::Int = 0
+    local fieldShapes::Int = 0
+    local copied::Int = 0
+    for name in names, kept in (false, true)
+      local model::Union{Nothing, _IRM.Model} = try
+        kept ? _IRd.scalarizeArrays(_irArrayUnreduced(name)).model : _irUnreduced(name)
+      catch err
+        err isa Union{_IRd.NotHandled, OMBackend.UnsupportedLowering} || rethrow()
+        nothing
+      end
+      model === nothing && continue
+      local one = oneByOne(model)
+      local shapes::_Ev.EquationShapes = _Ev.EquationShapes()
+      local first = byShape(model, shapes)
+      local second = byShape(model, shapes)
+      built += 1
+      @test same(first, one) && same(second, one)
+      local classes::Vector{_Ev.ShapeClass} = _Ev.classesOf(shapes)
+      #= the model's scalar equations and their shapes (the table has the folded equations' too) =#
+      local own::Vector{_Ev.EquationShape} = _Ev.EquationShape[x for x in (_Ev.shapeOf!(shapes, eq) for eq in model.continuous[1].equations)
+                                                               if x !== nothing]
+      length(own) > length(Set{UInt}(objectid(x.class) for x in own)) && (sharedShapes += 1)
+      any(c -> c.reads !== nothing && any(t -> !isempty(t[2]), c.reads), classes) && (fieldShapes += 1)
+      #= an equation the fold copies as it is shares its sides with the model's =#
+      copied += count(((a, b),) -> a isa _IRM.SCALAR_EQUATION && a !== b && a.lhs === b.lhs && a.rhs === b.rhs,
+                      zip(first[2].equations, model.continuous[1].equations))
+    end
+    #= most models repeat a shape; a record passed to a function is read by its fields (RecordsArray) =#
+    @test built >= 100 && sharedShapes >= 60 && fieldShapes >= 1 && copied >= 200
+    #= a shape: asked again, the one kept; of an equation changed in place, taken again; a subscript that is no
+       literal is part of the shape (`x[n]` and `x[m]` alike, not `x[n]` and `x[2]`) =#
+    local table::_Ev.EquationShapes = _Ev.EquationShapes()
+    local equation = (l::_IRM.Expression, r::_IRM.Expression) -> _IRM.SCALAR_EQUATION(l, r, _IRM.T_REAL(), _IRM.NO_SOURCE, _IRM.DEFAULT_ATTRIBUTES)
+    local (e1, e2, e3) = (equation(ref(:a), minus(ref(:x), ref(:y))), equation(ref(:b), minus(ref(:u), ref(:v))), equation(ref(:a), minus(ref(:x), ref(:x))))
+    local (s1, s2, s3) = (_Ev.shapeOf!(table, e1), _Ev.shapeOf!(table, e2), _Ev.shapeOf!(table, e3))
+    @test s1.class === s2.class && s1.class !== s3.class && s2.names == [:b, :u, :v] && _Ev.shapeOf!(table, e1) === s1
+    e1.rhs = minus(ref(:x), ref(:x))
+    @test _Ev.shapeOf!(table, e1).class === s3.class
+    local zeroTimes::_IRM.SCALAR_EQUATION = equation(ref(:a), _IRM.BINARY(_IRM.REAL(0.0), _IRM.MUL, ref(:x), _IRM.T_REAL()))
+    @test _Ev.foldsAlone!(s1.class) && !_Ev.foldsAlone!(_Ev.shapeOf!(table, zeroTimes).class) && !_Ev.hasDerivative!(s1.class)
+    @test _Ev.shapeOf!(table, _IRM.ARRAY_EQUATION(ref(:a), ref(:b), _IRM.T_ARRAY(_IRM.T_REAL(), _IRM.Dimension[_IRM.DIM_SIZE(2)]), _IRM.NO_SOURCE, _IRM.DEFAULT_ATTRIBUTES)) === nothing
+    local indexed = (array::Symbol, index::_IRM.Expression) ->
+      _IRM.CREF(_IRM.ComponentRef(_IRM.CrefPart[_IRM.CrefPart(array, _IRM.Subscript[_IRM.INDEX(index)], _IRM.T_REAL())]), _IRM.T_REAL())
+    local (hn, nn) = shape(indexed(:x, ref(:n)))
+    local (hm, nm) = shape(indexed(:y, ref(:m)))
+    local (h2, n2) = shape(indexed(:x, _IRM.INTEGER(2)))
+    @test hn == hm && length(nn) == 2 && _IRM.sameShape(indexed(:x, ref(:n)), indexed(:y, ref(:m)), nn, nm)
+    @test length(n2) == 1 && !_IRM.sameShape(indexed(:x, ref(:n)), indexed(:x, _IRM.INTEGER(2)), nn, n2)
+  end
+
+  @testset "equations not written: the element view by shape (RowSource)" begin
+    #= every model of Models/IndexReduction.mo with its arrays kept: the element view that leaves the equations of
+       regular for-equation bodies unwritten against the one that writes them all. A row's shape without its equation
+       (`rowShape!`: the same names, the classes one to one), the rows once written (`materialize!`), and the passes
+       that read shapes: the fold, the der()s and the structure of a plan, the linear constraints, the derivatives
+       the zeros take out =#
+    local names::Vector{String} = String[String(m.captures[1]) for m in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+    local pipeline = (model::_IRM.Model, shapes::_Ev.EquationShapes) -> begin
+      local (folded, constants) = _Ev.withKnownValuesAndConstants(model, model.continuous[1]; shapes)
+      local functions = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in model.functions)
+      local derived = _IRd.expandDerivatives!(folded.equations, _IRd.continuousNames(model.variables, folded), model.variables, functions; shapes)
+      local s = _IRd.Structure(model.variables, folded, model.functions; derived, shapes)
+      local roots = _IRd.aliasRoots(s, folded; shapes)
+      local unwritten::Int = count(j -> !isassigned(folded.equations, j), eachindex(folded.equations))
+      (s, _Ev.writeRows!(shapes, folded.equations), constants, derived, roots, unwritten)
+    end
+    local same = (a, b) -> a[1].variables == b[1].variables && a[1].rows == b[1].rows && a[1].incidence == b[1].incidence &&
+                           a[1].derivative == b[1].derivative && a[1].antiderivative == b[1].antiderivative &&
+                           string.(a[2]) == string.(b[2]) && a[3] == b[3] && a[4] == b[4] && a[5] == b[5]
+    local (views::Int, withUnwritten::Int, neverWritten::Int) = (0, 0, 0)
+    for name in names
+      local made = () -> begin
+        local m::_IRM.Model = _irArrayUnreduced(name)
+        _IRd.rollComponents!(m)
+        m
+      end
+      local written::Union{Nothing, _IRd.Scalarized} = try
+        _IRd.scalarizeArrays(made())
+      catch err
+        err isa Union{_IRd.NotHandled, OMBackend.UnsupportedLowering} || rethrow()
+        nothing
+      end
+      written === nothing && continue
+      views += 1
+      local writtenRows::Vector{_IRM.Equation} = written.model.continuous[1].equations
+      #= shapes without the equations =#
+      local shapes::_Ev.EquationShapes = _Ev.EquationShapes()
+      local view::_IRd.Scalarized = _IRd.scalarizeArrays(made(); rows = shapes)
+      local rows::Vector{_IRM.Equation} = view.model.continuous[1].equations
+      @test length(rows) == length(writtenRows)
+      local unwritten::Int = count(j -> _IRd.isLazyRow(view, j), eachindex(rows))
+      unwritten > 0 && (withUnwritten += 1)
+      local reference::_Ev.EquationShapes = _Ev.EquationShapes()
+      local classOf::IdDict{_Ev.ShapeClass, _Ev.ShapeClass} = IdDict{_Ev.ShapeClass, _Ev.ShapeClass}()
+      local alike::Bool = true
+      for j in eachindex(rows)
+        local (a, b) = (_Ev.shapeAt!(shapes, rows, j), _Ev.shapeOf!(reference, writtenRows[j]))
+        alike &= (a === nothing) == (b === nothing)
+        (a === nothing || b === nothing) && continue
+        alike &= a.names == b.names && get!(classOf, a.class, b.class) === b.class
+      end
+      @test alike && length(Set{UInt}(objectid(c) for c in values(classOf))) == length(classOf)
+      #= the plan's passes on shapes, and what they leave unwritten =#
+      local planned = pipeline(view.model, shapes)
+      @test same(planned, pipeline(written.model, _Ev.EquationShapes()))
+      planned[6] > 0 && (neverWritten += 1)
+      #= the linear constraints and the zeroed derivatives =#
+      local lazy::_IRd.Scalarized = _IRd.scalarizeArrays(made(); rows = _Ev.EquationShapes())
+      local constraints = (v::_IRd.Scalarized) ->
+        [(i, string(eq)) for (i, eq) in _IRd.linearConstraints(v.model, v.model.continuous[1]; shapes = v.elements.rows)]
+      @test constraints(lazy) == constraints(written)
+      local zeroed = (v::_IRd.Scalarized, m::_IRM.Model) ->
+        _IRd.derivativesZeroedInArrays(m, v, _Ev.StartValues(v.model.variables, v.model.functions; parametersOnly = true))
+      local again::_IRM.Model = made()
+      @test zeroed(_IRd.scalarizeArrays(again; rows = _Ev.EquationShapes()), again) == zeroed(_IRd.scalarizeArrays(again), again)
+      #= written at last: the view that writes them all =#
+      _IRd.materialize!(view)
+      @test string.(rows) == string.(writtenRows) && all(j -> !_IRd.isLazyRow(view, j), eachindex(rows))
+      @test [(o.equation, o.path, o.iteration, o.element) for o in view.origins] ==
+            [(o.equation, o.path, o.iteration, o.element) for o in written.origins]
+    end
+    @test views >= 40 && withUnwritten >= 20 && neverWritten >= 20
+    #= a for-equation over N cells (a heated rod, of index 1): its plan writes a few equations per shape, not one per
+       cell, and gives the structure of the written view; the same reduced model at N = 3 as every cell written =#
+    local rod = (n::Int) -> OMFrontend.OpenModelicaParser.parseString("""
+      model HeatedRod
+        parameter Integer N = $n;
+        parameter Real k = 2;
+        parameter Real c[N] = fill(0.5, N);
+        Real T[N](each start = 0, each fixed = true);
+        Real q[N + 1];
+      equation
+        q[1] = sin(time);
+        q[N + 1] = 0;
+        for i in 2:N loop
+          q[i] = k * (T[i - 1] - T[i]);
+        end for;
+        for i in 1:N loop
+          c[i] * der(T[i]) = q[i] - q[i + 1];
+        end for;
+      end HeatedRod;
+      """)
+    local rodModel = (n::Int) -> begin
+      local (fm, cache) = OMFrontend.instantiateSCodeToFM("HeatedRod", OMFrontend.translateToSCode(rod(n)); scalarize = false)
+      OMBackend.Passes.runPassesKeepingArrays!(OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    end
+    local table::_Ev.EquationShapes = _Ev.EquationShapes()
+    local cells::_IRd.Scalarized = _IRd.scalarizeArrays(rodModel(40); rows = table)
+    local cellRows::Vector{_IRM.Equation} = cells.model.continuous[1].equations
+    @test length(cellRows) == 81 && count(j -> _IRd.isLazyRow(cells, j), eachindex(cellRows)) == 79
+    @test isempty(_IRd.linearConstraints(cells.model, cells.model.continuous[1]; shapes = table))
+    @test !_IRd.differentiates(cells.model, cells.model.continuous[1]; initialDerivatives = true, shapes = table)
+    local planOfCells::_IRd.Plan = _IRd.plan(cells.model, cells.model.continuous[1]; indexOne = true, initialDerivatives = true, shapes = table)
+    @test count(j -> _IRd.isLazyRow(cells, j), eachindex(cellRows)) >= 70
+    local allWritten::_IRd.Scalarized = _IRd.scalarizeArrays(rodModel(40))
+    local planOfWritten::_IRd.Plan = _IRd.plan(allWritten.model, allWritten.model.continuous[1]; indexOne = true, initialDerivatives = true)
+    @test planOfCells.structure.variables == planOfWritten.structure.variables &&
+          planOfCells.structure.incidence == planOfWritten.structure.incidence &&
+          planOfCells.structure.derivative == planOfWritten.structure.derivative && planOfCells.constants == planOfWritten.constants
+    local three::_IRM.Model = rodModel(3)
+    @test !_IRd.reduceIndexArrays!(three)
+    @test string.(three.continuous[1].equations) ==
+          ["for i in 1:3 loop\n  (c[i] * \$DER.T[i]) = (q[i] - q[(i + 1)]);\nend for",
+           "for i in 2:3 loop\n  q[i] = (k * (T[(i - 1)] - T[i]));\nend for", "q[4] = 0.0", "q[1] = sin(time)",
+           "for \$i1 in 1:3 loop\n  \$STATEDER.T[\$i1] = \$DER.T[\$i1];\nend for"]
+    @test three.variables[:T].kind isa _IRM.STATE && three.variables[:q].kind isa _IRM.ALGEBRAIC
+    #= a body that is not regular (a scalar product of a slice), its iterator read as a subscript alone: the first
+       two iterations are written (the second tells which indices the iterator names), the others are those renamed
+       (`RenamedRows`); written at last they are the view's that writes them all, and the model simulates as scalarized =#
+    local slices = Modelica"""
+      model SliceRows
+        parameter Integer N = 5;
+        Real x[N](each start = 1, each fixed = true);
+        Real y[N];
+        Real A[N, 2];
+      equation
+        for i in 1:N loop
+          A[i, 1] = x[i];
+          A[i, 2] = 2 * x[i];
+          y[i] = A[i, :] * {1.0, 0.5};
+          der(x[i]) = -y[i];
+        end for;
+      end SliceRows;
+      """
+    local sliceModel = () -> begin
+      local (fm, cache) = OMFrontend.instantiateSCodeToFM("SliceRows", OMFrontend.translateToSCode(slices); scalarize = false)
+      OMBackend.Passes.runPassesKeepingArrays!(OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    end
+    local sliceTable::_Ev.EquationShapes = _Ev.EquationShapes()
+    local sliceView::_IRd.Scalarized = _IRd.scalarizeArrays(sliceModel(); rows = sliceTable)
+    local sliceWritten::_IRd.Scalarized = _IRd.scalarizeArrays(sliceModel())
+    local renamedBodies = [l for l in values(sliceView.elements.lazy) if l !== nothing && !l.regular]
+    @test length(renamedBodies) == 1 && only(renamedBodies).naming == [:i] && only(values(only(renamedBodies).renamed)) !== nothing
+    local sliceRows::Vector{_IRM.Equation} = sliceView.model.continuous[1].equations
+    #= of the 20 rows the 15 of the regular bodies and the last 3 of the product's are not written =#
+    @test length(sliceRows) == 20 && count(j -> _IRd.isLazyRow(sliceView, j), eachindex(sliceRows)) == 18
+    local product = (j::Int) -> occursin("A[", string(sliceWritten.model.continuous[1].equations[j])) &&
+                                occursin("y[", string(sliceWritten.model.continuous[1].equations[j]))
+    local productRows::Vector{Int} = Int[j for j in eachindex(sliceRows) if product(j)]
+    @test length(productRows) == 5 && count(j -> _IRd.isLazyRow(sliceView, j), productRows) == 3
+    @test all(j -> _Ev.shapeAt!(sliceTable, sliceRows, j).names ==
+                   _Ev.shapeOf!(_Ev.EquationShapes(), sliceWritten.model.continuous[1].equations[j]).names, productRows)
+    _IRd.materialize!(sliceView)
+    @test string.(sliceRows) == string.(sliceWritten.model.continuous[1].equations)
+    for kept in (false, true)
+      @test _irSimulateOf(slices, "SliceRows", ["x[1]", "x[5]"], 1.0; kept = kept) ≈ [exp(-2), exp(-2)] atol = 1e-7
+    end
+  end
+
+  @testset "inlining by shape: a class's first equation inlined, each equation's own references (inlinedByShape)" begin
+    #= every scalar equation of the models of Models/IndexReduction.mo, scalarized and as the element view: inlined
+       by shape it is the equation inlined itself, node for node (its text, each reference's parts and types) =#
+    local names::Vector{String} = String[String(m.captures[1]) for m in eachmatch(r"^  model (\w+)"m, read(INDEX_REDUCTION_FILE, String))]
+    local signature = (eq::_IRM.Equation) -> begin
+      local io::IOBuffer = IOBuffer()
+      print(io, eq)
+      _IRM.foreachExp(eq) do x
+        x isa _IRM.CREF && print(io, "#", x.cref.name, "|", x.ty, "|",
+                                 join((string(p.name, ":", p.ty, ":", length(p.subscripts)) for p in x.cref.parts), ","))
+        nothing
+      end
+      String(take!(io))
+    end
+    local (renamed::Int, asItIs::Int, different::Int) = (0, 0, 0)
+    for name in names, kept in (false, true)
+      local model::Union{Nothing, _IRM.Model} = try
+        kept ? _IRd.scalarizeArrays(_irArrayUnreduced(name)).model : _irUnreduced(name)
+      catch err
+        err isa Union{_IRd.NotHandled, OMBackend.UnsupportedLowering} || rethrow()
+        nothing
+      end
+      model === nothing && continue
+      local shapes::_Ev.EquationShapes = _Ev.EquationShapes()
+      local functions = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in model.functions)
+      for eq in model.continuous[1].equations
+        local byShape::Union{Nothing, _IRM.Equation} = _IRd.inlinedByShape(shapes, eq, functions)
+        byShape === nothing && continue
+        byShape === eq ? (asItIs += 1) : (renamed += 1)
+        signature(byShape) == signature(_IRd.inlineEquation(eq, functions)) || (different += 1)
+      end
+    end
+    @test different == 0
+    @test renamed >= 10 && asItIs >= 500
+    #= kept with the structure: asked twice, the same equation =#
+    local pendulum::_IRM.Model = _irUnreduced("Pendulum")
+    local s::_IRd.Structure = _IRd.Structure(pendulum.variables, pendulum.continuous[1], pendulum.functions)
+    local fs = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in pendulum.functions)
+    @test _IRd.inlinedEquation!(s, 1, pendulum.continuous[1], fs) === _IRd.inlinedEquation!(s, 1, pendulum.continuous[1], fs)
+  end
+
+  @testset "element view: an element at known subscripts straight from the table (directElement)" begin
+    #= a for-equation's reference at an iteration (`x[i - 1]` at i = 3) is the element variable's reference of the
+       table, with no reference `x[2]` built between; a subscript outside its dimension, or not known at the
+       iterators' values, goes the general way (`withIterators`, `elementReference`), which refuses the first as
+       before. Every side at every iteration gives what the general way gives. =#
+    local program = Modelica"""
+    model ElementsDirect
+      model M
+        Real v;
+      end M;
+      parameter Integer n = 4;
+      Real x[n](each start = 1, each fixed = true);
+      Real y[n, 2];
+      M m[3];
+    equation
+      der(x[1]) = -x[1];
+      for i in 2:n loop
+        der(x[i]) = x[i - 1] - x[i];
+      end for;
+      for i in 1:n loop
+        for j in 1:2 loop
+          y[i, j] = j * x[i];
+        end for;
+      end for;
+      for i in 1:3 loop
+        m[i].v = 2 * x[i + 1];
+      end for;
+    end ElementsDirect;
+    """
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("ElementsDirect", OMFrontend.translateToSCode(program); scalarize = false)
+    local model::_IRM.Model = OMBackend.Passes.runPassesKeepingArrays!(OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    local equations::Vector{_IRM.Equation} = model.continuous[1].equations
+    local E::_IRd.Elements = _IRd.elements(model.variables)
+    local byName::Dict{String, _IRM.CREF} = Dict{String, _IRM.CREF}()
+    foreach(eq -> _IRM.foreachExp(x -> ((x isa _IRM.CREF && _IRM.hasSubscripts(x.cref)) && (byName[string(x.cref.name)] = x); nothing), eq), equations)
+    local before::_IRM.CREF = byName["x[(i - 1)]"]
+    @test _IRd.directElement(before, Dict(:i => 3), E).cref === _IRd.elementCrefOf(E, Symbol("x[2]"))
+    @test _IRd.directElement(before, Dict(:i => 1), E) === nothing        # x[0]
+    @test _IRd.directElement(before, Dict(:k => 1), E) === nothing        # i not known
+    @test_throws _IRd.NotHandled _IRd.equationExpression(before, Dict(:i => 1), E)
+    @test _IRd.directElement(byName["y[i,j]"], Dict(:i => 2, :j => 2), E).cref === _IRd.elementCrefOf(E, Symbol("y[2,2]"))
+    @test _IRd.directElement(byName["y[i,j]"], Dict(:i => 2), E) === nothing
+    @test _IRd.iteratorIndex(before.cref.parts[1].subscripts[1].exp, Dict(:i => 3)) == 2
+    @test _IRd.iteratorIndex(_IRM.REAL(1.0), Dict(:i => 3)) === nothing
+    #= a reference of several parts: its array's name made once, kept by its parts =#
+    local field::_IRM.CREF = byName["m[i].v"]
+    @test _IRd.arrayNameOf(field.cref, E) === Symbol("m.v") && length(E.arrayNames) == 1
+    @test _IRd.directElement(field, Dict(:i => 3), E).cref === _IRd.elementCrefOf(E, Symbol("m[3].v"))
+    @test length(E.arrayNames) == 1
+    local general = (e::_IRM.Expression, values::Dict{Symbol, Int}) ->
+      _IRM.mapExp(x -> x isa _IRM.CREF ? _IRd.elementReference(x, E) : x, _IRd.selectedParts(_IRd.withIterators(e, values)))
+    local sides::Vector{Tuple{_IRM.Expression, Dict{Symbol, Int}}} = Tuple{_IRM.Expression, Dict{Symbol, Int}}[]
+    local collect! = nothing
+    collect! = (eq::_IRM.Equation, values::Dict{Symbol, Int}) -> begin
+      if eq isa _IRM.FOR_EQUATION
+        for k in _IRd.iterationRange(eq.iterator.range, values, E), b in eq.body
+          collect!(b, merge(values, Dict(eq.iterator.name => k)))
+        end
+      else
+        push!(sides, (eq.lhs, values)); push!(sides, (eq.rhs, values))
+      end
+      nothing
+    end
+    foreach(eq -> collect!(eq, Dict{Symbol, Int}()), equations)
+    @test length(sides) == 30
+    @test all(((e, values),) -> string(_IRd.scalarExpression(e, values, E)) == string(general(e, values)), sides)
+    @test string(_IRd.scalarExpression(byName["x[(i - 1)]"], Dict(:i => 3), E)) == "x[2]"
+    #= a plain side (nothing to select or expand: the mapping of its references alone) in one walk gives the same;
+       a subscript outside its dimension is refused as before; a scalar product is not plain =#
+    @test count(((e, _),) -> _IRd.isPlain(e), sides) >= 20
+    @test all(((e, values),) -> !_IRd.isPlain(e) ||
+                                string(_IRd.equationExpression(e, values, E; plain = true)) == string(general(e, values)), sides)
+    @test _IRd.plainScalarExpression(before, Dict(:i => 3), E)[2] && !_IRd.plainScalarExpression(before, Dict(:k => 3), E)[2]
+    @test_throws _IRd.NotHandled _IRd.equationExpression(before, Dict(:i => 1), E; plain = true)
+    @test !_IRd.isPlain(_IRM.BINARY(before, _IRM.SCALAR_PRODUCT, before, _IRM.T_REAL()))
+    local first::_IRM.SCALAR_EQUATION = only(filter(eq -> eq isa _IRM.SCALAR_EQUATION, equations))
+    @test _IRd.plainSides(first, E) == (true, true) && haskey(E.plain, first)
+  end
+
+  @testset "a view that writes every row takes no unwritten rows from the cache" begin
+    #= the rows a view with a shape table leaves unwritten are kept (`ScalarCache`); a later view without one (every
+       row written: the reduction's view after `dropFunctionZeroTerms!`) writes them itself. It took them unwritten,
+       and its readers had no shape table for them (MSL Spice3's Oscillator: a TypeError in the array form) =#
+    local m::_IRM.Model = _irArrayUnreduced("InertiaArray")
+    local cache::_IRd.ScalarCache = _IRd.ScalarCache()
+    local lazy::_IRd.Scalarized = _IRd.scalarizeArrays(m; cache, rows = _Ev.EquationShapes())
+    @test !_Ev.allWritten(lazy.model.continuous[1].equations)
+    local written::_IRd.Scalarized = _IRd.scalarizeArrays(m; cache)
+    @test _Ev.allWritten(written.model.continuous[1].equations)
+    @test string.(written.model.continuous[1].equations) == string.(_IRd.scalarizeArrays(m).model.continuous[1].equations)
+  end
+
+  @testset "element view after a split: made from the view before (splitView)" begin
+    #= splitArrays! returns the split model's view: the view it split on, without the split arrays (their elements
+       variables of their own, in the arrays' places: the element variables kept), the equations taken again. What
+       scalarizeArrays gives for the split model: a vector with its derivative (the family), pendulums in a
+       for-equation (unrolled), a grid =#
+    for (name, array) in (("InertiaArray", :phi1), ("PendulumArray", :x), ("PendulumGrid", :x))
+      local m::_IRM.Model = _irArrayUnreduced(name)
+      local view::_IRd.Scalarized = _IRd.scalarizeArrays(m)
+      local after::_IRd.Scalarized = _IRd.splitArrays!(m, view, Symbol[array], Int[])
+      local new::_IRd.Scalarized = _IRd.scalarizeArrays(m)
+      @test !haskey(after.elements.elements, array) && !isempty(after.elements.elements)
+      @test after.model.variables === view.model.variables
+      @test [v.name for v in after.model.variables] == [v.name for v in new.model.variables]
+      @test string.(after.model.continuous[1].equations) == string.(new.model.continuous[1].equations)
+      @test [(o.equation, o.path, o.iteration, o.element) for o in after.origins] ==
+            [(o.equation, o.path, o.iteration, o.element) for o in new.origins]
+      @test after.elements.elements == new.elements.elements && after.elements.sizes == new.elements.sizes &&
+            after.elements.array == new.elements.array && keys(after.elements.arrays) == keys(new.elements.arrays)
+      @test after.model.continuous[1].unknowns == new.model.continuous[1].unknowns
+    end
+  end
+
+  @testset "derivative values by class: a row's value its class's with its names, not written (ShapedValue)" begin
+    #= the derivative solve of an element view with unwritten rows: a matched row's value is its class's value and the
+       row's names; what the solve asks of it (its size, what it reads, its folded form) is answered without writing
+       it, as of the expression written =#
+    local shaped::Int = 0
+    for name in ("InertiaArray", "PendulumArray", "ComponentPendulums", "PendulumGrid")
+      local m::_IRM.Model = _irArrayUnreduced(name)
+      _IRd.reduceIndexArrays!(m)
+      local view::_IRd.Scalarized = _IRd.scalarizeArrays(_IRd.workingModel(m); cache = _IRd.ScalarCache(), rows = _Ev.EquationShapes())
+      local solution::_IRd.DerivativeSolution =
+        _IRd.derivativeSolution(view.model, view.model.continuous[1]; literalCoefficients = false, shapes = view.elements.rows)
+      local unknowns::Set{Symbol} = Set{Symbol}(v.name for v in view.model.variables if _IRd.isDerivativeUnknown(v))
+      for values in (solution.solved, solution.resolved), (d, v) in values
+        v isa _IRd.ShapedValue || continue
+        shaped += 1
+        local written::_IRM.Expression = _IRd.valueExpression(v)
+        local reads::Set{Symbol} = Set{Symbol}()
+        _IRM.foreachExp(x -> (x isa _IRM.CREF && x.cref.name in unknowns && push!(reads, x.cref.name); nothing), written)
+        @test _IRd.shapedNodes(v, typemax(Int) - 1) == OMBackend.Passes.nodesUpTo(written, typemax(Int) - 1, 0)
+        @test _IRd.valueIsLarge(v) == OMBackend.Passes.expressionLargerThan(written, _IRd.SUBSTITUTED_VALUE_NODE_LIMIT)
+        @test _IRd.readsAmong(v, unknowns) == reads
+        @test _IRd.foldTree(written) == _IRd.valueExpression(_IRd.foldedValue(v))
+      end
+    end
+    @test shaped >= 20
+  end
+
+  @testset "derivative arrays solved in pieces: a piece's value put in, one-element pieces rolled (rolledTemplate!)" begin
+    #= a chain of 4 masses on rigid rods: the rods' flange derivatives are solved one element per connection equation
+       (`\$DER.r.a.s[k] = m[k].v`), a piece each, and read by for-equations at another piece per iteration. Rods in
+       order: the pieces' values are one value over the element's index, put in there (no derivative array left as
+       an unknown of the torn block). Rods permuted (r[3] between m[2] and m[3]): no such value, the arrays stay
+       defined by their equations. Both: x = 1 + 0.5 cos(sqrt(100 / 4) t) =#
+    local chains = Modelica"""
+      connector Flange Real s; flow Real f; end Flange;
+      model Mass parameter Real m = 1; Real s, v; Flange a, b;
+      equation a.s = s; b.s = s; der(s) = v; m * der(v) = a.f + b.f; end Mass;
+      model Rod parameter Real L = 1; Flange a, b; equation b.s = a.s + L; a.f + b.f = 0; end Rod;
+      model Spring parameter Real c = 100; Flange a, b; Real f;
+      equation f = c * (b.s - a.s - 1); a.f = -f; b.f = f; end Spring;
+      model Fixed Flange a; equation a.s = 0; end Fixed;
+      partial model Chain
+        parameter Integer N = 4;
+        Mass m[N](s(start = {i + 0.5 for i in 1:N}), v(each start = 0));
+        Rod r[N - 1]; Spring sp; Fixed fx;
+      equation
+        connect(fx.a, sp.a); connect(sp.b, m[1].a);
+      end Chain;
+      model RodsInOrder extends Chain;
+      equation
+        for i in 1:N - 1 loop connect(m[i].b, r[i].a); connect(r[i].b, m[i + 1].a); end for;
+      end RodsInOrder;
+      model RodsPermuted extends Chain;
+      equation
+        connect(m[1].b, r[1].a); connect(r[1].b, m[2].a);
+        connect(m[2].b, r[3].a); connect(r[3].b, m[3].a);
+        connect(m[3].b, r[2].a); connect(r[2].b, m[4].a);
+      end RodsPermuted;
+      """
+    local solvedLines = (name::String) -> begin
+      local (fm, cache) = OMFrontend.instantiateSCodeToFM(name, OMFrontend.translateToSCode(chains); scalarize = false)
+      local reduced::_IRM.Model = OMBackend.reducedArrayModel(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+      String[replace(string(eq), r"\s+" => " ") for eq in first(_IRd.solvedInArrays(_IRd.workingModel(reduced))).continuous[1].equations]
+    end
+    #= the lines that read a name on their right side =#
+    local readers = (lines::Vector{String}, name::String) -> count(l::String -> occursin(name, last(split(l, " = "; limit = 2))), lines)
+    local inOrder::Vector{String} = solvedLines("RodsInOrder")
+    @test "for \$i1 in 1:3 loop \$DER.r.b.s[\$i1] = m[\$i1].v; end for" in inOrder
+    @test "for \$i1 in 2:3 loop \$DER.\$DER.r.a.s[\$i1] = ((m[(1 + \$i1)].a.f + m[(1 + \$i1)].b.f) / m[(1 + \$i1)].m); end for" in inOrder
+    @test readers(inOrder, "\$DER.r.a.s") == 0 && readers(inOrder, "\$DER.\$DER.r.b.s") == 0
+    @test "\$DER.m[3].v = ((m[3].a.f + m[3].b.f) / m[3].m)" in inOrder
+    local permuted::Vector{String} = solvedLines("RodsPermuted")
+    @test "for \$i1 in 1:3 loop \$DER.r.b.s[\$i1] = \$DER.r.a.s[\$i1]; end for" in permuted
+    @test "\$DER.m[3].v = \$DER.\$DER.r.b.s[3]" in permuted && readers(permuted, "\$DER.r.a.s") == 1
+    #= without the compact forms (`SolveForms`: what the array code's caller asks for where it does not take their
+       result): an array solved from several bodies is split into its elements, no piece left; with them, their use
+       is recorded =#
+    local solvedWith = (name::String, forms::_IRd.SolveForms) -> begin
+      local (fm, cache) = OMFrontend.instantiateSCodeToFM(name, OMFrontend.translateToSCode(chains); scalarize = false)
+      local reduced::_IRM.Model = OMBackend.reducedArrayModel(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+      first(_IRd.solvedInArrays(_IRd.workingModel(reduced); forms))
+    end
+    local compact::_IRd.SolveForms = _IRd.SolveForms()
+    solvedWith("RodsPermuted", compact)
+    @test compact.used[]
+    local plain::_IRd.SolveForms = _IRd.SolveForms(false, Ref(false))
+    local unpieced::_IRM.Model = solvedWith("RodsPermuted", plain)
+    @test !plain.used[]
+    @test !haskey(unpieced.variables, Symbol("\$DER.r.a.s")) && haskey(unpieced.variables, Symbol("\$DER.r[1].a.s"))
+    @test readers(String[replace(string(eq), r"\s+" => " ") for eq in unpieced.continuous[1].equations], "\$DER.r") == 0
+    local x::Float64 = 1 + 0.5 * cos(sqrt(100 / 4))
+    for name in ("RodsInOrder", "RodsPermuted")
+      @test _irSimulateOf(chains, name, ["m[1].s", "m[4].s", "sp.f"], 1.0; kept = true) ≈ [x, x + 3, 100 * (x - 1)] rtol = 1e-8
+      @test OMBackend.canonicalName(name) in OMBackend.ARRAY_PRESERVE_DE_MODELS
+    end
+  end
+
   @testset "arrays kept: reduced in array form (OMBACKEND_ARRAY_INDEX_REDUCTION)" begin
     #= rigid pairs as array equations: the arrays phi1 and w1 states (omc's), phi2 read through phi1 (its array alias,
        `arrayAliasPlan`: phi1 = phi2), w2 a dummy state, the derivatives of the derivatives whole arrays, the states'
@@ -801,7 +1412,17 @@ end
     m = _irArrayUnreduced("InertiaArray")
     _IRd.reduceIndexArrays!(m)
     local beforeSolve::Vector{String} = string.(m.continuous[1].equations)
+    #= the solve of a copy (`workingModel`) with the reduction's elements (`takeReducedElements!`, taken once) as without =#
+    local copied::_IRM.Model = _IRd.workingModel(m)
+    @test all(((a, b),) -> a !== b && string(a) == string(b), zip(m.continuous[1].equations, copied.continuous[1].equations))
+    @test haskey(_IRd.REDUCED_ELEMENTS, m.continuous[1])
+    local reducedElements::_IRd.ElementCache = _IRd.takeReducedElements!(m, copied)
+    @test !isempty(reducedElements.arrays) && !haskey(_IRd.REDUCED_ELEMENTS, m.continuous[1])
+    @test all(v::_IRM.Variable -> any(w::_IRM.Variable -> w === v, collect(copied.variables)), collect(keys(reducedElements.arrays)))
+    local withElements::Vector{String} = string.(first(_IRd.solvedInArrays(copied; shared = reducedElements)).continuous[1].equations)
+    @test string.(m.continuous[1].equations) == beforeSolve
     local (solved::_IRM.Model, solvedNames::Vector{Symbol}) = _IRd.solvedInArrays(m)
+    @test string.(solved.continuous[1].equations) == withElements
     @test Symbol("\$DER.w1") in solvedNames && Symbol("\$DER.\$DER.phi1") in solvedNames
     local lines::Vector{String} = string.(solved.continuous[1].equations)
     @test all(eq::_IRM.Equation -> eq isa _IRM.FOR_EQUATION, solved.continuous[1].equations)

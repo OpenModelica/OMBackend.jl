@@ -1519,9 +1519,13 @@ function elementValues(chain::IR.Expression, read::IR.Expression, run::Algorithm
                           elementValues(chain.elseExp, read, run, variables), chain.ty)
 end
 
-"Whether `e` has more than `cap` nodes, counted as a tree."
+"""
+Whether `e` has more than `cap` nodes, counted as a tree (`nodesUpTo`): by the traversal, which makes no list of a
+node's subexpressions (`IR.children`: a vector a node; the derivative solve asks it of every element's value).
+"""
 function expressionLargerThan(@nospecialize(e::IR.Expression), cap::Int)::Bool
-  return nodesUpTo(e, cap, 0) > cap
+  local n::Base.RefValue{Int} = Ref(0)
+  return IR.anyExp((@nospecialize(x::IR.Expression)) -> (n[] += 1) > cap, e)
 end
 
 "`n` plus the nodes of `x` (the expression and its subexpressions), counted until the count is over `cap`."

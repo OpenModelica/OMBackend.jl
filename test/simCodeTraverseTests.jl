@@ -116,6 +116,19 @@ isdefined(@__MODULE__, :BackendTestMocks) || include(joinpath(@__DIR__, "Backend
       local roots = IR.Expression[]
       IR.foreachRootExp(e -> push!(roots, e), ifEq)
       @test roots == IR.Expression[IR.INTEGER(2), inner.lhs, IR.REAL(1.0)]
+      #= a walk allocates nothing per node (a sum of 64 subscripted references, 191 nodes): each node goes to the code of
+         its type once, by a call that boxes nothing (before: 323 bytes a node) =#
+      local element = (k::Int) -> IR.CREF(IR.ComponentRef(IR.CrefPart[IR.CrefPart(:x, IR.Subscript[IR.INDEX(IR.INTEGER(k))], IR.T_REAL())]), IR.T_REAL())
+      local irSum::IR.Expression = foldl((a, k) -> IR.BINARY(a, IR.ADD, element(k), IR.T_REAL()), 2:64; init = element(1))
+      local scSum::SC.Exp = foldl((a, k) -> SC.BINARY(a, SC.OP_ADD, ref("x$k")), 2:64; init = ref("x1"))
+      local walks = Function[() -> IR.foreachExp(e -> nothing, irSum), () -> IR.anyExp(e -> false, irSum),
+                             () -> IR.mapExp(e -> e, irSum), () -> SC.foreachExp(e -> nothing, scSum),
+                             () -> SC.anyExp(e -> false, scSum), () -> SC.mapExp(e -> e, scSum)]
+      for walk in walks
+        walk()
+        @test @allocated(walk()) < 256
+      end
+      @test IR.mapExp(e -> e, irSum) === irSum && SC.mapExp(e -> e, scSum) === scSum
     end
 
     @testset "substitute: an alias by its representative" begin

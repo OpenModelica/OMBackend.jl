@@ -37,10 +37,11 @@
    form (Passes.arrayCodeForm!), lowered one to one: its equations in their order, for-equations and all. =#
 
 """
-    lowerArraySystem(model) -> SIM_CODE
+    lowerArraySystem(model; shared) -> SIM_CODE
 
 The simulation code of a model with its arrays kept, in the array code's form (`Passes.arrayCodeForm!`; one continuous
-partition, no clocks, no structural modes):
+partition, no clocks, no structural modes). `shared`: the elements its derivatives' solve made (`ElementCache`), for
+its element view:
 
   - its variables as `lowerSystem`'s, an array one variable of its shape (`SIMVAR.dims`); a state's derivative is its
     link's (`\$STATEDER.x`, `IR.STATE_DER`), `der(x)` in the expressions;
@@ -62,10 +63,10 @@ An array equation as `ARRAY_EQUATION`, which the array code refuses where it rea
 if-equation's branch that does not lower as `UNLOWERED_EQUATION` (the branch may never be taken). UnsupportedLowering
 for another equation, a structural when-equation, or the model's functions where they do not lower.
 """
-function lowerArraySystem(model::IR.Model)::SIM_CODE
+function lowerArraySystem(model::IR.Model; shared::Union{Nothing, Passes.IndexReduction.ElementCache} = nothing)::SIM_CODE
   (length(model.continuous) == 1 && isempty(model.clocked) && isempty(model.modes)) ||
     unsupported("an OMJLIR model of several partitions, clocks or structural modes", nothing)
-  local E::Passes.IndexReduction.Elements = Passes.IndexReduction.elements(model.variables)
+  local E::Passes.IndexReduction.Elements = Passes.IndexReduction.elements(model.variables; shared)
   local evaluated::Dict{Symbol, ElementValues} = elementValues(model.variables, E, model.functions)
   local variables::IR.VariableSet = elementReferenceVariables(model.variables)
   local read::Set{Symbol} = Passes.parametersRead(model)
@@ -279,10 +280,10 @@ end
     elementReferenceVariables(variables) -> VariableSet
 
 A copy of `variables` with the references to elements of array variables in their bindings and attributes as the
-variables subscripted (`elementReference`).
+variables subscripted (`elementReference`): new variables (`variableSetCopy`), whose bindings and attributes are set.
 """
 function elementReferenceVariables(variables::IR.VariableSet)::IR.VariableSet
-  local out::IR.VariableSet = deepcopy(variables)
+  local out::IR.VariableSet = Passes.IndexReduction.variableSetCopy(variables)
   local refs::Function = (e::IR.Expression) -> IR.mapExp((x::IR.Expression) -> elementReference(x, out), e)
   local optional::Function = (e::Union{Nothing, IR.Expression}) -> e === nothing ? nothing : refs(e)
   for v in out

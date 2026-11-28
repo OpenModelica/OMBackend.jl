@@ -2,13 +2,10 @@
 
 ## Installation
 
-The packages are in the OpenModelica registry. Add it once per Julia depot, then
-install:
+From 2.0.0 OMBackend is in Julia's General registry:
 
 ```julia
 import Pkg
-Pkg.Registry.add("General")
-Pkg.Registry.add(Pkg.RegistrySpec(url = "https://github.com/OpenModelica/OpenModelicaRegistry.git"))
 Pkg.add("OMBackend")
 ```
 
@@ -44,6 +41,13 @@ begin
   sol = OMBackend.simulate("BouncingBallReals"; tspan = (0.0, 2.5))
   OMBackend.variableValues(sol, "h")
 end
+```
+
+`translate` also takes what `OMFrontend.instantiate` returns, the flat model with its functions:
+
+```julia
+fm = OMFrontend.instantiate(file = "BouncingBallReals.mo")
+OMBackend.translate(fm)
 ```
 
 ## Translate once, simulate many times

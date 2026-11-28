@@ -24,5 +24,5 @@ From an environment where `OMBackend` and `OMFrontend` are available (e.g. the O
 julia --project=. examples/simulate_examples.jl
 ```
 
-This translates each model with `OMBackend.translate(fm; functionList, BackendMode = OMBackend.MTK_MODE)`
-and simulates it with `OMBackend.simulateModel(name; tspan)`.
+This translates each model with `OMBackend.translate(fm; functionList, mode = OMBackend.MTK_MODE)`
+and simulates it with `OMBackend.simulate(name; tspan)`.

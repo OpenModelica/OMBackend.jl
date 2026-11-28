@@ -73,11 +73,30 @@ function arrayAliasPairs(view::Scalarized, blocked::Set{Symbol})::Dict{Tuple{Sym
   end
   local noConstant = (::IR.Expression) -> false
   local pairs::Dict{Tuple{Symbol, Symbol}, ArrayPair} = Dict{Tuple{Symbol, Symbol}, ArrayPair}()
-  for (j::Int, eq::IR.Equation) in enumerate(partition.equations)
-    local a::Union{Nothing, Tuple} = aliasEquation(eq, isCandidate, noConstant)
+  #= an equation not written (`Scalarized`): an alias where the first equation of its shape is one of any two
+     variables (the positions of their names, the sign) and its own two are candidates =#
+  local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int, Bool}}} = IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int, Bool}}}()
+  local anyName = (::Symbol) -> true
+  for j::Int in eachindex(partition.equations)
+    local a::Union{Nothing, Tuple} = nothing
+    if isassigned(partition.equations, j)
+      a = aliasEquation(partition.equations[j], isCandidate, noConstant)
+    else
+      local shape::EquationShape = shapeAt!(E.rows::EquationShapes, partition.equations, j)::EquationShape
+      local class::ShapeClass = shape.class
+      if !haskey(forms, class)
+        local own::Union{Nothing, Tuple} = aliasEquation(IR.SCALAR_EQUATION(class.lhs, class.rhs, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES),
+                                                         anyName, noConstant)
+        forms[class] = (own === nothing || length(own) != 3) ? nothing :
+                       (IR.shapePosition(class.names, own[1]), IR.shapePosition(class.names, own[2]), own[3])
+      end
+      local form::Union{Nothing, Tuple{Int, Int, Bool}} = forms[class]
+      (form !== nothing && isCandidate(shape.names[form[1]]) && isCandidate(shape.names[form[2]])) &&
+        (a = (shape.names[form[1]], shape.names[form[2]], form[3]))
+    end
     (a === nothing || length(a) != 3) && continue
-    local (A::Symbol, ia::Vector{Int}) = get(E.array, a[1], (a[1], Int[]))
-    local (B::Symbol, ib::Vector{Int}) = get(E.array, a[2], (a[2], Int[]))
+    local (A::Symbol, ia::Vector{Int}) = haskey(E.array, a[1]) ? (E.array[a[1]][1], elementIndexOf(E, a[1])) : (a[1], Int[])
+    local (B::Symbol, ib::Vector{Int}) = haskey(E.array, a[2]) ? (E.array[a[2]][1], elementIndexOf(E, a[2])) : (a[2], Int[])
     (ia == ib && A != B && !(A in blocked) && !(B in blocked)) || continue
     local pair::ArrayPair = get!(() -> ArrayPair(a[3], false, Set{Vector{Int}}(), Int[]), pairs, A < B ? (A, B) : (B, A))
     pair.negated == a[3] || (pair.conflicting = true)
@@ -213,7 +232,7 @@ assert-equations; `eq` itself where it changes nothing.
 """
 function rewriteAliasLeaves(eq::IR.Equation, at::EquationLeaf, kept::Set{EquationLeaf}, substitute::F, reads::G)::IR.Equation where {F, G}
   (at in kept || eq isa Union{IR.WHEN_EQUATION, IR.ASSERT_EQUATION} || !reads(eq)) && return eq
-  eq isa IR.FOR_EQUATION || return IR.mapEquation!(substitute, deepcopy(eq))
+  eq isa IR.FOR_EQUATION || return IR.mapEquation!(substitute, IR.copyEquation(eq))
   local body::Vector{IR.Equation} = IR.Equation[rewriteAliasLeaves(b, (at[1], vcat(at[2], k)), kept, substitute, reads)
                                                for (k, b) in enumerate(eq.body)]
   return IR.FOR_EQUATION(eq.iterator, body, eq.source, eq.attributes)
@@ -242,8 +261,8 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
                                     Pair{Symbol, IR.VariableAttributes}[])
   local readBlocked::Union{Nothing, Set{Symbol}} = arrayAliasBlocked(model, E)
   readBlocked === nothing && return none
-  local blocked::Set{Symbol} = Set{Symbol}(first(get(E.array, n, (n, Int[])))
-                                           for n in aliasBlocked(view.model.variables, view.model.continuous[1]))
+  local blocked::Set{Symbol} = Set{Symbol}(first(get(E.array, n, (n, 0)))
+                                           for n in aliasBlocked(view.model.variables, view.model.continuous[1]; shapes = E.rows))
   union!(blocked, readBlocked)
   local pairs::Dict{Tuple{Symbol, Symbol}, ArrayPair} = arrayAliasPairs(view, blocked)
   isempty(pairs) && return none
@@ -251,7 +270,7 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
   local sets::AliasSets = AliasSets()
   local kept::Set{EquationLeaf} = Set{EquationLeaf}()
   for ((a, b), p) in pairs
-    joinAliases!(sets, a, b, p.negated, view.model.continuous[1].equations[first(p.equations)])
+    joinAliases!(sets, a, b, p.negated, elementEquation!(view, first(p.equations)))
     foreach(j -> push!(kept, (view.origins[j].equation, view.origins[j].path)), p.equations)
   end
   local members::Dict{Symbol, Vector{AliasSign}} = Dict{Symbol, Vector{AliasSign}}()
@@ -342,7 +361,8 @@ were the constraint: a capacitor loop's `v1 = v2`) or is not handled, the model 
 caller plans it as written). Kept where the simulation code's zeros took terms out (`dropFunctionZeroTerms!`), also of
 nothing to reduce: they, not the aliases, took the derivatives out (MSL Spice3's MOSFETs without capacitances).
 """
-function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache)::Tuple{Scalarized, Union{Nothing, Plan}}
+function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache,
+                        shapes::EquationShapes = EquationShapes())::Tuple{Scalarized, Union{Nothing, Plan}}
   local order::Vector{Symbol} = Symbol[v.name for v in model.variables]
   #= a reference it does not rewrite (a slice of the representative that ends inside a part's dimensions) throws
      before the model is changed =#
@@ -359,8 +379,8 @@ function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache)::
   local kinds::Vector{IR.VariableKind} = IR.VariableKind[v.kind for v in substituted]
   local substitutedView::Union{Nothing, Scalarized} = nothing
   local planned::Union{Nothing, Tuple{Scalarized, Plan}} = try
-    substitutedView = scalarizeArrays(model; cache)
-    knownPlan(model, substitutedView)
+    substitutedView = scalarizeArrays(model; cache, rows = view.elements.rows, shared = view.elements.shared)
+    knownPlan(model, substitutedView, shapes)
   catch err
     err isa NotHandled || rethrow()
     nothing

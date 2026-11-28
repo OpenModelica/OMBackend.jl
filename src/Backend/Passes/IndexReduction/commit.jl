@@ -61,12 +61,231 @@ end
 """
     KNOWN_VALUES
 
-The values the simulation code's passes find for the model's variables (OMBackend sets it once
-the simulation code is loaded: `knownValues(model)`, SimCode's folding of the model without index
-reduction, a record function's constant outputs among them: MSL Spice3's `capbx`, which takes a
-capacitance's der() out of the system). `nothing` when not set.
+The values the simulation code's passes find for a model's variables (OMBackend sets it once the simulation code is
+loaded: `functionOutputValues(model)`, of the model `simulationValues` makes of the equations with calls; a record
+function's constant outputs among them: MSL Spice3's `capbx`, which takes a capacitance's der() out of the system).
+`nothing` when not set.
 """
 const KNOWN_VALUES = Ref{Union{Nothing, Function}}(nothing)
+
+"""
+    simulationValues(model) -> Dict{Symbol, IR.Expression}
+
+The simulation code's values of the model's variables (`KNOWN_VALUES`), for a plan. A plan reads them only for the
+variables a call of a Modelica function defines (`functionDefinedValues`: `v = f(...)`), so there are none to get
+where the continuous equations call no such function, nor will index reduction put one in. Whether a call's output
+is constant follows from the call alone, its arguments literals or not (the simulation code's abstract interpretation
+starts from an empty environment), so the simulation code is made of the equations that call a function and those
+that set a variable to a literal only, as this pass folds them (`functionCallModel`: the parameters' values and the
+constants carried through the equations), not of every scalar equation: MSL EngineV6, 709 MiB of the 1937 MiB of its
+reduction for 11185 equations, and no constant function output among them. Against the full first passes, of 38 MSL
+models 35 have the same values for the variables a function defines (all 12 Spice3 examples, whose MOSFET and diode
+capacitances are what they are for); the others differ where the full passes read the whole system (a variable they
+had eliminated as an alias, a value they inferred from another equation), with the same simulation results.
+"""
+function simulationValues(model::IR.Model; shapes::Union{Nothing, EquationShapes} = nothing)::Dict{Symbol, IR.Expression}
+  KNOWN_VALUES[] === nothing && return Dict{Symbol, IR.Expression}()
+  local calls::Function = (x::IR.Expression) -> x isa IR.CALL && !x.attributes.builtin
+  #= an equation not written (`RowSource`) calls a function where its shape's first equation does =#
+  local byClass::IdDict{ShapeClass, Bool} = IdDict{ShapeClass, Bool}()
+  local called::Bool = false
+  for p::IR.Partition in model.continuous, i::Int in eachindex(p.equations)
+    if isassigned(p.equations, i)
+      called = IR.anyExp(calls, p.equations[i])
+    else
+      local class::ShapeClass = (shapeAt!(shapes::EquationShapes, p.equations, i)::EquationShape).class
+      called = get!(() -> IR.anyExp(calls, class.lhs) || IR.anyExp(calls, class.rhs), byClass, class)
+    end
+    called && break
+  end
+  called || return Dict{Symbol, IR.Expression}()
+  local (callModel::IR.Model, alike::Vector{Pair{Symbol, Vector{Symbol}}}) = functionCallModel(model, shapes)
+  #= with the variables its equations read only; with all of them where the simulation code does not take that =#
+  local values::Union{Nothing, Dict{Symbol, IR.Expression}} = KNOWN_VALUES[](callModel)
+  values === nothing && (values = KNOWN_VALUES[](withVariables(callModel, model.variables)))
+  local known::Dict{Symbol, IR.Expression} = values === nothing ? Dict{Symbol, IR.Expression}() : values
+  #= the variables defined as the one whose equation went to the simulation code: its value =#
+  for (first::Symbol, others::Vector{Symbol}) in alike
+    local value::Union{Nothing, IR.Expression} = get(known, first, nothing)
+    value === nothing && continue
+    foreach((n::Symbol) -> (known[n] = value), others)
+  end
+  return known
+end
+
+"What a reference of a call's equation is to the simulation code's constant outputs (`callKey`): a code, a value, a name."
+const CallKeyEntry = Tuple{UInt8, Float64, Symbol}
+
+"""
+    functionCallModel(model, shapes; representatives = true) -> Tuple{IR.Model, Vector{Pair{Symbol, Vector{Symbol}}}}
+
+`model` with, of each continuous partition, only the scalar equations that define a variable by a call of a Modelica
+function (`v = f(...)`, `(c, v) = f(...)`: what `functionDefinedValues` reads the values of) and the equations that
+set a variable under a record or array such a call is passed to a literal, as the fold of this pass leaves them
+(`withKnownValuesAndConstants`: a parameter by its known value, a variable an equation sets to a literal by that
+literal); no initial equations. What the simulation code tells the constant function outputs from
+(`simulationValues`). Whether an output is constant follows from the call's form and from which of its arguments,
+and of the fields of a record passed whole, are literals: the equations of one shape whose references are alike to
+that (`callKey`) have the same constant outputs, so one of them goes into the model (`representatives`) and the
+others' variables are given with it: the variable it defines and those the others define (MSL EngineV6: 456 such
+equations of 36 shapes, among 11185). An equation not written (`shapes`) is written only where it goes in. The model has the variables these equations read
+only (`readVariables`); without `representatives`, every such equation and every variable.
+"""
+function functionCallModel(model::IR.Model, shapes::Union{Nothing, EquationShapes};
+                           representatives::Bool = true)::Tuple{IR.Model, Vector{Pair{Symbol, Vector{Symbol}}}}
+  local calls::Function = (x::IR.Expression) -> x isa IR.CALL && !x.attributes.builtin
+  local table::EquationShapes = shapes === nothing ? EquationShapes() : shapes
+  local partitions::Vector{IR.Partition} = IR.Partition[]
+  local alike::Vector{Pair{Symbol, Vector{Symbol}}} = Pair{Symbol, Vector{Symbol}}[]
+  local resolve::Resolver = Resolver(Symbol[v.name for v in model.variables])
+  local values::StartValues = StartValues(model.variables, model.functions; parametersOnly = true)
+  for p::IR.Partition in model.continuous
+    local folded::IR.Partition = first(withKnownValuesAndConstants(model, p; shapes = table, keep = shapes !== nothing))
+    #= the variables the equations set to a literal, each with its equation =#
+    local literals::Dict{Symbol, Tuple{Float64, Int}} = Dict{Symbol, Tuple{Float64, Int}}()
+    local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}} =
+      IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}}()
+    local defining::Vector{Int} = Int[]
+    local wanted::IdDict{ShapeClass, Bool} = IdDict{ShapeClass, Bool}()
+    for i::Int in eachindex(folded.equations)
+      local set::Union{Nothing, Tuple{Symbol, IR.Expression}} = nothing
+      if !isassigned(folded.equations, i)
+        local row::EquationShape = shapeAt!(table, folded.equations, i)::EquationShape
+        local class::ShapeClass = row.class
+        get!(() -> class.lhs isa IR.CREF && IR.anyExp(calls, class.rhs), wanted, class) && push!(defining, i)
+        set = setsConstant(row, model.variables, forms)
+      else
+        local eq::IR.Equation = folded.equations[i]
+        eq isa IR.SCALAR_EQUATION || continue
+        (eq.lhs isa Union{IR.CREF, IR.TUPLE} && IR.anyExp(calls, eq.rhs)) && push!(defining, i)
+        set = setsConstant(eq, model.variables)
+      end
+      set === nothing || (literals[set[1]] = (something(literalValue(set[2]), NaN), i))
+    end
+    #= one equation of each shape and key; the literal-setting equations of the variables under its references =#
+    local rows::Vector{IR.Equation} = IR.Equation[]
+    local chosen::IdDict{ShapeClass, Dict{Vector{CallKeyEntry}, Int}} = IdDict{ShapeClass, Dict{Vector{CallKeyEntry}, Int}}()
+    local setters::Set{Int} = Set{Int}()
+    for i::Int in defining
+      local shape::Union{Nothing, EquationShape} = shapeAt!(table, folded.equations, i)
+      if representatives && shape !== nothing && shape.class.lhs isa IR.CREF
+        local defined::Symbol = shape.names[IR.shapePosition(shape.class.names, (shape.class.lhs::IR.CREF).cref.name)]
+        local byKey::Dict{Vector{CallKeyEntry}, Int} = get!(() -> Dict{Vector{CallKeyEntry}, Int}(), chosen, shape.class)
+        local key::Vector{CallKeyEntry} = callKey(shape.names, model.variables, resolve, values, literals)
+        local at::Int = get(byKey, key, 0)
+        if at != 0
+          push!(alike[at].second, defined)
+          continue
+        end
+        push!(alike, defined => Symbol[])
+        byKey[key] = length(alike)
+      end
+      local written::IR.Equation = equationAt!(table, folded.equations, i)
+      push!(rows, written)
+      IR.foreachExp(written) do x
+        x isa IR.CREF || return nothing
+        for n::Symbol in resolve(x.cref.name)
+          haskey(literals, n) && push!(setters, literals[n][2])
+        end
+        nothing
+      end
+    end
+    for i::Int in sort!(collect(setters))
+      push!(rows, equationAt!(table, folded.equations, i))
+    end
+    push!(partitions, IR.Partition(p.index, p.association, p.unknowns, rows, IR.Equation[]))
+  end
+  local all::IR.Model = IR.Model(model.name, model.variables, partitions, model.clocked, model.baseClocks, model.functions,
+                                 model.initialMode, model.modes, model.transitions, model.frontendModel)
+  return (representatives ? withVariables(all, readVariables(all, resolve)) : all, alike)
+end
+
+"`model` with the variables `variables`."
+withVariables(model::IR.Model, variables::IR.VariableSet)::IR.Model =
+  IR.Model(model.name, variables, model.continuous, model.clocked, model.baseClocks, model.functions, model.initialMode,
+           model.modes, model.transitions, model.frontendModel)
+
+"""
+    readVariables(model, resolve) -> IR.VariableSet
+
+The variables of `model` its continuous equations read (a record or array passed whole: those under it, `resolve`),
+and those their bindings, attributes and kinds read in turn, in the model's order: what the simulation code of
+`functionCallModel` needs (MSL EngineV6: 796 of 18986, 139 -> 53 MiB for its passes).
+"""
+function readVariables(model::IR.Model, resolve::Resolver)::IR.VariableSet
+  local variables::IR.VariableSet = model.variables
+  local read::Set{Symbol} = Set{Symbol}()
+  local queue::Vector{Symbol} = Symbol[]
+  local add::Function = (n::Symbol) -> begin
+    for x::Symbol in resolve(n)
+      x in read && continue
+      push!(read, x)
+      push!(queue, x)
+    end
+    return nothing
+  end
+  local visit::Function = (@nospecialize(x::IR.Expression)) -> (x isa IR.CREF && add(x.cref.name); nothing)
+  for p::IR.Partition in model.continuous, eq::IR.Equation in p.equations
+    IR.foreachExp(visit, eq)
+  end
+  while !isempty(queue)
+    local v::IR.Variable = variables[pop!(queue)]
+    local a::IR.VariableAttributes = v.attributes
+    for e::Union{Nothing, IR.Expression} in (v.binding, a.start, a.fixed, a.nominal, a.min, a.max)
+      e === nothing || IR.foreachExp(visit, e)
+    end
+    IR.mapKindNames((x::Symbol) -> (add(x); x), v.kind)
+  end
+  local out::IR.VariableSet = IR.VariableSet()
+  for v::IR.Variable in variables
+    v.name in read && push!(out, v)
+  end
+  return out
+end
+
+"""
+    callKey(names, variables, resolve, values, literals) -> Vector{CallKeyEntry}
+
+What the references `names` of an equation that defines a variable by a call are to the simulation code's constant
+outputs, in order: a variable by its kind (a parameter or constant by its name: its value is the simulation
+code's to tell); a reference over variables (a record or array passed whole) by each of them, the text after the
+reference's and, of a parameter its known value (else its name), of a variable an equation sets to a literal that
+literal, of another its kind; any other name by itself.
+"""
+function callKey(names::Vector{Symbol}, variables::IR.VariableSet, resolve::Resolver, values::StartValues,
+                 literals::Dict{Symbol, Tuple{Float64, Int}})::Vector{CallKeyEntry}
+  local key::Vector{CallKeyEntry} = CallKeyEntry[]
+  for n::Symbol in names
+    local v::Union{Nothing, IR.Variable} = get(variables, n, nothing)
+    if v !== nothing
+      push!(key, v.kind isa Union{IR.PARAMETER, IR.CONSTANT} ? (0x09, 0.0, n) : (kindCode(v.kind), 0.0, :_))
+      continue
+    end
+    local under = resolve(n)
+    if isempty(under)
+      push!(key, (0x09, 0.0, n))
+      continue
+    end
+    push!(key, (0x08, Float64(length(under)), :_))
+    local prefix::Int = ncodeunits(String(n))
+    for f::Symbol in under
+      local field::IR.Variable = variables[f]
+      local after::Symbol = Symbol(SubString(String(f), prefix + 1))
+      if field.kind isa Union{IR.PARAMETER, IR.CONSTANT}
+        local (kind::UInt8, x::Float64) = knownParameter(f, variables, values)
+        push!(key, kind == 0x00 ? (0x09, 0.0, f) : (kind, x, after))
+      elseif haskey(literals, f)
+        push!(key, (0x04, literals[f][1], after))
+      else
+        push!(key, (kindCode(field.kind), 0.0, after))
+      end
+    end
+  end
+  return key
+end
+
+"A code of a variable's kind, by its type (`callKey`): 16 and up."
+kindCode(kind::IR.VariableKind)::UInt8 = UInt8(16 + (hash(nameof(typeof(kind))) % 200))
 
 """
     plan(model, partition; indexOne = false, initialDerivatives = false) -> Union{Nothing, Plan}
@@ -84,62 +303,80 @@ Made on the partition with the values known before the simulation as literals
 function plan(model::IR.Model, partition::IR.Partition;
               known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(),
               trace::Union{Nothing, Vector{BlockTrace}} = nothing, indexOne::Bool = false,
-              initialDerivatives::Bool = false)::Union{Nothing, Plan}
+              initialDerivatives::Bool = false, shapes::EquationShapes = EquationShapes())::Union{Nothing, Plan}
   any(v -> v.ty isa IR.T_ARRAY && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT}), model.variables) &&
     throw(NotHandled("array variables (the arrays-kept path; scalarized models only)"))
   #= the structure the code generators see: the known values substituted =#
-  local (folded::IR.Partition, constants::Set{Symbol}) = withKnownValuesAndConstants(model, partition; known)
+  #= `shapes`: the equations' shapes, kept by the caller across its plans of one model (the fold, the der()s and
+     the structure once per shape) =#
+  local (folded::IR.Partition, constants::Set{Symbol}) = withKnownValuesAndConstants(model, partition; known, shapes)
   local functions = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
-  local derived::Vector{Symbol} = expandDerivatives!(folded.equations, continuousNames(model.variables, folded), model.variables, functions)
-  local s = Structure(model.variables, folded, model.functions; derived)
+  local derived::Vector{Symbol} = expandDerivatives!(folded.equations, continuousNames(model.variables, folded), model.variables, functions; shapes)
+  local s = Structure(model.variables, folded, model.functions; derived, shapes)
   local nRows = length(s.rows)
   nRows == unknownCount(s) ||
     throw(NotHandled("a continuous system of $(nRows) rows over $(unknownCount(s)) unknowns (not square as the structure reads it)"))
-  local preferred = artificialStates!(s, folded, model.variables; prefer = envSwitch("OMBACKEND_PREFER_STATES"))
-  preferred == 0 && return planStructure(s, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives)
+  local preferred = artificialStates!(s, folded, model.variables; prefer = envSwitch("OMBACKEND_PREFER_STATES"), shapes)
+  preferred == 0 && return planStructure(s, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives, shapes)
   try
-    return planStructure(s, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives)
+    return planStructure(s, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives, shapes)
   catch e
     e isa NotHandled || rethrow()
     #= the artificial states of StateSelect.prefer given up where their equations do not differentiate, as
        OpenModelica's sanityCheckArtificialStates (all of them here) =#
-    local t = Structure(model.variables, folded, model.functions; derived)
-    artificialStates!(t, folded, model.variables; prefer = false)
-    return planStructure(t, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives)
+    local t = Structure(model.variables, folded, model.functions; derived, shapes)
+    artificialStates!(t, folded, model.variables; prefer = false, shapes)
+    return planStructure(t, nRows, folded, model; trace, known, indexOne, constants, initialDerivatives, shapes)
   end
+end
+
+"""
+    undifferentiatedPlan(model, partition; initialDerivatives = false) -> Union{Nothing, Plan}
+
+The plan `plan(model, partition; indexOne = true, initialDerivatives)` makes without known values where it
+differentiates nothing (index 1, no artificial states, no derivatives the initial equations read): its structure
+through Pantelides' algorithm and the initial equations' derivatives. `nothing` where the plan differentiates
+equations, or where these throw NotHandled (the plan decides then). The test of `differentiates`, with what it built:
+the caller that plans the same partition without known values next takes this plan (`knownPlan`), where the fold,
+the structure and the matching were made a second time (a heated rod: 33 of 222 MiB of its reduction). NotHandled as
+`plan` for a system that is not square or has arrays.
+"""
+function undifferentiatedPlan(model::IR.Model, partition::IR.Partition; initialDerivatives::Bool = false,
+                              shapes::EquationShapes = EquationShapes())::Union{Nothing, Plan}
+  any(v -> v.ty isa IR.T_ARRAY && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT}), model.variables) &&
+    throw(NotHandled("array variables (the arrays-kept path; scalarized models only)"))
+  local (folded::IR.Partition, constants::Set{Symbol}) = withKnownValuesAndConstants(model, partition; shapes)
+  local functions::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
+  local derived::Vector{Symbol} = expandDerivatives!(folded.equations, continuousNames(model.variables, folded), model.variables, functions; shapes)
+  local s::Structure = Structure(model.variables, folded, model.functions; derived, shapes)
+  local nRows::Int = length(s.rows)
+  nRows == unknownCount(s) ||
+    throw(NotHandled("a continuous system of $(nRows) rows over $(unknownCount(s)) unknowns (not square as the structure reads it)"))
+  try
+    artificialStates!(s, folded, model.variables; prefer = envSwitch("OMBACKEND_PREFER_STATES"), shapes)
+    local m::PantelidesMatching = pantelides!(s)
+    length(s.rows) > nRows && return nothing
+    initialDerivatives && initialDerivatives!(s, m, initialDerivativeReads(folded.initialEquations))
+    length(s.rows) > nRows && return nothing
+  catch err
+    err isa NotHandled || rethrow()
+    return nothing
+  end
+  return Plan(s, Dict{Int, Vector{IR.Equation}}(), Set{Int}(), DynamicSet[], Dict{Symbol, IR.Expression}(), CarriedStarts(), constants)
 end
 
 """
     differentiates(model, partition; initialDerivatives = false) -> Bool
 
 Whether `plan(model, partition; initialDerivatives)` differentiates equations (index above 1, artificial states, or
-derivatives the initial equations read): its structure through Pantelides' algorithm and the initial equations'
-derivatives, without the choice of dummy derivatives; true where these throw NotHandled (the plan decides then). What
-`reduceIndex!` and `reduceIndexArrays!` decide by before they plan with the aliases substituted, which replaces the plan
-as written where it applies (MSL EngineV6: 0.2 s instead of a plan's 0.6 s). NotHandled as `plan` for a system that is
-not square or has arrays.
+derivatives the initial equations read; `undifferentiatedPlan` makes none), without the choice of dummy derivatives;
+true where its structure or Pantelides' algorithm throw NotHandled (the plan decides then). What `reduceIndex!`
+decides by before it plans with the aliases substituted, which replaces the plan as written where it applies (MSL
+EngineV6: 0.2 s instead of a plan's 0.6 s). NotHandled as `plan` for a system that is not square or has arrays.
 """
-function differentiates(model::IR.Model, partition::IR.Partition; initialDerivatives::Bool = false)::Bool
-  any(v -> v.ty isa IR.T_ARRAY && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT}), model.variables) &&
-    throw(NotHandled("array variables (the arrays-kept path; scalarized models only)"))
-  local (folded::IR.Partition, _) = withKnownValuesAndConstants(model, partition)
-  local functions::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
-  local derived::Vector{Symbol} = expandDerivatives!(folded.equations, continuousNames(model.variables, folded), model.variables, functions)
-  local s::Structure = Structure(model.variables, folded, model.functions; derived)
-  local nRows::Int = length(s.rows)
-  nRows == unknownCount(s) ||
-    throw(NotHandled("a continuous system of $(nRows) rows over $(unknownCount(s)) unknowns (not square as the structure reads it)"))
-  try
-    artificialStates!(s, folded, model.variables; prefer = envSwitch("OMBACKEND_PREFER_STATES"))
-    local m::PantelidesMatching = pantelides!(s)
-    length(s.rows) > nRows && return true
-    initialDerivatives && initialDerivatives!(s, m, initialDerivativeReads(folded.initialEquations))
-    return length(s.rows) > nRows
-  catch err
-    err isa NotHandled || rethrow()
-    return true
-  end
-end
+differentiates(model::IR.Model, partition::IR.Partition; initialDerivatives::Bool = false,
+               shapes::EquationShapes = EquationShapes())::Bool =
+  undifferentiatedPlan(model, partition; initialDerivatives, shapes) === nothing
 
 """
     planStructure(s, nRows, partition, model; trace, known, indexOne) -> Union{Nothing, Plan}
@@ -154,8 +391,11 @@ function planStructure(s::Structure, nRows::Int, partition::IR.Partition, model:
                        trace::Union{Nothing, Vector{BlockTrace}} = nothing,
                        known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(),
                        indexOne::Bool = false, constants::Set{Symbol} = Set{Symbol}(),
-                       initialDerivatives::Bool = false)::Union{Nothing, Plan}
+                       initialDerivatives::Bool = false,
+                       shapes::Union{Nothing, EquationShapes} = nothing)::Union{Nothing, Plan}
   local m::PantelidesMatching = pantelides!(s)
+  #= the steps below read every equation: those not written by then are (`writeRows!`; an index above 1) =#
+  length(s.rows) > nRows && writeRows!(shapes, partition.equations)
   local sets = DynamicSet[]
   local start = Ref{Union{Nothing, StartValues}}(nothing)
   local dummies = Set{Int}()
@@ -173,7 +413,10 @@ function planStructure(s::Structure, nRows::Int, partition::IR.Partition, model:
   if initialDerivatives
     local rows::Int = length(s.rows)
     union!(dummies, initialDerivatives!(s, m, initialDerivativeReads(partition.initialEquations)))
-    length(s.rows) > rows && (differentiated = differentiatedEquations(s, partition, model.functions))
+    if length(s.rows) > rows
+      writeRows!(shapes, partition.equations)
+      differentiated = differentiatedEquations(s, partition, model.functions)
+    end
   end
   if length(s.rows) == nRows
     indexOne || return nothing
@@ -408,7 +651,7 @@ fold (they can take a der() out: `KNOWN_VALUES`).
 function knownPlan(model::IR.Model, partition::IR.Partition;
                    trace::Union{Nothing, Vector{BlockTrace}} = nothing)::Union{Nothing, Plan}
   local firstPlan = plan(model, partition; trace)
-  local known = (firstPlan === nothing || KNOWN_VALUES[] === nothing) ? Dict{Symbol, IR.Expression}() : KNOWN_VALUES[](model)
+  local known::Dict{Symbol, IR.Expression} = firstPlan === nothing ? Dict{Symbol, IR.Expression}() : simulationValues(model)
   return isempty(known) ? firstPlan : plan(model, partition; known, trace)
 end
 
@@ -435,7 +678,7 @@ function aliasPlan(model::IR.Model, partition::IR.Partition;
     end
     undoAliases!(model, partition, aliases)
   end
-  local known::Dict{Symbol, IR.Expression} = KNOWN_VALUES[] === nothing ? Dict{Symbol, IR.Expression}() : KNOWN_VALUES[](model)
+  local known::Dict{Symbol, IR.Expression} = simulationValues(model)
   return (plan(model, partition; known, trace), nothing)
 end
 

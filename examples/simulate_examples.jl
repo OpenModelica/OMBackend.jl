@@ -17,7 +17,7 @@ const CASES = [
 
 for (name, tspan) in CASES
   local (fm, functions) = ExampleModels.flatModel(name)
-  local (modelName, _) = OMBackend.translate(fm; functionList = functions, BackendMode = OMBackend.MTK_MODE)
-  local sol = OMBackend.simulateModel(modelName; tspan = tspan)
+  local (modelName, _) = OMBackend.translate(fm; functionList = functions, mode = OMBackend.MTK_MODE)
+  local sol = OMBackend.simulate(modelName; tspan = tspan)
   @info "simulated $name" tspan retcode = sol.retcode
 end

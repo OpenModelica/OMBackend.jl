@@ -106,7 +106,7 @@ position vector: a scalar set whose equations read the arrays). NotHandled for s
 """
 function setLevels(set::DynamicSet, s::Structure, E::Elements)::Union{Nothing, Tuple{Vector{SetLevel}, Vector{Int}}}
   local levels = SetLevel[]
-  local index = nothing
+  local index::Union{Nothing, Vector{Int}} = nothing
   local scalars = 0
   local elementCount = 0
   for candidates in vcat([set.candidates], set.linked)
@@ -120,8 +120,9 @@ function setLevels(set::DynamicSet, s::Structure, E::Elements)::Union{Nothing, T
           continue
         end
         elementCount += 1
-        index === nothing && (index = element[2])
-        element[2] == index || return nothing
+        local at::Vector{Int} = elementIndexOf(E, name)
+        index === nothing && (index = at)
+        at == index || return nothing
         push!(out, element[1])
       end
     end
@@ -167,8 +168,8 @@ function rolledPivot(pivot::IR.Expression, index::Vector{Int}, subscripts::Vecto
                      variables::IR.VariableSet)::IR.Expression
   return IR.mapExp(pivot) do x
     (x isa IR.CREF && haskey(E.array, x.cref.name)) || return x
-    local (array, at) = E.array[x.cref.name]
-    at == index || return IR.CREF(arrayElementRef(x.cref.name, E, variables), x.ty)
+    local array::Symbol = E.array[x.cref.name][1]
+    elementIndexOf(E, x.cref.name) == index || return IR.CREF(arrayElementRef(x.cref.name, E, variables), x.ty)
     return IR.CREF(distributedCref(variables[array], subscripts), x.ty)
   end
 end
@@ -236,13 +237,15 @@ function distributedCref(v::IR.Variable, subscripts::Vector{IR.Subscript})::IR.C
     n == length(subscripts) || throw(NotHandled("the array $(v.name), its reference of $(n) dimensions, subscripted by $(length(subscripts))"))
     return IR.withLastSubscripts(v.cref, subscripts)
   end
-  local parts = IR.CrefPart[]
-  local k = 0
-  for p in v.cref.parts
-    local n = length(IR.dimensions(p.ty))
+  local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(v.cref.parts))
+  local k::Int = 0
+  for (j::Int, p::IR.CrefPart) in enumerate(v.cref.parts)
+    local n::Int = length(IR.dimensions(p.ty))
     (n > 0 && !isempty(p.subscripts)) && throw(NotHandled("the array $(v.name), a part of its reference subscripted"))
     k + n <= length(subscripts) || throw(NotHandled("the array $(v.name), its reference of more dimensions than $(length(subscripts))"))
-    push!(parts, IR.CrefPart(p.name, subscripts[k + 1:k + n], p.ty))
+    #= a part without dimensions and subscripts as it is; one with all of them by `subscripts` itself (values, shared) =#
+    parts[j] = (n == 0 && isempty(p.subscripts)) ? p :
+      IR.CrefPart(p.name, (k == 0 && n == length(subscripts)) ? subscripts : subscripts[k + 1:k + n], p.ty)
     k += n
   end
   k == length(subscripts) || throw(NotHandled("the array $(v.name), its reference of $(k) dimensions, subscripted by $(length(subscripts))"))

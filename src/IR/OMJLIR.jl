@@ -1208,6 +1208,13 @@ function Base.push!(set::VariableSet, v::Variable)::VariableSet
   return set
 end
 
+"Room for `n` variables (a set filled one by one grows its table and its vector again and again)."
+function Base.sizehint!(set::VariableSet, n::Int)::VariableSet
+  sizehint!(set.index, n)
+  sizehint!(set.variables, n)
+  return set
+end
+
 "Remove all the variables."
 function Base.empty!(set::VariableSet)::VariableSet
   empty!(set.variables)
@@ -1692,6 +1699,209 @@ dimensions(::ModelicaType)::Vector{Dimension} = Dimension[]
 isArray(ty::ModelicaType)::Bool = ty isa T_ARRAY
 
 #= ==================================================================================== =#
+#= Shapes: values up to the names of their references                                   =#
+#= ==================================================================================== =#
+
+#= Two expressions have the same shape where one is the other with its references renamed one to one: the same
+   nodes, operators, literals, called functions and types, and the same references equal to each other (`x - x` and
+   `y - y`, not `x - y`). The equations of a model repeat by shape: the elements of an array equation, the instances
+   of a component (MSL EngineV6: 10492 scalar equations of 201 shapes). A transformation that reads a reference's
+   name only to tell it from another (inlining a call, folding, differentiating) gives the same result for each
+   member up to the renaming, so it is made once per shape. =#
+
+"The position of `name` among `names` (the references of a shape in the order first met), added where new."
+function shapeIndex!(names::Vector{Symbol}, name::Symbol)::Int
+  for k::Int in eachindex(names)
+    names[k] === name && return k
+  end
+  push!(names, name)
+  return length(names)
+end
+
+"The position of `name` among `names`; 0 where it is not one of them."
+function shapePosition(names::Vector{Symbol}, name::Symbol)::Int
+  for k::Int in eachindex(names)
+    names[k] === name && return k
+  end
+  return 0
+end
+
+"""
+    shapeHash(a, h, names) -> UInt
+
+The hash of `a` up to the names of its references (`CREF`): a reference by its position among those met so far
+(`names`, which it adds to: after the call the references of `a` in the order first met) and its type; any other
+node as `hash`, its fields in turn. Equal for two values of the same shape (`sameShape`).
+"""
+@generated function shapeHash(a::T, h::UInt, names::Vector{Symbol})::UInt where {T <: Node}
+  local ex::Expr = :(hash($(QuoteNode(nameof(T))), h))
+  for f in fieldnames(T)
+    ex = :(shapeFieldHash(getfield(a, $(QuoteNode(f))), $ex, names))
+  end
+  return ex
+end
+function shapeHash(a::CREF, h::UInt, names::Vector{Symbol})::UInt
+  local out::UInt = hash(a.ty, hash(shapeIndex!(names, a.cref.name), hash(:CREF, h)))
+  #= a subscript that is no literal is not in the name alone: its references are the value's too =#
+  for p::CrefPart in a.cref.parts, s::Subscript in p.subscripts
+    literalSubscript(s) || (out = shapeHash(s, out, names))
+  end
+  return out
+end
+
+"Whether the subscript is a literal index: part of its reference's name (`x[2]`), with no reference of its own."
+literalSubscript(s::Subscript)::Bool = s isa INDEX && s.exp isa Union{INTEGER, BOOLEAN, ENUM_LITERAL}
+#= a reference that is no expression of its own (a reinit's state), and a type: as they are =#
+shapeHash(a::ComponentRef, h::UInt, ::Vector{Symbol})::UInt = hash(a, h)
+shapeHash(a::ModelicaType, h::UInt, ::Vector{Symbol})::UInt = hash(a, h)
+
+"A field's value hashed for `shapeHash`: a node and a vector of nodes by their shapes, another value as `fieldHash`."
+shapeFieldHash(x::Node, h::UInt, names::Vector{Symbol})::UInt = shapeHash(x, h, names)
+function shapeFieldHash(xs::Vector{<:Node}, h::UInt, names::Vector{Symbol})::UInt
+  local out::UInt = hash(length(xs), h)
+  for x in xs
+    out = shapeHash(x, out, names)
+  end
+  return out
+end
+shapeFieldHash(x::Any, h::UInt, ::Vector{Symbol})::UInt = fieldHash(x, h)
+
+"""
+    mapReference(map, x) -> Expression
+
+The reference `x` mapped by `map` (`mappedShapeHash`, `mappedSameShape`): a method per kind of map.
+"""
+function mapReference end
+
+"""
+    mappedShapeHash(a, h, names, map) -> UInt
+
+`shapeHash` of the value `a` with each reference `x` replaced by `mapReference(map, x)`, without that value: the shape
+of a value made of `a` by mapping its references alone (a for-equation's regular body at an iteration, its references
+the elements the iteration reads), the value not built.
+"""
+@generated function mappedShapeHash(a::T, h::UInt, names::Vector{Symbol}, map::M)::UInt where {T <: Node, M}
+  local ex::Expr = :(hash($(QuoteNode(nameof(T))), h))
+  for f in fieldnames(T)
+    ex = :(mappedFieldHash(getfield(a, $(QuoteNode(f))), $ex, names, map))
+  end
+  return ex
+end
+mappedShapeHash(a::CREF, h::UInt, names::Vector{Symbol}, map::M) where {M} = shapeHash(mapReference(map, a), h, names)
+mappedShapeHash(a::ComponentRef, h::UInt, ::Vector{Symbol}, ::M) where {M} = hash(a, h)
+mappedShapeHash(a::ModelicaType, h::UInt, ::Vector{Symbol}, ::M) where {M} = hash(a, h)
+
+"A field's value hashed for `mappedShapeHash`: as `shapeFieldHash`, its references mapped."
+mappedFieldHash(x::Node, h::UInt, names::Vector{Symbol}, map::M) where {M} = mappedShapeHash(x, h, names, map)
+function mappedFieldHash(xs::Vector{<:Node}, h::UInt, names::Vector{Symbol}, map::M)::UInt where {M}
+  local out::UInt = hash(length(xs), h)
+  for x in xs
+    out = mappedShapeHash(x, out, names, map)
+  end
+  return out
+end
+mappedFieldHash(x::Any, h::UInt, ::Vector{Symbol}, ::M) where {M} = fieldHash(x, h)
+
+"""
+    mappedSameShape(a, b, namesA, namesB, map) -> Bool
+
+`sameShape` of `a` and the value made of `b` by mapping its references (`mappedShapeHash`; `namesB` its names), that
+value not built.
+"""
+@generated function mappedSameShape(a::T, b::T, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M)::Bool where {T <: Node, M}
+  local ex::Union{Bool, Expr} = true
+  for f in reverse(fieldnames(T))
+    ex = :(mappedSameField(getfield(a, $(QuoteNode(f))), getfield(b, $(QuoteNode(f))), namesA, namesB, map) && $ex)
+  end
+  return ex
+end
+mappedSameShape(::Node, ::Node, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {M} = false
+mappedSameShape(a::Node, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M) where {M} =
+  sameShape(a, mapReference(map, b), namesA, namesB)
+mappedSameShape(a::CREF, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M) where {M} =
+  sameShape(a, mapReference(map, b), namesA, namesB)
+mappedSameShape(a::ComponentRef, b::ComponentRef, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {M} = isequal(a, b)
+mappedSameShape(a::T, b::T, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {T <: ModelicaType, M} = isequal(a, b)
+
+"Two fields' values compared for `mappedSameShape`: as `sameShapeField`, the second's references mapped."
+mappedSameField(a::Node, b::Node, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M) where {M} =
+  mappedSameShape(a, b, namesA, namesB, map)
+function mappedSameField(a::Vector{<:Node}, b::Vector{<:Node}, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M)::Bool where {M}
+  length(a) == length(b) || return false
+  for k::Int in eachindex(a)
+    mappedSameShape(a[k], b[k], namesA, namesB, map) || return false
+  end
+  return true
+end
+mappedSameField(a::Any, b::Any, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {M} = isequal(a, b)
+
+"""
+    sameShape(a, b, namesA, namesB) -> Bool
+
+Whether `a` and `b` are the same up to the names of their references: field by field as `isequal`, a reference of
+`a` against one of `b` at the same position among its value's references (`namesA`, `namesB`: `shapeHash`'s, of the
+whole values `a` and `b` are parts of), of the same type and form (`sameReferenceForm`). Then `b` is `a` with the
+k-th name of `namesA` replaced by the k-th of `namesB`, one to one.
+"""
+@generated function sameShape(a::T, b::T, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool where {T <: Node}
+  local ex::Union{Bool, Expr} = true
+  for f in reverse(fieldnames(T))
+    ex = :(sameShapeField(getfield(a, $(QuoteNode(f))), getfield(b, $(QuoteNode(f))), namesA, namesB) && $ex)
+  end
+  return ex
+end
+sameShape(::Node, ::Node, ::Vector{Symbol}, ::Vector{Symbol})::Bool = false
+sameShape(a::CREF, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool =
+  shapePosition(namesA, a.cref.name) == shapePosition(namesB, b.cref.name) && isequal(a.ty, b.ty) &&
+  sameReferenceForm(a.cref, b.cref) && sameOpenSubscripts(a.cref, b.cref, namesA, namesB)
+
+"The subscripts of `cref` that are no literals (`literalSubscript`), in order: those `shapeHash` reads."
+function openSubscripts(cref::ComponentRef)::Vector{Subscript}
+  local out::Vector{Subscript} = NO_SUBSCRIPTS
+  for p::CrefPart in cref.parts, s::Subscript in p.subscripts
+    literalSubscript(s) && continue
+    out === NO_SUBSCRIPTS && (out = Subscript[])
+    push!(out, s)
+  end
+  return out
+end
+
+"No subscripts (`openSubscripts` of a reference by literals: most of them); never changed."
+const NO_SUBSCRIPTS = Subscript[]
+
+"Whether the subscripts of `a` and `b` that are no literals are the same up to the names of their references."
+function sameOpenSubscripts(a::ComponentRef, b::ComponentRef, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool
+  local (sa::Vector{Subscript}, sb::Vector{Subscript}) = (openSubscripts(a), openSubscripts(b))
+  length(sa) == length(sb) || return false
+  for k::Int in eachindex(sa)
+    sameShape(sa[k], sb[k], namesA, namesB) || return false
+  end
+  return true
+end
+sameShape(a::ComponentRef, b::ComponentRef, ::Vector{Symbol}, ::Vector{Symbol})::Bool = isequal(a, b)
+sameShape(a::T, b::T, ::Vector{Symbol}, ::Vector{Symbol}) where {T <: ModelicaType} = isequal(a, b)
+
+"""
+Whether a field or subscripts appended to `a` and to `b` give names made the same way (the appended text after the
+name): their last parts both with subscripts or both without, both a slice (`T_SLICE`) or neither.
+"""
+function sameReferenceForm(a::ComponentRef, b::ComponentRef)::Bool
+  local (p::CrefPart, q::CrefPart) = (a.parts[end], b.parts[end])
+  return isempty(p.subscripts) == isempty(q.subscripts) && (p.ty isa T_SLICE) == (q.ty isa T_SLICE)
+end
+
+"Two fields' values compared for `sameShape`: nodes and vectors of nodes by their shapes, other values as `isequal`."
+sameShapeField(a::Node, b::Node, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool = sameShape(a, b, namesA, namesB)
+function sameShapeField(a::Vector{<:Node}, b::Vector{<:Node}, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool
+  length(a) == length(b) || return false
+  for k::Int in eachindex(a)
+    sameShape(a[k], b[k], namesA, namesB) || return false
+  end
+  return true
+end
+sameShapeField(a::Any, b::Any, ::Vector{Symbol}, ::Vector{Symbol})::Bool = isequal(a, b)
+
+#= ==================================================================================== =#
 #= Traversal                                                                            =#
 #= ==================================================================================== =#
 
@@ -1706,10 +1916,42 @@ const TraversalContainer = Union{Iterator, StatementBranch, WhenBranch, Equation
 
 #= A component reference holds its subscripts (its own rule below). Anything else (types,
    attributes, an equation's derivative link) is a leaf, kept. =#
-Traversal.traverseField(x::TraversalChild, recur::R, arg::A) where {R, A} = recur(x, arg)
+Traversal.traverseField(@nospecialize(x::TraversalChild), recur::R, arg::A) where {R, A} = recur(x, arg)
 Traversal.traverseField(x::TraversalContainer, recur::R, arg::A) where {R, A} = traverseFields(x, recur, arg)
 Traversal.traverseField(xs::Vector{<:Union{TraversalChild, TraversalContainer, ComponentRef}}, recur::R, arg::A) where {R, A} =
   traverseElements(xs, recur, arg)
+
+"""
+Subscripts, each by a branch per type (`traverseElements` otherwise): a subscript's traversal by dynamic dispatch on
+the abstract element type, or one returning a tuple of it, boxes what it returns (a tuple of an abstract type is not
+concrete).
+"""
+function Traversal.traverseField(subscripts::Vector{Subscript}, recur::R, arg::A) where {R, A}
+  local out::Union{Nothing, Vector{Subscript}} = nothing
+  local a::A = arg
+  for i in eachindex(subscripts)
+    local s::Subscript = subscripts[i]
+    local y::Subscript = s
+    #= a subscript kept as it is where it did not change (a new one is boxed to be stored) =#
+    if s isa INDEX
+      local (index::INDEX, ai::A) = traverseFields(s, recur, a)
+      a = ai
+      index === s || (y = index)
+    elseif s isa SLICE
+      local (slice::SLICE, as::A) = traverseFields(s, recur, a)
+      a = as
+      slice === s || (y = slice)
+    elseif !(s isa WHOLE)
+      local (other, ao) = traverseFields(s, recur, a)
+      (y, a) = (other::Subscript, ao::A)
+    end
+    if out === nothing && y !== s
+      out = copy(subscripts)
+    end
+    out === nothing || (out[i] = y)
+  end
+  return (out === nothing ? subscripts : out, a)
+end
 
 "A component reference: its parts' subscripts traversed, its flat name following them."
 function Traversal.traverseField(cref::ComponentRef, recur::R, arg::A) where {R, A}
@@ -1723,7 +1965,10 @@ end
    copy of that code for each node type it meets. Untyped, there is one copy per wrapper and node type, compiled with
    the package. The function is then called by dynamic dispatch, once per node, and what it returns is asserted.
    Mutable: a wrapper is made once per traversal and passed as it is (an immutable one with an untyped field is boxed
-   at each dynamic call). =#
+   at each dynamic call). A child goes to `recur` as it is (`@nospecialize`: a static call), and each node once to the
+   code of its type (`_visitFields`, `_anyFields`, `_mappedFields`), which returns nothing, a truth value or a new
+   node: a call by dynamic dispatch that returns a tuple, or the node it was given, boxes it again (MSL EngineV6: a
+   walk 323 bytes a node; now none). =#
 
 """
     mapChildren(g, e)
@@ -1737,7 +1982,7 @@ mapChildren(@nospecialize(g), @nospecialize(e::Expression))::Expression = first(
 mutable struct _Apply
   const g::Any
 end
-(m::_Apply)(x::Expression, a::Nothing) = (m.g(x)::Expression, a)
+(m::_Apply)(@nospecialize(x::Expression), a::Nothing) = (m.g(x)::Expression, a)
 
 """
     mapExp(f, e)
@@ -1751,12 +1996,21 @@ mapExp(@nospecialize(f), @nospecialize(e::Expression))::Expression = _mapExp(_Ma
 mutable struct _MapExp
   const f::Any
 end
-(m::_MapExp)(x::Expression, a::Nothing) = (_mapExp(m, x), a)
+(m::_MapExp)(@nospecialize(x::Expression), a::Nothing) = (_mapExp(m, x), a)
 (m::_MapExp)(x::Statement, a::Nothing) = (_mapFields(m, x)::Statement, a)
 (m::_MapExp)(x::Equation, a::Nothing) = (_mapFields(m, x)::Equation, a)
 
 "`mapExp` by its wrapper: the children of `e` mapped, then `m.f` of the result."
-_mapExp(m::_MapExp, e::Expression)::Expression = m.f(first(traverseFields(e, m, nothing)))::Expression
+function _mapExp(m::_MapExp, @nospecialize(e::Expression))::Expression
+  local mapped::Union{Nothing, Expression} = _mappedFields(m, e)
+  return m.f(mapped === nothing ? e : mapped)::Expression
+end
+
+"`e` with its children mapped by `m`, compiled per node type; `nothing` where none changed (`e` returned would be boxed again)."
+function _mappedFields(m::_MapExp, e::Expression)::Union{Nothing, Expression}
+  local r::Expression = first(traverseFields(e, m, nothing))
+  return r === e ? nothing : r
+end
 
 "A statement or an equation with its fields mapped by `m` (an equation in place)."
 _mapFields(m::_MapExp, x::Union{Statement, Equation}) = first(traverseFields(x, m, nothing))
@@ -1773,7 +2027,7 @@ mapExpTopDown(@nospecialize(f), @nospecialize(e::Expression))::Expression = _map
 mutable struct _TopDown
   const f::Any
 end
-(m::_TopDown)(x::Expression, a::Nothing) = (_mapExpTopDown(m, x), a)
+(m::_TopDown)(@nospecialize(x::Expression), a::Nothing) = (_mapExpTopDown(m, x), a)
 
 "`mapExpTopDown` by its wrapper: one method for every node type, the node traversed is the one `m.f` returns."
 function _mapExpTopDown(m::_TopDown, @nospecialize(e::Expression))::Expression
@@ -1783,7 +2037,16 @@ function _mapExpTopDown(m::_TopDown, @nospecialize(e::Expression))::Expression
 end
 
 "`e` with its children mapped top-down."
-_mapChildrenTopDown(m::_TopDown, @nospecialize(e::Expression))::Expression = first(traverseFields(e, m, nothing))
+function _mapChildrenTopDown(m::_TopDown, @nospecialize(e::Expression))::Expression
+  local mapped::Union{Nothing, Expression} = _mappedTopDown(m, e)
+  return mapped === nothing ? e : mapped
+end
+
+"`e` with its children mapped top-down by `m`, compiled per node type; `nothing` where none changed (`_mappedFields`)."
+function _mappedTopDown(m::_TopDown, e::Expression)::Union{Nothing, Expression}
+  local r::Expression = first(traverseFields(e, m, nothing))
+  return r === e ? nothing : r
+end
 
 """
     foreachExp(f, e)
@@ -1796,15 +2059,18 @@ foreachExp(@nospecialize(f), @nospecialize(e::Expression))::Nothing = _foreachEx
 mutable struct _VisitChild
   const f::Any
 end
-(v::_VisitChild)(x::Expression, a::Nothing) = (_foreachExp(v, x); (x, a))
-(v::_VisitChild)(x::Expression)::Nothing = _foreachExp(v, x)
+(v::_VisitChild)(@nospecialize(x::Expression), a::Nothing) = (_foreachExp(v, x); (x, a))
+(v::_VisitChild)(@nospecialize(x::Expression))::Nothing = _foreachExp(v, x)
 
 "`foreachExp` by its wrapper."
-function _foreachExp(v::_VisitChild, e::Expression)::Nothing
+function _foreachExp(v::_VisitChild, @nospecialize(e::Expression))::Nothing
   v.f(e)
-  traverseFields(e, v, nothing)
+  _visitFields(v, e)
   return nothing
 end
+
+"The children of `e` visited by `v`, compiled per node type."
+_visitFields(v::_VisitChild, e::Expression)::Nothing = (traverseFields(e, v, nothing); nothing)
 
 """
     anyExp(p, e)
@@ -1818,13 +2084,16 @@ anyExp(@nospecialize(p), @nospecialize(e::Expression))::Bool = _anyExp(_Any(p), 
 mutable struct _Any
   const p::Any
 end
-(s::_Any)(x::Expression, found::Bool) = (x, found || _anyExp(s, x))
+(s::_Any)(@nospecialize(x::Expression), found::Bool) = (x, found || _anyExp(s, x))
 
 "`anyExp` by its wrapper."
-function _anyExp(s::_Any, e::Expression)::Bool
+function _anyExp(s::_Any, @nospecialize(e::Expression))::Bool
   (s.p(e)::Bool) && return true
-  return last(traverseFields(e, s, false))
+  return _anyFields(s, e)
 end
+
+"Whether `p` of `s` holds in a child of `e`, compiled per node type."
+_anyFields(s::_Any, e::Expression)::Bool = last(traverseFields(e, s, false))
 
 """
     anyExp(p, x::Union{Statement, Equation})
@@ -1903,7 +2172,7 @@ foreachRootExp(@nospecialize(f),
 mutable struct _RootVisit
   const f::Any
 end
-(v::_RootVisit)(e::Expression, a::Nothing) = (v.f(e); (e, a))
+(v::_RootVisit)(@nospecialize(e::Expression), a::Nothing) = (v.f(e); (e, a))
 (v::_RootVisit)(x::Union{Statement, Equation}, a::Nothing) = (_foreachRootExp(v, x); (x, a))
 
 "`foreachRootExp` by its wrapper; a reinit's state as a reference."
@@ -2058,24 +2327,120 @@ expression as written; a slice's part (`T_SLICE`) with its inner subscripts firs
 """
 function flatName(parts::Vector{CrefPart})::Symbol
   length(parts) == 1 && isempty(parts[1].subscripts) && !(parts[1].ty isa T_SLICE) && return parts[1].name
-  local io = IOBuffer()
-  for (i, p) in enumerate(parts)
-    i > 1 && print(io, '.')
-    print(io, p.name)
-    p.ty isa T_SLICE && print(io, '[', join((p.ty::T_SLICE).inner, ','), ']')
-    isempty(p.subscripts) && continue
-    print(io, '[')
-    for (j, sub) in enumerate(p.subscripts)
-      j > 1 && print(io, ',')
-      _printSubscriptInName(io, sub)
+  #= the bytes written into the task's buffer and made a Symbol as they are (`NameBytes`) =#
+  local io::NameBytes = nameBytes()
+  io.busy = true
+  try
+    for (i::Int, p::CrefPart) in enumerate(parts)
+      i > 1 && write(io, UInt8('.'))
+      write(io, p.name)
+      local ty::ModelicaType = p.ty
+      ty isa T_SLICE && _writeInner(io, ty.inner)
+      isempty(p.subscripts) && continue
+      write(io, UInt8('['))
+      for (j::Int, sub::Subscript) in enumerate(p.subscripts)
+        j > 1 && write(io, UInt8(','))
+        _printSubscriptInName(io, sub)
+      end
+      write(io, UInt8(']'))
     end
-    print(io, ']')
+    return Symbol(io.bytes)
+  finally
+    io.busy = false
   end
-  return Symbol(String(take!(io)))
 end
 
-_printSubscriptInName(io::IO, s::INDEX) =
-  s.exp isa INTEGER ? print(io, s.exp.value) : s.exp isa BOOLEAN ? print(io, s.exp.value) : _print(io, s.exp)
+"""
+    NameBytes
+
+The bytes of a name being written (`flatName`, `unsubscriptedFlatName`): an IO over a byte vector kept per task
+(`nameBytes`) and written again for the next name, the bytes made a Symbol as they are. An IOBuffer a name was its
+object and its memory, 250 B (a heated rod: 1.3 KB a cell for its elements' names; a rod chain: 34 KB a mass).
+`busy`: a name is being written into it (a name written while another is takes a buffer of its own).
+"""
+mutable struct NameBytes <: IO
+  const bytes::Vector{UInt8}
+  busy::Bool
+end
+
+Base.write(io::NameBytes, b::UInt8)::Int = (push!(io.bytes, b); 1)
+
+function Base.unsafe_write(io::NameBytes, p::Ptr{UInt8}, n::UInt)::UInt
+  local bytes::Vector{UInt8} = io.bytes
+  local at::Int = length(bytes)
+  resize!(bytes, at + Int(n))
+  GC.@preserve bytes unsafe_copyto!(pointer(bytes, at + 1), p, n)
+  return n
+end
+
+"The task's `NameBytes`, emptied; a new one while that is being written into."
+function nameBytes()::NameBytes
+  local io::NameBytes = get!(() -> NameBytes(sizehint!(UInt8[], 256), false), task_local_storage(), :OMJLIR_NameBytes)::NameBytes
+  io.busy && return NameBytes(sizehint!(UInt8[], 128), false)
+  empty!(io.bytes)
+  return io
+end
+
+"The inner subscripts of a slice's part into a name: `[2,1]`."
+function _writeInner(io::NameBytes, inner::Vector{Int})::Nothing
+  write(io, UInt8('['))
+  for (j::Int, k::Int) in enumerate(inner)
+    j > 1 && write(io, UInt8(','))
+    _writeDecimal(io, k)
+  end
+  write(io, UInt8(']'))
+  return nothing
+end
+
+"""
+    unsubscriptedFlatName(parts) -> Symbol
+
+The flat name of the parts without their subscripts (`flatName` of their `unsubscriptedPart`s: a member's part its
+group's name, a slice's part with its inner subscripts), written from the parts without making them (an array pass
+asks it of most references it meets: MSL EngineV6, 22878 a walk of its equations, 1.1 KB each made, 355 B written).
+"""
+function unsubscriptedFlatName(parts::Vector{CrefPart})::Symbol
+  #= EngineV6: 86 bytes a name on average; the bytes made a Symbol as they are (no String, `NameBytes`) =#
+  local io::NameBytes = nameBytes()
+  io.busy = true
+  try
+    for (i::Int, p::CrefPart) in enumerate(parts)
+      i > 1 && write(io, UInt8('.'))
+      local ty::ModelicaType = p.ty
+      if ty isa T_MEMBER
+        write(io, ty.group)
+        continue
+      end
+      write(io, p.name)
+      ty isa T_SLICE && _writeInner(io, ty.inner)
+    end
+    return Symbol(io.bytes)
+  finally
+    io.busy = false
+  end
+end
+
+function _printSubscriptInName(io::IO, s::INDEX)
+  local e::Expression = s.exp
+  e isa INTEGER && return _writeDecimal(io, e.value)
+  e isa BOOLEAN && return print(io, e.value)
+  return _print(io, e)
+end
+
+"`n` in decimal, written digit by digit (`print` of an Int makes a String: 64 B a subscript of a name)."
+function _writeDecimal(io::IO, n::Int)::Nothing
+  n < 0 && write(io, '-')
+  local u::UInt = n < 0 ? UInt(-(n + 1)) + UInt(1) : UInt(n)
+  local p::UInt = UInt(1)
+  while u ÷ p >= UInt(10)
+    p *= UInt(10)
+  end
+  while p > UInt(0)
+    write(io, UInt8('0') + UInt8((u ÷ p) % UInt(10)))
+    p ÷= UInt(10)
+  end
+  return nothing
+end
 _printSubscriptInName(io::IO, s::Subscript) = _print(io, s)
 
 _print(io::IO, e::INTEGER) = print(io, e.value)

@@ -37,7 +37,8 @@
    selection pivots on. Best effort: `nothing` where a value is not known here. =#
 
 """
-    StartValues(variables, functions; parametersOnly = false, generic = false, equations = Equation[])
+    StartValues(variables, functions; parametersOnly = false, generic = false, equations = Equation[], rows = Equation[],
+                shapes = nothing)
 
 A variable's value at the start (`values(name)`): a parameter's or constant's binding (or, of
 one without, the equation of `equations` that defines it or the record it is a field of,
@@ -48,6 +49,8 @@ does not fold into one expression by running its algorithm (`interpretScalar`). 
 binding, through other such bindings; not a tunable parameter's, not one of `fixed = false`.
 With `generic`, each unknown's start moved by its `genericOffset`: a point where the entries a
 special start makes vanish (currents and fluxes all 0: MSL SMEE_Generator's `psi × i`) are not 0.
+`rows`: equations read before `equations`, some not written (`shapes`, an element view's): an unwritten one that
+defines a parameter is written when its value is asked for (`definitionOf!`).
 """
 struct StartValues
   variables::IR.VariableSet
@@ -59,30 +62,85 @@ struct StartValues
   defined::Dict{Symbol, IR.Expression}
   "Pure function calls interpreted so far: (function, arguments) to their outputs (`callValue`)."
   calls::Dict{Tuple{Symbol, Vector{FlatValue}}, Union{Nothing, Vector{FlatValue}}}
+  "The unwritten equations of `rows` that define parameters by name: the position of each (`definitionOf!`)."
+  pending::Dict{Symbol, Int}
+  rows::Vector{IR.Equation}
+  shapes::Union{Nothing, EquationShapes}
 end
 
 function StartValues(variables::IR.VariableSet, functions::Vector{IR.ModelicaFunction}; parametersOnly::Bool = false,
-                     generic::Bool = false, equations::Vector{IR.Equation} = IR.Equation[])
-  local defined = Dict{Symbol, IR.Expression}()
-  for eq in equations
-    (eq isa IR.SCALAR_EQUATION && eq.lhs isa IR.CREF) || continue
-    local v = get(variables, eq.lhs.cref.name, nothing)
-    (v === nothing || v.kind isa Union{IR.PARAMETER, IR.CONSTANT}) && (defined[eq.lhs.cref.name] = eq.rhs)
+                     generic::Bool = false, equations::Vector{IR.Equation} = IR.Equation[],
+                     rows::Vector{IR.Equation} = IR.Equation[], shapes::Union{Nothing, EquationShapes} = nothing)
+  local defined::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
+  local pending::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  for j::Int in eachindex(rows)
+    if isassigned(rows, j)
+      define!(defined, pending, variables, rows[j])
+      continue
+    end
+    local shape::EquationShape = shapeAt!(shapes::EquationShapes, rows, j)::EquationShape
+    if isassigned(rows, j)
+      define!(defined, pending, variables, rows[j])
+      continue
+    end
+    local left::IR.Expression = shape.class.lhs
+    left isa IR.CREF || continue
+    local name::Symbol = shape.names[IR.shapePosition(shape.class.names, left.cref.name)]
+    if definesParameter(variables, name)
+      pending[name] = j
+      delete!(defined, name)
+    end
+  end
+  for eq::IR.Equation in equations
+    define!(defined, pending, variables, eq)
   end
   return StartValues(variables, Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in functions),
                      Dict{Symbol, Union{Nothing, Float64}}(), parametersOnly, generic, defined,
-                     Dict{Tuple{Symbol, Vector{FlatValue}}, Union{Nothing, Vector{FlatValue}}}())
+                     Dict{Tuple{Symbol, Vector{FlatValue}}, Union{Nothing, Vector{FlatValue}}}(), pending, rows, shapes)
+end
+
+"Whether an equation with `name` on its left defines it for `StartValues`: a parameter, a constant or a name no variable has."
+function definesParameter(variables::IR.VariableSet, name::Symbol)::Bool
+  local v::Union{Nothing, IR.Variable} = get(variables, name, nothing)
+  return v === nothing || v.kind isa Union{IR.PARAMETER, IR.CONSTANT}
+end
+
+"The right side of `eq` as the definition of its left side's name (`StartValues`), where it is one."
+function define!(defined::Dict{Symbol, IR.Expression}, pending::Dict{Symbol, Int}, variables::IR.VariableSet,
+                 @nospecialize(eq::IR.Equation))::Nothing
+  (eq isa IR.SCALAR_EQUATION && eq.lhs isa IR.CREF) || return nothing
+  local name::Symbol = eq.lhs.cref.name
+  definesParameter(variables, name) || return nothing
+  defined[name] = eq.rhs
+  delete!(pending, name)
+  return nothing
+end
+
+"""
+    definitionOf!(values, name) -> Union{Nothing, IR.Expression}
+
+The right side of the equation that defines `name` (`StartValues`); of an unwritten one, written first and kept.
+"""
+function definitionOf!(values::StartValues, name::Symbol)::Union{Nothing, IR.Expression}
+  local own::Union{Nothing, IR.Expression} = get(values.defined, name, nothing)
+  own === nothing || return own
+  local j::Int = get(values.pending, name, 0)
+  j == 0 && return nothing
+  local eq::IR.SCALAR_EQUATION = equationAt!(values.shapes::EquationShapes, values.rows, j)::IR.SCALAR_EQUATION
+  delete!(values.pending, name)
+  values.defined[name] = eq.rhs
+  return eq.rhs
 end
 
 "`values` at a generic point (`StartValues`' `generic`), a cache of its own (the pure calls' shared: their outputs depend on their arguments only)."
 genericValues(values::StartValues)::StartValues =
   StartValues(values.variables, values.functions, Dict{Symbol, Union{Nothing, Float64}}(), values.parametersOnly, true,
-              values.defined, values.calls)
+              values.defined, values.calls, values.pending, values.rows, values.shapes)
 
 "`values` with a cache of its own (the pure calls' shared): a point whose values a caller sets (`propagatedValues`)."
 ownValues(values::StartValues)::StartValues =
   StartValues(values.variables, values.functions, Dict{Symbol, Union{Nothing, Float64}}(), values.parametersOnly,
-              values.generic, values.defined, values.calls)
+              values.generic, values.defined, values.calls, values.pending, values.rows, values.shapes)
 
 """
     definedValue(values, name) -> Union{Nothing, Float64}
@@ -92,13 +150,13 @@ part of (`R0 = planarFrame(a)` for `R0.T[1,2]`: the wholes of its reference, the
 `nothing` where none does or it does not evaluate.
 """
 function definedValue(values::StartValues, name::Symbol)::Union{Nothing, Float64}
-  isempty(values.defined) && return nothing
-  local own::Union{Nothing, IR.Expression} = get(values.defined, name, nothing)
+  (isempty(values.defined) && isempty(values.pending)) && return nothing
+  local own::Union{Nothing, IR.Expression} = definitionOf!(values, name)
   own === nothing || return evaluate(own, values)
   local variable::Union{Nothing, IR.Variable} = get(values.variables, name, nothing)
   variable === nothing && return nothing
   for (whole::Symbol, path::Path) in wholesOf(variable.cref)
-    local definition::Union{Nothing, IR.Expression} = get(values.defined, whole, nothing)
+    local definition::Union{Nothing, IR.Expression} = definitionOf!(values, whole)
     definition === nothing && continue
     local v::Union{Nothing, FlatValue} = valueOf(definition, Interpretation(values))
     return v === nothing ? nothing : get(v, path, nothing)
@@ -196,14 +254,24 @@ withKnownValues(model::IR.Model, partition::IR.Partition;
 `withKnownValues` and the variables it took as constant (each substituted in the equations but its own): their time
 derivatives are zero, as the folded equations read them (an index reduction made on them gives them no derivative
 variable; MSL SMPM_CurrentSource's `dqToThreePhase.rotator.u[1]`, a gain of the constant d-current reference).
+`shapes`: the equations' shapes (`EquationShapes`), which the copies keep. An equation of a shape that folding leaves
+as it is (`foldsAlone!`), none of whose references is a parameter or a constant, is copied as it is, its references
+taken from its shape: the two walks of each equation are made once per shape (a heated rod of 3200 cells: 34 MiB a
+fold, 5 KB an equation). `keep`: the fold is kept in `shapes` for the next fold of these equations (`KeptFold`), which
+takes it where it has no values from elsewhere either; the fold kept is the caller's to read, not to change.
 """
 function withKnownValuesAndConstants(model::IR.Model, partition::IR.Partition;
-                                     known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
-                                     )::Tuple{IR.Partition, Set{Symbol}}
-  local values = StartValues(model.variables, model.functions; parametersOnly = true)
+                                     known::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(),
+                                     shapes::Union{Nothing, EquationShapes} = nothing,
+                                     keep::Bool = false)::Tuple{IR.Partition, Set{Symbol}}
   #= the values known from elsewhere (SimCode's folding: `knownValues`) of variables a function call defines (what
      this folding cannot evaluate: a record function's output), each kept in its defining equation =#
-  local constants = functionDefinedValues(partition, known)
+  local constants = functionDefinedValues(partition, known; shapes)
+  if shapes !== nothing && isempty(constants)
+    local kept::Union{Nothing, KeptFold} = pop!(shapes.folded, partition.equations, nothing)
+    (kept !== nothing && kept[1] === model.variables) && return (kept[2], kept[3])
+  end
+  local values = StartValues(model.variables, model.functions; parametersOnly = true)
   local substitute = (e::IR.Expression, i::Int) -> begin
     if e isa IR.CREF
       local c = get(constants, e.cref.name, nothing)
@@ -212,31 +280,135 @@ function withKnownValuesAndConstants(model::IR.Model, partition::IR.Partition;
     end
     return foldScalar(e)
   end
-  local equations::Vector{IR.Equation} = IR.Equation[IR.copyEquation(eq) for eq in partition.equations]
+  local equations::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(partition.equations))
   local readers = Dict{Symbol, Vector{Int}}()
-  for (i, eq) in enumerate(equations)
-    IR.mapEquation!((@nospecialize(e::IR.Expression)) -> substitute(e, i), eq)
-    IR.foreachRootExp(eq) do root
-      IR.foreachExp((@nospecialize(x::IR.Expression)) ->
-                      (x isa IR.CREF && push!(get!(Vector{Int}, readers, x.cref.name), i); nothing),
-                   root)
-    end
+  #= a reference the substitution replaces: a parameter or a constant (by its value where known), a variable taken
+     as constant =#
+  local replaced = (name::Symbol) -> begin
+    haskey(constants, name) && return true
+    local v::Union{Nothing, IR.Variable} = get(model.variables, name, nothing)
+    return v !== nothing && v.kind isa Union{IR.PARAMETER, IR.CONSTANT}
   end
+  local readsOf = (eq::IR.Equation, i::Int) -> IR.foreachRootExp(eq) do root
+    IR.foreachExp((@nospecialize(x::IR.Expression)) ->
+                    (x isa IR.CREF && push!(get!(Vector{Int}, readers, x.cref.name), i); nothing),
+                 root)
+  end
+  #= the equations of `partition` that are not written (`RowSource`): folded by shape, not written where the fold of
+     the first of their shape and their parameters' values says what they become (`FoldTemplates`) =#
+  local source::Union{Nothing, RowSource} = rowSource(shapes, partition.equations)
+  local folds::Union{Nothing, DerivedRows} =
+    source === nothing ? nothing : DerivedRows(source, Vector{EquationShape}(undef, length(equations)), model.variables)
+  local templates::FoldTemplates = FoldTemplates()
+  for i::Int in eachindex(partition.equations)
+    if !isassigned(partition.equations, i)
+      local row::EquationShape = rowShape!(shapes::EquationShapes, source::RowSource, i)
+      #= still not written (the first of a kind is: `rowShape!`) =#
+      if !isassigned(partition.equations, i)
+        local foldedRow::Union{Nothing, EquationShape} = row
+        if !(foldsAlone!(row.class) && !any(replaced, row.names))
+          foldedRow = any(n::Symbol -> haskey(constants, n), row.names) ? nothing :
+                      foldedShape!(templates, row, model.variables, values)
+        end
+        if foldedRow !== nothing
+          (folds::DerivedRows).shapes[i] = foldedRow
+          for name::Symbol in foldedRow.names
+            push!(get!(Vector{Int}, readers, name), i)
+          end
+          continue
+        end
+        local made::IR.SCALAR_EQUATION = writtenRow(shapes::EquationShapes, source::RowSource, i)
+        equations[i] = made
+        IR.mapEquation!((@nospecialize(e::IR.Expression)) -> substitute(e, i), made)
+        readsOf(made, i)
+        any(n::Symbol -> haskey(constants, n), row.names) ||
+          keepFold!(templates, row, shapeOf!(shapes::EquationShapes, made), model.variables, values)
+        continue
+      end
+    end
+    local original::IR.Equation = partition.equations[i]
+    local shape::Union{Nothing, EquationShape} = shapes === nothing ? nothing : shapeOf!(shapes, original)
+    if shape !== nothing && foldsAlone!(shape.class) && !any(replaced, shape.names)
+      local same::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION((original::IR.SCALAR_EQUATION).lhs, original.rhs, original.ty,
+                                                          original.source, original.attributes)
+      equations[i] = same
+      keepShape!(shapes::EquationShapes, same, shape)
+      for name::Symbol in shape.names
+        push!(get!(Vector{Int}, readers, name), i)
+      end
+      continue
+    end
+    local eq::IR.Equation = IR.copyEquation(original)
+    equations[i] = eq
+    IR.mapEquation!((@nospecialize(e::IR.Expression)) -> substitute(e, i), eq)
+    readsOf(eq, i)
+  end
+  #= the unwritten rows stand in `equations` by their folded shapes =#
+  (folds !== nothing && !allWritten(equations)) && rowsOf!(shapes::EquationShapes, equations, folds)
+  local literalForms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}} =
+    IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}}()
   local queue = collect(eachindex(equations))
   while !isempty(queue)
     local i = pop!(queue)
-    local set = setsConstant(equations[i], model.variables)
+    local set::Union{Nothing, Tuple{Symbol, IR.Expression}} =
+      isassigned(equations, i) ? setsConstant(equations[i], model.variables) :
+      setsConstant((folds::DerivedRows).shapes[i], model.variables, literalForms)
     (set === nothing || haskey(constants, first(set))) && continue
     constants[first(set)] = (last(set), i)
     for j in get(readers, first(set), Int[])
       j == i && continue
-      IR.mapEquation!((@nospecialize(e::IR.Expression)) -> substitute(e, j), equations[j])
+      IR.mapEquation!((@nospecialize(e::IR.Expression)) -> substitute(e, j), equationAt!(shapes, equations, j))
       push!(queue, j)
     end
   end
   local folded::IR.Partition =
     IR.Partition(partition.index, partition.association, partition.unknowns, equations, partition.initialEquations)
-  return (folded, Set{Symbol}(keys(constants)))
+  local taken::Set{Symbol} = Set{Symbol}(keys(constants))
+  (keep && shapes !== nothing) && (shapes.folded[partition.equations] = (model.variables, folded, taken))
+  return (folded, taken)
+end
+
+"""
+    FoldTemplates()
+
+What the fold of `withKnownValuesAndConstants` makes of the equations of a shape, by the shape's class and what its
+references are replaced by (`foldKey`: a parameter's known value, or nothing): the class of the folded equation and,
+for each of its references, the position of that name among the unfolded equation's. The fold reads an equation's
+names only for those values, so two equations of one class and one key fold to the same equation renamed. `nothing`
+for a fold whose result names another reference.
+"""
+const FoldTemplates = IdDict{ShapeClass, Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}}
+
+"What the fold replaces each of `names` by: `knownParameter`."
+foldKey(names::Vector{Symbol}, variables::IR.VariableSet, values::StartValues)::Vector{Tuple{UInt8, Float64}} =
+  Tuple{UInt8, Float64}[knownParameter(n, variables, values) for n in names]
+
+"The folded shape of an unwritten equation of the shape `row` from the templates; `nothing` where there is none yet, or none to use."
+function foldedShape!(templates::FoldTemplates, row::EquationShape, variables::IR.VariableSet,
+                      values::StartValues)::Union{Nothing, EquationShape}
+  local byKey::Union{Nothing, Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}} =
+    get(templates, row.class, nothing)
+  byKey === nothing && return nothing
+  local found::Union{Nothing, Tuple{ShapeClass, Vector{Int}}} = get(byKey, foldKey(row.names, variables, values), nothing)
+  found === nothing && return nothing
+  local (class::ShapeClass, positions::Vector{Int}) = found
+  return EquationShape(class, Symbol[row.names[k] for k in positions], class.lhs, class.rhs)
+end
+
+"The fold of an equation of the shape `row` gave one of the shape `folded`: kept as the template of its class and key (`FoldTemplates`)."
+function keepFold!(templates::FoldTemplates, row::EquationShape, folded::Union{Nothing, EquationShape},
+                   variables::IR.VariableSet, values::StartValues)::Nothing
+  local byKey::Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}} =
+    get!(() -> Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(), templates, row.class)
+  local key::Vector{Tuple{UInt8, Float64}} = foldKey(row.names, variables, values)
+  haskey(byKey, key) && return nothing
+  if folded === nothing
+    byKey[key] = nothing
+    return nothing
+  end
+  local positions::Vector{Int} = Int[IR.shapePosition(row.names, n) for n in folded.names]
+  byKey[key] = all(>(0), positions) ? (folded.class, positions) : nothing
+  return nothing
 end
 
 """
@@ -247,19 +419,36 @@ its defining equation: `v = f(...)` or `(c, v) = f(...)`, the only equation of `
 two, a connector's `f = 0` and a body's `f = m * resolve2(...)`, the function's is the equation of motion, not the
 variable's definition).
 """
-function functionDefinedValues(partition::IR.Partition, known::Dict{Symbol, IR.Expression})::Dict{Symbol, Tuple{IR.Expression, Int}}
+function functionDefinedValues(partition::IR.Partition, known::Dict{Symbol, IR.Expression};
+                               shapes::Union{Nothing, EquationShapes} = nothing)::Dict{Symbol, Tuple{IR.Expression, Int}}
   local out = Dict{Symbol, Tuple{IR.Expression, Int}}()
   isempty(known) && return out
   local lefts = Dict{Symbol, Vector{Int}}()
-  for (i, eq) in enumerate(partition.equations)
+  local equations::Vector{IR.Equation} = partition.equations
+  for i::Int in eachindex(equations)
+    if !isassigned(equations, i)
+      #= an equation not written: one reference on its left where its shape's first equation has =#
+      local shape::EquationShape = shapeAt!(shapes::EquationShapes, equations, i)::EquationShape
+      local left::IR.Expression = shape.class.lhs
+      if left isa IR.CREF
+        local name::Symbol = shape.names[IR.shapePosition(shape.class.names, left.cref.name)]
+        haskey(known, name) && push!(get!(Vector{Int}, lefts, name), i)
+      end
+      continue
+    end
+    local eq::IR.Equation = equations[i]
     eq isa IR.SCALAR_EQUATION || continue
     for target in (eq.lhs isa IR.TUPLE ? eq.lhs.elements : IR.Expression[eq.lhs])
       (target isa IR.CREF && haskey(known, target.cref.name)) && push!(get!(Vector{Int}, lefts, target.cref.name), i)
     end
   end
   for (name, is) in lefts
-    (length(is) == 1 && callsFunction(partition.equations[only(is)].rhs)) || continue
-    out[name] = (known[name], only(is))
+    length(is) == 1 || continue
+    local i::Int = only(is)
+    local rhs::IR.Expression = isassigned(equations, i) ? equations[i].rhs :
+                               (shapeAt!(shapes::EquationShapes, equations, i)::EquationShape).class.rhs
+    callsFunction(rhs) || continue
+    out[name] = (known[name], i)
   end
   return out
 end
@@ -269,15 +458,29 @@ function callsFunction(e::IR.Expression)::Bool
   return IR.anyExp((x::IR.Expression) -> x isa IR.CALL && !x.attributes.builtin, e)
 end
 
-"A parameter's reference as its literal where `values` knows its value; `e` else."
+"""
+    knownParameter(name, variables, values) -> Tuple{UInt8, Float64}
+
+What the fold reads the reference `name` as: a parameter or constant whose value `values` knows as a literal of its
+type, (1, x) Real, (2, x) Integer, (3, x) Boolean (x 1 for true); (0, 0) for another name, which stays.
+"""
+function knownParameter(name::Symbol, variables::IR.VariableSet, values::StartValues)::Tuple{UInt8, Float64}
+  local v = get(variables, name, nothing)
+  (v === nothing || !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT})) && return (0x00, 0.0)
+  local x = values(name)
+  x === nothing && return (0x00, 0.0)
+  v.ty isa IR.T_REAL && return (0x01, x)
+  (v.ty isa IR.T_INTEGER && isinteger(x)) && return (0x02, x)
+  v.ty isa IR.T_BOOLEAN && return (0x03, x != 0 ? 1.0 : 0.0)
+  return (0x00, 0.0)
+end
+
+"A parameter's reference as its literal where `values` knows its value (`knownParameter`); `e` else."
 function parameterLiteral(e::IR.CREF, variables::IR.VariableSet, values::StartValues)::IR.Expression
-  local v = get(variables, e.cref.name, nothing)
-  (v === nothing || !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT})) && return e
-  local x = values(e.cref.name)
-  x === nothing && return e
-  v.ty isa IR.T_REAL && return IR.REAL(x)
-  (v.ty isa IR.T_INTEGER && isinteger(x)) && return IR.INTEGER(Int(x))
-  v.ty isa IR.T_BOOLEAN && return IR.BOOLEAN(x != 0)
+  local (kind::UInt8, x::Float64) = knownParameter(e.cref.name, variables, values)
+  kind == 0x01 && return IR.REAL(x)
+  kind == 0x02 && return IR.INTEGER(Int(x))
+  kind == 0x03 && return IR.BOOLEAN(x != 0)
   return e
 end
 
@@ -294,6 +497,27 @@ function setsConstant(eq::IR.Equation, variables::IR.VariableSet)::Union{Nothing
   local v = get(variables, x.cref.name, nothing)
   (v !== nothing && v.kind isa Union{IR.ALGEBRAIC, IR.ALGEBRAIC_DER} && v.ty isa IR.T_REAL) || return nothing
   return (x.cref.name, c)
+end
+
+"""
+    setsConstant(shape, variables, forms) -> Union{Nothing, Tuple{Symbol, Expression}}
+
+`setsConstant` of an equation of the shape `shape` that is not written: its form (a reference on one side, a literal
+on the other) is its class's, found once (`forms`: the position of the reference's name and the literal).
+"""
+function setsConstant(shape::EquationShape, variables::IR.VariableSet,
+                      forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}})::Union{Nothing, Tuple{Symbol, IR.Expression}}
+  local class::ShapeClass = shape.class
+  if !haskey(forms, class)
+    local (x, c) = isLiteral(class.rhs) ? (class.lhs, class.rhs) : isLiteral(class.lhs) ? (class.rhs, class.lhs) : (nothing, nothing)
+    forms[class] = x isa IR.CREF ? (IR.shapePosition(class.names, x.cref.name), c::IR.Expression) : nothing
+  end
+  local form::Union{Nothing, Tuple{Int, IR.Expression}} = forms[class]
+  form === nothing && return nothing
+  local name::Symbol = shape.names[form[1]]
+  local v = get(variables, name, nothing)
+  (v !== nothing && v.kind isa Union{IR.ALGEBRAIC, IR.ALGEBRAIC_DER} && v.ty isa IR.T_REAL) || return nothing
+  return (name, form[2])
 end
 
 """

@@ -10,7 +10,7 @@ import OMFrontend
 function _sampleClusterSolution(name::String, stop::Float64; scalarized::Bool = true)
   local file = joinpath(@__DIR__, "Models", "SampleClusters.mo")
   local (fm, cache) = OMFrontend.instantiateSCodeToFM(name, OMFrontend.translateToSCode(OMFrontend.parseFile(file)); scalarize = scalarized)
-  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarized)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = scalarized)
   return OMBackend.simulate(OMBackend.canonicalName(name); tspan = (0.0, stop))
 end
 

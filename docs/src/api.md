@@ -4,8 +4,9 @@ CurrentModule = OMBackend
 
 # API reference
 
-The names on this page are OMBackend's public API: they are marked `public` and hold for all of 1.x, except: 1.3.0
-replaced `printModel`, `modelToString` and `writeModelToFile` with [`exportModel`](@ref).
+The names on this page are OMBackend's public API: they are marked `public` and hold for all of 2.x. 1.3.0 replaced
+`printModel`, `modelToString` and `writeModelToFile` with [`exportModel`](@ref); 2.0.0 removed the 0.x names that 1.0
+renamed ([Removed in 2.0](@ref)).
 Nothing is exported: call them as `OMBackend.name`. Every other name is internal and may change in any release.
 
 ## Translate
@@ -66,11 +67,11 @@ OMBackend.clearCaches!
 OMBackend.forgetModel
 ```
 
-## Renamed in 1.0
+## Removed in 2.0
 
-The 0.x names still work in 1.x, with a deprecation warning (shown with `--depwarn=yes`).
+The 0.x names that 1.0 renamed, deprecated through 1.x, are removed in 2.0.
 
-| 0.x | 1.0 |
+| removed | use |
 |:---|:---|
 | `simulateModel(name; MODE)` | `simulate(name; mode)` |
 | `resimulateModel(name; MODE)` | `resimulate(name; mode)` |

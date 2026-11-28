@@ -14,7 +14,14 @@ import OMFrontend
   local lowered = OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache))
   local model = OMBackend.Passes.runPasses!(lowered; through = "unrollConstantReductions")
   local partition = model.continuous[1]
+  #= the model as it is (no copy is made of it): its variables and equations the same after =#
+  local written = (m::OMBackend.OMJLIR.Model) ->
+    (String[string(v.name, "|", v.kind, "|", v.ty, "|", v.binding, "|", v.attributes.start, "|", v.attributes.fixed) for v in m.variables],
+     String[string(eq) for eq in m.continuous[1].equations], String[string(eq) for eq in m.continuous[1].initialEquations],
+     copy(m.continuous[1].unknowns))
+  local before = written(model)
   local known = OMBackend.knownValues(model)
+  @test written(model) == before
   @test get(known, :c, nothing) == OMBackend.OMJLIR.REAL(0.0)
   local E = OMBackend.Passes.Evaluation
   local values = E.functionDefinedValues(partition, known)

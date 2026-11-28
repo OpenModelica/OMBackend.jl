@@ -438,9 +438,7 @@ function translate(model::OMJLIR.Model;
                    warnMissingStartValues::Union{Nothing, Bool} = nothing,
                    eliminateNonDynamic::SimCode.EliminationSetting = nothing,
                    observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing,
-                   checkSimCode::Bool = true,
-                   BackendMode::Union{Nothing, OMBackend.BackendMode} = nothing)
-  mode = _deprecatedKeyword(:translate, :BackendMode, BackendMode, :mode, mode)
+                   checkSimCode::Bool = true)
   local previousWarnSetting = WARN_MISSING_START_VALUES[]
   local runId = createLogRunId(model.name)
   MODEL_RUN_DIRS[canonicalName(model.name)] = runId
@@ -477,28 +475,52 @@ end
 The algebraic variables of `model` the simulation code's first passes fold to a literal (a
 residual `v - c`, eliminated or not yet; a record function's output its interpretation finds constant), by
 their OMJLIR names: what index reduction plans with (`Passes.IndexReduction.KNOWN_VALUES`).
-SimCode of a copy of the model through the evaluation of constant function outputs
-(`SimCode.simulationCodeThroughFunctionOutputs`); empty where that fails.
+SimCode of the model through the evaluation of constant function outputs
+(`SimCode.simulationCodeThroughFunctionOutputs`); empty where that fails. The model is not changed: the lowering
+(`SimCode.fromOMJLIR`) reads it into a representation of its own, which the passes work on (a deep copy of it was
+made before: 0.11 GiB and 0.19 s of MSL EngineV6's element view, 18985 variables and 11185 equations).
 """
 function knownValues(model::OMJLIR.Model)::Dict{Symbol, OMJLIR.Expression}
-  local out = Dict{Symbol, OMJLIR.Expression}()
   local sc = try
     redirect_stdout(devnull) do
-      #= a copy of what the passes change (variables, partitions); the frontend model shared =#
-      SimCode.simulationCodeThroughFunctionOutputs(OMJLIR.Model(model.name, deepcopy(model.variables), deepcopy(model.continuous),
-                                          deepcopy(model.clocked), model.baseClocks, model.functions,
-                                          model.initialMode, model.modes, model.transitions, model.frontendModel))
+      SimCode.simulationCodeThroughFunctionOutputs(model)
     end
   catch err
     _fallback(err, :knownValues)
-    return out
+    return Dict{Symbol, OMJLIR.Expression}()
   end
+  return _literalValues(sc, model)
+end
+
+"""
+    functionOutputValues(model) -> Dict{Symbol, OMJLIR.Expression}
+
+`knownValues` of a model of the equations that call a function and those that set a variable to a literal
+(`Passes.IndexReduction.simulationValues` makes it of the equations as index reduction folds them): the simulation
+code through the passes that read the calls alone (`SimCode.simulationCodeOfFunctionOutputs`). What index reduction
+plans with (`Passes.IndexReduction.KNOWN_VALUES`): it reads the values of the variables a function call defines only.
+`nothing` where the simulation code fails (the caller gives it the model with all its variables then).
+"""
+function functionOutputValues(model::OMJLIR.Model)::Union{Nothing, Dict{Symbol, OMJLIR.Expression}}
+  local sc = try
+    redirect_stdout(devnull) do
+      SimCode.simulationCodeOfFunctionOutputs(model)
+    end
+  catch err
+    _fallback(err, :functionOutputValues)
+    return nothing
+  end
+  return _literalValues(sc, model)
+end
+
+"The algebraic variables of `model` the simulation code `sc` has as a literal (`v - c`: eliminated, or a residual a later pass would eliminate), by their OMJLIR names."
+function _literalValues(sc::SimCode.SIM_CODE, model::OMJLIR.Model)::Dict{Symbol, OMJLIR.Expression}
+  local out = Dict{Symbol, OMJLIR.Expression}()
   #= OMJLIR's names by SimCode's keys (the references' flat names: the same) =#
   local byName::Dict{String, Symbol} = Dict{String, Symbol}()
   for v in model.variables
     v.kind isa Union{OMJLIR.ALGEBRAIC, OMJLIR.ALGEBRAIC_DER} && (byName[String(v.name)] = v.name)
   end
-  #= `v - c`: eliminated, or a residual a later pass would eliminate =#
   for eq in Iterators.flatten((sc.eliminatedEquations, sc.residualEquations))
     local e = eq.exp
     (e isa SimCode.BINARY && e.op === SimCode.OP_SUB && e.exp1 isa SimCode.EXP_CREF && e.exp2 isa SimCode.RCONST) || continue
@@ -509,7 +531,7 @@ function knownValues(model::OMJLIR.Model)::Dict{Symbol, OMJLIR.Expression}
   return out
 end
 
-Passes.IndexReduction.KNOWN_VALUES[] = knownValues
+Passes.IndexReduction.KNOWN_VALUES[] = functionOutputValues
 
 
 
@@ -682,14 +704,34 @@ mode's: the model of the modes).
 """
 function _arrayModuleCode(reduced::OMJLIR.Model, moduleName::String;
                           owner::String = moduleName)::Tuple{Union{Nothing, String}, Union{String, Expr}}
+  #= what is solved unevenly is taken in the compact forms first (`Passes.IndexReduction.SolveForms`: arrays in
+     pieces, for-equations over runs of their iterations, literal subscripts beside iterators). Where the array code
+     does not take the result and such a form was used, once more without them (those arrays split, those
+     for-equations unrolled, as before these forms): a body that stays inside a for-equation can be one the array code
+     declines (a scalar product of one-element vectors: MSL 4.1.0's thyristor bridges with DC drives, which then went
+     the scalarized route and stopped at MaxIters) =#
+  local forms::Passes.IndexReduction.SolveForms = Passes.IndexReduction.SolveForms()
+  local taken::Union{Nothing, Tuple{Union{Nothing, String}, Union{String, Expr}}} = try
+    _arrayModuleCodeOf(reduced, moduleName, owner, forms)
+  catch err
+    (isFatal(err) || !forms.used[]) && rethrow()
+    nothing
+  end
+  (taken !== nothing && (taken[1] !== nothing || !forms.used[])) && return taken
+  return _arrayModuleCodeOf(reduced, moduleName, owner, Passes.IndexReduction.SolveForms(false, Ref(false)))
+end
+
+"`_arrayModuleCode` with what is solved unevenly taken in the forms `forms`."
+function _arrayModuleCodeOf(reduced::OMJLIR.Model, moduleName::String, owner::String,
+                            forms::Passes.IndexReduction.SolveForms)::Tuple{Union{Nothing, String}, Union{String, Expr}}
   #= solvedInArrays splits arrays in place (splitArrays!), a split that throws part-way leaves its model half split:
      a copy, so the scalarized fallback reads `reduced` as reduced =#
-  local working::OMJLIR.Model = OMJLIR.Model(reduced.name, deepcopy(reduced.variables), deepcopy(reduced.continuous),
-                                             reduced.clocked, reduced.baseClocks, reduced.functions, reduced.initialMode,
-                                             reduced.modes, reduced.transitions, reduced.frontendModel)
-  local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working)
+  local working::OMJLIR.Model = Passes.IndexReduction.workingModel(reduced)
+  #= the elements the reduction made (`REDUCED_ELEMENTS`), for the solve's first view =#
+  local shared::Passes.IndexReduction.ElementCache = Passes.IndexReduction.takeReducedElements!(reduced, working)
+  local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working; shared, forms)
   Passes.arrayCodeForm!(solved)
-  local sc::SimCode.SIM_CODE = @BACKEND_PERFLOG "[backendAPI] array simulation code" SimCode.lowerArraySystem(solved)
+  local sc::SimCode.SIM_CODE = @BACKEND_PERFLOG "[backendAPI] array simulation code" SimCode.lowerArraySystem(solved; shared)
   return @BACKEND_PERFLOG "[backendAPI] array code (after index reduction)" CodeGeneration.ArrayPreserveDE.generateArrayPreserveDECode(sc, moduleName; owner)
 end
 

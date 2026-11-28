@@ -129,7 +129,7 @@ end
 "The flat name of `cref` without its subscripts (`c[2].p.T` and `c.p.T[2]` are `c.p.T`; a slice's part keeps its inner ones, `T_SLICE`): the name of the variable it reads."
 unsubscriptedName(cref::IR.ComponentRef)::Symbol =
   !IR.hasSubscripts(cref) ? cref.name :
-    (length(cref.parts) == 1 && !(cref.parts[1].ty isa IR.T_SLICE)) ? IR.arrayName(cref.parts[1]) : IR.withoutSubscripts(cref).name
+    (length(cref.parts) == 1 && !(cref.parts[1].ty isa IR.T_SLICE)) ? IR.arrayName(cref.parts[1]) : IR.unsubscriptedFlatName(cref.parts)
 
 "The variable a reference is to or into: its own name, else (an element) its array's."
 variableNameOf(c::IR.ComponentRef, variables::IR.VariableSet)::Symbol =
