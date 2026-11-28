@@ -183,24 +183,186 @@ function DerivativeGraph(names::Vector{Symbol}, ids::Dict{Symbol, Int}, made::Ve
 end
 
 """
+    ClassValue(value, names, shapes, variables)
+
+A shape class's first equation solved for one of its references (`ShapeSolutions.values`): the `value`, over the
+class's `names`, with what a row of the class has of it by its own names: the positions among `names` of the
+references it reads (`reads`, each once) and the names it reads that are none of them (`others`); its nodes outside
+the references to the class's names (`fixedNodes`) and each such reference's position and own nodes (`occurrences`:
+a row's value has its own reference there, of other subscripts and so of another number of nodes, `shapedNodes`);
+`countable` false where such a reference has a reference inside its subscripts (a row's nodes are counted on its
+value written then). `shapes`, `variables`: the references a row's names are written by (`renamed`). `folded`: the
+class value of its arithmetic folded (itself where folding leaves it), once asked (`foldedValue`).
+"""
+mutable struct ClassValue
+  const value::IR.Expression
+  const names::Vector{Symbol}
+  const shapes::EquationShapes
+  const variables::IR.VariableSet
+  const reads::Vector{Int}
+  const others::Vector{Symbol}
+  const fixedNodes::Int
+  const occurrences::Vector{Tuple{Int, Int}}
+  const countable::Bool
+  folded::Union{Nothing, ClassValue}
+end
+
+function ClassValue(value::IR.Expression, names::Vector{Symbol}, shapes::EquationShapes, variables::IR.VariableSet)::ClassValue
+  local reads::Vector{Int} = Int[]
+  local others::Vector{Symbol} = Symbol[]
+  IR.foreachExp(value) do x::IR.Expression
+    x isa IR.CREF || return nothing
+    local k::Int = IR.shapePosition(names, x.cref.name)
+    k == 0 ? (x.cref.name in others || push!(others, x.cref.name)) : (k in reads || push!(reads, k))
+    nothing
+  end
+  local occurrences::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[]
+  local (fixed::Int, countable::Bool) = classNodes!(occurrences, names, value)
+  return ClassValue(value, names, shapes, variables, reads, others, fixed, occurrences, countable, nothing)
+end
+
+"""
+The nodes of `e` outside its references to `names` (as `expressionLargerThan` counts them: the subscripts'
+expressions too), each such reference's position and own nodes onto `occurrences`; and whether none of them has a
+reference inside its subscripts (`ClassValue`).
+"""
+function classNodes!(occurrences::Vector{Tuple{Int, Int}}, names::Vector{Symbol}, @nospecialize(e::IR.Expression))::Tuple{Int, Bool}
+  if e isa IR.CREF
+    local k::Int = IR.shapePosition(names, e.cref.name)
+    if k != 0
+      push!(occurrences, (k, nodesUpTo(e, typemax(Int) - 1, 0)))
+      return (0, !any(c::IR.Expression -> IR.anyExp((@nospecialize(x::IR.Expression)) -> x isa IR.CREF, c), IR.children(e)))
+    end
+  end
+  local n::Int = 1
+  local countable::Bool = true
+  for c::IR.Expression in IR.children(e)
+    local (m::Int, ok::Bool) = classNodes!(occurrences, names, c)
+    n += m
+    countable = countable && ok
+  end
+  return (n, countable)
+end
+
+"The nodes of a reference to `cref` (as `expressionLargerThan` counts them): itself and its subscripts' expressions."
+function referenceNodes(cref::IR.ComponentRef)::Int
+  local n::Int = 1
+  for p::IR.CrefPart in cref.parts, s::IR.Subscript in p.subscripts
+    s isa IR.INDEX && (n += s.exp isa IR.INTEGER ? 1 : nodesUpTo(s.exp, typemax(Int) - 1, 0))
+    s isa IR.SLICE && (n += nodesUpTo(s.exp, typemax(Int) - 1, 0))
+  end
+  return n
+end
+
+"""
+    ShapedValue(class, names)
+
+A solved derivative's value not written: its row's class's value (`ClassValue`) with the row's own `names` (the k-th
+the class's k-th renamed). What the solve asks of a value is answered from the class and the names: what it reads
+(`readsAmong`), whether it is large (`valueIsLarge`), its shape (`valueShape!`). Written only where an expression is
+read (`valueExpression`): a value put into another, a row written. A heated rod of N cells had N values written,
+resolved, measured and compared, and none of them is in the solved model (its for-equation's body is solved once).
+"""
+struct ShapedValue
+  class::ClassValue
+  names::Vector{Symbol}
+end
+
+"A solved derivative's value: an expression, or its class's with its row's names (`ShapedValue`)."
+const DerivativeValue = Union{IR.Expression, ShapedValue}
+
+"""
+    shapedNodes(v, cap) -> Int
+
+The nodes of the shaped value `v` written (`valueExpression`), counted until over `cap`, without writing it: its
+class's outside the references to the class's names, and at each such reference the row's own reference's (the
+class's own where the row's name is the class's: `renamed` keeps that node).
+"""
+function shapedNodes(v::ShapedValue, cap::Int)::Int
+  local c::ClassValue = v.class
+  c.countable || return nodesUpTo(valueExpression(v), cap, 0)
+  local n::Int = c.fixedNodes
+  for (k::Int, own::Int) in c.occurrences
+    n > cap && return n
+    n += v.names[k] === c.names[k] ? own : referenceNodes(referenceOf(v.names[k], c.shapes, c.variables))
+  end
+  return n
+end
+
+"The solved value `v` as an expression: a shaped one written, its class's with the row's names (`renamed`)."
+function valueExpression(@nospecialize(v::DerivativeValue))::IR.Expression
+  v isa ShapedValue || return v::IR.Expression
+  local c::ClassValue = v.class
+  return renamed(c.value, c.names, v.names, c.shapes, c.variables)
+end
+
+"Whether the solved value `v` is larger than `SUBSTITUTED_VALUE_NODE_LIMIT` nodes: not put into the equations that read it."
+valueIsLarge(@nospecialize(v::DerivativeValue))::Bool =
+  v isa ShapedValue ? shapedNodes(v, SUBSTITUTED_VALUE_NODE_LIMIT) > SUBSTITUTED_VALUE_NODE_LIMIT :
+  expressionLargerThan(v::IR.Expression, SUBSTITUTED_VALUE_NODE_LIMIT)
+
+"The names of `among` the solved value `v` reads; `NO_READS` (never changed) for none of a shaped one."
+function readsAmong(@nospecialize(v::DerivativeValue), among::Union{Set{Symbol}, AbstractDict{Symbol}})::Set{Symbol}
+  if v isa ShapedValue
+    local out::Set{Symbol} = NO_READS
+    for k::Int in v.class.reads
+      local n::Symbol = v.names[k]
+      isAmong(among, n) || continue
+      out === NO_READS && (out = Set{Symbol}())
+      push!(out, n)
+    end
+    for n::Symbol in v.class.others
+      isAmong(among, n) || continue
+      out === NO_READS && (out = Set{Symbol}())
+      push!(out, n)
+    end
+    return out
+  end
+  local r::Set{Symbol} = Set{Symbol}()
+  IR.foreachExp((@nospecialize(x::IR.Expression)) -> (x isa IR.CREF && isAmong(among, x.cref.name) && push!(r, x.cref.name); nothing), v::IR.Expression)
+  return r
+end
+
+"Whether `n` is of the set, or a key of the table, `among` (`readsAmong`)."
+isAmong(among::Set{Symbol}, n::Symbol)::Bool = n in among
+isAmong(among::AbstractDict{Symbol}, n::Symbol)::Bool = haskey(among, n)
+
+"No names read (`readsAmong`); never changed."
+const NO_READS = Set{Symbol}()
+
+"""
+The shaped value `v` with its arithmetic folded (`foldTree`): its class's value folded once (`ClassValue.folded`),
+with the row's names. Folding compares references and reads no name, so a row's folded value is its class's renamed.
+"""
+function foldedValue(v::ShapedValue)::ShapedValue
+  local c::ClassValue = v.class
+  if c.folded === nothing
+    local folded::IR.Expression = foldTree(c.value)
+    c.folded = folded == c.value ? c : ClassValue(folded, c.names, c.shapes, c.variables)
+  end
+  local f::ClassValue = c.folded::ClassValue
+  return f === c ? v : ShapedValue(f, v.names)
+end
+
+"""
     ShapeSolutions()
 
 What the derivative solve found for a shape class (`Evaluation.ShapeClass`) once, for every unwritten equation of it:
 whether the class reads `homotopy`; by a reference's position among the class's names, the partial derivative of its
 first equation by that reference (`nothing`: none) and that equation solved for the reference through it
-(`solvedValue`). A row's are these with its own names (`renamed`): differentiating and solving read an equation's
+(`solvedValue`, a `ClassValue`). A row's are these with its own names (`renamed`, `ShapedValue`): differentiating and solving read an equation's
 form, not its names. `edges`: of a partial derivative that reads no reference (EngineV6: 9325 of 11031), the edge
 every row of the class has (`derivativeEdgeOf` once; its equation 0, no others), or `nothing` for none.
 """
 struct ShapeSolutions
   homotopy::IdDict{ShapeClass, Bool}
   coefficients::Dict{Tuple{ShapeClass, Int}, Union{Nothing, IR.Expression}}
-  values::Dict{Tuple{ShapeClass, Int}, IR.Expression}
+  values::Dict{Tuple{ShapeClass, Int}, ClassValue}
   edges::Dict{Tuple{ShapeClass, Int}, Union{Nothing, DerivativeEdge}}
 end
 
 ShapeSolutions() = ShapeSolutions(IdDict{ShapeClass, Bool}(), Dict{Tuple{ShapeClass, Int}, Union{Nothing, IR.Expression}}(),
-                                  Dict{Tuple{ShapeClass, Int}, IR.Expression}(), Dict{Tuple{ShapeClass, Int}, Union{Nothing, DerivativeEdge}}())
+                                  Dict{Tuple{ShapeClass, Int}, ClassValue}(), Dict{Tuple{ShapeClass, Int}, Union{Nothing, DerivativeEdge}}())
 
 "A coefficient at most this large at given start values is 0: not solved through."
 const ZERO_PIVOT = 1e-12
@@ -388,16 +550,16 @@ function shapeEdges!(made::Vector{DerivativeEdge}, reads::Vector{Int}, i::Int, s
 end
 
 """
-    matchedValue(equations, e, d, coefficient, literalCoefficients, shapes, byShape, variables, functions) -> Expression
+    matchedValue(equations, e, d, coefficient, literalCoefficients, shapes, byShape, variables, functions) -> DerivativeValue
 
 The equation of the edge `e` solved for the derivative unknown `d` through `coefficient` of its coefficient
-(`solvedValue`); one of a shape (`shapes`; unwritten or written) as its class's (`ShapeSolutions`) with its own names,
-where its coefficient is its class's (`coefficient` the identity, not a literal value per row) and each of its names
-has a reference (`referenceOf`); else the equation, written.
+(`solvedValue`); one of a shape (`shapes`; unwritten or written) as its class's (`ShapeSolutions`) with its own names
+(a `ShapedValue`, not written), where its coefficient is its class's (`coefficient` the identity, not a literal value
+per row) and each of its names has a reference (`referenceOf`); else the equation, written, solved.
 """
 function matchedValue(equations::Vector{IR.Equation}, e::DerivativeEdge, d::Symbol, coefficient::Function,
                       literalCoefficients::Bool, shapes::Union{Nothing, EquationShapes}, byShape::ShapeSolutions,
-                      variables::IR.VariableSet, functions::Dict{Symbol, IR.ModelicaFunction})::IR.Expression
+                      variables::IR.VariableSet, functions::Dict{Symbol, IR.ModelicaFunction})::DerivativeValue
   local j::Int = e.equation
   if shapes !== nothing && coefficient === identity && !(literalCoefficients && e.constant)
     local shape::Union{Nothing, EquationShape} = isassigned(equations, j) ? shapeOf!(shapes, equations[j]) : shapeAt!(shapes, equations, j)
@@ -408,10 +570,11 @@ function matchedValue(equations::Vector{IR.Equation}, e::DerivativeEdge, d::Symb
       if !haskey(byShape.values, key)
         local head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes} =
           isassigned(equations, j) ? (equations[j].ty, equations[j].source, equations[j].attributes) : rowHead(shapes.sources[equations], j)
-        byShape.values[key] = solvedValue(classEquation(class, head), class.names[k],
-                                          classCoefficient!(byShape, class, k, head, functions)::IR.Expression)
+        byShape.values[key] = ClassValue(solvedValue(classEquation(class, head), class.names[k],
+                                                     classCoefficient!(byShape, class, k, head, functions)::IR.Expression),
+                                         class.names, shapes, variables)
       end
-      return renamed(byShape.values[key], class.names, shape.names, shapes, variables)
+      return ShapedValue(byShape.values[key], shape.names)
     end
   end
   return solvedValue(equationAt!(shapes, equations, j)::IR.SCALAR_EQUATION, d, coefficient(e.coefficient))
@@ -566,32 +729,39 @@ end
 const SUBSTITUTED_VALUE_NODE_LIMIT = 40
 
 """
-    resolvedValues(values) -> Dict{Symbol, Expression}
+    resolvedValues(values) -> Dict{Symbol, DerivativeValue}
 
 Each solved derivative's value with the other solved derivatives it reads replaced by theirs, in
 turn (in dependency order, no recursion: alias chains can be long): a value in variables that are
 not solved derivatives. Derivatives that depend on each other in a cycle (`der(a) + der(b) = f`,
 `der(a) - der(b) = g` solved one each), and those that read one, are not resolved: left out,
 they stay unknowns. A value larger than `SUBSTITUTED_VALUE_NODE_LIMIT` nodes stays a reference
-in the values that read it, as does one of `kept`.
+in the values that read it, as does one of `kept`. A value not written (`ShapedValue`) that no value is put into
+stays so, its class's value folded (`foldedValue`).
 """
-function resolvedValues(values::Dict{Symbol, IR.Expression}; kept::Set{Symbol} = Set{Symbol}())::Dict{Symbol, IR.Expression}
+function resolvedValues(values::Dict{Symbol, <:DerivativeValue}; kept::Set{Symbol} = Set{Symbol}())::Dict{Symbol, DerivativeValue}
   local reads = Dict{Symbol, Set{Symbol}}()
   for (d, value) in values
-    local r = Set{Symbol}()
-    IR.foreachExp(x -> (x isa IR.CREF && haskey(values, x.cref.name) && push!(r, x.cref.name); nothing), value)
-    reads[d] = r
+    reads[d] = readsAmong(value, values)
   end
-  local readers = Dict{Symbol, Vector{Symbol}}(d => Symbol[] for d in keys(values))
-  foreach(((d, r),) -> foreach(x -> push!(readers[x], d), r), reads)
+  local readers = Dict{Symbol, Vector{Symbol}}()
+  for (d, r) in reads, x in r
+    push!(get!(() -> Symbol[], readers, x), d)
+  end
   local pending = Dict{Symbol, Int}(d => length(r) for (d, r) in reads)
   local ready = sort!([d for (d, n) in pending if n == 0])
-  local resolved = Dict{Symbol, IR.Expression}()
+  local resolved = Dict{Symbol, DerivativeValue}()
   while !isempty(ready)
     local d = popfirst!(ready)
-    resolved[d] = foldTree(IR.mapExp(x -> (x isa IR.CREF && haskey(resolved, x.cref.name) && !(x.cref.name in kept)) ?
-                                          substitutable(x, resolved[x.cref.name]) : x, values[d]))
-    for r in readers[d]
+    local value::DerivativeValue = values[d]
+    if value isa ShapedValue && all(n::Symbol -> n in kept, reads[d])
+      #= no value put into it: its class's value folded, not written =#
+      resolved[d] = foldedValue(value)
+    else
+      resolved[d] = foldTree(IR.mapExp(x -> (x isa IR.CREF && haskey(resolved, x.cref.name) && !(x.cref.name in kept)) ?
+                                            substitutable(x, resolved[x.cref.name]) : x, valueExpression(value)))
+    end
+    for r in get(readers, d, NO_READERS)
       pending[r] -= 1
       pending[r] == 0 && push!(ready, r)
     end
@@ -599,9 +769,12 @@ function resolvedValues(values::Dict{Symbol, IR.Expression}; kept::Set{Symbol} =
   return resolved
 end
 
-"`value` in the place of the reference `ref` where it is small enough to copy (`SUBSTITUTED_VALUE_NODE_LIMIT`), else `ref`."
-substitutable(ref::IR.CREF, value::IR.Expression)::IR.Expression =
-  expressionLargerThan(value, SUBSTITUTED_VALUE_NODE_LIMIT) ? ref : value
+"No readers (`resolvedValues`); never changed."
+const NO_READERS = Symbol[]
+
+"`value` in the place of the reference `ref` where it is small enough to copy (`valueIsLarge`), else `ref`."
+substitutable(ref::IR.CREF, @nospecialize(value::DerivativeValue))::IR.Expression =
+  valueIsLarge(value) ? ref : valueExpression(value)
 
 """
     solveThroughSolved!(solved, equationOf, graph, partition, unknowns, functions, start)
@@ -619,20 +792,21 @@ inputs: `derivativeFunctionCall`) reads der(h); left the solver's, der(p) of R13
 the unknowns whose values were put into its equation (their values as matched, `solved` at that time). `shapes`:
 the shape table of the partition's unwritten equations (`derivativeEdges`): those read are written.
 """
-function solveThroughSolved!(solved::Dict{Symbol, IR.Expression}, equationOf::Dict{Symbol, Int},
+function solveThroughSolved!(solved::Dict{Symbol, DerivativeValue}, equationOf::Dict{Symbol, Int},
                              graph::DerivativeGraph, partition::IR.Partition, unknowns::Set{Symbol},
                              functions::Dict{Symbol, IR.ModelicaFunction}, start::StartValues;
                              shapes::Union{Nothing, EquationShapes} = nothing)::Dict{Symbol, Set{Symbol}}
   local through::Dict{Symbol, Set{Symbol}} = Dict{Symbol, Set{Symbol}}()
-  local readsOf = v -> (local r = Set{Symbol}(); IR.foreachExp(x -> (x isa IR.CREF && x.cref.name in unknowns && push!(r, x.cref.name); nothing), v); r)
+  local readsOf = (@nospecialize(v::DerivativeValue)) -> readsAmong(v, unknowns)
   #= `d` from equation `i` with the values of `others` put in: its value, or nothing =#
   local solveFrom = (d, i, others) -> begin
     local eq = equationAt!(shapes, partition.equations, i)
     eq isa IR.SCALAR_EQUATION || return nothing
     local insert = (@nospecialize(x::IR.Expression)) ->
-                     (x isa IR.CREF && x.cref.name in others) ? solved[x.cref.name] : x
+                     (x isa IR.CREF && x.cref.name in others) ? valueExpression(solved[x.cref.name]) : x
     local substituted = IR.SCALAR_EQUATION(IR.mapExp(insert, eq.lhs), IR.mapExp(insert, eq.rhs), eq.ty, eq.source, eq.attributes)
-    local reads = readsOf(substituted)
+    local reads = Set{Symbol}()
+    IR.foreachExp(x -> (x isa IR.CREF && x.cref.name in unknowns && push!(reads, x.cref.name); nothing), substituted)
     (d in reads && !any(o -> o in reads, others)) || return nothing
     local c = partialDerivative(substituted, d, functions; derivativeCalls = true)
     (c === nothing || isZeroConstant(c) || isPiecewise(c)) && return nothing
@@ -644,6 +818,7 @@ function solveThroughSolved!(solved::Dict{Symbol, IR.Expression}, equationOf::Di
   #= cycles of two =#
   for a in sort!(collect(keys(solved)))
     local ra = readsOf(solved[a])
+    isempty(ra) && continue
     for b in sort!(collect(ra))
       (b !== a && haskey(solved, b) && a in readsOf(solved[b])) || continue
       local value = solveFrom(a, equationOf[a], Set([b]))
@@ -750,13 +925,13 @@ end
 What `solveDerivatives!` substitutes: each solved derivative unknown's value (`resolvedValues`), the equation it is
 solved from (its index in the partition), and the unknowns `solveThroughSolved!` solved, or solved again, from an
 equation with the values of others put in, each with those others. `solved`: the values before they were resolved,
-for `withKept`.
+for `withKept`. A value is an expression or, of a row read by its shape, not written (`ShapedValue`).
 """
 struct DerivativeSolution
-  resolved::Dict{Symbol, IR.Expression}
+  resolved::Dict{Symbol, DerivativeValue}
   equationOf::Dict{Symbol, Int}
   through::Dict{Symbol, Set{Symbol}}
-  solved::Dict{Symbol, IR.Expression}
+  solved::Dict{Symbol, DerivativeValue}
 end
 
 """
@@ -803,7 +978,7 @@ function derivativeSolution(model::IR.Model, partition::IR.Partition;
   for u::Int in matching.order
     matched[graph.names[u]] = matching.edgeOf[u]
   end
-  local solved = Dict{Symbol, IR.Expression}()
+  local solved = Dict{Symbol, DerivativeValue}()
   local equationOf = Dict{Symbol, Int}()
   for (d::Symbol, k::Int) in matched
     local e::DerivativeEdge = graph.edges[k]
@@ -831,18 +1006,19 @@ defined by their equations whose values are not put in (`withKept`; the array fo
 function substituteDerivatives!(partition::IR.Partition, solution::DerivativeSolution, variables::IR.VariableSet;
                                 shapes::Union{Nothing, EquationShapes} = nothing,
                                 substituted::BitVector = falses(0), kept::Set{Symbol} = Set{Symbol}())::Vector{Symbol}
-  local definedValues::Dict{Symbol, IR.Expression} = solution.resolved
+  local definedValues::Dict{Symbol, DerivativeValue} = solution.resolved
   local definitions::Dict{Int, Symbol} = Dict{Int, Symbol}(solution.equationOf[d] => d for d in keys(definedValues))
   #= the values put into the other equations: all but the kept ones' =#
-  local resolved::Dict{Symbol, IR.Expression} =
-    isempty(kept) ? definedValues : Dict{Symbol, IR.Expression}(d => v for (d, v) in definedValues if !(d in kept))
+  local resolved::Dict{Symbol, DerivativeValue} =
+    isempty(kept) ? definedValues : Dict{Symbol, DerivativeValue}(d => v for (d, v) in definedValues if !(d in kept))
   local substitute = (@nospecialize(x::IR.Expression)) ->
                        (x isa IR.CREF && haskey(resolved, x.cref.name)) ? substitutable(x, resolved[x.cref.name]) : x
   local equations::Vector{IR.Equation} = partition.equations
   local source::Union{Nothing, RowSource} = rowSource(shapes, equations)
   local rows::Union{Nothing, SubstitutedRows} = source === nothing ? nothing :
     SubstitutedRows(Vector{EquationShape}(undef, length(equations)), Dict{SubstitutionKey, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}(),
-                    Dict{Symbol, Union{Nothing, EquationShape}}(), EquationShapes())
+                    Dict{Symbol, Union{Nothing, EquationShape}}(), EquationShapes(),
+                    IdDict{ClassValue, Union{Nothing, Tuple{EquationShape, Vector{Int}}}}())
   for i::Int in eachindex(equations)
     local d::Union{Nothing, Symbol} = get(definitions, i, nothing)
     local key::Union{Nothing, Tuple{SubstitutionKey, Vector{Symbol}}} = nothing
@@ -851,7 +1027,7 @@ function substituteDerivatives!(partition::IR.Partition, solution::DerivativeSol
       if d !== nothing
         key = head[1] isa IR.T_REAL ? substitutionKey(rows::SubstitutedRows, nothing, Symbol[d], d, definedValues, variables, shapes::EquationShapes, head) : nothing
         (key !== nothing && keptSubstituted!(rows::SubstitutedRows, key, i)) && (substituted[i] = true; continue)
-        equations[i] = IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), definedValues[d], IR.T_REAL(), head[2], head[3])
+        equations[i] = IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), valueExpression(definedValues[d]), IR.T_REAL(), head[2], head[3])
         key === nothing || learnSubstituted!(rows::SubstitutedRows, key, equations[i], shapes::EquationShapes)
         continue
       end
@@ -868,7 +1044,7 @@ function substituteDerivatives!(partition::IR.Partition, solution::DerivativeSol
     end
     local eq::IR.Equation = equations[i]
     equations[i] = d === nothing ? IR.mapEquation!(substitute, eq) :
-      IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), definedValues[d], IR.T_REAL(), eq.source, eq.attributes)
+      IR.SCALAR_EQUATION(IR.CREF(variables[d].cref, IR.T_REAL()), valueExpression(definedValues[d]), IR.T_REAL(), eq.source, eq.attributes)
     key === nothing || learnSubstituted!(rows::SubstitutedRows, key, equations[i], shapes::EquationShapes)
   end
   #= the rows kept unwritten stood for by their substituted shapes (`DerivedRows`) =#
@@ -892,21 +1068,44 @@ const SubstitutionKey = Tuple{Union{Nothing, ShapeClass}, Vector{Int}, Vector{Sh
 The rows `substituteDerivatives!` keeps unwritten: by row its shape (`shapes`: substituted, or the row's own where it
 reads no solved derivative), the class and the slots of each key (`SubstitutionKey`; `nothing`: its rows written),
 the shapes of the solved derivatives' values (`valueShapes`, by name; `nothing`: none), in a table of their own
-(`values`). MSL EngineV6: the final check wrote 1152 rows to put values in, one element at a time.
+(`values`); of a value not written (`ShapedValue`) its class's shape and the positions of that shape's names among
+the class's (`classValues`), so its own shape is those names of its row. MSL EngineV6: the final check wrote 1152
+rows to put values in, one element at a time.
 """
 struct SubstitutedRows
   shapes::Vector{EquationShape}
   classes::Dict{SubstitutionKey, Union{Nothing, Tuple{ShapeClass, Vector{Int}}}}
   valueShapes::Dict{Symbol, Union{Nothing, EquationShape}}
   values::EquationShapes
+  classValues::IdDict{ClassValue, Union{Nothing, Tuple{EquationShape, Vector{Int}}}}
 end
 
 "The shape of the solved value of `n` (as the right side of `0 = value`), once; `nothing` for none."
-function valueShape!(rows::SubstitutedRows, n::Symbol, resolved::Dict{Symbol, IR.Expression},
+function valueShape!(rows::SubstitutedRows, n::Symbol, resolved::Dict{Symbol, DerivativeValue},
                      head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes})::Union{Nothing, EquationShape}
   haskey(rows.valueShapes, n) && return rows.valueShapes[n]
-  local shape::Union{Nothing, EquationShape} =
-    shapeOf!(rows.values, IR.SCALAR_EQUATION(IR.REAL(0.0), resolved[n], IR.T_REAL(), head[2], head[3]))
+  local value::DerivativeValue = resolved[n]
+  local shape::Union{Nothing, EquationShape} = nothing
+  if value isa ShapedValue
+    #= its class's shape, once a class; the row's names at the positions of that shape's =#
+    local c::ClassValue = value.class
+    if !haskey(rows.classValues, c)
+      local of::Union{Nothing, EquationShape} =
+        shapeOf!(rows.values, IR.SCALAR_EQUATION(IR.REAL(0.0), c.value, IR.T_REAL(), head[2], head[3]))
+      rows.classValues[c] = of === nothing ? nothing : (of, Int[IR.shapePosition(c.names, m) for m in of.names])
+    end
+    local found::Union{Nothing, Tuple{EquationShape, Vector{Int}}} = rows.classValues[c]
+    if found !== nothing
+      local (classShape::EquationShape, positions::Vector{Int}) = found
+      local own::Vector{Symbol} = Vector{Symbol}(undef, length(positions))
+      for (t::Int, k::Int) in enumerate(positions)
+        own[t] = k == 0 ? classShape.names[t] : value.names[k]
+      end
+      shape = EquationShape(classShape.class, own, classShape.lhs, classShape.rhs)
+    end
+  else
+    shape = shapeOf!(rows.values, IR.SCALAR_EQUATION(IR.REAL(0.0), value::IR.Expression, IR.T_REAL(), head[2], head[3]))
+  end
   rows.valueShapes[n] = shape
   return shape
 end
@@ -920,7 +1119,7 @@ derivative, then a value's names where it is put in, its own where not (`substit
 no shape or a name no reference to name it by (`referenceOf`): the row is written.
 """
 function substitutionKey(rows::SubstitutedRows, class::Union{Nothing, ShapeClass}, names::Vector{Symbol},
-                         d::Union{Nothing, Symbol}, resolved::Dict{Symbol, IR.Expression}, variables::IR.VariableSet,
+                         d::Union{Nothing, Symbol}, resolved::Dict{Symbol, DerivativeValue}, variables::IR.VariableSet,
                          shapes::EquationShapes, head::Tuple{IR.ModelicaType, IR.Source, IR.EquationAttributes})::Union{Nothing, Tuple{SubstitutionKey, Vector{Symbol}}}
   local positions::Vector{Int} = Int[]
   local classes::Vector{ShapeClass} = ShapeClass[]
@@ -939,7 +1138,7 @@ function substitutionKey(rows::SubstitutedRows, class::Union{Nothing, ShapeClass
     if d !== nothing
       push!(list, n)
       append!(list, value.names)
-    elseif expressionLargerThan(resolved[n], SUBSTITUTED_VALUE_NODE_LIMIT)
+    elseif valueIsLarge(resolved[n])
       push!(list, n)
     else
       append!(list, value.names)

@@ -586,7 +586,7 @@ function smallTargets(templates::Dict{Symbol, SolvedTemplate}, namesOf::Dict{Sym
     local piece::Bool = haskey(namesOf, target)
     local elementNames::Vector{Symbol} = piece ? namesOf[target] : haskey(E.elements, target) ? E.elements[target] : Symbol[target]
     (piece && any(d::Symbol -> d in kept, elementNames)) && continue
-    all(d::Symbol -> haskey(solution.resolved, d) && !expressionLargerThan(solution.resolved[d], SUBSTITUTED_VALUE_NODE_LIMIT), elementNames) &&
+    all(d::Symbol -> haskey(solution.resolved, d) && !valueIsLarge(solution.resolved[d]), elementNames) &&
       push!(small, target)
   end
   return small

@@ -1164,6 +1164,33 @@ end
     end
   end
 
+  @testset "derivative values by class: a row's value its class's with its names, not written (ShapedValue)" begin
+    #= the derivative solve of an element view with unwritten rows: a matched row's value is its class's value and the
+       row's names; what the solve asks of it (its size, what it reads, its folded form) is answered without writing
+       it, as of the expression written =#
+    local shaped::Int = 0
+    for name in ("InertiaArray", "PendulumArray", "ComponentPendulums", "PendulumGrid")
+      local m::_IRM.Model = _irArrayUnreduced(name)
+      _IRd.reduceIndexArrays!(m)
+      local view::_IRd.Scalarized = _IRd.scalarizeArrays(_IRd.workingModel(m); cache = _IRd.ScalarCache(), rows = _Ev.EquationShapes())
+      local solution::_IRd.DerivativeSolution =
+        _IRd.derivativeSolution(view.model, view.model.continuous[1]; literalCoefficients = false, shapes = view.elements.rows)
+      local unknowns::Set{Symbol} = Set{Symbol}(v.name for v in view.model.variables if _IRd.isDerivativeUnknown(v))
+      for values in (solution.solved, solution.resolved), (d, v) in values
+        v isa _IRd.ShapedValue || continue
+        shaped += 1
+        local written::_IRM.Expression = _IRd.valueExpression(v)
+        local reads::Set{Symbol} = Set{Symbol}()
+        _IRM.foreachExp(x -> (x isa _IRM.CREF && x.cref.name in unknowns && push!(reads, x.cref.name); nothing), written)
+        @test _IRd.shapedNodes(v, typemax(Int) - 1) == OMBackend.Passes.nodesUpTo(written, typemax(Int) - 1, 0)
+        @test _IRd.valueIsLarge(v) == OMBackend.Passes.expressionLargerThan(written, _IRd.SUBSTITUTED_VALUE_NODE_LIMIT)
+        @test _IRd.readsAmong(v, unknowns) == reads
+        @test _IRd.foldTree(written) == _IRd.valueExpression(_IRd.foldedValue(v))
+      end
+    end
+    @test shaped >= 20
+  end
+
   @testset "derivative arrays solved in pieces: a piece's value put in, one-element pieces rolled (rolledTemplate!)" begin
     #= a chain of 4 masses on rigid rods: the rods' flange derivatives are solved one element per connection equation
        (`\$DER.r.a.s[k] = m[k].v`), a piece each, and read by for-equations at another piece per iteration. Rods in
