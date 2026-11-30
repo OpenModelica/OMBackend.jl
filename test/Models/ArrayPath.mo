@@ -2822,6 +2822,14 @@ package ArrayPath
     end when;
   end TableRounded;
 
+  model TableSection "TableRounded with an initial algorithm section: the early initial pass left out the table's initial when, its next event started at 0 and k at 0 (Buildings Utilities.Diagnostics.AssertEquality's section); k = -1 from the start, x(1) = 0"
+    extends TableRounded;
+    parameter Real tw(fixed = false);
+    Real z = if time >= tw then 1 else 0;
+  initial algorithm
+    tw := 0.5;
+  end TableSection;
+
   model TablePeriodic "a table of linear segments, periodic, a time event at every row (Buildings VDI6007 TestCase1's reference): its value calls read the C object's event interval; u = 2 t before t = 0.5, read after the run"
     parameter TimeTable tableID = TimeTable("NoName", "NoName", [0, 0; 0.5, 1; 1, 0], 0.0, {2}, 1, 3, 0.0, 1, false, ",", 0);
     discrete Real nextTimeEvent(start = 0, fixed = true);

@@ -33,6 +33,13 @@ end
   local sol = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableRounded"); tspan = (0.0, 1.0))
   @test OMBackend.variableValues(sol, "k")[1] == -1
   @test OMBackend.variableValues(sol, "x")[end] ≈ 0.0 atol = 1e-6
+  #= With an initial algorithm section the early pass left out the table's initial when: k(0) = 0, x(1) = 0.5. =#
+  local (fmS, cacheS) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableSection",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmS; functionList = OMFrontend.cacheToFunctionList(cacheS))
+  local solS = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableSection"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(solS, "k")[1] == -1
+  @test OMBackend.variableValues(solS, "x")[end] ≈ 0.0 atol = 1e-6
   local (fmP, cacheP) = OMFrontend.instantiateSCodeToFM("ArrayPath.TablePeriodic",
                                                         OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
   OMBackend.translate(fmP; functionList = OMFrontend.cacheToFunctionList(cacheP))

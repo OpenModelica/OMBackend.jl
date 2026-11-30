@@ -380,16 +380,18 @@ _expMentionsTime(@nospecialize(e::SC.Exp))::Bool = SC.anyExp(_isTimeCref, e)
 
 """
 The initial algorithms the early pass runs: the sections (`initial algorithm`, an
-algorithm's `when initial()`), else the other initial arms; less those reading a derivative:
+algorithm's `when initial()`) and the other initial arms; less those reading a derivative:
 der() reads the problem, which the early pass runs before. A section reading one is refused
 (generateInitialAlgorithmEarlyFunction); the other initial arms the runtime pass runs
-(_initialDerivativeReads). Not the sections the runtime pass runs (_lateSections).
+(_initialDerivativeReads). Not the sections the runtime pass runs (_lateSections). The other
+arms were left out where a model had a section: a table's first next event (MSL CombiTimeTable's
+`when {time >= pre(nextTimeEvent), initial()}`) started at 0, and a floor of the table's output
+at the start was read with it (ArrayPath.TableSection: k(0) = 0 for -1).
 """
 function _earlyInitialAlgorithms(simCode::SC.SIM_CODE)::Vector{SC.INITIAL_ALGORITHM}
   local late = _lateSections(simCode)
-  local sections = any(ia -> ia.section && !(ia in late), simCode.initialAlgorithms) ?
-    filter(ia -> ia.section && !(ia in late), simCode.initialAlgorithms) : filter(ia -> !(ia in late), simCode.initialAlgorithms)
-  return any(_readsDerivative, sections) ? filter(!_readsDerivative, sections) : sections
+  local early = filter(ia -> !(ia in late), simCode.initialAlgorithms)
+  return any(_readsDerivative, early) ? filter(!_readsDerivative, early) : early
 end
 
 """
@@ -816,13 +818,16 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
   readsDer > 0 && OMBackend.unsupported("an initial algorithm reading der()", readsDer)
   local lhsNames = OrderedSet{String}()
   local rhsNames = OrderedSet{String}()
-  #= What the sections read (not the other initial arms, which the pass runs where a model has
-     no section). =#
+  #= What the sections read (not the other initial arms). =#
   local sectionReads = OrderedSet{String}()
-  for ia in _earlyInitialAlgorithms(simCode)
+  local early = _earlyInitialAlgorithms(simCode)
+  for ia in early
     _collectInitAlgNames!(lhsNames, rhsNames, ia)
     ia.section && _collectInitAlgNames!(OrderedSet{String}(), sectionReads, ia)
   end
+  #= With a section, an arm that throws (a call that fails before the initialization) gives up its
+     own values only, not the section's. =#
+  local guardArms = any(ia -> ia.section, early)
   local noEarlyPass = quote
     function __runInitialAlgorithmEarly!(t0::Float64 = 0.0)
       return Dict{Symbol, Float64}()
@@ -915,14 +920,19 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
   end
   local stmts = Expr[]
   local seenLHS = copy(lhsNames)
-  for ia in _earlyInitialAlgorithms(simCode)
+  for ia in early
     if ia.section
       for s in AlgorithmicCodeGeneration.inCodeView(() -> AlgorithmicCodeGeneration.generateStatements(ia.statements), simCode)
         push!(stmts, _qualifyInvokedFunctions(_renameAlgIdentifiers(s, renamedNames)))
       end
     else
-      foreach(op -> push!(stmts, _qualifyInvokedFunctions(_initialWhenOpToJuliaEarly(op, simCode, renamedNames, seenLHS))),
-              ia.statements)
+      local ops = Expr[_qualifyInvokedFunctions(_initialWhenOpToJuliaEarly(op, simCode, renamedNames, seenLHS))
+                       for op in ia.statements]
+      guardArms ? push!(stmts, :(try
+                                   $(ops...)
+                                 catch _e
+                                   OMBackend._fallback(_e, :initAlgEarlyArm; impact = :result)
+                                 end)) : append!(stmts, ops)
     end
   end
   #= A safety net: _earlyInitialAlgorithms leaves out the sections reading a derivative (der()
