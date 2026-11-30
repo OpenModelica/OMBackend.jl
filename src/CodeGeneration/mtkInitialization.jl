@@ -865,6 +865,14 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
       push!(prefetches, :(local $(Symbol("_alg_" * name)) = $(paramLit)))
       continue
     end
+    #= An external object or a record (a table's `tableID`): its module-level value
+       (createDataStructureAssignments). It was read as its start, 0.0, the table's call threw,
+       and the pass gave no values: the floors of a table's output started at 0 (Buildings CDL
+       Integers.Validation.Less, `reaToInt.y` 0 at t = 0 for -1). =#
+    if sv.varKind isa SC.DATA_STRUCTURE && sv.varKind.bindExp !== nothing
+      push!(prefetches, :(local $(Symbol("_alg_" * name)) = $(Symbol(sv.name))))
+      continue
+    end
     #= A String parameter (the MSL TraceSubstances sensors' `substanceName`;
        ReadRealMatrixFromFile's `file = loadResource(...)`): its literal, or the module-level
        value its binding gives (createStringParameterAssignments, as the runtime pass reads

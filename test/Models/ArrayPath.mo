@@ -2808,6 +2808,20 @@ package ArrayPath
     der(z) = tmax;
   end TableDrive;
 
+  model TableRounded "a table's constant segments (-1, then 1 from t = 0.5) rounded by integer(floor()) (Buildings CDL RealToInteger of a TimeTable), its time events from an initial when as MSL CombiTimeTable's: k = -1 from the start, x = integral of k = 0 at t = 1"
+    parameter TimeTable tableID = TimeTable("NoName", "NoName", [0, -1; 0.5, 1; 1, 1], 0.0, {2}, 3, 2, 0.0, 3, false, ",", 0);
+    discrete Real nextTimeEvent(start = 0, fixed = true);
+    Real u = timeTableValue(tableID, 1, time, nextTimeEvent, pre(nextTimeEvent));
+    Integer k = integer(floor(u + 0.5));
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = k;
+  algorithm
+    when {time >= pre(nextTimeEvent), initial()} then
+      nextTimeEvent := timeTableNextEvent(tableID, time);
+    end when;
+  end TableRounded;
+
   model TableIntegrator "a component holding its own table (MSL RadioButtonSource's BooleanTable)"
     parameter Real k = 1;
     parameter Real data[2, 2] = [0, 0; 1, 2];
