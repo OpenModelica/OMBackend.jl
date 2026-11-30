@@ -328,8 +328,9 @@ BodyLowering(initialValue::Bool, allowContinuous::Bool, where::String) = BodyLow
 
 The statements as straight-line statements (the previous backend's when operators): each
 assignment to the scalar variables it assigns, under the conditions of the if-statements it is
-in (`v := if c then e else v`), the for loops over constant ranges unrolled, an assert under
-its conditions. With the names of the variables assigned. `nothing` if the body cannot be so
+in (`v := if c then e else v`), the for loops over constant ranges unrolled, a while loop that
+bounds a counter unrolled (`appendWhile!`), an assert under its conditions. With the names of
+the variables assigned. `nothing` if the body cannot be so
 lowered (a for loop over a non-constant range, an assignment to a slice or to an expression);
 for a when body (`allowContinuous`) that is not supported.
 """
@@ -352,10 +353,95 @@ prepare(e::IR.Expression, iterValues::Dict{Symbol, Int}, lowering::BodyLowering)
 
 function appendBody!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, stmts::Vector{IR.Statement},
                      active::Union{Nothing, IR.Expression}, iterValues::Dict{Symbol, Int}, lowering::BodyLowering)::Bool
-  for s in stmts
-    appendStatement!(ops, assigned, s, active, iterValues, lowering) || return false
+  for (k::Int, s::IR.Statement) in enumerate(stmts)
+    local ok::Bool = s isa IR.WHILE_STATEMENT ?
+      appendWhile!(ops, assigned, s, view(stmts, 1:(k - 1)), active, iterValues, lowering) :
+      appendStatement!(ops, assigned, s, active, iterValues, lowering)
+    ok || return false
   end
   return true
+end
+
+"""
+A while-statement whose condition bounds a counter: its iterations as that many if-statements of its condition and
+body (`if c then body end if`, the conditions that read what the body assigns evaluated into temporaries as an
+if-statement's). The counter: a conjunct of the condition `i < n` or `i <= n` (or `n > i`, `n >= i`), `n` an Integer
+literal or a parameter bound to one, `i` assigned an Integer literal before the loop in the same statements and
+incremented by one at the top level of the body (`i := i + 1`), assigned nowhere else in it (Buildings Templates
+TrueArrayConditional: `while iTru < u and iIdx <= nin loop ... iIdx := iIdx + 1;`). Before, every while-statement
+of an algorithm section was dropped: its variables kept their start values. Another one still is.
+"""
+function appendWhile!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, s::IR.WHILE_STATEMENT,
+                      before::AbstractVector{IR.Statement}, active::Union{Nothing, IR.Expression},
+                      iterValues::Dict{Symbol, Int}, lowering::BodyLowering)::Bool
+  local n::Union{Nothing, Int} = whileIterations(s, before, iterValues, lowering)
+  n === nothing && return appendStatement!(ops, assigned, s, active, iterValues, lowering)
+  local iteration::IR.IF_STATEMENT = IR.IF_STATEMENT(IR.StatementBranch[IR.StatementBranch(s.condition, s.body)],
+                                                     IR.Statement[], s.source)
+  for _ in 1:n
+    appendStatement!(ops, assigned, iteration, active, iterValues, lowering) || return false
+  end
+  return true
+end
+
+"The most iterations the while-statement `s` makes (`appendWhile!`); `nothing` if its condition bounds no counter."
+function whileIterations(s::IR.WHILE_STATEMENT, before::AbstractVector{IR.Statement}, iterValues::Dict{Symbol, Int},
+                         lowering::BodyLowering)::Union{Nothing, Int}
+  local counts::Dict{Symbol, Int} = assignmentCounts(s.body)
+  local best::Union{Nothing, Int} = nothing
+  for c::IR.Expression in conjuncts(s.condition)
+    c isa IR.RELATION || continue
+    local (i, bound, strict) =
+      c.op === IR.LESS ? (c.exp1, c.exp2, true) : c.op === IR.LESSEQ ? (c.exp1, c.exp2, false) :
+      c.op === IR.GREATER ? (c.exp2, c.exp1, true) : c.op === IR.GREATEREQ ? (c.exp2, c.exp1, false) :
+      (nothing, nothing, false)
+    (i isa IR.CREF && all(p::IR.CrefPart -> isempty(p.subscripts), i.cref.parts)) || continue
+    local name::Symbol = i.cref.name
+    (get(counts, name, 0) == 1 && incrementsByOne(name, s.body)) || continue
+    local n::Union{Nothing, Int} = boundInteger(prepare(bound, iterValues, lowering), lowering)
+    local start::Union{Nothing, Int} = counterStart(name, before, iterValues, lowering)
+    (n === nothing || start === nothing) && continue
+    local m::Int = max(0, (strict ? n - 1 : n) - start + 1)
+    best = best === nothing ? m : min(best, m)
+  end
+  return best
+end
+
+"`e` as an Integer: a literal (`foldInteger`) or a parameter of the section's variables bound to one (`nin`)."
+function boundInteger(e::IR.Expression, lowering::BodyLowering)::Union{Nothing, Int}
+  local v::Union{Nothing, Int} = foldInteger(e)
+  (v !== nothing || !(e isa IR.CREF) || lowering.temporaries === nothing) && return v
+  local p::Union{Nothing, IR.Variable} = get(lowering.temporaries.variables, e.cref.name, nothing)
+  (p === nothing || !IR.isParameter(p) || p.binding === nothing) && return nothing
+  return boundInteger(p.binding, lowering)
+end
+
+"The conjuncts of `e` (`a and b and c`: a, b, c)."
+conjuncts(e::IR.Expression)::Vector{IR.Expression} =
+  e isa IR.LBINARY && e.op === IR.AND ? vcat(conjuncts(e.exp1), conjuncts(e.exp2)) : IR.Expression[e]
+
+"Whether `body` has `name := name + 1` (or `1 + name`) at its top level."
+function incrementsByOne(name::Symbol, body::Vector{IR.Statement})::Bool
+  local isName = (e::IR.Expression) -> e isa IR.CREF && e.cref.name === name
+  return any(body) do st::IR.Statement
+    st isa IR.ASSIGNMENT && isName(st.lhs) && st.rhs isa IR.BINARY && st.rhs.op === IR.ADD &&
+      ((isName(st.rhs.exp1) && foldInteger(st.rhs.exp2) == 1) || (isName(st.rhs.exp2) && foldInteger(st.rhs.exp1) == 1))
+  end
+end
+
+"""
+The Integer literal the last top-level assignment of `name` in `before` gives it; `nothing` if there is none, it is not
+a literal, or a statement after it assigns `name`.
+"""
+function counterStart(name::Symbol, before::AbstractVector{IR.Statement}, iterValues::Dict{Symbol, Int},
+                      lowering::BodyLowering)::Union{Nothing, Int}
+  for k in length(before):-1:1
+    local st::IR.Statement = before[k]
+    (st isa IR.ASSIGNMENT && st.lhs isa IR.CREF && st.lhs.cref.name === name) &&
+      return foldInteger(prepare(st.rhs, iterValues, lowering))
+    haskey(assignmentCounts(IR.Statement[st]), name) && return nothing
+  end
+  return nothing
 end
 
 function appendStatement!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, s::IR.ASSIGNMENT,

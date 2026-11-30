@@ -27,4 +27,87 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
   equation
     y = if delaySignal then time >= t_next else false;
   end LateSection;
+
+  model SampleStep "a sample()'s when at the instant a relation turns true reads it true (Buildings Occupants: occupancy a BooleanStep, sampled every 120 s): p = 1 from 0.5"
+    Boolean occ = time >= 0.5;
+    discrete Real p(start = 0, fixed = true);
+  equation
+    when sample(0, 0.25) then
+      p = if occ then 1 else 0;
+    end when;
+  end SampleStep;
+
+  model PulseStart "an initial algorithm that reads time sets the discrete the initial equations read (CDL Logical.Sources.Pulse, Derivative's x = u - T*y_start/k): x = u = 1 at the start"
+    parameter Real t0(fixed = false);
+    discrete Boolean y;
+    Real u = if y then 1 else 0;
+    Real x;
+  initial algorithm
+    t0 := integer(time / 0.25) * 0.25;
+    y := time >= t0 and time < t0 + 0.125;
+    assert(t0 <= time, "t0 after the start");
+  initial equation
+    x = u;
+  equation
+    der(x) = (u - x) / 0.1;
+    when sample(t0, 0.25) then
+      y = true;
+    elsewhen sample(t0 + 0.125, 0.25) then
+      y = false;
+    end when;
+  end PulseStart;
+  model WhileIndex "a while loop bounded by a counter, its index an Integer through an if-expression of a sample()'s discrete (Buildings Templates TrueArrayConditional, uIdx from a CDL Integer Pulse): y1[1] from 0.25, y1[2] in its place from 0.5"
+    discrete Integer u(start = 0, fixed = true);
+    discrete Boolean p(start = false, fixed = true);
+    Integer k = if p then 2 else 1;
+    Integer idx[2] = {0, k};
+    Boolean y1[2];
+  protected
+    Integer iTru;
+    Integer iIdx;
+  equation
+    when sample(0.25, 10) then
+      u = 1;
+    end when;
+    when sample(0.5, 10) then
+      p = true;
+    end when;
+  algorithm
+    iTru := 0;
+    iIdx := 1;
+    y1 := fill(false, 2);
+    while iTru < u and iIdx <= 2 loop
+      if idx[iIdx] >= 1 and idx[iIdx] <= 2 then
+        y1[idx[iIdx]] := true;
+        iTru := iTru + 1;
+      end if;
+      iIdx := iIdx + 1;
+    end while;
+  end WhileIndex;
+
+  model InitialClear "a latch's clear held false by initial() at the initialization, its edge's input from a pulse's initial algorithm (Buildings Templates DisableDedicated): y = 1 until u falls at 0.7"
+    parameter Real t0(fixed = false);
+    discrete Boolean p;
+    Boolean u = time < 0.7;
+    Boolean a = not p;
+    Boolean e;
+    Boolean clr = if initial() then false else e;
+    Boolean y;
+  initial algorithm
+    t0 := integer(time / 1) * 1 + 0.5;
+    p := time >= t0 and time < t0 + 0.25;
+  initial equation
+    pre(a) = false;
+    y = not clr and u;
+  equation
+    e = edge(a);
+    when sample(t0, 1) then
+      p = true;
+    elsewhen sample(t0 + 0.25, 1) then
+      p = false;
+    end when;
+    when {clr, u} then
+      y = not clr and u;
+    end when;
+  end InitialClear;
 end SampleClusters;

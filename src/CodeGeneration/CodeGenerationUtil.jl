@@ -512,14 +512,18 @@ end
   `time - rhs`, even with a discrete operand: an edge-triggered ContinuousCallback rather than a
   level-triggered discrete callback that re-fires every step); a name the table does not have.
   Parameters are constants and discretes change at events only: a condition of those (`(tLH >
-  0 or tHL > 0) and change(x)`) is an event-driven discrete callback.
+  0 or tHL > 0) and change(x)`) is an event-driven discrete callback. So is what change(), edge()
+  and pre() read, whatever its kind (their argument is discrete-time, MLS 3.7.5): a lifted
+  if-expression's temporary (`ifEq_tmp`, Real, algebraic) that a discrete Integer became an alias
+  of (Buildings TrueArrayConditional's `change(uIdx[2])`, uIdx from a CDL Integer Pulse: lowered
+  as a zero crossing of `min(u, uIdx[1], ifEq_tmp0)` it never crossed, the algorithm never ran).
 """
 function isContinuousCondition(@nospecialize(cond::SC.Exp), simCode::SC.SIM_CODE)::Bool
   local names = SC.allCrefNames(cond)
   (length(names) == 1 && only(names) == "time") && return true
   local ht = simCode.stringToSimVarHT
   local continuous = false
-  for n in names
+  for n in _namesOutsideDiscreteOperators!(String[], cond)
     if n == "time" || !haskey(ht, n)
       continuous = true
       continue
@@ -528,6 +532,16 @@ function isContinuousCondition(@nospecialize(cond::SC.Exp), simCode::SC.SIM_CODE
     continuous = continuous || (!SC.isDiscrete(v) && !SC.isScalarParameter(v))
   end
   return continuous
+end
+
+"The names `e` reads outside change(), edge() and pre() (`isContinuousCondition`), pushed onto `out`."
+function _namesOutsideDiscreteOperators!(out::Vector{String}, @nospecialize(e::SC.Exp))::Vector{String}
+  (e isa SC.PRE || SC.isBuiltin(e, :change) || SC.isBuiltin(e, :edge) || SC.isBuiltin(e, :pre)) && return out
+  e isa SC.CrefExp && push!(out, SC.crefName(e.cref))
+  for c::SC.Exp in SC.children(e)
+    _namesOutsideDiscreteOperators!(out, c)
+  end
+  return out
 end
 
 """

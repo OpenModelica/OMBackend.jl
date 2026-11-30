@@ -941,7 +941,10 @@ tuple-valued call only, and read literals, iterators, parameters and discrete va
 and each discrete value (or pre() of one) among them one such an algorithm assigns. They run before the initial
 system, which reads what they assign (MSL Engine1b_analytic: `rodLength = length(rRod_ia)`, `length = rodLength`, then
 the initial equation `positiveBranch = selectBranch(length, ...)`; MSL Noise's `r_raw = generator.random(pre(state))`,
-read by Variance's `mu = u`). The others run after it.
+read by Variance's `mu = u`). The others run after it. They may read the start time (`parameterAlgorithms!`'s t),
+call integer() and check with assert(): CDL Logical.Sources.Pulse computes its first sample t0 and its output y from
+`time`; run after the initial system, a Derivative block's `x = u - T*y_start/k` read y false (CDL PID: D.y = 10
+at t = 0, omc 0).
 """
 function _parameterAlgorithms(g::Gen)::BitVector
   local early::BitVector = falses(length(g.initAlgs))
@@ -995,6 +998,9 @@ function _parameterAlgorithmBody!(acc::Vector{Ref}, body::Vector{Stmt}, g::Gen, 
       #= the local of a tuple-valued call, its outputs assigned from it: (cr, c0, c1) = f(...) (MSL
          Blocks.Continuous.Filter's coefficients, read by its steady-state initial equations der(x) = 0) =#
       _parameterAlgorithmReads!(acc, st.call)
+    elseif st isa SAssert
+      #= a check of what it computed (CDL Logical.Sources.Pulse's t0 <= time < t1) =#
+      _parameterAlgorithmReads!(acc, st.cond) && _parameterAlgorithmReads!(acc, st.msg)
     else
       false
     end
@@ -1007,7 +1013,8 @@ end
     _parameterAlgorithmReads!(acc, x) -> Bool
 
 The references the expression `x` of a parameter algorithm reads, into `acc`; false when `x` holds anything but
-literals, iterators, references, pre(), relations and operators other than sample() and initial(). Subscripts and the
+literals, time, iterators, references, pre(), relations, integer()/floor() and operators other than sample() and
+initial(). Subscripts and the
 operands of a relation are collected without that check.
 """
 function _parameterAlgorithmReads!(acc::Vector{Ref}, x::IR)::Bool
@@ -1024,7 +1031,10 @@ function _parameterAlgorithmReads!(acc::Vector{Ref}, x::IR)::Bool
   elseif x isa Op
     x.op in (:sample, :initial) && return false
     all(a::IR -> _parameterAlgorithmReads!(acc, a), x.args) || return false
-  elseif !(x isa Lit || x isa Slot)
+  elseif x isa EvFn
+    #= integer(), floor(): at the start no event =#
+    return _parameterAlgorithmReads!(acc, x.arg)
+  elseif !(x isa Lit || x isa Slot || x isa TimeIR)
     return false
   end
   return true

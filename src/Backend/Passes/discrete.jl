@@ -600,7 +600,9 @@ end
 One cluster of coupled discrete equations as a when-cluster: in topological order, the
 siblings read outside `pre()` inlined, an initial when-equation (`pre(member)` its start value,
 `initial()` true) and a when-equation on `change()` of the cluster's relations with a
-continuous operand (`initial()` false). A cluster without an event source stays equations,
+continuous operand (`initial()` kept: false after the initialization; the array code runs the cluster in its
+initialization too, where it is true: Buildings DisableDedicated's `clr = if initial() then false else edge(u)`, read
+false there, cleared the latch it starts). A cluster without an event source stays equations,
 but one with `edge()` or `change()` and a latch whose `pre()` reads come back (StateGraph's
 `localActive = pre(newActive)` through a Parallel): the event iteration evaluates a lifted
 cluster at every pass of every event.
@@ -637,7 +639,7 @@ function emitCluster!(out::Vector{IR.Equation}, cluster::Vector{Symbol}, candida
   local condition = isempty(relations) ? changeOfPreCondition(held) : changeCondition(relations)
   local folded = isempty(initialPre) ? members : union(members, initialPre)
   local initBody = IR.Statement[IR.ASSIGNMENT(lhs, replaceInitial(foldPreOfMembers(r, folded, starts), true), s) for (lhs, r, s) in body]
-  local runBody = IR.Statement[IR.ASSIGNMENT(lhs, replaceInitial(r, false), s) for (lhs, r, s) in body]
+  local runBody = IR.Statement[IR.ASSIGNMENT(lhs, r, s) for (lhs, r, s) in body]
   local source = body[1][3]
   push!(out, initialWhen(initBody, source))
   push!(out, IR.WHEN_EQUATION([IR.WhenBranch(IR.Expression[condition], false, false, runBody)], IR.REGULAR_WHEN, source,

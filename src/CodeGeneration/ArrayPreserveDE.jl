@@ -3915,10 +3915,15 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         $(isempty(clusterPre) ? nothing :
           :(local (uStart, preStart, used, guessStart) =
               (copy(u0), p.dpre[$clusterPre], p.d[$clusterPre], loopGuesses(p))))
+        #= the initialization: initial() true (MLS 3.7.4.2) wherever its equations, algorithms and clusters read it
+           (Buildings DisableDedicated's `clr = if initial() then false else edge(u)` read by a latch's initial
+           equation: read false, clr was the edge, true, and the latch started false; omc true) =#
+        USES_INITIAL && (p.initPhase[1] = true)
         length(INIT_ROWS) > 0 && (u0 = initialize(u0, p, tspan[1]))
         isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
         $(isempty(initAlgBody) ? nothing : :(initialAlgorithms!(u0, p, tspan[1])))
         $(isempty(clusterPre) ? nothing : :(u0 = initialClusters!(uStart, u0, p, tspan[1], preStart, used, guessStart)))
+        p.initPhase[1] = false
         $(isempty(freeStartStmts) ? nothing : :(freeParameterStarts!(p)))
       end
       N_SAMPLES == 0 || sampleSchedule!(p)

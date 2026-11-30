@@ -1014,7 +1014,7 @@ unknowns follow it first, as after a continuous event.
 """
 _terminated(integrator) = integrator.sol.retcode == ModelingToolkit.SciMLBase.ReturnCode.Terminated
 
-function _iterate!(e::EventIteration, integrator, resolve::Bool = false)
+function _iterate!(e::EventIteration, integrator, resolve::Bool = false; endInstant::Bool = true)
   #= The left limit, before the algebraic unknowns follow another callback's
      change, with the clusters' members at their held values (`_putBack!`);
      whether the callbacks before the iteration changed the state. =#
@@ -1024,10 +1024,13 @@ function _iterate!(e::EventIteration, integrator, resolve::Bool = false)
     _iterateInstant!(e, integrator, resolve, !isequal(pre, integrator.u))
   finally
     foreach(c -> _hold!(c, integrator), e.clusters)
-    _endInstant!(integrator)
+    endInstant && _endInstant!(integrator)
   end
   return nothing
 end
+
+"Whether the step that ended at the integrator's time stopped at a tstop: a time event (a sample()'s tick)."
+_atTimeEvent(integrator)::Bool = hasproperty(integrator, :just_hit_tstop) && integrator.just_hit_tstop
 
 function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected::Bool; retried::Bool = false)
   #= The selections of the if-relations' literals below only where nothing
@@ -1447,7 +1450,17 @@ function withRelationRefresh(callbacks, problem, hSym::Symbol, entries::Vector)
                                             iteration solves the algebraic variables itself. =#
                                          save_positions = (false, true),
                                          initializealg = ModelingToolkit.SciMLBase.NoInit())
-  return _joinCallbacks(kept..., cb)
+  any(c -> c isa DiffEqBase.DiscreteCallback, kept) || return _joinCallbacks(kept..., cb)
+  #= At a time event the relations first, before the discrete callbacks (a sample()'s when) read them: the
+     relations of a step that ended at the event's time are those of its left limit, and the when read
+     `time >= 1800` false at its tick at 1800 (Buildings Occupants: a BooleanStep's occupancy at a
+     sample(t0, 120), the window's probability 0 where omc and Dymola computed it). The instant stays
+     open: pre() in the callbacks after it is the state before it. =#
+  local before = DiffEqBase.DiscreteCallback((_, _, integrator) -> _atTimeEvent(integrator) && _needsIteration(e, integrator),
+                                             integrator -> _iterate!(e, integrator, false; endInstant = false);
+                                             save_positions = (false, false),
+                                             initializealg = ModelingToolkit.SciMLBase.NoInit())
+  return _joinCallbacks(before, kept..., cb)
 end
 
 """

@@ -28,3 +28,24 @@ end
   @test OMBackend.canonicalName("SampleClusters.LateSection") in OMBackend.ARRAY_PRESERVE_DE_MODELS
   @test [OMBackend.variableValues(lateA, v)[end] for v in ("delaySignal", "t_next", "y")] == [1.0, -1.0, 1.0]
 end
+
+#= omc master: SampleStep p = 1 from 0.5 (the scalar path read occ false at the tick: 0 until 0.75); PulseStart
+   x(0) = 1 (the array path ran the pulse's initial algorithm after the initial system: 0). =#
+@testset "sample() ticks: the relations first, a pulse's start" begin
+  local step = _sampleClusterSolution("SampleClusters.SampleStep", 1.0)
+  @test step(0.55; idxs = :p) == 1.0
+  local pulse = _sampleClusterSolution("SampleClusters.PulseStart", 0.3; scalarized = false)
+  @test OMBackend.variableValues(pulse, "x")[1] == 1.0
+end
+
+#= omc master: WhileIndex y1 = {1, 0} at 0.4, {0, 1} at 0.8 (the while loop was dropped, and change(idx[2]) of the
+   if-expression's temporary a zero crossing it never made: false throughout); InitialClear y = 1 at 0 (the array path
+   read initial() false in the initialization: clr the edge, y = 0). =#
+@testset "algorithms: a while loop bounded by a counter; initial() in the array path's initialization" begin
+  for scalarized in (true, false)
+    local w = _sampleClusterSolution("SampleClusters.WhileIndex", 1.0; scalarized = scalarized)
+    @test [w(t; idxs = Symbol(v)) for t in (0.4, 0.8) for v in ("y1[1]", "y1[2]")] == [1.0, 0.0, 0.0, 1.0]
+  end
+  local c = _sampleClusterSolution("SampleClusters.InitialClear", 1.0; scalarized = false)
+  @test [OMBackend.variableValues(c, "y")[findlast(<=(t), c.t)] for t in (0.0, 0.4, 0.8)] == [1.0, 1.0, 0.0]
+end
