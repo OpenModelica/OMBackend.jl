@@ -251,6 +251,9 @@ mutable struct ExternalObjectHandle
   destructor::Union{Function, Nothing}
   model::String
   alive::Bool
+  #= An MSL CombiTimeTable's next time event as its C object holds it: the last nextTimeEvent call's result
+     (_combiTimeTableNext), NaN before the first (_combiTimeTableGet). =#
+  tableNext::Float64
 end
 
 #= The handles' serial numbers: an object's identity in printed code and equality. Its
@@ -296,7 +299,7 @@ build has none), anything else (a record) as it is.
 function _externalObjectRef(name::Symbol, @nospecialize(value), destructor::Symbol, model::String)
   value isa Ptr || return value
   local handle = ExternalObjectHandle(Threads.atomic_add!(EXTERNAL_OBJECT_COUNT, 1) + 1, value,
-                                      get(MODELICA_FUNCTION_IMPLS, destructor, nothing), model, true)
+                                      get(MODELICA_FUNCTION_IMPLS, destructor, nothing), model, true, NaN)
   lock(EXTERNAL_OBJECTS_LOCK) do
     push!(get!(Vector{ExternalObjectHandle}, EXTERNAL_OBJECTS, model), handle)
   end
@@ -308,6 +311,54 @@ The argument of a C function: the pointer of an external object (agnostic otherw
 """
 _externalPtr(@nospecialize(x)) = x
 _externalPtr(r::ExternalObjectRef) = r.handle.alive ? r.ptr : _freedExternalObject(r)
+
+#= MSL CombiTimeTable. Its C object holds the event interval of its last nextTimeEvent call: at an
+   event the call moves it one interval on, and a call at an earlier time starts it again. Its
+   value calls read that interval. A read of the solution after the run (the observed outputs at
+   the result's times) found the last interval: the output of a table of constant segments was
+   its last value at every time (Buildings VDI6007 TestCase1's reference.y: 323.25 K throughout).
+   A value call whose next event is not the object's sets the interval again first, at its time:
+   a call at -floatmax starts the search again, a call at t finds t's interval. During the run
+   the two agree: one comparison. =#
+const _COMBI_TIME_TABLE_VALUES = (:ModelicaStandardTables_CombiTimeTable_getValue,
+                                  :ModelicaStandardTables_CombiTimeTable_getDerValue,
+                                  :ModelicaStandardTables_CombiTimeTable_getDer2Value)
+const _COMBI_TIME_TABLE_NEXT = :ModelicaStandardTables_CombiTimeTable_nextTimeEvent
+
+"""
+    _combiTimeTableNext(f, table, t)
+
+The table's next time event after `t` by its C function `f`, recorded on its handle.
+"""
+function _combiTimeTableNext(f::F, r::ExternalObjectRef, t) where {F}
+  local next = f(_externalPtr(r), t)
+  r.handle.tableNext = next
+  return next
+end
+_combiTimeTableNext(f::F, @nospecialize(x), t) where {F} = f(x, t)
+
+"""
+    _combiTimeTableGet(f, table, icol, t, next, pre, args...)
+
+A value of the table by its C function `f` at `t`, where its next event is `next` (`pre` the one
+before). When the C object's is another, its interval is set again at `t` first. At `t >= next` (a
+read at an event's time: the result's grids hold its times) the value is the interval's from `t`
+on, with its next event: the C code's value before the event is the end of the object's interval,
+the one before `next` during the run but the one after it once set again at `t`.
+"""
+function _combiTimeTableGet(f::F, r::ExternalObjectRef, icol, t, next, pre, args::Vararg{Any, N}) where {F, N}
+  local ptr = _externalPtr(r)
+  local h = r.handle
+  if next != h.tableNext
+    local nte = getfield(OMRuntimeExternalC, _COMBI_TIME_TABLE_NEXT)
+    nte(ptr, -floatmax(Float64))
+    local now::Float64 = nte(ptr, Float64(_primalValue(t)))
+    h.tableNext = now
+    t < next || return f(ptr, icol, t, now, now, args...)
+  end
+  return f(ptr, icol, t, next, pre, args...)
+end
+_combiTimeTableGet(f::F, @nospecialize(x), args::Vararg{Any, N}) where {F, N} = f(x, args...)
 
 @noinline _freedExternalObject(r::ExternalObjectRef) =
   error("the external object $(r.name) of $(r.handle.model) was freed with the build it belonged to " *

@@ -23,7 +23,9 @@ end
 @testset "An external object in the early initial pass" begin
   #= The table's initial when (MSL CombiTimeTable's next time event) reads its tableID: read as its start 0.0, the C
      call threw and the pass gave no values, so the step of integer(floor(u + 0.5)) started at 0 for -1 (Buildings
-     CDL Integers.Validation.Less): x(1) = 0.5 for 0 (Models/ArrayPath.mo). =#
+     CDL Integers.Validation.Less): x(1) = 0.5 for 0 (Models/ArrayPath.mo). A periodic table's output read after the
+     run read its C object's last event interval: u = 0 after t = 0.5 for 2 - 2t (TablePeriodic; Buildings VDI6007
+     TestCase1's reference.y 323.25 K throughout). =#
   local file = joinpath(@__DIR__, "Models", "ArrayPath.mo")
   local (fm, cache) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableRounded",
                                                       OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
@@ -31,4 +33,9 @@ end
   local sol = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableRounded"); tspan = (0.0, 1.0))
   @test OMBackend.variableValues(sol, "k")[1] == -1
   @test OMBackend.variableValues(sol, "x")[end] ≈ 0.0 atol = 1e-6
+  local (fmP, cacheP) = OMFrontend.instantiateSCodeToFM("ArrayPath.TablePeriodic",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmP; functionList = OMFrontend.cacheToFunctionList(cacheP))
+  local solP = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TablePeriodic"); tspan = (0.0, 1.0), saveat = 0.125)
+  @test OMBackend.variableValues(solP, "u") ≈ [t <= 0.5 ? 2t : 2 - 2t for t in solP.t] atol = 1e-12
 end

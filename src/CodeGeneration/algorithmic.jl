@@ -811,11 +811,27 @@ getPid has none (pid = ModelicaInternal_getpid()).
 """
 function namespaceifyExternalFunction(expr::Expr)::Expr
   if expr.head === :(=)
-    local callExpr = last(expr.args)
-    return Expr(:(=), expr.args[1], Expr(:call, _externalFunction(callExpr.args[1]), _externalPtrArgs(callExpr.args[2:end])...))
+    return Expr(:(=), expr.args[1], _externalCall(last(expr.args)))
   end
   expr.head === :call || error("namespaceifyExternalFunction: not a call: $(expr)")
-  return Expr(:call, _externalFunction(expr.args[1]), _externalPtrArgs(expr.args[2:end])...)
+  return _externalCall(expr)
+end
+
+"""
+The call of an external C function. An MSL CombiTimeTable's value and next event calls get the
+table's reference, through _combiTimeTableGet and _combiTimeTableNext (mtkExternals.jl): they keep
+its C object's event interval in step with the variables of the call.
+"""
+function _externalCall(callExpr::Expr)::Expr
+  local name = callExpr.args[1]
+  local f = _externalFunction(name)
+  local args = callExpr.args[2:end]
+  local nextName::Symbol = CodeGeneration._COMBI_TIME_TABLE_NEXT
+  if !isempty(args) && (name in CodeGeneration._COMBI_TIME_TABLE_VALUES || name === nextName)
+    local wrapper = name === nextName ? :_combiTimeTableNext : :_combiTimeTableGet
+    return Expr(:call, :(OMBackend.CodeGeneration.$wrapper), f, args[1], _externalPtrArgs(args[2:end])...)
+  end
+  return Expr(:call, f, _externalPtrArgs(args)...)
 end
 
 #= ==================================================================================== =#

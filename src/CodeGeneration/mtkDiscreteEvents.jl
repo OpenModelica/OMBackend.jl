@@ -1025,8 +1025,16 @@ function createSelfSchedulingTimeWhenEvents(simCode::SC.SIM_CODE)::Vector{Expr}
          monotone time event is one-directional, so a single edge is correct and avoids
          double-firing. =#
       local zc = transformToMTKContinuousCondition(rel, simCode)
+      #= Exactly 0 counts as before the event: DiffEqBase applies one continuous callback per step,
+         and a crossing that starts at 0 is not one (`prev_sign != 0`). Where another event took
+         the instant (Buildings VDI6007 TestCase1: assEqu's window and two tables at 3600 s), the
+         tables' crossings started the next step at 0 and were lost: nextTimeEvent stayed 3600
+         and the tables' outputs held their first values. So were tables whose nextTimeEvent started at
+         0 (Buildings DXSystems SingleSpeed's retry without the hard start: `t - 0` at t = 0). Now they
+         fire an ulp after the instant. =#
+      local crossing = :(ifelse(-($(zc)) > 0, -($(zc)), min(-($(zc)), -floatmin(Float64))))
       push!(events, :(ModelingToolkit.SymbolicContinuousCallback(
-        (-($(zc)) ~ 0),
+        ($(crossing) ~ 0),
         ModelingToolkit.ImperativeAffect($(fn), $(modN); observed = $(obs), skip_checks = true);
         affect_neg = nothing,
         initialize = $(k == 1 ? initAffect : nothing),

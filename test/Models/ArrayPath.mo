@@ -2822,6 +2822,16 @@ package ArrayPath
     end when;
   end TableRounded;
 
+  model TablePeriodic "a table of linear segments, periodic, a time event at every row (Buildings VDI6007 TestCase1's reference): its value calls read the C object's event interval; u = 2 t before t = 0.5, read after the run"
+    parameter TimeTable tableID = TimeTable("NoName", "NoName", [0, 0; 0.5, 1; 1, 0], 0.0, {2}, 1, 3, 0.0, 1, false, ",", 0);
+    discrete Real nextTimeEvent(start = 0, fixed = true);
+    Real u = timeTableValue(tableID, 1, time, nextTimeEvent, pre(nextTimeEvent));
+  algorithm
+    when {time >= pre(nextTimeEvent), initial()} then
+      nextTimeEvent := timeTableNextEvent(tableID, time);
+    end when;
+  end TablePeriodic;
+
   model TableIntegrator "a component holding its own table (MSL RadioButtonSource's BooleanTable)"
     parameter Real k = 1;
     parameter Real data[2, 2] = [0, 0; 1, 2];
