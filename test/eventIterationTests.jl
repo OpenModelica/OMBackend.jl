@@ -368,3 +368,28 @@ end
   i.u .= u0
   @test (@allocated CG.DiffEqBase.initialize_dae!(i, CG.EventReinit())) < 30_000_000
 end
+
+#= A row non-finite at the values before the event (Buildings DXSystems SingleSpeed at the compressor's start: the
+   coil's m_flow_nonzero and UAcp at the off mode's 0, bypass = exp(-UAcp/m_flow_nonzero) read 0/0): every simultaneous
+   solve stops at once; block by block in causal order (CodeGeneration._eventCausalBlocks!) m and a come first. =#
+@testset "Event re-solve: block by block where a row reads 0/0" begin
+  local CG = OMBackend.CodeGeneration
+  local SB = CG.ModelingToolkit.SciMLBase
+  local ODE = CG.OrdinaryDiffEq
+  local SA = CG.Symbolics.SparseArrays
+  local f!(du, u, p, t) = (du[1] = -u[1]; du[2] = u[2] - max(u[1], 1.0); du[3] = u[3] - exp(-u[4] / u[2]);
+                           du[4] = u[4] - 2.0; nothing)
+  local jac!(J, u, p, t) = begin
+    fill!(SA.nonzeros(J), 0.0)
+    local e = exp(-u[4] / u[2])
+    J[1, 1] = -1.0; J[2, 1] = u[1] > 1 ? -1.0 : 0.0; J[2, 2] = 1.0
+    J[3, 2] = -e * u[4] / u[2]^2; J[3, 3] = 1.0; J[3, 4] = e / u[2]; J[4, 4] = 1.0
+    nothing
+  end
+  local proto = SA.sparse([1, 2, 2, 3, 3, 3, 4], [1, 1, 2, 2, 3, 4, 4], ones(7), 4, 4)
+  local prob = SB.ODEProblem(SB.ODEFunction(f!; mass_matrix = CG.LinearAlgebra.Diagonal([1.0, 0.0, 0.0, 0.0]),
+                                            jac = jac!, jac_prototype = proto), [1.0, 0.0, 0.0, 0.0], (0.0, 1.0), Float64[])
+  local i = ODE.init(prob, ODE.Rodas5P(); initializealg = SB.NoInit())
+  CG.DiffEqBase.initialize_dae!(i, CG.EventReinit())
+  @test i.sol.retcode == SB.ReturnCode.Default && i.u ≈ [1.0, 1.0, exp(-2.0), 2.0]
+end

@@ -317,12 +317,46 @@ end
 const EVENT_LM_MAX_UNKNOWNS = 400
 
 """
+    _eventCausalBlocks!(integrator; tol) -> Bool
+
+The algebraic unknowns block by block in causal order (`_solveCausalBlocks!`, as the
+initialization and OpenModelica's block-lower-triangular form), then Newton on all of them
+from there: where the simultaneous solves start at values that make a row non-finite.
+Buildings DXSystems SingleSpeed: at the compressor's start (25200 s) the coil's
+`m_flow_nonzero` and `UAcp` still held the off mode's 0 (their guesses are 0 too), and
+`bypass = exp(-UAcp/m_flow_nonzero)` read 0/0; solved first, they give the bypass row
+finite values. Only after the other methods failed. Whether it solved; the state as
+before otherwise.
+"""
+function _eventCausalBlocks!(integrator::ModelingToolkit.SciMLBase.DEIntegrator; tol::Float64)::Bool
+  local f = integrator.f
+  (eltype(integrator.u) === Float64 && integrator.p isa Vector{Float64} && hasproperty(f, :jac_prototype) &&
+   f.jac_prototype isa SA.SparseMatrixCSC && hasproperty(f, :mass_matrix)) || return false
+  local mm = f.mass_matrix
+  local rows::Vector{Int} = Int[i for i in 1:min(length(integrator.u), size(mm, 1)) if iszero(mm[i, i])]
+  length(rows) > 1 || return false
+  local t::Float64 = Float64(integrator.t)
+  #= the block solve evaluates at time 0 =#
+  local rhs::ErasedRHS = ErasedRHS((du, u, p, τ) -> f(du, u, p, τ + t), nothing)
+  local u::Vector{Float64} = copy(integrator.u)
+  local solved::Int = _solveCausalBlocks!(u, rhs, integrator.p, rows, zeros(length(rows)), nothing, rows,
+                                          SA.SparseMatrixCSC{Float64, Int}(f.jac_prototype); tol = tol, maxiter = 50)
+  solved == length(rows) || return false
+  local u0::Vector{Float64} = copy(integrator.u)
+  copyto!(integrator.u, u)
+  _eventNewton!(integrator; tol = tol) && return true
+  copyto!(integrator.u, u0)
+  return false
+end
+
+"""
 `alg`: BrownFullBasicInit at its own tolerance, or the table-cluster
 models' (tableClusterInitAlg); the same fallback for both (the MSL QS
 IMC_Transformer's switching event at t = 2 stopped at a residual within
 the solve's abstol but above the table algorithm's 1e-8). Newton with the
 problem's Jacobian first, to the same tolerance (`_eventNewton!`), then
-damped Newton (`_dampedFraction`), Levenberg-Marquardt with it (`_eventLevenbergMarquardt!`).
+damped Newton (`_dampedFraction`), Levenberg-Marquardt with it (`_eventLevenbergMarquardt!`),
+then block by block in causal order (`_eventCausalBlocks!`).
 """
 function _eventReinit!(integrator::ModelingToolkit.SciMLBase.DEIntegrator, alg::DiffEqBase.BrownFullBasicInit = DiffEqBase.BrownFullBasicInit())
   local solved = try
@@ -339,6 +373,13 @@ function _eventReinit!(integrator::ModelingToolkit.SciMLBase.DEIntegrator, alg::
     false
   end
   fitted && return nothing
+  local inOrder = try
+    _eventCausalBlocks!(integrator; tol = alg.abstol)
+  catch err
+    OMBackend._fallback(err, :eventCausalBlocks)
+    false
+  end
+  inOrder && return nothing
   local InitialFailure = ModelingToolkit.SciMLBase.ReturnCode.InitialFailure
   local before = integrator.sol.retcode
   local u0 = copy(integrator.u)
