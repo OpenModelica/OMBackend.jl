@@ -2830,6 +2830,47 @@ package ArrayPath
     tw := 0.5;
   end TableSection;
 
+  function timeTableValueDer1 "Modelica.Blocks.Tables.Internal.getTimeTableValueNoDer2: a derivative annotation"
+    input TimeTable tableID;
+    input Integer icol;
+    input Real timeIn;
+    input Real nextTimeEvent;
+    input Real pre_nextTimeEvent;
+    output Real y;
+  external "C" y = ModelicaStandardTables_CombiTimeTable_getValue(tableID, icol, timeIn, nextTimeEvent, pre_nextTimeEvent)
+    annotation(Library = {"ModelicaStandardTables", "ModelicaIO", "ModelicaMatIO", "zlib"});
+    annotation(derivative(noDerivative = nextTimeEvent, noDerivative = pre_nextTimeEvent) = timeTableDerValue);
+  end timeTableValueDer1;
+
+  function timeTableDerValue "Modelica.Blocks.Tables.Internal.getDerTimeTableValueNoDer"
+    input TimeTable tableID;
+    input Integer icol;
+    input Real timeIn;
+    input Real nextTimeEvent;
+    input Real pre_nextTimeEvent;
+    input Real der_timeIn;
+    output Real der_y;
+  external "C" der_y = ModelicaStandardTables_CombiTimeTable_getDerValue(tableID, icol, timeIn, nextTimeEvent, pre_nextTimeEvent, der_timeIn)
+    annotation(Library = {"ModelicaStandardTables", "ModelicaIO", "ModelicaMatIO", "zlib"});
+  end timeTableDerValue;
+
+  model TableSlope "a table's output with a derivative annotation whose first input is an external object (MSL CombiTimeTable's LinearSegments, getTimeTableValueNoDer2), on the scalar path (TableSection's initial algorithm): u = 2 t, der(x) = u; without the rule the time derivative was a central difference across the table's start, where it reads 0 (Buildings VDI6007 TestCase11's setpoint: 1.8e6 K/s at t = 0)"
+    parameter TimeTable tableID = TimeTable("NoName", "NoName", [0, 0; 1, 2], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    parameter Real tw(fixed = false);
+    discrete Real nextTimeEvent(start = 0, fixed = true);
+    Real u = timeTableValueDer1(tableID, 1, time, nextTimeEvent, pre(nextTimeEvent));
+    Real x(start = 0, fixed = true);
+    Real z = if time >= tw then 1 else 0;
+  initial algorithm
+    tw := 0.5;
+  algorithm
+    when {time >= pre(nextTimeEvent), initial()} then
+      nextTimeEvent := timeTableNextEvent(tableID, time);
+    end when;
+  equation
+    der(x) = u;
+  end TableSlope;
+
   model TablePeriodic "a table of linear segments, periodic, a time event at every row (Buildings VDI6007 TestCase1's reference): its value calls read the C object's event interval; u = 2 t before t = 0.5, read after the run"
     parameter TimeTable tableID = TimeTable("NoName", "NoName", [0, 0; 0.5, 1; 1, 0], 0.0, {2}, 1, 3, 0.0, 1, false, ",", 0);
     discrete Real nextTimeEvent(start = 0, fixed = true);

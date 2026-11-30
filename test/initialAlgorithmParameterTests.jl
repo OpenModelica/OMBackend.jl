@@ -40,6 +40,16 @@ end
   local solS = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableSection"); tspan = (0.0, 1.0))
   @test OMBackend.variableValues(solS, "k")[1] == -1
   @test OMBackend.variableValues(solS, "x")[end] ≈ 0.0 atol = 1e-6
+  #= A derivative annotation on a function of an external object: the rule, and the time derivative 2 at the start
+     (a central difference across the table's start read 0 before it: 1). =#
+  local (fmD, cacheD) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableSlope",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmD; functionList = OMFrontend.cacheToFunctionList(cacheD))
+  local probD = first(OMBackend.getMTKProblem(OMBackend.canonicalName("ArrayPath.TableSlope")))
+  local dT = zeros(length(probD.u0))
+  probD.f.tgrad(dT, probD.u0, probD.p, 0.0)
+  local xD = OMBackend.CodeGeneration.ModelingToolkit.SymbolicIndexingInterface.variable_index(probD, :x)
+  @test dT[xD] ≈ 2.0
   local (fmP, cacheP) = OMFrontend.instantiateSCodeToFM("ArrayPath.TablePeriodic",
                                                         OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
   OMBackend.translate(fmP; functionList = OMFrontend.cacheToFunctionList(cacheP))

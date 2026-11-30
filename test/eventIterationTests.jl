@@ -170,7 +170,7 @@ end
 
 #= A cluster relation that stayed within the tolerance of its boundary since its last located flip hovers there, its
    operands held to the integrator's error (MSL IMC_YDarc's arc-out relations: an event every 0.25 ms): its band is
-   the tolerance (CodeGeneration._hover!), until a flip after it moved away. A first flip keeps H. Its crossing
+   the tolerance (CodeGeneration._hover!), until a flip after it moved away or until it is past the whole band. A first flip keeps H. Its crossing
    function set by hand, on stand-in integrators: H = 1e-10, the hover level 5e-7. =#
 @testset "Discrete cluster: the band of a relation hovering on its boundary" begin
   local CG::Module = OMBackend.CodeGeneration
@@ -193,6 +193,13 @@ end
   #= the shifted crossing function now needs zc below -1e-6 =#
   CG._crossings!(out, c, Float64[], 0.25, at(0.25))
   @test out[1] ≈ 3.0e-9 + 1.0e-6
+  #= within the band it still hovers; past the whole band on its own side H again (VDI6007 TestCase11's hysteresis) =#
+  zc[] = 5.0e-7
+  CG._crossings!(out, c, Float64[], 0.26, at(0.26))
+  @test c.band[1] == 1.0e4
+  zc[] = 2.0e-6
+  CG._crossings!(out, c, Float64[], 0.27, at(0.27))
+  @test c.band[1] == 1.0 && out[1] ≈ 2.0e-6 + 1.0e-10
   @test flip!(0.3, [0.5, -1.0e-6]) == (true, 1.0)
 end
 

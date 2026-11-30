@@ -594,7 +594,10 @@ end
 The derivative rule of `func`'s derivative annotation (CodeGeneration.FUNCTION_DERIVATIVE_RULES):
 the derivative function and, in order, the inputs whose derivatives it takes (the Real ones
 without zeroDerivative/noDerivative). Scalar inputs only: flattened records move the
-positions.
+positions. An external object is one input (TYPE_COMPLEX, no record): MSL's time tables
+(`getTimeTableValueNoDer2(tableID, ...)`, LinearSegments) had no rule, and the time
+derivative was a central difference across the table's start, where the table reads its
+offset (Buildings VDI6007 TestCase11's setpoint: 1.8e6 K/s at t = 0, Rodas' steps 1e-12 s).
 """
 function _functionDerivativeRuleExpr(func::SC.ModelicaFunction, functions::Vector{SC.ModelicaFunction})
   local d = func.derivative
@@ -602,7 +605,7 @@ function _functionDerivativeRuleExpr(func::SC.ModelicaFunction, functions::Vecto
   length(func.inputs) == d.nInputs || return nothing
   local withDer = Int[]
   for (i, v) in enumerate(func.inputs)
-    (_funcParamIsArray(v) || v.ty isa SC.TYPE_COMPLEX) && return nothing
+    (_funcParamIsArray(v) || (v.ty isa SC.TYPE_COMPLEX && v.ty.isRecord)) && return nothing
     v.ty isa SC.TYPE_REAL && !(i in d.excludedInputs) && push!(withDer, i)
   end
   local k = findfirst(g -> g.name == d.name, functions)

@@ -204,7 +204,10 @@ function _shiftCrossings!(out, zs::Vector{Float64}, rel::Vector{Bool}, exact::Ve
       out[k] = eventOnly[k] ? 1.0 : zs[2k - 1]
       continue
     end
-    peak[k] = max(peak[k], abs(zs[2k - 1]) / max(abs(zs[2k]), 1.0))
+    local scale::Float64 = max(abs(zs[2k]), 1.0)
+    peak[k] = max(peak[k], abs(zs[2k - 1]) / scale)
+    #= Past the whole band on its own side it no longer hovers (`_hover!`): H again. =#
+    band[k] > 1.0 && (rel[k] ? -zs[2k - 1] : zs[2k - 1]) > _HOVER_BAND * H * scale && (band[k] = 1.0)
     out[k] = zs[2k - 1] + H * band[k] * zs[2k] * (1 - 2 * rel[k])
   end
   return nothing
@@ -227,8 +230,13 @@ back and forth: MSL OpenerWithArc's arc-out relation `abs(i) <= abs(v)*Goff`
 compares the two sides of its arc-off equation `i = Goff*v` (v an algebraic
 unknown of the DAE), an event every 0.25 ms (MSL IMC_YDarc: 46 000 to 2 s).
 OpenModelica solves the algebraic operands of its relations from the states.
-Leaving the band, at its edge, the relation is past half of it: H again.
-Decided by the relation's own values, not by what it reads: the tolerance for
+Leaving the band, at its edge, the relation is past half of it: H again; so
+too past the whole band on its own side (`_shiftCrossings!`): Buildings
+VDI6007 TestCase11's hysteresis `u > uHigh` (uHigh = 1e-7) hovered at night
+with the controller's output at 0, flipped at the morning's setpoint step and
+kept the band (1e-6) through the day's output of 0.9; in the evening, under
+`u < uLow` (uLow = -1e-7), it held true and the hysteresis switched back and
+forth at one instant. Decided by the relation's own values, not by what it reads: the tolerance for
 every relation reading an algebraic unknown delayed a timer's output on its
 threshold by the band (MSL Thyristor1Pulse_R fired 2e-4 s late at the default
 tolerance) and RobotR3 FullRobot's `time >= path.endTime + swingTime`.
