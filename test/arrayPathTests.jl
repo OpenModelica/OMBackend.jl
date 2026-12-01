@@ -3063,10 +3063,11 @@ end DivideInLoop;
     @test sol.retcode == ReturnCode.Success
     @test isapprox(_values(sol, ["x[1]", "x[2]"]), [3.8, 7.6]; rtol = 1e-6)
     @test [sol(t; idxs = :y) for t in (0.2, 0.45, 0.8, 0.1)] == [0.0, 10.0, 2.0, 0.0]
-    #= at the events the left and the right value =#
+    #= at the events the left and the right value; the table's last time event, at its end 1.0 (the stop time, taken
+       at its exact time since `_timeRel`'s tie rule), changes nothing =#
     local y::Vector{Float64} = OMBackend.variableValues(sol, "y")
     local steps::Vector{Tuple{Float64, Float64, Float64}} =
-      [(sol.t[i], y[i - 1], y[i]) for i in 2:length(sol.t) if sol.t[i] == sol.t[i - 1] && sol.t[i] > 0]
+      [(sol.t[i], y[i - 1], y[i]) for i in 2:length(sol.t) if sol.t[i] == sol.t[i - 1] && 0 < sol.t[i] < 1.0]
     @test [(round(t; digits = 6), l, r) for (t, l, r) in steps] == [(0.3, 0.0, 10.0), (0.6, 10.0, 2.0)]
   end
 

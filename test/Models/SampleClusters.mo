@@ -347,4 +347,19 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       lat = true;
     end when;
   end LatchAfterSample;
+  model TimerAtTick "A timer from a time event at 0.2 ends at 1.0, a sample tick: the tick reads its end (omc h 1 at 1.0)"
+    Boolean u = time >= 0.2;
+    discrete Real entry(start = 0, fixed = true);
+    Boolean passed;
+    Real r = if passed then 1 else 0;
+    discrete Real h(start = 0, fixed = true);
+  equation
+    when u then
+      entry = time;
+    end when;
+    passed = u and time >= entry + 0.8;
+    when sample(0, 0.25) then
+      h = r;
+    end when;
+  end TimerAtTick;
 end SampleClusters;
