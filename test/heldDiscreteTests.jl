@@ -73,9 +73,13 @@ end
 end
 
 #= omc master: next 0.75, 1.5, 2.25; on true, false, true. The tuple left side was refused ("this assignment in a
-   self-scheduling time when": Buildings OccupancySchedule, 9 models); the call runs once per event. =#
+   self-scheduling time when": Buildings OccupancySchedule, 9 models); the call runs once per event. pre() of an
+   array was refused too (Buildings Wang2005Occupancy's random state, `pre({state[1], ...})`); omc: r 0,
+   0.6198183199364479, 0.1825825482354811. =#
 @testset "a tuple equation in a self-scheduling time when (scalar)" begin
   local sol = heldDiscreteRun("HeldDiscretes.SelfSchedTuple")
   @test heldDiscreteValues(sol, :next) == [0.75, 1.5, 2.25]
   @test heldDiscreteValues(sol, :on) == [1.0, 0.0, 1.0]
+  @test isapprox(heldDiscreteValues(heldDiscreteRun("HeldDiscretes.SelfSchedArrayPre"), :r),
+                 [0.0, 0.6198183199364479, 0.1825825482354811]; atol = 1.0e-12)
 end

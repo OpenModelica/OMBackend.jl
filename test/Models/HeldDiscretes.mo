@@ -97,4 +97,24 @@ package HeldDiscretes
       (last, on, next) = nextSwitch(time, 0.75);
     end when;
   end SelfSchedTuple;
+  function xorshift "MSL's Xorshift1024star.random: an external call, its array argument kept whole (pre({state[1], ...}))"
+    input Integer stateIn[33];
+    output Real result;
+    output Integer stateOut[33];
+  external "C" ModelicaRandom_xorshift1024star(stateIn, stateOut, result) annotation(Library = "ModelicaExternalC");
+  end xorshift;
+  model SelfSchedArrayPre "pre() of an array in a self-scheduling time when (Buildings Wang2005Occupancy's random state)"
+    discrete Real r;
+    discrete Real next;
+    Integer state[33];
+  initial equation
+    state = {7919*i for i in 1:33};
+    r = 0;
+    next = 0.75;
+  equation
+    when time >= pre(next) then
+      (r, state) = xorshift(pre(state));
+      next = pre(next) + 0.75;
+    end when;
+  end SelfSchedArrayPre;
 end HeldDiscretes;

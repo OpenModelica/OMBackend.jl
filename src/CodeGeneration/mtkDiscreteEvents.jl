@@ -385,6 +385,16 @@ function _affectValue(@nospecialize(e::SC.Exp), obsAcc::Dict{Symbol, Symbol}, si
   e isa Union{SC.ICONST, SC.RCONST} && return Float64(e.value)
   e isa Union{SC.BCONST, SC.SCONST} && return e.value
   e isa SC.ENUM_LITERAL && return Float64(e.index)
+  if SC.isBuiltin(e, :pre) && first(e.args) isa SC.ARRAY_EXP
+    #= pre() of an array of variables, element by element (Buildings Wang2005Occupancy: a random generator's
+       state, `random(pre(state))` with its 33 Integers) =#
+    local elems = Any[]
+    for x in (first(e.args)::SC.ARRAY_EXP).elements
+      x isa SC.EXP_CREF || throw(_UnsupportedInAffect(e))
+      push!(elems, rec(SC.PRE(x.cref, x.ty)))
+    end
+    return Expr(:vect, elems...)
+  end
   if e isa SC.PRE || SC.isBuiltin(e, :pre)
     local nm = _preReadName(e)
     nm === nothing && throw(_UnsupportedInAffect(e))
