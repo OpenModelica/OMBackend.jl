@@ -50,6 +50,13 @@ end
   @test k[end] == 2.0
 end
 
+#= y = {x, 0.5} before x = 0.5, {0.5, x} after. The scalar path left `({y[1], y[2]}, s) = sort2(...)` a tuple residual,
+   the code a Tuple minus a Num (MethodError; Buildings EquipmentEnable's CDL Reals.Sort). =#
+@testset "an array output of a tuple call (scalar)" begin
+  local sol = heldDiscreteRun("HeldDiscretes.TupleCallArray")
+  @test isapprox([OMBackend.variableValues(sol, v)[end] for v in ("y[1]", "y[2]", "s")], [0.5, 2.0, 2.5]; rtol = 1.0e-6)
+end
+
 #= y false from u < 0.0005 (0.7429, 1.7429) to u > 0.001 (0.7601, 1.7601). The scalar path, with no states and no
    step bound, stepped 0 -> 1 -> 2 and its crossings, checked 0.1 s apart, missed both dips (Buildings OnOff's
    ySetOn: dips of 8 s each 180 s missed); relationStepKwargs bounds the step at span/500, OpenModelica's output

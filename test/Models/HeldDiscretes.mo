@@ -117,4 +117,20 @@ package HeldDiscretes
       next = pre(next) + 0.75;
     end when;
   end SelfSchedArrayPre;
+  function sort2 "The two values ascending, and their sum"
+    input Real u[2];
+    output Real y[2];
+    output Real s;
+  algorithm
+    y := if u[1] <= u[2] then u else {u[2], u[1]};
+    s := u[1] + u[2];
+  end sort2;
+  model TupleCallArray "An array output of a tuple call (CDL Reals.Sort's (y, yIdx) = Vectors.sort(u)): y = {0.5, x} after 0.5"
+    Real x(start = 0, fixed = true);
+    Real y[2];
+    Real s;
+  equation
+    der(x) = 1;
+    (y, s) = sort2({x, 0.5});
+  end TupleCallArray;
 end HeldDiscretes;
