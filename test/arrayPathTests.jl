@@ -4592,5 +4592,18 @@ end DivideInLoop;
     @test target === x && D.irKey(value) == D.irKey(D.Op(:homotopy, D.IR[inverse, D.Op(:/, D.IR[y, k])]))
     #= no inverse for the second input: not solved =#
     @test_throws D.NotSupported D._solveFor(y, call, 3, "y = f(x, k)", inverses)
+    #= a function is kept as a call for an inverse the array code solves by only (`solvesByInverse`): not for one of a
+       vector input (MSL Media's specificEnthalpy_pTX(p, T, X): kept, Inverse_sh_T stopped in its function's code) =#
+    local I::Module = OMBackend.OMJLIR
+    local variable = (name::Symbol, ty::I.ModelicaType) -> I.FunctionVariable(name, ty, nothing, Pair{Symbol, I.Expression}[])
+    local vector::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2)])
+    local fn = (name::Symbol, second::I.ModelicaType, fnInverses::Vector{I.FunctionInverse}) ->
+      I.ModelicaFunction(name, [variable(:u, I.T_REAL()), variable(:k, second)], [variable(:y, I.T_REAL())],
+                         I.FunctionVariable[], I.Statement[], nothing, I.FunctionDerivative[], false, false, I.NO_SOURCE,
+                         fnInverses)
+    local byName = Dict{Symbol, I.ModelicaFunction}(
+      :f => fn(:f, I.T_REAL(), [I.FunctionInverse(1, :g, [0, 2])]), :g => fn(:g, I.T_REAL(), I.FunctionInverse[]),
+      :fv => fn(:fv, vector, [I.FunctionInverse(1, :gv, [0, 2])]), :gv => fn(:gv, vector, I.FunctionInverse[]))
+    @test OMBackend.Passes.solvesByInverse(byName[:f], byName) && !OMBackend.Passes.solvesByInverse(byName[:fv], byName)
   end
 end
