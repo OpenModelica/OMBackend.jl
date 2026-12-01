@@ -110,4 +110,48 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       y = not clr and u;
     end when;
   end InitialClear;
+  model LatchChain "two latches on one change, the second cleared by the first, which the change clears (Buildings Templates StageCompletion): yb true from 0.6"
+    discrete Integer k(start = 0, fixed = true);
+    Boolean c = change(k);
+    Boolean ua = time > 0.1;
+    Boolean ya(start = false, fixed = true);
+    Boolean yb(start = false, fixed = true);
+  equation
+    when time >= 0.05 then
+      k = 1;
+    elsewhen time >= 0.6 then
+      k = 0;
+    end when;
+    when {c, ua} then
+      ya = not c and ua;
+    end when;
+    when {ya, c} then
+      yb = not ya and c;
+    end when;
+  end LatchChain;
+
+  model DelayAtStart "a time threshold the initialization sets, read by an elsewhen (CDL Logical.TrueDelay with delayOnInit): y from 0.4"
+    parameter Real t_past(fixed = false);
+    Boolean u = true;
+    discrete Real t_next;
+    Boolean y;
+  initial equation
+    t_past = time - 1000;
+    pre(u) = false;
+    pre(t_next) = time - 1000;
+  equation
+    when initial() then
+      t_next = time + 0.4;
+      y = false;
+    elsewhen u then
+      t_next = time + 0.4;
+      y = false;
+    elsewhen not u then
+      t_next = t_past;
+      y = false;
+    elsewhen time >= pre(t_next) then
+      t_next = t_past;
+      y = u;
+    end when;
+  end DelayAtStart;
 end SampleClusters;

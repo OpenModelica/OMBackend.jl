@@ -49,3 +49,13 @@ end
   local c = _sampleClusterSolution("SampleClusters.InitialClear", 1.0; scalarized = false)
   @test [OMBackend.variableValues(c, "y")[findlast(<=(t), c.t)] for t in (0.0, 0.4, 0.8)] == [1.0, 1.0, 0.0]
 end
+
+#= omc master: LatchChain yb = 1, 0, 1 at 0.08, 0.3, 0.7 (the scalar path's pass ran the cluster of c once, before
+   both whens: the second read the first's old ya and stayed 0 from 0.6); DelayAtStart y = 1 from 0.4 (the scalar
+   path switched at the stop time: the threshold the initialization set was not scheduled). =#
+@testset "events: a when's body with the instant's values; a time threshold from the initialization" begin
+  local chain = _sampleClusterSolution("SampleClusters.LatchChain", 1.0)
+  @test [chain(t; idxs = :yb) for t in (0.08, 0.3, 0.7)] == [1.0, 0.0, 1.0]
+  local delay = _sampleClusterSolution("SampleClusters.DelayAtStart", 1.0)
+  @test [delay(t; idxs = :y) for t in (0.3, 0.5)] == [0.0, 1.0]
+end

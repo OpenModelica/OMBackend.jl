@@ -441,11 +441,24 @@ function _emitElsewhenThresholdTimeWhen(elseArm::SC.WHEN_EQUATION, simCode::SC.S
         OMBackend.CodeGeneration._autoDtReset!(integrator)
         add_tstop!(integrator, integrator.t + 1E-12)
       end
+      #= The threshold the initialization gave (a `when initial()` arm, an initial algorithm) is scheduled at the
+         start of a solve: the parent schedules only the thresholds its affect assigns. CDL TrueDelay with
+         delayOnInit (`t_next = time + delayTime` at initial(), `elsewhen time >= pre(t_next)`) switched at the
+         first step past it instead (G36 TrimAndRespond: at the sample tick 480 for 420). =#
+      global $(Symbol("initialize$(callbacks)!"))
+      $(Symbol("initialize$(callbacks)!")) = (x, t, integrator) -> begin
+        $(_lookupTables(:_condCache))
+        $(_whenLookupBindings(thrCrefs, simCode)...)
+        local _thr = Float64($(expToJuliaExpMTK(thr, simCode)))
+        _thr > t && add_tstop!(integrator, _thr)
+        nothing
+      end
     end
     #= A discrete when, run after its parent's (in the event iteration where the model has
        buffered relations). =#
     $(Symbol("cb$(callbacks)")) = OMBackend.CodeGeneration.discreteWhenCallback($(Symbol("condition$(callbacks)")),
-                                                                              $(Symbol("affect$(callbacks)!"));
+                                                                              $(Symbol("affect$(callbacks)!")),
+                                                                              $(Symbol("initialize$(callbacks)!"));
                                                                               reads = String[$(_whenReads(SC.Exp[thr], _elsewhenStmtLst(elseArm))...)],
                                                                               writes = String[$(_whenWrites(_elsewhenStmtLst(elseArm))...)])
   end

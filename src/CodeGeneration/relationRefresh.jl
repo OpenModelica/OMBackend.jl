@@ -783,6 +783,10 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
   local moves::Int = 0
   local evaluatedAt::Vector{Int} = zeros(Int, length(e.clusters))
   local wrote::Vector{Bool} = fill(false, length(e.clusters))
+  #= Per discrete when: the state after its body last ran in this sweep (nothing: it has not fired), and whether no
+     other when assigns what it assigns. =#
+  local ranOn::Vector{Union{Nothing, AbstractVector}} = fill(nothing, length(e.discreteWhens))
+  local single::Union{Nothing, Vector{Bool}} = nothing
   for _ in 1:e.limit
     local stale::Bool = false       # the algebraic unknowns, for a coupled cluster or a discrete when next
     local whenStale::Bool = false   # the same after a discrete when, for a coupled cluster next
@@ -808,10 +812,27 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
       else
         local d::DiscreteWhenAffect = e.discreteWhens[-item]
         stale && (_staleResolve!(integrator, e.reinit); stale = whenStale = false; moves += 1)
-        _holdsInSweep(d, integrator) || continue
+        if !_holdsInSweep(d, integrator)
+          #= It fired in an earlier pass of this sweep and the state changed since: its body again, with the same
+             pre() and without its condition (its edge is taken), so its equation holds with the instant's values
+             (MLS 8.6). A pass runs a cluster once: Buildings StageCompletion's latch `when {clr, u}` fired on u
+             with the clr of the cluster before the other latch, which the same change cleared, and stayed false
+             (omc, which sorts the equations: true). Not where another when assigns its variables: an algorithm's
+             whens run as its statements do. =#
+          local last::Union{Nothing, AbstractVector} = ranOn[-item]
+          (last === nothing || isequal(integrator.u, last)) && continue
+          single === nothing && (single = _singleWriters(e.discreteWhens))
+          single[-item] || continue
+          local stale0::AbstractVector = copy(integrator.u)
+          d.affect!(integrator, pre)
+          ranOn[-item] = copy(integrator.u)
+          isequal(integrator.u, stale0) || (fired = whenStale = true; moves += 1)
+          continue
+        end
         local before::AbstractVector = copy(integrator.u)
         d.affect!(integrator, pre)
         changed = true
+        ranOn[-item] = copy(integrator.u)
         isequal(integrator.u, before) || (fired = whenStale = true; moves += 1)
       end
     end
@@ -835,6 +856,15 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
     fill!(evaluatedAt, moves)
   end
   return changed
+end
+
+"Per discrete when: whether no other when assigns what it assigns (`_sweep!`: only those run their body again)."
+function _singleWriters(whens::Vector{DiscreteWhenAffect})::Vector{Bool}
+  local count::Dict{String, Int} = Dict{String, Int}()
+  for d::DiscreteWhenAffect in whens, w::String in unique(d.writes)
+    count[w] = get(count, w, 0) + 1
+  end
+  return Bool[all(w::String -> count[w] == 1, d.writes) for d::DiscreteWhenAffect in whens]
 end
 
 """
