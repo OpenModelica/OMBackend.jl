@@ -102,6 +102,26 @@ function startSolution!(u::AbstractVector, p::ArrayModelParameters, t::Real, fir
 end
 
 """
+    latchInitialized!(u, p, t, dInit) -> Nothing
+
+After the initialization's solution (`startSolution!`), before the event iteration that follows it: the lifted
+clusters' variables back at their initialized values `dInit`, and the when-conditions' latches taken on them. The
+solution's sweeps run the clusters with pre() the initialized values (`initialAlgorithms!`): the iteration's first pass.
+A when whose condition that pass turns true then fires in the iteration, as in OpenModelica (CDL VariablePulse's
+`when trigger then y = u` on `trigger = pre(greThr.y)`: the latch took true, and the TriggeredSampler never sampled).
+"""
+function latchInitialized!(u::AbstractVector, p::ArrayModelParameters, t::Real, dInit::Vector{Float64})::Nothing
+  local c::ArrayModelCode = p.code
+  p.d[c.clusterPre] == dInit && return nothing
+  local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
+  p.d[c.clusterPre] .= dInit
+  c.equations!(du, a, u, p, t, NO_CROSSINGS, false)
+  c.whens!(du, a, u, p, t, NO_CROSSINGS, false, false)
+  p.wcond .= p.wnew
+  return nothing
+end
+
+"""
     eventIteration!(u, p, t, fire, sampleInstant = false; left = true) -> Bool
 
 Event iteration at (u, t), in sweeps as OpenModelica's updateDiscreteSystem (and the MTK path, relationRefresh.jl):
@@ -594,7 +614,7 @@ end
 The names the model's module binds to the functions of this file: its own code and the callbacks it builds call them
 by these names.
 """
-const _EVENT_FUNCTIONS = (:_settle!, :startSolution!, :eventIteration!, :_terminateReached!, :_eventAt!,
+const _EVENT_FUNCTIONS = (:_settle!, :startSolution!, :latchInitialized!, :eventIteration!, :_terminateReached!, :_eventAt!,
                           :_terminalEvent!, :conditions!, :_startHysteresis!, :logStepRoots!, :_logDiscretes!,
                           :_atSampleInstant, :affectCrossing!, :affectSample!, :_sampleTick, :_nextSampleStop,
                           :_sampleStart!, :_sampleDue, :affect!, :relationsChanged, :_delayLeft!, :_delayJumps!,

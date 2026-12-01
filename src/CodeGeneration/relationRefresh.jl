@@ -1194,11 +1194,20 @@ function _initialize!(e::EventIteration, integrator)
   #= A new solve (a re-simulation reuses the callbacks): no instant repeated yet, no degenerate restart. =#
   e.instant[] = (NaN, 0)
   e.stall[] = (NaN, 0)
+  local atInit = copy(integrator.u)
   _initializeRelations!(e, integrator)
+  #= A cluster's start run with initial() false (a lifted cluster's: `pre(member)` the values in u) is the first pass
+     of the iteration after the initialization: the members it changed keep their initialization values in pre() and in
+     the whens' latches. CDL VariablePulse's change detector `trigger = pre(greThr.y)` turned true there; the latch of
+     `when trigger then y = u` took that, and the TriggeredSampler never sampled (OpenModelica: it samples at t = 0). =#
+  local stepped = Int[k for c in e.clusters if c.atStart == 1 for k in c.memberIndex
+                      if k != 0 && !isequal(atInit[k], integrator.u[k])]
   local start = integrator.u
-  if !isempty(moved)
+  if !isempty(moved) || !isempty(stepped)
     start = copy(integrator.u)
-    start[moved] = before[moved]
+    isempty(moved) || (start[moved] = before[moved])
+    start[stepped] = atInit[stepped]
+    instantPre(integrator)
     _INSTANT_PRE[integrator].u = start
   end
   for d in e.discreteWhens

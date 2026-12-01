@@ -271,4 +271,21 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       lat = not les and gre;
     end when;
   end HysteresisLatch;
+  model SamplerFeedback "CDL VariablePulse's change detector: a TriggeredSampler (start 0) on trigger = pre(gre), gre = |ys - u| > 0.01; the iteration after the initialization samples u at t = 0"
+    Real u = if time < 0.4 then 0.3 else 0.8;
+    discrete Real ys;
+    Boolean gre;
+    Boolean ed;
+    Boolean tr;
+  initial equation
+    ys = 0;
+    pre(gre) = false;
+  equation
+    gre = abs(ys - u) > 0.01;
+    ed = edge(gre);
+    tr = pre(gre);
+    when tr then
+      ys = u;
+    end when;
+  end SamplerFeedback;
 end SampleClusters;

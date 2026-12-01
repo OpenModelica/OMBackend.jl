@@ -3928,6 +3928,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       end
       N_SAMPLES == 0 || sampleSchedule!(p)
       if N_RELATIONS > 0 || N_WHENS > 0 || N_DISCRETE_UNKNOWNS > 0
+        $(isempty(clusterPre) ? nothing : :(local dInit = p.d[$clusterPre]))
         #= the initialization's solution: pre() is the start values, no when fires on its condition =#
         startSolution!(u0, p, tspan[1], false) ||
           error("array model: the relations and discrete values at the start do not settle")
@@ -3941,6 +3942,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         #= the event iteration that follows the initialization: pre() takes the initialized values, and a when whose
            condition that turns true fires (MSL Digital's gates: y = pre(auxiliary_n) leaves its start, the delay's
            change(x) fires and schedules the output, as OpenModelica) =#
+        $(isempty(clusterPre) ? nothing : :(entered || latchInitialized!(u0, p, tspan[1], dInit)))
         eventIteration!(u0, p, tspan[1], true) || error("array model: the events at the start do not settle")
       end
       $(_checkBlocksSolved)(p)

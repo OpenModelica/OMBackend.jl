@@ -90,3 +90,10 @@ end
   @test OMBackend.canonicalName("SampleClusters.HysteresisLatch") in OMBackend.ARRAY_PRESERVE_DE_MODELS
   @test [OMBackend.variableValues(s, "lat")[findlast(<=(t), s.t)] for t in (0.0, 0.5)] == [1.0, 1.0]
 end
+
+#= omc master: ys = 0.3 at 0 (sampled in the iteration after the initialization), 0.8 at 0.5; the latch of `when tr`
+   took tr = pre(gre) from the cluster's first pass, true, and ys stayed 0 (both paths). =#
+@testset "a when on a lifted cluster's pre() fires after the initialization ($(scalarized ? "scalar" : "array"))" for scalarized in (true, false)
+  local s = _sampleClusterSolution("SampleClusters.SamplerFeedback", 1.0; scalarized)
+  @test [OMBackend.variableValues(s, "ys")[findlast(<=(t), s.t)] for t in (0.0, 0.5)] == [0.3, 0.8]
+end
