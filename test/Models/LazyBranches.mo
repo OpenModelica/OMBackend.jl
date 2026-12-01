@@ -16,4 +16,20 @@ package LazyBranches "an if-expression evaluates only the branch its condition c
     y = if x < 0.5 then 0 else positiveLog(x);
     z = if x < 0.25 then 1 else if x < 0.5 then 2 else 3 + positiveLog(2 * x);
   end Guarded;
+
+  model ConstantCondition "an if-equation decided at compile time (on = k = true): q computed from its branch, not an unknown guessed 0 (positiveLog(0) fails; Buildings TableData2DLoadDep's `if on then QInt_flow = ...; PLR1 = interpolate(abs(QInt_flow), ...)`)"
+    parameter Boolean k = true;
+    Boolean on;
+    Real q;
+    Real y;
+  equation
+    on = k;
+    if on then
+      q = 1 + time;
+      y = positiveLog(q);
+    else
+      q = 0;
+      y = 0;
+    end if;
+  end ConstantCondition;
 end LazyBranches;

@@ -209,12 +209,40 @@ function pruneConstantConditions(simCode::SIM_CODE)::SIM_CODE
   local initials = Equation[]
   foreach(eq -> pushInitialEquation!(initials, eq, simCode), simCode.initialEquations)
   local ifs = IF_EQUATION[]
+  local resolved = IF_EQUATION[]
   for ifEq in simCode.ifEquations
     local (new, promoted) = pruneIfEquation(ifEq, simCode)
     append!(residuals, promoted)
-    new === nothing || push!(ifs, new)
+    new === nothing ? push!(resolved, ifEq) : push!(ifs, new)
   end
-  return update(simCode; residualEquations = residuals, initialEquations = initials, ifEquations = ifs)
+  isempty(resolved) && return update(simCode; residualEquations = residuals, initialEquations = initials, ifEquations = ifs)
+  return update(simCode; residualEquations = residuals, initialEquations = initials, ifEquations = ifs,
+                irreducibleVariables = releasedIrreducibles(simCode, resolved, ifs))
+end
+
+"""
+The irreducible variables without the algebraic ones only the if-equations `resolved` (decided at compile time,
+their branch now plain residuals) made so: kept as unknowns, they were guessed (0) where the branch computes them
+(Buildings TableData2DLoadDep's `if on then QInt_flow = table(...); PLR1 = interpolate(abs(QInt_flow), ...)` with `on`
+a constant true: the initialization's first residual read QInt_flow = 0, and MSL's interpolate asserted increasing
+abscissas). A variable of an if-equation left, a state, a discrete or a dummy derivative stays.
+"""
+function releasedIrreducibles(simCode::SIM_CODE, resolved::Vector{IF_EQUATION}, left::Vector{IF_EQUATION})::Vector{String}
+  local names = Set{String}()
+  for ifEq in resolved, b in ifEq.branches, eq in b.residualEquations
+    union!(names, allCrefNames(eq.exp))
+  end
+  for ifEq in left, b in ifEq.branches
+    setdiff!(names, allCrefNames(b.condition))
+    for eq in b.residualEquations
+      setdiff!(names, allCrefNames(eq.exp))
+    end
+  end
+  local ht = simCode.stringToSimVarHT
+  local released = (n::String) -> n in names && haskey(ht, n) && let v = last(ht[n])
+    v.varKind isa ALG_VARIABLE && !(v.irKind isa IR.DUMMY_DER)
+  end
+  return filter(!released, simCode.irreducibleVariables)
 end
 
 #= ==================================================================================== =#
