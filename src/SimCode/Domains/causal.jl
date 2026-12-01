@@ -212,11 +212,11 @@ function causalSchedule!(g::Gen; keepsArrays::Bool, full::Bool, fixedMask::Vecto
         for ((tci, tp), _) in t.batches
           tci > 0 || continue   #= an algorithm: its statements =#
           local c::EqClass = g.classes[tci]
-          get!(() -> _solveFor(c.lhs, c.rhs, tp, c.text), solutions, (tci, tp))
+          get!(() -> _solveFor(c.lhs, c.rhs, tp, c.text, g.inverses), solutions, (tci, tp))
         end
       end
     elseif ci > 0 && !any(r::Int -> (r, matchRow[r]) in el.aliased, batch)
-      _solution!(solutions, g.classes[ci], ci, p)
+      _solution!(solutions, g, g.classes[ci], ci, p)
     end
   end
   #= a class with sample() calls only solved explicitly, outside an algebraic loop (its ticks' flags per instance) =#
@@ -235,16 +235,16 @@ function causalSchedule!(g::Gen; keepsArrays::Bool, full::Bool, fixedMask::Vecto
 end
 
 """
-    _solution!(solutions, c, ci, p) -> Union{Nothing, Tuple{Ref, IR}}
+    _solution!(solutions, g, c, ci, p) -> Union{Nothing, Tuple{Ref, IR}}
 
 The class `c` (the `ci`-th) solved for its access `p` (`_solveFor`), once (`solutions`): `nothing` where it is
 nonlinear in that unknown (each instance solved by Newton's method on its residual then).
 """
-function _solution!(solutions::Dict{Tuple{Int, Int}, Union{Nothing, Tuple{Ref, IR}}}, c::EqClass, ci::Int,
+function _solution!(solutions::Dict{Tuple{Int, Int}, Union{Nothing, Tuple{Ref, IR}}}, g::Gen, c::EqClass, ci::Int,
                     p::Int)::Union{Nothing, Tuple{Ref, IR}}
   return get!(solutions, (ci, p)) do
     try
-      _solveFor(c.lhs, c.rhs, p, c.text)
+      _solveFor(c.lhs, c.rhs, p, c.text, g.inverses)
     catch err
       (err isa NotSupported && startswith(err.msg, "cannot solve")) || rethrow(err)
       nothing
@@ -405,7 +405,7 @@ function _invariantRows!(solutions::Dict{Tuple{Int, Int}, Union{Nothing, Tuple{R
     local c::EqClass = g.classes[ci]
     get!(() -> c.nrel == 0 && !_readsDynamic(g, c.lhs) && !_readsDynamic(g, c.rhs), staticClass, ci) || continue
     any(r::Int -> (r, matchRow[r]) in el.aliased, batch) && continue
-    _solution!(solutions, c, ci, p) === nothing && continue
+    _solution!(solutions, g, c, ci, p) === nothing && continue
     for r in batch
       (loops.blockOf[r] == 0 && g.nStates < matchRow[r] <= g.nStates + g.nAlg && el.sptr[r] == el.sptr[r + 1]) || continue
       invariant[r] = all(i::Int -> (local u::Int = el.uid[i];

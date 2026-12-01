@@ -332,7 +332,7 @@ function withInlineDerivatives(functions::Vector{IR.ModelicaFunction})::Vector{I
     derivative === nothing && continue
     out[k] = IR.ModelicaFunction(f.name, f.inputs, f.outputs, f.locals, f.body, f.external,
                                  IR.FunctionDerivative[IR.FunctionDerivative(derivative.name, 1, Int[])], f.impure, f.inline,
-                                 f.source)
+                                 f.source, f.inverses)
     push!(out, derivative)
   end
   return out

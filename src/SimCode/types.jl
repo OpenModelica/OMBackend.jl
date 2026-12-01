@@ -820,14 +820,27 @@ struct FunctionDerivative <: Node
   nInputs::Int
 end
 
+"""
+    FunctionInverse(input, name, arguments)
+
+A function's inverse annotation (MLS 12.8), `y = f(u1, ..., un)` with `inverse(ui = g(...))`: the
+input `ui` by position, the function `g`, its arguments as inputs of `f` by position, `0` for
+`f`'s output.
+"""
+struct FunctionInverse
+  input::Int
+  name::String
+  arguments::Vector{Int}
+end
+
 "A function the model calls."
 abstract type ModelicaFunction end
 
 """
-    MODELICA_FUNCTION(name, inputs, outputs, locals, statements, derivative)
+    MODELICA_FUNCTION(name, inputs, outputs, locals, statements, derivative[, inverses])
 
 A Modelica function: its variables (a record input or output as its fields'), its algorithm,
-its derivative annotation (`nothing` for none).
+its derivative annotation (`nothing` for none), its inverse annotations (none by default).
 """
 struct MODELICA_FUNCTION <: ModelicaFunction
   name::String
@@ -836,7 +849,13 @@ struct MODELICA_FUNCTION <: ModelicaFunction
   locals::Vector{FunctionVariable}
   statements::Vector{Statement}
   derivative::Union{Nothing, FunctionDerivative}
+  inverses::Vector{FunctionInverse}
 end
+
+MODELICA_FUNCTION(name::String, inputs::Vector{FunctionVariable}, outputs::Vector{FunctionVariable},
+                  locals::Vector{FunctionVariable}, statements::Vector{Statement},
+                  derivative::Union{Nothing, FunctionDerivative}) =
+  MODELICA_FUNCTION(name, inputs, outputs, locals, statements, derivative, FunctionInverse[])
 
 """
     ExternalCall(name, language, arguments, output, annotation)
@@ -854,7 +873,7 @@ struct ExternalCall <: Node
   annotation::String
 end
 
-"An external function: its variables, its external call, its derivative annotation."
+"An external function: its variables, its external call, its derivative annotation, its inverse annotations."
 struct EXTERNAL_MODELICA_FUNCTION <: ModelicaFunction
   name::String
   inputs::Vector{FunctionVariable}
@@ -862,6 +881,7 @@ struct EXTERNAL_MODELICA_FUNCTION <: ModelicaFunction
   locals::Vector{FunctionVariable}
   external::ExternalCall
   derivative::Union{Nothing, FunctionDerivative}
+  inverses::Vector{FunctionInverse}
 end
 
 """

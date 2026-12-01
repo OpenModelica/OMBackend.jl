@@ -281,13 +281,16 @@ end
     inlineAfterIndexReduction!(model) -> Model
 
 The first partition's equations and initial equations with their calls inlined where the functions' algorithms run
-into one expression (MLS: InlineAfterIndexReduction, Inline; `inlinedEquation`); not of an external function or one
-with an assert (inlined, its check is lost: normalizeWithAssert). The relations of an inlined body generate no events
+into one expression (MLS: InlineAfterIndexReduction, Inline; `inlinedEquation`); not of an external function, one
+with an assert (inlined, its check is lost: normalizeWithAssert) or one with an inverse annotation and without
+Inline = true (as a call, `y = f(u)` is solved for `u` by the inverse, `Domains._solveFor`; inlined, by Newton's method
+on f's body, another value where the two are not exact inverses). The relations of an inlined body generate no events
 (`IndexReduction.withoutEvents`).
 """
 function inlineAfterIndexReduction!(model::IR.Model)::IR.Model
   local inlinable::Dict{Symbol, IR.ModelicaFunction} =
-    Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions if f.external === nothing && !hasAssert(f.body))
+    Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions
+                                      if f.external === nothing && (f.inline || isempty(f.inverses)) && !hasAssert(f.body))
   local partition::IR.Partition = model.continuous[1]
   partition.equations = IR.Equation[inlinedEquation(eq, inlinable) for eq in partition.equations]
   partition.initialEquations = IR.Equation[inlinedEquation(eq, inlinable) for eq in partition.initialEquations]

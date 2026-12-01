@@ -4576,4 +4576,21 @@ end DivideInLoop;
     sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
     @test _values(sol, ["x", "z"]) ≈ [2.0, 2.0] rtol = 1e-9
   end
+
+  #= y = f(x, k), f with `inverse(x = g(y, k))`, solved for x as g(y, k) (`_solveFor`, as omc's solveInverse), also
+     where x is in both arguments of a homotopy(). Buildings' Damper: res.m_flow 0.1217 by Newton's method on
+     basicFlowFunction_m_flow, omc and Dymola 0.0834 by its inverse basicFlowFunction_dp. =#
+  @testset "An equation solved by a function's inverse annotation" begin
+    local D::Module = OMBackend.SimCode.Domains
+    local (x::D.Ref, y::D.Ref, k::D.Ref) = (D.Ref("x", D.IR[], false), D.Ref("y", D.IR[], false), D.Ref("k", D.IR[], false))
+    local inverses = Dict("f" => [OMBackend.SimCode.FunctionInverse(1, "g", [0, 2])])
+    local call::D.Op = D.Op(:fcall, D.IR[D.Lit(:f), x, k])
+    local inverse::D.Op = D.Op(:fcall, D.IR[D.Lit(:g), y, k])
+    local (target, value) = D._solveFor(y, call, 2, "y = f(x, k)", inverses)
+    @test target === x && D.irKey(value) == D.irKey(inverse)
+    (target, value) = D._solveFor(y, D.Op(:homotopy, D.IR[call, D.Op(:*, D.IR[k, x])]), 2, "y = homotopy(f(x, k), k * x)", inverses)
+    @test target === x && D.irKey(value) == D.irKey(D.Op(:homotopy, D.IR[inverse, D.Op(:/, D.IR[y, k])]))
+    #= no inverse for the second input: not solved =#
+    @test_throws D.NotSupported D._solveFor(y, call, 3, "y = f(x, k)", inverses)
+  end
 end

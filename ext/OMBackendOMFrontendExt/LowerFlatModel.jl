@@ -779,7 +779,35 @@ function lowerFunction(fn::F.MODELICA_FUNCTION)::IR.ModelicaFunction
   local inline::Bool = fn.attributes.inline in (F.EARLY_INLINE, F.NORM_INLINE)
   return IR.ModelicaFunction(pathName(fn.path), functionVariables(fn.inputs), functionVariables(fn.outputs),
                              functionVariables(fn.locals), body, external, derivatives, F.isImpure(fn), inline,
-                             IR.NO_SOURCE)
+                             IR.NO_SOURCE, lowerInverses(fn))
+end
+
+"""
+    lowerInverses(fn)
+
+The inverse annotations of `fn` in OMJLIR: those whose call takes inputs of `fn` and its output as written
+(`inverse(u = g(y, k))`); one with another argument (an expression, a default) is not used. None from a frontend
+without them (OMFrontend before its `inverses`).
+"""
+function lowerInverses(fn::F.MODELICA_FUNCTION)::Vector{IR.FunctionInverse}
+  local inverses = IR.FunctionInverse[]
+  (hasfield(F.MODELICA_FUNCTION, :inverses) && !isempty(fn.inverses)) || return inverses
+  local names = String[F.name(n) for n in fn.inputs]
+  local output::String = F.name(first(fn.outputs))
+  for inv in fn.inverses
+    local e = inv.inverseCall
+    (e isa F.CALL_EXPRESSION && isvariant(e.call, F.TYPED_CALL)) || continue
+    local arguments = Int[]
+    for a in e.call.arguments
+      local name::String = a isa F.CREF_EXPRESSION ? F.toString(a) : ""
+      local k = name == output ? 0 : findfirst(==(name), names)
+      k === nothing && break
+      push!(arguments, k)
+    end
+    length(arguments) == length(e.call.arguments) || continue
+    push!(inverses, IR.FunctionInverse(inv.inputIndex, pathName(F.nameConsiderBuiltin(e.call.fn)), arguments))
+  end
+  return inverses
 end
 
 "The variables of a function's inputs, outputs or protected section."

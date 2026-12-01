@@ -71,7 +71,7 @@ precompile(Tuple{Type{MetaModelica.ImmutableList.ListDef.Cons{String}}, String, 
 precompile(Tuple{typeof(OMFrontend.Frontend._applySubscriptsToArgument), MetaModelica.ImmutableList.ListDef.Nil{Any}, OMFrontend.Frontend.REAL_EXPRESSION})
 precompile(Tuple{typeof(OMFrontend.Frontend.FunctionTreeImpl.toList), OMFrontend.Frontend.FunctionTreeImpl.EMPTY, MetaModelica.ImmutableList.ListDef.Cons{Tuple{OMFrontend.Absyn.Path, OMFrontend.Frontend.MODELICA_FUNCTION}}})
 precompile(Tuple{typeof(MetaModelica.ImmutableList.listAppend), MetaModelica.ImmutableList.ListDef.Nil{Any}, MetaModelica.ImmutableList.ListDef.Cons{OMFrontend.SCode.CLASS}})
-precompile(Tuple{typeof(OMBackend.SimCode.Domains._solveFor), OMBackend.SimCode.Domains.Lit, OMBackend.SimCode.Domains.Op, Int64, String})
+precompile(Tuple{typeof(OMBackend.SimCode.Domains._solveFor), OMBackend.SimCode.Domains.Lit, OMBackend.SimCode.Domains.Op, Int64, String, Dict{String, Vector{OMBackend.SimCode.FunctionInverse}}})
 precompile(Tuple{typeof(OMBackend.Passes.Evaluation.runStatement!), OMBackend.OMJLIR.ASSIGNMENT, OMBackend.Passes.Evaluation.Interpretation})
 precompile(Tuple{typeof(OMBackend.Passes.IndexReduction.subscriptedReference), OMBackend.OMJLIR.SUBSCRIPTED})
 precompile(Tuple{typeof(OMBackend.OMJLIR.fieldHash), OMBackend.OMJLIR.SUBSCRIPTED, UInt64})
