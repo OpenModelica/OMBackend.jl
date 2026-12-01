@@ -91,7 +91,11 @@ function expToJuliaBoolMTK(cond::SC.Exp, simCode::SC.SIM_CODE; cachedChange::Boo
       local arg = only(cond.args)
       cond.name === :noEvent && return expToJuliaBoolMTK(arg, simCode; cachedChange)
       local curr = expToJuliaBoolMTK(arg, simCode; cachedChange)
-      local prev = _preValueLookup(arg, simCode; cachedChange)
+      #= An expression on time: its value at the step's start, the left limit of a time event (CDL TrueFalseHold's
+         `edge(time >= pre(entryTimeTrue) + trueHoldDuration)`; as pre() of its references only, the expression
+         itself, and the hold never ended). =#
+      local prev = (!(arg isa SC.EXP_CREF) && "time" in SC.allCrefNames(arg)) ? :(let t = integrator.tprev; $(curr) end) :
+                   _preValueLookup(arg, simCode; cachedChange)
       #= `!= 0`: a Boolean discrete is a Float64 (0.0/1.0) in the state vector =#
       return cond.name === :change ? :(($(curr)) != ($(prev))) : :((($(curr)) != 0) && !((($(prev)) != 0)))
     end
@@ -941,8 +945,9 @@ the other branch into the result, MSL ContinuousMean's `noEvent(if time >= t_0 +
 in the equations (the initialization has its own), `homotopy` as the blend in λ where the
 continuation acts (`HOMOTOPY_BLEND`), `Integer` of an enumeration the identity (it is its
 index already), `sample` in a when body whether the instant is a tick (`if sampleTrigger` at
-`when {occ, sampleTrigger}`); another by its implementation (MODELICA_BUILTIN_FUNCTIONS) or its
-name.
+`when {occ, sampleTrigger}`), `edge(v)` and `change(v)` there against pre(v) (CDL TrueFalseHold's
+`entryTimeTrue = if edge(y) then time else pre(entryTimeTrue)`: the stub outside a body, false, kept
+it at the start); another by its implementation (MODELICA_BUILTIN_FUNCTIONS) or its name.
 """
 function _builtinCallMTK(e::SC.CALL, simCode::SC.SIM_CODE)::Expr
   local lower = (@nospecialize(x::SC.Exp)) -> expToJuliaExpMTK(x, simCode)
@@ -966,6 +971,10 @@ function _builtinCallMTK(e::SC.CALL, simCode::SC.SIM_CODE)::Expr
     return lower(e.args[1])
   elseif name === :sample && PRE_FROM_SNAPSHOT[]
     return :(OMBackend.CodeGeneration._isSampleInstant(integrator.t, $(lower(e.args[1])), $(lower(e.args[2]))))
+  elseif name in (:edge, :change) && PRE_FROM_SNAPSHOT[] && length(e.args) == 1
+    local now = lower(e.args[1])
+    local before::Expr = _preExpr(e.args[1], simCode)
+    return name === :edge ? :((($now) != 0) && !(($before) != 0)) : :(($now) != ($before))
   elseif name === :String
     #= a String parameter's binding (createStringParameterAssignments): the argument types
        from the expressions, not from the values =#

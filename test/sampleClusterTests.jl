@@ -59,3 +59,16 @@ end
   local delay = _sampleClusterSolution("SampleClusters.DelayAtStart", 1.0)
   @test [delay(t; idxs = :y) for t in (0.3, 0.5)] == [0.0, 1.0]
 end
+
+#= omc master: HoldRelease y = 1, 1, 0 at 0.55, 0.7, 0.85 (edge(y) in the body read false: y = 0 from 0.6; the hold's
+   end was no time event and edge() of the time relation compared it with itself: y = 1 to the end); TickOrder d = 20
+   at 0.15 (d = s read s before n's tick of the same instant: 10); TickLatch lat_y = 0, 1, 1, 0 at 0.35, 0.45, 0.55,
+   0.65 (the latch's trigger and its clear reach the sample() through an alias and an and: 0 throughout). =#
+@testset "events: edge() in a body, a hold's time event, ticks of one instant, a latch on a trigger" begin
+  local hold = _sampleClusterSolution("SampleClusters.HoldRelease", 1.0)
+  @test [hold(t; idxs = :y) for t in (0.55, 0.7, 0.85)] == [1.0, 1.0, 0.0]
+  local ticks = _sampleClusterSolution("SampleClusters.TickOrder", 0.3)
+  @test ticks(0.15; idxs = :d) == 20.0
+  local latch = _sampleClusterSolution("SampleClusters.TickLatch", 1.0)
+  @test [latch(t; idxs = :lat_y) for t in (0.35, 0.45, 0.55, 0.65)] == [0.0, 1.0, 1.0, 0.0]
+end

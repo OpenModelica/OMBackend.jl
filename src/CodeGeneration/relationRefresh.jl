@@ -735,6 +735,41 @@ function _needsIteration(e::EventIteration, integrator)
   return any(d -> _holds(d, integrator), e.discreteWhens)
 end
 
+"Per integrator: the time of an instant and the sample whens' affects that ran at it (`_tickRan!`)."
+const _INSTANT_TICKS = WeakKeyDict{Any, Tuple{Float64, Vector{Any}}}()
+
+"""
+A sample when's affect ran at this instant (codeGen.jl `_periodicWhen`, a body `_rerunnableTick` allows): the event
+iteration runs it again where what it reads changed (`_rerunTicks!`).
+"""
+function _tickRan!(integrator, @nospecialize(affect!))::Nothing
+  ismutable(integrator) || return nothing
+  local entry = get(_INSTANT_TICKS, integrator, nothing)
+  if entry === nothing || entry[1] != integrator.t
+    _INSTANT_TICKS[integrator] = (Float64(integrator.t), Any[affect!])
+  else
+    any(a -> a === affect!, entry[2]) || push!(entry[2], affect!)
+  end
+  return nothing
+end
+
+"""
+The sample whens' affects that ran at this instant, again, in their order: whether one changed the state. Their
+PeriodicCallbacks run before the event iteration, each on the state the ones before it left (MLS 8.6: the equations
+of an instant hold together). G36 TrimAndRespond's unit delay took its input `u_internal = u` before the sampler of
+the same tick changed the request count u reads (omc 115, 130 here). pre() is the instant's (instantPre).
+"""
+function _rerunTicks!(integrator)::Bool
+  ismutable(integrator) || return false
+  local entry = get(_INSTANT_TICKS, integrator, nothing)
+  (entry === nothing || entry[1] != integrator.t) && return false
+  local before::AbstractVector = copy(integrator.u)
+  for a in copy(entry[2])
+    a(integrator)
+  end
+  return !isequal(before, integrator.u)
+end
+
 """
 Phases 1 and 2 of a sweep (see the top of the file); the first of an
 instant reads pre() from the state before it (instantPre). Whether
@@ -796,6 +831,8 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
     for a in e.relationWhens
       _whenFire!(a, integrator, pre) && (changed = true; stale = true; relationFired = true; moves += 1)
     end
+    #= The sample whens that ticked at this instant, again on the state now (`_rerunTicks!`). =#
+    _rerunTicks!(integrator) && (changed = true; fired = whenStale = true; moves += 1)
     for item in e.order
       if item > 0
         local c::DiscreteCluster = e.clusters[item]
@@ -1428,6 +1465,12 @@ function _cycleGroups(before::Vector{Vector{Int}})::Vector{Int}
 end
 
 """
+A sample() clock's callback. Two of them alone have an event iteration too: a tick's when can read what another of the
+same instant changes (`_rerunTicks!`).
+"""
+_isPeriodic(@nospecialize(cb))::Bool = cb isa DiffEqBase.DiscreteCallback && cb.affect! isa DiffEqCallbacks.PeriodicCallbackAffect
+
+"""
     withRelationRefresh(callbacks, problem, hSym, entries) -> callbacks
 
 Add the event iteration over the buffered relations: the if-equation
@@ -1461,7 +1504,7 @@ function withRelationRefresh(callbacks, problem, hSym::Symbol, entries::Vector)
      gate's inputs, MSL Digital Adder4), and only the iteration solves them again
      before it reads them. =#
   ifRelations === nothing && isempty(relationWhens) && isempty(clusters) && isempty(discreteWhens) &&
-    !_eventsOnAlgebraicUnknowns(problem) && return callbacks
+    !_eventsOnAlgebraicUnknowns(problem) && count(_isPeriodic, kept) < 2 && return callbacks
   local n = (ifRelations === nothing ? 0 : length(ifRelations)) + length(relationWhens) + length(discreteWhens) +
             sum((length(c.rel) + length(c.members) for c in clusters); init = 0)
   local reinit = any(c -> c.table, clusters) ? tableClusterInitAlg() : nothing

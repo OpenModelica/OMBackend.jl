@@ -351,6 +351,45 @@ function _discreteTimeEventThreshold(@nospecialize(cond::SC.Exp), simCode::SC.SI
 end
 
 """
+The thresholds of the relations `time >= thr` (`_discreteTimeEventThreshold`) in a when's condition: in its elements,
+the operands of its and/or, and the arguments of its edge()/change(), into `out`.
+"""
+function _conditionTimeThresholds!(out::Vector{SC.Exp}, @nospecialize(cond::SC.Exp), simCode::SC.SIM_CODE)::Vector{SC.Exp}
+  if cond isa SC.ARRAY_EXP
+    foreach(e -> _conditionTimeThresholds!(out, e, simCode), cond.elements)
+  elseif cond isa SC.LBINARY
+    _conditionTimeThresholds!(out, cond.exp1, simCode)
+    _conditionTimeThresholds!(out, cond.exp2, simCode)
+  elseif (SC.isBuiltin(cond, :edge) || SC.isBuiltin(cond, :change)) && length(cond.args) == 1
+    _conditionTimeThresholds!(out, cond.args[1], simCode)
+  else
+    local thr::Union{Nothing, SC.Exp} = _discreteTimeEventThreshold(cond, simCode)
+    thr === nothing || push!(out, thr)
+  end
+  return out
+end
+
+"""
+A time event at each threshold of a when's condition (`_conditionTimeThresholds!`) after now, with the values now:
+pre() at the next event. CDL TrueFalseHold's `time >= pre(entryTimeTrue) + trueHoldDuration` held until the next step
+past it, and none came where nothing else moved. `tables`: the lookup tables built here (the initialization's).
+"""
+function _conditionThresholdSchedule(thresholds::Vector{SC.Exp}, simCode::SC.SIM_CODE; tables::Bool = false)::Expr
+  isempty(thresholds) && return :()
+  local now::Vector{SC.Exp} = SC.Exp[SC.mapExp(x -> x isa SC.PRE ? SC.EXP_CREF(x.cref, x.ty) :
+                                                    (SC.isBuiltin(x, :pre) && length(x.args) == 1) ? x.args[1] : x, thr)
+                                     for thr in thresholds]
+  local crefs::Vector{String} = unique!(String[c for thr in now for c in SC.allCrefNames(thr)])
+  quote
+    $(tables ? _lookupTables(:_affCache) : :())
+    $(_whenLookupBindings(crefs, simCode)...)
+    $([:(let _thr = Float64($(expToJuliaExpMTK(thr, simCode)))
+           isfinite(_thr) && _thr > integrator.t && add_tstop!(integrator, _thr)
+         end) for thr in now]...)
+  end
+end
+
+"""
 `change(p)` of a parameter or a literal never fires: no event, and it does not disqualify a
 pure time-threshold chain.
 """
@@ -1140,13 +1179,32 @@ function _continuousWhen(eq::SC.WHEN_EQUATION, cond::SC.Exp, simCode::SC.SIM_COD
 end
 
 """
+Whether a sample when's body can run again at its instant (relationRefresh.jl `_tickRan!`): assignments only, none
+reading what the body assigns outside pre() (an algorithm's `n := n + 1` would count twice), and no other
+when-equation assigns its variables.
+"""
+function _rerunnableTick(body::Vector{SC.Statement}, simCode::SC.SIM_CODE)::Bool
+  all(s -> s isa SC.ASSIGN && s.left isa SC.EXP_CREF, body) || return false
+  local writes::OrderedSet{String} = _bodyWrites(body)
+  isempty(writes) && return false
+  any(r -> r in writes, _whenReads(SC.Exp[], body)) && return false
+  local count::Dict{String, Int} = Dict{String, Int}()
+  for w::SC.WHEN_EQUATION in simCode.whenEquations, n in SC.whenTargets!(OrderedSet{String}(), w.whenEquation)
+    count[n] = get(count, n, 0) + 1
+  end
+  return all(n -> get(count, n, 0) <= 1, writes)
+end
+
+"""
 A when on sample() clocks: a PeriodicCallback per clock (the body once at an instant two
 clocks share), the guard read at each tick. The variables are looked up (MTK reorders the
 unknowns). pre(v) from the state before the instant (instantPre): a body reading pre(c)
 after setting its alias b (`b = not pre(c); k = if pre(c) ...`) read the new value. The
 discrete-Boolean whens whose condition reads a discrete the body writes (BooleanPulse `y`
 reads the re-sampled `pulseStart`) are refreshed in the affect: their own continuous
-callbacks cannot catch the threshold jump.
+callbacks cannot catch the threshold jump. A body `_rerunnableTick` allows is registered
+at its instant: the event iteration runs it again on the state the other callbacks of the
+instant left (relationRefresh.jl `_rerunTicks!`).
 """
 function _periodicWhen(eq::SC.WHEN_EQUATION, sampleCalls::Vector{SC.CALL}, sampleGuard::Union{Nothing, SC.Exp},
                        simCode::SC.SIM_CODE, callbacks::Int)::Expr
@@ -1157,6 +1215,7 @@ function _periodicWhen(eq::SC.WHEN_EQUATION, sampleCalls::Vector{SC.CALL}, sampl
   local (refreshCrefs, refreshStmts) = _collectDiscreteBoolWhenRefresh(_bodyWrites(wEq.body), simCode)
   #= (interval, phase, a tick at the initial time) of each clock =#
   local clocks = [_sampleClock(c, simCode) for c in sampleCalls]
+  local rerun::Bool = length(clocks) == 1 && _rerunnableTick(wEq.body, simCode)
   local guardCrefs = sampleGuard === nothing ? String[] : SC.allCrefNames(sampleGuard)
   local guardExpr = sampleGuard === nothing ? true : expToJuliaExpMTK(sampleGuard, simCode)
   quote
@@ -1185,6 +1244,7 @@ function _periodicWhen(eq::SC.WHEN_EQUATION, sampleCalls::Vector{SC.CALL}, sampl
         #= Re-derive dependent discrete-bool whens from the just-written threshold. =#
         $(_whenLookupBindings(refreshCrefs, simCode)...)
         $(refreshStmts...)
+        $(rerun ? :(OMBackend.CodeGeneration._tickRan!(integrator, $(Symbol("affect$(callbacks)!")))) : nothing)
       end
     end
     $(Symbol("sampleDt$(callbacks)")) = $(clocks[1][1])
@@ -1309,6 +1369,8 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
     [:(($(c[1]), $(c[2]), $(c[3]))) for c in (_sampleClock(s, simCode) for s in tickCalls)]
   #= From the condition as written: the zero-crossing form unwraps a top-level `change(k)` to `k`. =#
   local bareCrefs = _collectBareCrefStrings(condition)
+  #= Its time thresholds, scheduled after its affect and at the start (`_conditionThresholdSchedule`). =#
+  local ownThresholds::Vector{SC.Exp} = _conditionTimeThresholds!(SC.Exp[], condition, simCode)
   #= A condition on a Boolean (`when u`) is true for as long as u is, but the when fires once,
      when it becomes true: an edge latch. The condition fires only while the latch is clear and
      clears it when it reads false; the affect sets it to the condition's value after the
@@ -1416,6 +1478,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
         $(_whenLookupBindings(_bodyReads(wEq.body), simCode)...)
         $(whenStatements...)
         $(ewSchedule)
+        $(_conditionThresholdSchedule(ownThresholds, simCode))
         OMBackend.CodeGeneration._autoDtReset!(integrator)
         add_tstop!(integrator, integrator.t + 1E-12)
         local _changePreValues = _changeCache[] === nothing ? Dict{Symbol, Any}() : _changeCache[]
@@ -1445,6 +1508,14 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
             $(useLatch ? :(_latch[] = false; _latch[] = $(Symbol("condition$(callbacks)"))(x, t, integrator)) : :())
             nothing
           end))
+      $(isempty(ownThresholds) ? :() : quote
+          local _initialize = $(Symbol("initialize$(callbacks)!"))
+          $(Symbol("initialize$(callbacks)!")) = (x, t, integrator) -> begin
+            _initialize(x, t, integrator)
+            $(_conditionThresholdSchedule(ownThresholds, simCode; tables = true))
+            nothing
+          end
+        end)
       $(tickCalls === nothing ? :() : quote
           global $(Symbol("cb$(tickCb)"))
           $(Symbol("cb$(tickCb)")) = OMBackend.CodeGeneration._sampleTickCallback(_tickAt, $(Symbol("affect$(callbacks)!")),

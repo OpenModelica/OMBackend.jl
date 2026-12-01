@@ -51,7 +51,7 @@ import ..Traversal
 import ..Traversal: traverseFields, traverseElements
 import ..Passes
 import ..Passes: legacyName, isSampleTrigger, isBuiltinCallOf, tupleAssignElements, initialCall, builtinCall, edgeCall,
-  unsubscriptedName, allSubscripts
+  unsubscriptedName, allSubscripts, andOperands!
 import ..unsupported, ..UnsupportedLowering, .._fallback, ..isTunableParameter, ..TUNABLE_PARAMETERS, ..BACKEND_PERFLOG, ..envSwitch
 const IR = OMJLIR
 

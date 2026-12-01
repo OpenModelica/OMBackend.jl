@@ -62,6 +62,71 @@ function _initialEquation(ieq::SC.Equation)::SC.EQUATION
   return ieq
 end
 
+"The variable `v` of `pre(v)`, else nothing."
+function _preTargetName(@nospecialize(e::SC.Exp))::Union{Nothing, String}
+  e isa SC.PRE && return SC.crefName(e.cref)
+  (SC.isBuiltin(e, :pre) && length(e.args) == 1 && e.args[1] isa SC.EXP_CREF) && return SC.crefName(e.args[1].cref)
+  return nothing
+end
+
+"Whether `e` calls `initial()`."
+function _callsInitial(@nospecialize(e::SC.Exp))::Bool
+  local found::Base.RefValue{Bool} = Ref(false)
+  SC.foreachExp(x -> (SC.isBuiltin(x, :initial) && (found[] = true); nothing), e)
+  return found[]
+end
+
+"""
+The variables whose `pre()` an initial equation `pre(v) = e` gives without giving v (MLS 8.6: v and pre(v) are
+unknowns of the initialization): v is assigned by a when-equation's `initial()` branch, which gives v there, or no
+when-equation assigns v and no equation reads pre(v): its own equation gives v, which pre(v) does not enter. As
+`v = e` beside them, CDL TrueDelay's `pre(u) = false` and `pre(t_next) = time - 1000` contradicted `u = true` and the
+`when initial()` branch's `t_next = time + delayTime`; the initialization's least squares moved a unit delay on the
+same loop off its fixed start (G36 TrimAndRespond: uniDel.y = 60 for 120). Nothing to compute without an initial
+equation on pre().
+"""
+function _preOnlyTargets(simCode::SC.SIM_CODE)::Set{String}
+  local out::Set{String} = Set{String}()
+  local candidates::Set{String} = Set{String}()
+  for ieq in simCode.initialEquations
+    ieq isa SC.EQUATION || continue
+    local n::Union{Nothing, String} = _preTargetName(ieq.lhs)
+    n === nothing || push!(candidates, n)
+  end
+  isempty(candidates) && return out
+  local assigned::Set{String} = Set{String}()
+  local atInit::Set{String} = Set{String}()
+  for w::SC.WHEN_EQUATION in simCode.whenEquations
+    local b::Union{Nothing, SC.WHEN_STMTS} = w.whenEquation
+    while b !== nothing
+      local initial::Bool = _callsInitial(b.condition)
+      for s in b.body
+        (s isa SC.ASSIGN && s.left isa SC.EXP_CREF) || continue
+        local n::String = SC.crefName(s.left.cref)
+        push!(assigned, n)
+        initial && push!(atInit, n)
+      end
+      b = b.elsewhenPart
+    end
+  end
+  local preRead::Set{String} = Set{String}()
+  for r::SC.RESIDUAL_EQUATION in simCode.residualEquations
+    SC.foreachExp(r.exp) do x
+      local n::Union{Nothing, String} = _preTargetName(x)
+      n === nothing || push!(preRead, n)
+      nothing
+    end
+  end
+  for n in candidates
+    (n in atInit || (!(n in assigned) && !(n in preRead))) && push!(out, n)
+  end
+  return out
+end
+
+"Whether the initial equation `ieq` is `pre(v) = e` of a variable in `preOnly` (`_preOnlyTargets`)."
+_givesPreOnly(@nospecialize(ieq::SC.Equation), preOnly::Set{String})::Bool =
+  !isempty(preOnly) && ieq isa SC.EQUATION && (local n = _preTargetName(ieq.lhs); n !== nothing && n in preOnly)
+
 """
   Generates initial equations as Symbolics `lhs ~ rhs` Equation forms suitable
   for passing to MTK's `initialization_eqs` kwarg of `System(...)`. Unlike the
@@ -73,7 +138,9 @@ end
 """
 function generateInitialEquationsAsConstraints(initialEqs::Vector{SC.Equation}, simCode::SC.SIM_CODE)::Vector{Expr}
   local result = Expr[]
+  local preOnly::Set{String} = _preOnlyTargets(simCode)
   for ieq in initialEqs
+    _givesPreOnly(ieq, preOnly) && continue
     if ieq isa SC.ARRAY_EQUATION
       @debug "[MTK GEN: initialConstraints] skipping an array equation (array constraints not yet lowered to scalar `~` form)"
       continue
@@ -170,7 +237,9 @@ constraint. A plain unknown is its variable.
 """
 function generateInitialEquations(initialEqs::Vector{SC.Equation}, simCode::SC.SIM_CODE; parameterAssignment::Bool = true)::Vector{Expr}
   local initialEqsExps = Expr[]
+  local preOnly::Set{String} = _preOnlyTargets(simCode)
   for ieq in initialEqs
+    _givesPreOnly(ieq, preOnly) && continue
     ieq isa SC.ARRAY_EQUATION &&
       error("generateInitialEquations: unexpected unexpanded array equation in initial equations — this is a compiler bug upstream")
     isParametricOnlyEquation(ieq, simCode) && continue

@@ -154,4 +154,80 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       y = u;
     end when;
   end DelayAtStart;
+  model HoldRelease "CDL TrueFalseHold's equations: u true from 0.5 to 0.6, y held true until 0.8"
+    parameter Real trueHoldDuration = 0.3;
+    Boolean u = time >= 0.5 and time < 0.6;
+    Boolean not_u = not u;
+    Boolean y;
+    Boolean not_y = not y;
+    discrete Real entryTimeTrue;
+    discrete Real entryTimeFalse;
+  initial equation
+    pre(entryTimeTrue) = -1E60;
+    pre(entryTimeFalse) = -1E60;
+    pre(u) = false;
+    pre(not_u) = true;
+    pre(y) = u;
+    pre(not_y) = not u;
+  equation
+    when initial() then
+      y = u;
+      entryTimeTrue = if y then time else pre(entryTimeTrue);
+      entryTimeFalse = if not y then time else pre(entryTimeFalse);
+    elsewhen {edge(u), edge(not_u), time >= pre(entryTimeFalse) and time >= pre(entryTimeTrue) + trueHoldDuration} then
+      y = if time >= pre(entryTimeFalse) and time >= pre(entryTimeTrue) + trueHoldDuration then u else pre(y);
+      entryTimeTrue = if edge(y) then time else pre(entryTimeTrue);
+      entryTimeFalse = if edge(not_y) then time else pre(entryTimeFalse);
+    end when;
+  end HoldRelease;
+
+  model TickOrder "two whens on one clock, the second reading what the first changes at the tick: d = 10 * n, 20 at 0.15"
+    discrete Integer n(start = 0, fixed = true);
+    discrete Real d(start = 0, fixed = true);
+    Real s = 10 * n;
+  equation
+    when sample(0, 0.1) then
+      n = pre(n) + 1;
+    end when;
+    when sample(0, 0.1) then
+      d = s;
+    end when;
+  end TickOrder;
+
+  model TickLatch "G36 TrimAndRespond's hold loop: a CDL Latch on a SampleTrigger, cleared by the tick and-ed with a released hold; y true at the ticks of the hold (0.4, 0.5)"
+    Boolean samTri_y;
+    Boolean holU = time >= 0.32 and time < 0.36;
+    Boolean notHolU = not holU;
+    Boolean hol;
+    Boolean notHol_y = not hol;
+    discrete Real entryTimeTrue;
+    discrete Real entryTimeFalse;
+    Boolean notHolAndTic_y;
+    Boolean lat_u;
+    Boolean lat_clr;
+    Boolean lat_y;
+  initial equation
+    pre(entryTimeTrue) = -1E60;
+    pre(entryTimeFalse) = -1E60;
+    pre(holU) = false;
+    pre(notHolU) = true;
+    lat_y = not lat_clr and lat_u;
+  equation
+    samTri_y = sample(0, 0.1);
+    when initial() then
+      hol = holU;
+      entryTimeTrue = if hol then time else pre(entryTimeTrue);
+      entryTimeFalse = if not hol then time else pre(entryTimeFalse);
+    elsewhen {edge(holU), edge(notHolU), time >= pre(entryTimeFalse) and time >= pre(entryTimeTrue) + 0.25} then
+      hol = if time >= pre(entryTimeFalse) and time >= pre(entryTimeTrue) + 0.25 then holU else pre(hol);
+      entryTimeTrue = if edge(hol) then time else pre(entryTimeTrue);
+      entryTimeFalse = if edge(notHol_y) then time else pre(entryTimeFalse);
+    end when;
+    notHolAndTic_y = notHol_y and samTri_y;
+    lat_clr = notHolAndTic_y;
+    lat_u = samTri_y;
+    when {lat_clr, lat_u} then
+      lat_y = not lat_clr and lat_u;
+    end when;
+  end TickLatch;
 end SampleClusters;

@@ -584,22 +584,59 @@ A when-condition on a Boolean defined by `b = sample(start, interval)` (MSL Disc
 (Buildings' plotters), has the definition in place of `b`: only a condition with a sample()
 call is a periodic callback, `b` itself is false between the ticks. Only the condition's
 Boolean structure (references, and, or) is rewritten; in the bodies, the reads of `b` outside
-pre(), edge() and change() too (true at the ticks only).
+pre(), edge() and change() too (true at the ticks only). Also through an alias and a
+conjunction of the definitions (CDL Latch on a SampleTrigger in G36 TrimAndRespond: `lat.u =
+samTri.y`, `lat.clr = notHolAndTic.y`, `notHolAndTic.y = notHol.y and samTri.y`; the latch's
+`when {clr, u}` read u false between the ticks and at them, and never held). A trigger and-ed
+with a guard is dropped beside the same sample() alone (`_dropGuardedTriggers`).
 """
 function substituteSampleTriggers(whens::Vector{IR.WHEN_EQUATION}, equations::Vector{IR.Equation})::Vector{IR.WHEN_EQUATION}
   local defs = Dict{Symbol, IR.Expression}()
+  #= `a = b` with b a reference or a conjunction: a definition where b reads one =#
+  local through::Vector{Tuple{Symbol, IR.Expression}} = Tuple{Symbol, IR.Expression}[]
   for eq in equations
     eq isa IR.SCALAR_EQUATION || continue
     for (a, b) in ((eq.lhs, eq.rhs), (eq.rhs, eq.lhs))
-      (a isa IR.CREF && isSampleTrigger(b)) && (defs[a.cref.name] = b)
+      a isa IR.CREF || continue
+      if isSampleTrigger(b)
+        defs[a.cref.name] = b
+      elseif b isa IR.CREF || (b isa IR.LBINARY && b.op === IR.AND)
+        push!(through, (a.cref.name, b))
+      end
     end
   end
   isempty(defs) && return whens
-  return IR.WHEN_EQUATION[IR.WHEN_EQUATION(IR.WhenBranch[IR.WhenBranch(IR.Expression[_sampleTriggersInCondition(t, defs) for t in b.triggers],
+  local grew::Bool = !isempty(through)
+  while grew
+    grew = false
+    for (n, b) in through
+      haskey(defs, n) && continue
+      any(c -> c isa IR.CREF && haskey(defs, c.cref.name), andOperands!(IR.Expression[], b)) || continue
+      local s::IR.Expression = _sampleTriggersInCondition(b, defs)
+      isSampleTrigger(s) || continue
+      defs[n] = s
+      grew = true
+    end
+  end
+  return IR.WHEN_EQUATION[IR.WHEN_EQUATION(IR.WhenBranch[IR.WhenBranch(_dropGuardedTriggers(IR.Expression[_sampleTriggersInCondition(t, defs) for t in b.triggers]),
                                                                       b.atInitial, b.atTerminal,
                                                                       IR.Statement[_sampleTriggersInStatement(s, defs) for s in whenOperators(b.body)])
                                                           for b in w.branches], w.kind, w.source, w.attributes)
                           for w in whens]
+end
+
+"""
+The triggers without one that is a sample() and-ed with a guard where the same sample() is a trigger alone: the when
+fires at every tick of it anyway (`{notHol.y and sample(t0, T), sample(t0, T)}`, CDL Latch's `{clr, u}`); the code
+generation takes one sample() under and per condition.
+"""
+function _dropGuardedTriggers(triggers::Vector{IR.Expression})::Vector{IR.Expression}
+  length(triggers) > 1 || return triggers
+  local plain::Set{String} = Set{String}(IR.toString(t) for t in triggers if IR.isBuiltinCall(t, :sample))
+  isempty(plain) && return triggers
+  local guarded = (t::IR.Expression) -> t isa IR.LBINARY && t.op === IR.AND &&
+    any(c -> IR.isBuiltinCall(c, :sample) && IR.toString(c) in plain, andOperands!(IR.Expression[], t))
+  return IR.Expression[t for t in triggers if !guarded(t)]
 end
 
 "The trigger `c` with the sample triggers `defs` substituted (`substituteSampleTriggers`): in references, and, or."
