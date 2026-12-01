@@ -158,6 +158,21 @@ function isEventCallback(@nospecialize(cb))::Bool
   return !(condition isa AlgebraicStepControl || condition isa NotAnEvent)
 end
 
+"""
+    relationStepKwargs(problem, kwargs, tspan) -> NamedTuple
+
+The largest step of a scalarized model's solve with crossing events (its continuous event callbacks), unless the
+caller gives one: the array code's (`ArrayPreserveDE._stepKwargs`), the crossing functions checked at least as often as
+OpenModelica checks them at its 500 output points. A hysteresis on a sine that dips below its lower limit for 8 s
+every 180 s, no states: the first steps grew past 100 s and the first dip at 130.9 fell between the checks.
+"""
+function relationStepKwargs(problem, kwargs::Base.Pairs, tspan)::NamedTuple
+  local callbacks = hasproperty(problem, :kwargs) ? get(problem.kwargs, :callback, nothing) : nothing
+  local n::Int = count(cb -> cb isa Union{DiffEqBase.ContinuousCallback, DiffEqBase.VectorContinuousCallback} &&
+                             isEventCallback(cb), _callbackList(callbacks))
+  return ArrayPreserveDE._stepKwargs(kwargs, (Float64(tspan[1]), Float64(tspan[2])), n)
+end
+
 "A callback's condition behind the wrappers of a type-erased callback (`_ErasedCall`, a FunctionWrapper)."
 _conditionFunction(@nospecialize(c))::Any =
   c isa _ErasedCall ? c.f : c isa DiffEqBase.FunctionWrapper ? c.obj[] : c

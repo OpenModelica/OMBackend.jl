@@ -49,3 +49,14 @@ end
   @test all(k[i] == (sol.t[i] <= 0.5 ? 1.0 : 2.0) for i in eachindex(sol.t) if abs(sol.t[i] - 0.5) > 1e-6)
   @test k[end] == 2.0
 end
+
+#= y false from u < 0.0005 (0.7429, 1.7429) to u > 0.001 (0.7601, 1.7601). The scalar path, with no states and no
+   step bound, stepped 0 -> 1 -> 2 and its crossings, checked 0.1 s apart, missed both dips (Buildings OnOff's
+   ySetOn: dips of 8 s each 180 s missed); relationStepKwargs bounds the step at 9/500 of the span, as the array
+   code. =#
+@testset "a hysteresis's short dip, no states ($(scalarize ? "scalar" : "array"))" for scalarize in (true, false)
+  local sol = heldDiscreteRun("HeldDiscretes.HysteresisDip"; scalarize)
+  local y = OMBackend.variableValues(sol, "y")
+  @test any(y[i] == 0.0 for i in eachindex(sol.t) if 0.7 < sol.t[i] < 0.8)
+  @test any(y[i] == 0.0 for i in eachindex(sol.t) if 1.7 < sol.t[i] < 1.8)
+end

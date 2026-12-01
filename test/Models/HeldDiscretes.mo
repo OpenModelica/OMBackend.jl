@@ -58,4 +58,10 @@ package HeldDiscretes
     der(x) = 1;
     (m, k) = smaller(x, 0.5);
   end TupleCallInteger;
+  model HysteresisDip "A hysteresis on a sine that dips below its lower limit for 0.014 s each second; no states (MSL Hysteresis of Buildings OnOff)"
+    Real u = 0.5 + 0.5*sin(2*3.141592653589793*time);
+    Boolean y(start = true, fixed = true);
+  equation
+    y = not pre(y) and u > 0.001 or pre(y) and u >= 0.0005;
+  end HysteresisDip;
 end HeldDiscretes;
