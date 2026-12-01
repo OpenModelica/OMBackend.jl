@@ -65,6 +65,18 @@ the tolerance and projects the step ends onto the algebraic equations.
   @test domain([0.0, 20.0], nothing, 1e-15)
   @test domain([0.0, NaN], nothing, 1e-15)
 
+  #= The left limit of an event inside a step is projected too (`_projectAtEvent!`): x' = 1, 0 = y - max(x - 1, 0),
+     an event at x = 1.5 in the step 0.377..1.5+, which crosses y's kink at 1; the dense output gave y = 0.465
+     (Buildings AgentPump1PipeExample: a pump signal at its limit 0, saved 0.031). =#
+  local kinked!(du, u, p, t) = (du[1] = 1.0; du[2] = u[2] - max(u[1] - 1.0, 0.0); nothing)
+  local prob5 = ODE.ODEProblem(ODE.ODEFunction(kinked!; mass_matrix = mm), [0.0, 0.0], (0.0, 4.0))
+  local SB = OMBackend.ModelingToolkit.SciMLBase
+  local cbs5 = CG.withAlgebraicStepControl(SB.ContinuousCallback((u, t, i) -> u[1] - 1.5, i -> nothing;
+                                                                 initializealg = CG.HeldBack(SB.NoInit())), prob5)
+  local kinked = ODE.solve(prob5, rodas; reltol = 1e-6, abstol = 1e-7, callback = cbs5,
+                           isoutofdomain = CG.AlgebraicDomainCheck(CG._stepControl(cbs5)))
+  @test kinked.u[findfirst(t -> abs(t - 1.5) < 1e-9, kinked.t)][2] ≈ 0.5 atol = 1e-9
+
   #= An ODE has no algebraic rows: nothing is added. Other methods (a BDF
      controls the algebraic error itself, and its history would not match a
      changed state) and fixed steps do not use it. It is no event callback. =#

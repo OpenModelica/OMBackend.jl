@@ -469,6 +469,34 @@ function _control!(c::AlgebraicStepControl, w::AlgebraicWork, integrator)
 end
 
 """
+The algebraic unknowns at an event's time inside a step (`change_t_via_interpolation!` of a `HeldBack`), before the
+save of its left limit and the affects: projected onto their equations as at a step end. The dense output there is
+not on them: a step across a kink of an algebraic unknown (a limiter at its bound, a table's breakpoint) rounds it.
+Buildings AgentPump1PipeExample: the pump signal max(TSouOut - 283.65, 0) reaches 0 at 1350 s, where a hysteresis
+switches; the step 1090..1350+ saved 0.0314 as its left limit (Dymola 0), and 0.4754 at the table's breakpoint at 900
+(0.5). Only with the step control active (a Rodas method on the mass-matrix form, `opts.isoutofdomain` its
+`AlgebraicDomainCheck`); no change where Newton does not converge.
+"""
+function _projectAtEvent!(integrator)::Nothing
+  local check = integrator.opts.isoutofdomain
+  check isa AlgebraicDomainCheck || return nothing
+  local c::AlgebraicStepControl = check.control
+  (c.active && c.work !== nothing) || return nothing
+  _projectEventState!(c, c.work, integrator)
+  return nothing
+end
+
+function _projectEventState!(c::AlgebraicStepControl, w::AlgebraicWork, integrator)::Nothing
+  local u = integrator.u
+  copyto!(w.u, u)
+  _newtonFromStepEnd!(w, c.rows, integrator) || return nothing
+  for k in c.rows
+    u[k] = w.u[k]
+  end
+  return nothing
+end
+
+"""
     AlgebraicDomainCheck(control)
 
 The solve's `isoutofdomain` with the algebraic step control `control` (step 3
