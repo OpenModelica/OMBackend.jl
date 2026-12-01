@@ -475,10 +475,15 @@ function _affectCall(e::SC.CALL, rec::R, recb::B, initVal::Union{Bool, Symbol}) 
   name === :integer && return :(OMBackend.CodeGeneration.AlgorithmicCodeGeneration.modelica_integer($(rec(e.args[1]))))
   name in (:abs, :sign, :sqrt) && return :($(name)($(rec(e.args[1]))))
   if name in (:min, :max)
-    #= min/max of an array (one argument) is not lowered here =#
+    #= of an array (one argument): its least or greatest element (Buildings' refrigerant cycle, a when's
+       `min(cat(1, {QCooInt_flow[1]}, {0.001 * QCoo_flow_nominal}))`) =#
+    length(e.args) == 1 && return :($(name === :min ? :minimum : :maximum)($(rec(e.args[1]))))
     length(e.args) == 2 || throw(_UnsupportedInAffect(e))
     return :($(name)($(rec(e.args[1])), $(rec(e.args[2]))))
   end
+  #= the dimension an Integer, as the equations' modelica_cat (read as a value it was a Float64) =#
+  (name === :cat && first(e.args) isa SC.ICONST) &&
+    return :(OMBackend.CodeGeneration.AlgorithmicCodeGeneration.modelica_cat($((first(e.args)::SC.ICONST).value), $(map(rec, e.args[2:end])...)))
   name === :noEvent && return rec(e.args[1])
   name === :smooth && return rec(e.args[2])
   name === :String && return AlgorithmicCodeGeneration.modelicaStringCall(e.args, rec)
