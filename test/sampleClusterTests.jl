@@ -97,3 +97,11 @@ end
   local s = _sampleClusterSolution("SampleClusters.SamplerFeedback", 1.0; scalarized)
   @test [OMBackend.variableValues(s, "ys")[findlast(<=(t), s.t)] for t in (0.0, 0.5)] == [0.3, 0.8]
 end
+
+#= omc master: y turns true at 1.4633 (u at 0.8633 plus 0.6); the scalar path scheduled only the next arm's threshold,
+   and y turned true at the step end after it (1.97). =#
+@testset "a time threshold two elsewhen arms on (CDL TrueDelay)" begin
+  local s = _sampleClusterSolution("SampleClusters.TrueDelayArm", 2.0)
+  local y = OMBackend.variableValues(s, "y")
+  @test isapprox(s.t[findfirst(==(1.0), y)], 1.4633; atol = 1e-3)
+end

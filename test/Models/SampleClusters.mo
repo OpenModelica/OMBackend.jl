@@ -288,4 +288,30 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       ys = u;
     end when;
   end SamplerFeedback;
+  model TrueDelayArm "CDL TrueDelay (delay 0.6): `time >= pre(t_next)` two elsewhen arms after the one that sets t_next; y true 0.6 after u (omc 1.4633)"
+    Real x = 0.6 + 0.5 * sin(time);
+    Boolean u;
+    Boolean y;
+    parameter Real t_past(fixed = false);
+    Real t_next;
+  initial equation
+    t_past = time - 1000;
+    pre(u) = false;
+    pre(t_next) = time - 1000;
+  equation
+    u = x > 0.98;
+    when initial() then
+      t_next = t_past;
+      y = u;
+    elsewhen u then
+      t_next = time + 0.6;
+      y = false;
+    elsewhen not u then
+      t_next = t_past;
+      y = false;
+    elsewhen time >= pre(t_next) then
+      t_next = t_past;
+      y = u;
+    end when;
+  end TrueDelayArm;
 end SampleClusters;

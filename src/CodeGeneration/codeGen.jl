@@ -1350,6 +1350,16 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
   local ewArm = _elsewhenInner(wEq.elsewhenPart)
   local ewThr = ewArm === nothing ? nothing : _discreteTimeEventThreshold(_elsewhenCondition(ewArm), simCode)
   local ewRefSym = Symbol("ewLastThr$(callbacks)")
+  #= The thresholds of the arms after the next (`time >= pre(t_next)` behind another elsewhen): a tstop at each once
+     this arm's body ran. CDL TrueDelay's `elsewhen u then t_next = time + delayTime; ... elsewhen not u ... elsewhen
+     time >= pre(t_next)`: only the next arm's was scheduled, and the delay ended at the next step's end (G36 Alarms:
+     60 s late). =#
+  local laterThresholds = SC.Exp[]
+  local later = wEq.elsewhenPart === nothing ? nothing : wEq.elsewhenPart.elsewhenPart
+  while later !== nothing
+    _conditionTimeThresholds!(laterThresholds, later.condition, simCode)
+    later = later.elsewhenPart
+  end
   local ewDecl = ewThr === nothing ? :() : :(local $(ewRefSym) = Ref(NaN))
   local ewSchedule = ewThr === nothing ? :() : quote
     $(_whenLookupBindings(SC.allCrefNames(ewThr), simCode)...)
@@ -1479,6 +1489,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
         $(whenStatements...)
         $(ewSchedule)
         $(_conditionThresholdSchedule(ownThresholds, simCode))
+        $(_conditionThresholdSchedule(laterThresholds, simCode))
         OMBackend.CodeGeneration._autoDtReset!(integrator)
         add_tstop!(integrator, integrator.t + 1E-12)
         local _changePreValues = _changeCache[] === nothing ? Dict{Symbol, Any}() : _changeCache[]
