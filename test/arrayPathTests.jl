@@ -2937,6 +2937,9 @@ end DivideInLoop;
                                                            real(:a), real(:b), I.T_REAL()))
     @test chosen(2) == real(:a)
     @test chosen(3) == real(:b)
+    #= of a call of a known size: the literal under the noEvent of a body inlined after index reduction (Buildings'
+       ConstantEffectiveness: `if size(noEvent({Xi[1]}), 1) == 2` stayed, and the array code declined the model) =#
+    @test R.foldTree(I.SIZE(I.CALL(:noEvent, I.Expression[a], vector, I.BUILTIN_CALL), I.INTEGER(1))) == I.INTEGER(2)
     #= a size along another dimension, or of what is no literal, stays =#
     @test R.foldTree(I.SIZE(a, I.INTEGER(2))) isa I.SIZE
     @test R.foldTree(I.SIZE(real(:a), I.INTEGER(1))) isa I.SIZE
