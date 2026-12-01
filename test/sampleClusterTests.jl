@@ -112,3 +112,11 @@ end
   local s = _sampleClusterSolution("SampleClusters.LatchAfterWhen", 1.0; scalarized)
   @test all(==(0.0), OMBackend.variableValues(s, "lat"))
 end
+
+#= omc master: lat = 0 throughout. The array path held `when e` only while `when trig` was about to run: the pass after
+   it ran, e came from the relation on sub with s from before the sample (the lifted cluster ran before the equations
+   gave sub again), and lat was 1 from 0.5. =#
+@testset "a when on what another when's body sets, through the equations ($(scalarized ? "scalar" : "array"))" for scalarized in (true, false)
+  local s = _sampleClusterSolution("SampleClusters.LatchAfterSample", 1.0; scalarized)
+  @test all(==(0.0), OMBackend.variableValues(s, "lat"))
+end

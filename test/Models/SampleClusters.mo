@@ -331,4 +331,20 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       lat = true;
     end when;
   end LatchAfterWhen;
+  model LatchAfterSample "A latch on an edge of a relation of x - s, s sampled from x at the instant x steps: sub 0 there, no latch (CDL TuningMonitor)"
+    Real x = if time >= 0.5 then 1.0 else 0.0;
+    Boolean trig = x > 0.5;
+    discrete Real s(start = 0, fixed = true);
+    Real sub = x - s;
+    Boolean inc = sub > 0.5;
+    Boolean e = inc and not pre(inc);
+    Boolean lat(start = false, fixed = true);
+  equation
+    when trig then
+      s = x;
+    end when;
+    when e then
+      lat = true;
+    end when;
+  end LatchAfterSample;
 end SampleClusters;

@@ -270,16 +270,17 @@ mutable struct ArrayRuntimeState
      after the change's event, whose sample() ticks the mode before took (`_sampleStart!`) =#
   entered::Bool
   #= per when-condition element (p.wnew's numbering): whether its instance's body ran in the current settle of the
-     event iteration (`_settle!`); and whether a pass held back a when whose condition reads what a body that had not
-     run yet writes (`_whenDependencies`) =#
+     event iteration (`_settle!`); whether a pass held back a when whose condition reads what such a body writes
+     (`_whenDependencies`); and whether the pass is the one after a pass that changed nothing, where held whens run =#
   whenFired::Vector{Bool}
   deferred::Bool
+  quiet::Bool
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLogEntry[], false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
-                    fill(false, nWhens), false)
+                    fill(false, nWhens), false, false)
 
 """
     InitialPass(on, x, r)
@@ -2448,7 +2449,7 @@ end
 function _discreteReads!(out::Set{String}, g::Gen, @nospecialize(x::IR))::Set{String}
   if x isa Ref
     local info = get(g.vars, x.name, nothing)
-    (info !== nothing && info.kind == :discrete) && push!(out, x.name)
+    (info !== nothing && info.kind in (:discrete, :alg)) && push!(out, x.name)
     foreach(s -> _discreteReads!(out, g, s), x.subs)
   elseif x isa Op
     foreach(a -> _discreteReads!(out, g, a), x.args)
@@ -2464,17 +2465,20 @@ end
     _whenDependencies(g) -> Vector{Vector{Int}}
 
 Per when class (not a lifted cluster), the when classes whose bodies write a discrete variable its condition reads,
-directly or through the discrete equations and the lifted clusters (pre() not followed); none where the two read each
-other's. In a pass of the event iteration all conditions are evaluated before the bodies run: a when on such a variable
+directly or through the equations (discrete and algebraic) and the lifted clusters (pre() not followed); none where the
+two read each other's. In a pass of the event iteration all conditions are evaluated before the bodies run: a when on such a variable
 fired on its value from before the other body ran (CDL Proof's latch `when cheStaMea.y` on a value a TrueDelay's body
 turns false in the same pass: yLocFal true for 0.5 s; OpenModelica evaluates them in their sorted order). It waits while
-one of them has a body to run in the settle (`whens!`'s `_pend`), and reads its condition after.
+one of them has a body to run in the settle (`whens!`'s `_pend`), and after one ran (`_ran`) until a pass changes nothing
+(`_settle!`'s `quiet`): what the body wrote reaches the condition through the equations and the lifted clusters, a pass
+each (CDL TuningMonitor: a relation on `sub.y = mul.y - sam.y` after a TriggeredSampler's body).
 """
 function _whenDependencies(g::Gen)::Vector{Vector{Int}}
   local edges = Dict{String, Set{String}}()
   local addEdges! = (lhs::String, reads::Set{String}) -> union!(get!(Set{String}, edges, lhs), reads)
-  local isDiscrete = (x::IR) -> x isa Ref && (local i = get(g.vars, x.name, nothing); i !== nothing && i.kind == :discrete)
-  #= `d = e` computes d; an alias `a = b` either side (holTru.u = cheStaMea.y) =#
+  local isDiscrete = (x::IR) -> x isa Ref && (local i = get(g.vars, x.name, nothing); i !== nothing && i.kind in (:discrete, :alg))
+  #= `d = e` computes d; an alias `a = b` either side (holTru.u = cheStaMea.y); algebraics too: a relation on
+     `sub.y = mul.y - sam.y` reads what a sampler's body writes (TuningMonitor) =#
   for c::EqClass in g.classes
     isDiscrete(c.lhs) && addEdges!((c.lhs::Ref).name, _discreteReads!(Set{String}(), g, c.rhs))
     isDiscrete(c.rhs) && addEdges!((c.rhs::Ref).name, _discreteReads!(Set{String}(), g, c.lhs))
@@ -3058,8 +3062,10 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   end
   #= When-equations: each instance fires when its condition becomes true. =#
   local whenBody = Any[]; local whenConds = Any[]
-  #= per when class, the when classes whose bodies write what its condition reads through the discrete equations
-     (`_whenDependencies`): while one of them is about to run in a settle, it waits =#
+  #= per when class, the when classes whose bodies write what its condition reads through the equations
+     (`_whenDependencies`): while one of them is about to run in a settle, or ran in it, it waits for a pass that
+     changes nothing (`_settle!`): what the body wrote reaches the condition through the equations and the lifted
+     clusters, a pass each =#
   local whenDeps::Vector{Vector{Int}} = _whenDependencies(g)
   local influencers::Vector{Int} = sort!(unique!(reduce(vcat, whenDeps; init = Int[])))
   local pendCode = Any[]
@@ -3069,6 +3075,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local base::Int = whenCondBases[wj]
     push!(pendCode, :(local $(Symbol("_pend", wj)) =
                         any(k -> p.wnew[k] && !p.wcond[k] && !p.state.whenFired[k], $(base + 1):$(base + n))))
+    push!(pendCode, :(local $(Symbol("_ran", wj)) = any(k -> p.state.whenFired[k], $(base + 1):$(base + n))))
   end
   #= the when-bodies' calls that read an external object, one entry per branch that has any: its when-equation and the
      calls (`objectCall!`, `replayObjects!`) =#
@@ -3154,7 +3161,10 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       #= a lifted cluster of discrete equations (`everyEvent`): wherever the discrete equations run in event mode, at
          every pass of every event and of the start's iteration (pre() the initial values), its conditions the events'
          sources =#
-      local hold = isempty(whenDeps[wi]) ? nothing : foldl((x, y) -> :($x || $y), [Symbol("_pend", wj) for wj in whenDeps[wi]])
+      #= it waits while one of them is about to run, and after one ran until a pass changed nothing (`quiet`) =#
+      local hold = isempty(whenDeps[wi]) ? nothing :
+        :($(foldl((x, y) -> :($x || $y), [Symbol("_pend", wj) for wj in whenDeps[wi]])) ||
+          !p.state.quiet && $(foldl((x, y) -> :($x || $y), [Symbol("_ran", wj) for wj in whenDeps[wi]])))
       local guard = w.everyEvent ? :(mode || p.state.forced) :
                     hold === nothing ? :(fire && ($(rises[b]))) :
                     :(fire && ($(rises[b])) && !($hold && (p.state.deferred = true)))
