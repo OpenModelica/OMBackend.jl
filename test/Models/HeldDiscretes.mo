@@ -34,4 +34,28 @@ package HeldDiscretes
       next = pre(next) + step;
     end when;
   end NextEventBetweenWhens;
+
+  function smaller "The smaller of a and b and its position: a function's relation makes no event"
+    input Real a;
+    input Real b;
+    output Real m;
+    output Integer k;
+  algorithm
+    if a <= b then
+      m := a; k := 1;
+    else
+      m := b; k := 2;
+    end if;
+  end smaller;
+
+  model TupleCallInteger
+    "An Integer output of a tuple call of Reals (CDL Reals.Sort's yIdx): computed between the events too, as omc and
+     Dymola do. k is 1 until x = 0.5, 2 after."
+    Real x(start = 0, fixed = true);
+    Real m;
+    Integer k;
+  equation
+    der(x) = 1;
+    (m, k) = smaller(x, 0.5);
+  end TupleCallInteger;
 end HeldDiscretes;

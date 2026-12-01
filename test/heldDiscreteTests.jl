@@ -19,10 +19,10 @@ function heldDiscreteValues(sol, sym::Symbol)::Vector{Float64}
   return values
 end
 
-function heldDiscreteRun(model::String)
+function heldDiscreteRun(model::String; scalarize::Bool = true)
   local file::String = joinpath(@__DIR__, "Models", "HeldDiscretes.mo")
-  local (fm, cache) = OMFrontend.instantiateSCodeToFM(model, OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
-  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM(model, OMFrontend.translateToSCode(OMFrontend.parseFile(file)); scalarize)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize)
   return OMBackend.simulate(OMBackend.canonicalName(model); tspan = (0.0, 2.0), reltol = 1.0e-6)
 end
 
@@ -39,4 +39,13 @@ end
     @test heldDiscreteValues(sol, :next) == accumulate(+, fill(third, 7))
     @test heldDiscreteValues(sol, :count) == accumulate(+, vcat(0.0, fill(0.1, 13)))
   end
+end
+
+#= omc master: k 1 until 0.5, 2 after. The array path read an algorithm's discrete outputs from its event log only: k
+   stayed 1 (no event at 0.5). The scalar path does not build the model (a tuple call's Integer output). =#
+@testset "an Integer output of a tuple call, between the events (array)" begin
+  local sol = heldDiscreteRun("HeldDiscretes.TupleCallInteger"; scalarize = false)
+  local k = OMBackend.variableValues(sol, "k")
+  @test all(k[i] == (sol.t[i] <= 0.5 ? 1.0 : 2.0) for i in eachindex(sol.t) if abs(sol.t[i] - 0.5) > 1e-6)
+  @test k[end] == 2.0
 end

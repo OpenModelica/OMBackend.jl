@@ -1282,6 +1282,7 @@ function _variableValues(sol, name::String)
     local times = first.(p.dlog)
     #= an event saves its instant twice: before (left limit), then after =#
     local after(i) = i > 1 && sol.t[i - 1] == sol.t[i]
+    k in _equationDiscretes(m) && return [m.pointValues(sol.u[i], p, sol.t[i], after(i))[2][k] for i in eachindex(sol.t)]
     return [p.dlog[_dlogIndex(times, sol.t[i], p.tend[1], after(i))][2][k] for i in eachindex(sol.t)]
   end
   local params::Dict{String, Int} = _parameterIndex(m)
@@ -1289,6 +1290,10 @@ function _variableValues(sol, name::String)
   q > 0 && return fill(p.values[q], length(sol.t))
   return nothing
 end
+
+"The discrete variables a model's algorithms assign (`EQUATION_DISCRETES`), in the latest world: the module is newer."
+_equationDiscretes(model::Module)::BitSet =
+  Base.invokelatest(isdefined, model, :EQUATION_DISCRETES) ? Base.invokelatest(getglobal, model, :EQUATION_DISCRETES) : BitSet()
 
 #= The symbolic system of an array model's ODEFunction: names for solution indexing
    (sol[:x], sol(t; idxs = Symbol("c[2].T")), sol.ps[:k]), states as variables, algebraic and discrete
@@ -1370,6 +1375,7 @@ function SII.observed(sys::ArraySystem, x)
     return (u, p, t) -> (Base.@invokelatest model.algebraics(u, p, t))[i]
   end
   kind == :param && return (_, p, _) -> p.values[i]
+  i in _equationDiscretes(model) && return (u, p, t) -> (Base.@invokelatest model.pointValues(u, p, t))[2][i]
   return (_, p, t) -> begin
     local times = first.(p.dlog)
     isempty(times) ? NaN : p.dlog[_dlogIndex(times, t, p.tend[1])][2][i]
@@ -3467,6 +3473,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     const STATE_INDEX = $(_nameIndex(stateNamesOrdered))
     const ALGEBRAIC_INDEX = $(_nameIndex(algNamesOrdered))
     const DISCRETE_INDEX = $(_nameIndex(discreteNamesOrdered))
+    #= the discrete variables the algorithms assign: computed in equations!, between the events too (a tuple call's
+       Integer outputs, `(y, yIdx) = Modelica.Math.Vectors.sort(u)`); a point reads them from there (`pointValues`) =#
+    const EQUATION_DISCRETES = $(BitSet(k for perAlg in algDOuts for perInst in perAlg for k in perInst))
     const PARAMETER_VALUES = $(paramValues)
     const FLAT_PARAMETERS = $(flatValues)
     $(objectDefs...)
@@ -3851,7 +3860,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
        An event's two points read the delays at their jumps as the left and (`right`) the right limits, the event's
        values (delays.jl `DelayLimit`): MSL CompareLosslessLines' reflected wave at 12.5 ns read 0 at both, its next
        step's 5 V 0.36 ns later. =#
-    function algebraics(u, p, t, right::Bool = false)
+    algebraics(u, p, t, right::Bool = false) = pointValues(u, p, t, right)[1]
+
+    #= the algebraic and the discrete values at a point: the discrete ones the equations compute (`EQUATION_DISCRETES`)
+       from there, the others the log's =#
+    function pointValues(u, p, t, right::Bool = false)
       local a = similar(u, $nAlg)
       local times = first.(p.dlog)
       local k = isempty(times) ? 0 : $(_dlogIndex)(times, t, p.tend[1], right)
@@ -3874,7 +3887,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       finally
         delays.limit = limit
       end
-      return a
+      return (a, q.d)
     end
 
     #= the event iteration and callbacks, the asserts during a solve, the initial system: one method for every model
