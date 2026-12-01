@@ -433,6 +433,9 @@ struct ArrayModelCode{EQ <: Function, WH <: Function, CR <: Function, DN <: Func
   hasStructural::Bool
   #= the asserts' relations on continuous values are crossings (assertCrossings!) =#
   hasCrossingAsserts::Bool
+  #= a loop the right-hand side does not solve (no state derivative needs it): solved at each accepted step for its
+     roots there (`logStepRoots!`) =#
+  loopsOutsideRhs::Bool
   nDelays::Int
   nSamples::Int
   #= per relation slot: a relation (not an event-generating function's crossing function), of time, the first slot of
@@ -2935,9 +2938,12 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
           eachindex(familyTemplates))
   #= a family's solve for some of its members: its call (`loopFamilySolve!`) with them =#
   local familyCall::Function = (f::Int, ms::Vector{Int}) -> Expr(:call, (loopBodies[f]::Expr).args..., ms)
+  #= whether a loop is solved in the equations and not in the right-hand side (`ArrayModelCode.loopsOutsideRhs`) =#
+  local loopsOutsideRhs::Base.RefValue{Bool} = Base.RefValue(false)
   local callFamily!::Function = function (f::Int, members::Vector{Int}, neededMembers::Vector{Int}, crossingMembers::Vector{Int},
                                           checkedMembers::Vector{Int})
     push!(body, familyCall(f, members))
+    length(neededMembers) < length(members) && (loopsOutsideRhs[] = true)
     isempty(neededMembers) || push!(rhsBody, familyCall(f, neededMembers))
     isempty(crossingMembers) || push!(condBody, familyCall(f, crossingMembers))
     isempty(checkedMembers) || push!(assertRowBody, familyCall(f, checkedMembers))
@@ -3021,6 +3027,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       call = :(p.pass.on ? $(_passBlock!)(p.blocks[$kb], $(copy(residual)), p.pass, $base, du, a, u, p, t, fire) : $call)
     end
     push!(body, call)
+    needed[rs[1]] || (loopsOutsideRhs[] = true)
     needed[rs[1]] && push!(rhsBody, copy(call))
     relNeeded[rs[1]] && push!(condBody, copy(call))
     assertNeeded[rs[1]] && push!(assertRowBody, copy(call))
@@ -3957,7 +3964,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
 
     const CODE = $(ErasedArrayModelCode)(equations!, whens!, crossings!, delayNow!, initialResiduals!, initialAlgorithms!,
                                          checkAsserts, replayObjects!, USES_LEFT, CROSSINGS_ONLY, $(hasTerminate),
-                                         $(!isempty(g.structuralChanges)), $(nCross > 0), N_DELAYS, N_SAMPLES, RELATION_SLOT,
+                                         $(!isempty(g.structuralChanges)), $(nCross > 0), $(loopsOutsideRhs[]), N_DELAYS,
+                                         N_SAMPLES, RELATION_SLOT,
                                          TIME_SLOT, RELATION_INSTANCE, INIT_UNKNOWNS, INIT_PARAMS, N_INIT, INIT_ROWS,
                                          INIT_REDUNDANT, INIT_REDUNDANT_TEXTS, INIT_LOOP_PLACES, INIT_READS, $(clusterPre),
                                          ASSERTS)

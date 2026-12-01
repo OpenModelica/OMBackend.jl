@@ -283,15 +283,29 @@ end
 
 The loops' roots at the end of an accepted step, logged (_logRoots!). After an event at that time p holds the roots of
 the event iteration's passes (the states before the reinit with the new discrete values): the right-hand side at the
-state the next step starts from gives the roots the run goes on with.
+state the next step starts from gives the roots the run goes on with. A model with a loop the right-hand side does
+not solve (`loopsOutsideRhs`: no state derivative needs it): the equations at the step, each such loop from its roots
+of the step before, as omc goes from output point to output point. Its roots stayed the start's, and a read of the
+solution started Newton's method from them at every time (Buildings' TDewPoi_TDryBulPhi, pW = exp(...) solved for
+T: from the 219 K of t = 0 the first step at 302 K's pressure went to 14000 K, then to log of a negative number). An
+error of the equations at a trial point there leaves the last step's roots.
 """
 function logStepRoots!(integrator::DiffEqBase.DEIntegrator)::Nothing
   local p::ArrayModelParameters = integrator.p
   local t::Float64 = integrator.t
-  if p.state.leftLimit[1] == t
+  local afterEvent::Bool = p.state.leftLimit[1] == t
+  if afterEvent || p.code.loopsOutsideRhs
     local u::AbstractVector = integrator.u
     local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
-    p.code.equations!(du, a, u, p, t, NO_CROSSINGS, false)
+    if afterEvent
+      p.code.equations!(du, a, u, p, t, NO_CROSSINGS, false)
+    else
+      try
+        p.code.equations!(du, a, u, p, t, NO_CROSSINGS, false)
+      catch err
+        err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      end
+    end
   end
   _logRoots!(p, t)
   return nothing

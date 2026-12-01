@@ -4580,6 +4580,29 @@ end DivideInLoop;
     @test _values(sol, ["x", "z"]) ≈ [2.0, 2.0] rtol = 1e-9
   end
 
+  #= A loop no state derivative needs is solved at each accepted step (`logStepRoots!`), so a read of the solution
+     starts from roots near its time. It was solved in reads only, each from the roots of t = 0: pw = exp(...) for T at
+     pw = 4004 from T = 219 K (pw = 4), Newton's first step to 14000 K, the next to log of a negative number (DomainError
+     from `variableValues`; Buildings' TDewPoi_TDryBulPhi: NaN in all six signals). =#
+  @testset "A loop outside the right-hand side follows the run" begin
+    local dewPoint = Modelica"""
+      package DewPoint
+        model M
+          Real c[2] = {0.0 * time, 0.0};
+          Real pw = 4 + 4000 * time + c[1];
+          Real T(start = 219.25);
+        equation
+          pw = exp(-5800.226 / T + 1.3914993 + T * (-4.8640239e-2 + T * (4.1764768e-5 - T * 1.4452093e-8)) + 6.5459673 * log(T));
+        end M;
+      end DewPoint;
+    """
+    name = _translateProgram(dewPoint, "DewPoint.M"; scalarized = false)
+    @test _arrayPathTaken(name)
+    sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    local T::Float64 = _values(sol, ["T"])[1]
+    @test exp(-5800.226 / T + 1.3914993 + T * (-4.8640239e-2 + T * (4.1764768e-5 - T * 1.4452093e-8)) + 6.5459673 * log(T)) ≈ 4004 rtol = 1e-8
+  end
+
   #= Two initial assignments in a cycle of what they reach (`_initAlgPlan`): `tNext = k * len` reaches m through
      `y = m - tNext + len`, `k = integer(m / len) + 1` reads m. The one whose assigners have run goes first: k, then
      tNext. As written, tNext took k's start (70). Buildings' ConvertTime: the calendar time a period off. =#
