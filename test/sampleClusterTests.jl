@@ -82,3 +82,11 @@ end
   local ticked = _sampleClusterSolution("SampleClusters.PreRelationTick", 1.0)
   @test [ticked(t; idxs = :yi) for t in (0.3, 0.6, 0.8)] == [0.25, 0.5, 0.75]
 end
+
+#= omc master: lat = 1 at 0 and 0.5 (the array path's `pre(gre) = false` also set gre, which its hysteresis computes,
+   over the true it computed at the start: lat = 0). =#
+@testset "initial pre() of a hysteresis' output (array path)" begin
+  local s = _sampleClusterSolution("SampleClusters.HysteresisLatch", 1.0; scalarized = false)
+  @test OMBackend.canonicalName("SampleClusters.HysteresisLatch") in OMBackend.ARRAY_PRESERVE_DE_MODELS
+  @test [OMBackend.variableValues(s, "lat")[findlast(<=(t), s.t)] for t in (0.0, 0.5)] == [1.0, 1.0]
+end

@@ -255,4 +255,20 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       yi = time;
     end when;
   end PreRelationTick;
+  model HysteresisLatch "CDL GreaterThreshold with hysteresis (pre(gre) = false, u = 0.96 > 0.95 at the start) into a Latch: lat true from the start"
+    Real u = 0.96 - 0.2 * time;
+    Boolean gre;
+    Boolean les;
+    Boolean lat;
+  initial equation
+    pre(gre) = false;
+    pre(les) = false;
+    lat = not les and gre;
+  equation
+    gre = (not pre(gre) and u > 0.95 or pre(gre) and u > 0.95 - 0.05);
+    les = (not pre(les) and u < 0.1 or pre(les) and u < 0.1 + 0.05);
+    when {les, gre} then
+      lat = not les and gre;
+    end when;
+  end HysteresisLatch;
 end SampleClusters;

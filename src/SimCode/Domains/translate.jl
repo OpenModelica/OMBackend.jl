@@ -1401,6 +1401,16 @@ _whenAssigned(g::Gen, name::String)::Bool =
   any(w::WhenClass -> any(b::Tuple -> b[1] == :assign && b[2] isa Ref && b[2].name == name, w.body), g.whens)
 
 """
+Whether a when-equation other than a lifted cluster (`everyEvent`) assigns the variable `name`: `pre(v) = value` gives
+v too only there. A cluster gives its members at the initialization from their pre() (CDL GreaterThreshold's
+hysteresis `y = not pre(y) and u > t or ...`, `pre(y) = pre_y_start`): assigned, y was false over the true the cluster
+computed, and a Latch on it stayed false (G36 PlantRequests' chiller request).
+"""
+_heldWhenAssigned(g::Gen, name::String)::Bool =
+  any(w::WhenClass -> !w.everyEvent && any(b::Tuple -> b[1] == :assign && b[2] isa Ref && b[2].name == name, w.body),
+      g.whens)
+
+"""
 The left side `d` of an initial equation `d = value` read through the equations that compute `d`: a scalar discrete
 variable no when-equation assigns that is, by equations between such variables (`active = localActive`, a
 connection's `active = timer.u`), equal to one an equation gives as pre() of a variable
@@ -1536,7 +1546,7 @@ function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
       local target::IR = lhs isa Pre ? lhs.ref : lhs
       _initialAssignment(g, target, rhs) || continue
       local body::Vector{Stmt} = Stmt[]
-      (lhs isa Pre && !_whenAssigned(g, target.name)) || push!(body, SAssign(target::Ref, rhs))
+      (lhs isa Pre && !_heldWhenAssigned(g, target.name)) || push!(body, SAssign(target::Ref, rhs))
       lhs isa Pre && push!(body, SPreStart(target::Ref, rhs))
       push!(g.initAlgs, AlgClass(body, 0, NO_SLOTS, 0, 0, _eqText(eq)))
       deleteat!(pending, k)
@@ -1649,7 +1659,7 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
          one's (`_addInitialEquations!`; MSL Fluid's tank: `pre(aboveLevel[i]) = level_start >= height[i]`) =#
       local preTarget::Ref = (lhs::Pre).ref
       local preBody::Vector{Stmt} = Stmt[]
-      _whenAssigned(g, preTarget.name) && push!(preBody, SAssign(preTarget, rhs))
+      _heldWhenAssigned(g, preTarget.name) && push!(preBody, SAssign(preTarget, rhs))
       push!(preBody, SPreStart(preTarget, rhs))
       push!(g.initAlgs, AlgClass(preBody, nIter, idom, 0, 0, _eqText(eq)))
       return
