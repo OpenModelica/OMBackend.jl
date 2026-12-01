@@ -4431,7 +4431,7 @@ _hasOp(x::IR, op::Symbol)::Bool = x isa Op && (x.op == op || any(a::IR -> _hasOp
     _initAlgPlan(g) -> (order, refresh)
 
 The initial algorithms in an order that runs each after those whose assignments reach what it reads (as written
-otherwise, and for a cycle), as the initialization solves them: an initial section reading another arm's target ran
+otherwise; in a cycle the first whose direct assigners have run, else as written), as the initialization solves them: an initial section reading another arm's target ran
 first and read its start (MSL OnDelay's `delaySignal := u` before `u := time >= 0`: false; the MTK code runs it late,
 true). An assignment reaches a variable directly, or through the equations that compute it (a connection between two
 blocks: MSL Digital's gate reads `x`, equal to the source's `y` by a connect equation; before the source it read the
@@ -4496,9 +4496,11 @@ function _initAlgPlan(g::Gen)::Tuple{Vector{AlgClass}, BitVector}
     foreach(nm::String -> push!(get!(() -> Int[], reaching, nm), j), downstream[j])
   end
   local waitsFor::Vector{Set{Int}} = Set{Int}[Set{Int}() for _ in 1:n]
+  #= those that assign what it reads, of `waitsFor` =#
+  local assigners::Vector{Set{Int}} = Set{Int}[Set{Int}() for _ in 1:n]
   for i::Int in 1:n, nm::String in reads[i]
     for j::Int in get(assigning, nm, Int[])
-      (j != i && _elementsMeet(readElements[i][nm], writeElements[j][nm])) && push!(waitsFor[i], j)
+      (j != i && _elementsMeet(readElements[i][nm], writeElements[j][nm])) && (push!(waitsFor[i], j); push!(assigners[i], j))
     end
     for j::Int in get(reaching, nm, Int[])
       j == i || push!(waitsFor[i], j)
@@ -4511,6 +4513,11 @@ function _initAlgPlan(g::Gen)::Tuple{Vector{AlgClass}, BitVector}
   local stale::Set{String} = copy(computed)
   while length(order) < n
     local ready::Union{Nothing, Int} = findfirst(i::Int -> !done[i] && all(j::Int -> done[j], waitsFor[i]), 1:n)
+    #= a cycle: the first whose assigners have run. What an assignment reaches through the equations is every
+       variable of an equation its target is in, also one that does not depend on it: `tNext = k * len` reached `m`
+       of `y = m - tNext + len`, so `k = integer(m / len) + 1` waited for it and it for k; as written, tNext took
+       k's start (Buildings' ConvertTime: the calendar time a period off) =#
+    ready === nothing && (ready = findfirst(i::Int -> !done[i] && all(j::Int -> done[j], assigners[i]), 1:n))
     local k::Int = ready === nothing ? findfirst(!, done) : ready
     done[k] = true
     push!(order, algs[k])

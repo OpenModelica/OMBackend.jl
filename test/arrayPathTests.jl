@@ -4580,6 +4580,36 @@ end DivideInLoop;
     @test _values(sol, ["x", "z"]) ≈ [2.0, 2.0] rtol = 1e-9
   end
 
+  #= Two initial assignments in a cycle of what they reach (`_initAlgPlan`): `tNext = k * len` reaches m through
+     `y = m - tNext + len`, `k = integer(m / len) + 1` reads m. The one whose assigners have run goes first: k, then
+     tNext. As written, tNext took k's start (70). Buildings' ConvertTime: the calendar time a period off. =#
+  @testset "Initial assignments in a cycle: by their assigners" begin
+    local initialOrder = Modelica"""
+      package InitialOrder
+        model M
+          parameter Real len = 10;
+          discrete Real tNext;
+          Integer k(start = 7);
+          Real y;
+          Real m = time;
+        initial equation
+          k = integer(m / len) + 1;
+          tNext = k * len;
+        equation
+          when m > pre(tNext) then
+            k = pre(k) + 1;
+            tNext = k * len;
+          end when;
+          y = m - tNext + len;
+        end M;
+      end InitialOrder;
+    """
+    name = _translateProgram(initialOrder, "InitialOrder.M"; scalarized = false)
+    @test _arrayPathTaken(name)
+    sol = OMBackend.simulate(name; tspan = (0.0, 5.0))
+    @test _values(sol, ["k", "tNext", "y"]) ≈ [1.0, 10.0, 5.0] rtol = 1e-9
+  end
+
   #= y = f(x, k), f with `inverse(x = g(y, k))`, solved for x as g(y, k) (`_solveFor`, as omc's solveInverse), also
      where x is in both arguments of a homotopy(). Buildings' Damper: res.m_flow 0.1217 by Newton's method on
      basicFlowFunction_m_flow, omc and Dymola 0.0834 by its inverse basicFlowFunction_dp. =#
