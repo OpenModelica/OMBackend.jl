@@ -912,6 +912,14 @@ function handleArrayExp(e::SC.ARRAY_EXP, simCode::SC.SIM_CODE)::Expr
   end
   if values !== nothing
     length(dims) >= 2 || return quote $[values...] end
+    #= no rows (`fill(0.0, 0, 2)`: a table argument without rows, in the data of Buildings' weather reader and file
+       readers): the empty array of its dimensions; `first` of no rows was a BoundsError, and the model did not
+       translate =#
+    if isempty(values)
+      local element::Type = !(e.ty isa SC.TYPE_ARRAY) ? Float64 : e.ty.elementType isa SC.TYPE_INTEGER ? Int :
+                            e.ty.elementType isa SC.TYPE_BOOL ? Bool : Float64
+      return quote $(zeros(element, Int[max(d, 0) for d in dims]...)) end
+    end
     local arr = ndims(first(values)) >= 2 ? stack(values; dims = 1) : Matrix(transpose(stack(values)))
     return quote $(arr) end
   end

@@ -278,6 +278,9 @@ isdefined(@__MODULE__, :BackendTestMocks) || include(joinpath(@__DIR__, "Backend
       @test value(ifx; x = 3.0) == 1.0 && value(ifx; x = -1.0) == 2.0
       @test value(mtk(ref("time")); t = 0.25) == 0.25
       @test value(mtk(SC.DER(SC.SimCref(:s))); D = f -> 2f, s = 1.5) == 3.0
+      #= a matrix literal without rows (`fill(0.0, 0, 2)`, a table argument of Buildings' weather and file readers):
+         the empty matrix; `first` of no rows was a BoundsError, and about 90 Buildings models did not translate =#
+      @test value(mtk(SC.ARRAY_EXP(SC.TYPE_ARRAY(SC.TYPE_REAL(), [0, 2]), false, SC.Exp[]))) == zeros(0, 2)
     end
 
     @testset "expToJuliaExp: the solver's arrays" begin
