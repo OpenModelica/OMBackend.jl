@@ -161,24 +161,27 @@ end
 """
     relationStepKwargs(problem, kwargs, tspan) -> NamedTuple
 
-The largest step of a scalarized model's solve with crossing events (its continuous event callbacks), unless the
-caller gives one: the array code's (`ArrayPreserveDE._stepKwargs`), the crossing functions checked at least as often as
-OpenModelica checks them at its 500 output points. A hysteresis on a sine that dips below its lower limit for 8 s
-every 180 s, no states: the first steps grew past 100 s and the first dip at 130.9 fell between the checks.
-
-A model with `delay()` (`delays`): at most the span over OpenModelica's 500 output intervals, where OpenModelica's
-solver stops. The delay's history holds its argument at the step ends, linear between them: off by h^2/8 times the
-argument's second derivative. Buildings ReliefFan's moving average `(mu - delay(mu, 300))/300` (mu the integral of a
-ramp) was 0.009 high with steps of 50 s (omc 0.00016, steps of 7.2 s): its damper closed 1.7 s late.
+The largest step of a scalarized model's solve with crossing events (its continuous event callbacks) or `delay()`
+(`delays`), unless the caller gives one: the span over OpenModelica's 500 output intervals, where OpenModelica's solver
+stops (DASSL steps to each output point). The crossing functions are checked at least as often as OpenModelica checks
+them: a hysteresis on a sine that dips below its lower limit for 8 s every 180 s, no states: the first steps grew past
+100 s and the first dip at 130.9 fell between the checks. The values between the step ends come from the dense output:
+a kink of an algebraic variable inside a step (a limiter reached, `noEvent`) is rounded there. Buildings CHPs
+EnergyConversion: with the array code's bound (`ArrayPreserveDE._stepKwargs`, 9/500 of the span: 54 s) the fuel flow
+at 420 s was 0.00415 (Dymola and omc 0.00428, step ends 409 and 463 s). The delay's history holds its argument at the
+step ends, linear between them: off by h^2/8 times the argument's second derivative. Buildings ReliefFan's moving
+average `(mu - delay(mu, 300))/300` (mu the integral of a ramp) was 0.009 high with steps of 50 s (omc 0.00016, steps
+of 7.2 s): its damper closed 1.7 s late.
 """
 function relationStepKwargs(problem, kwargs::Base.Pairs, tspan; delays::Bool = false)::NamedTuple
   local span::Tuple{Float64, Float64} = (Float64(tspan[1]), Float64(tspan[2]))
-  (delays && !haskey(kwargs, :dtmax) && span[2] != span[1]) &&
-    return (; dtmax = abs(span[2] - span[1]) / ArrayPreserveDE.OUTPUT_INTERVALS)
+  (haskey(kwargs, :dtmax) || span[2] == span[1]) && return (;)
+  local bound::NamedTuple = (; dtmax = abs(span[2] - span[1]) / ArrayPreserveDE.OUTPUT_INTERVALS)
+  delays && return bound
   local callbacks = hasproperty(problem, :kwargs) ? get(problem.kwargs, :callback, nothing) : nothing
-  local n::Int = count(cb -> cb isa Union{DiffEqBase.ContinuousCallback, DiffEqBase.VectorContinuousCallback} &&
-                             isEventCallback(cb), _callbackList(callbacks))
-  return ArrayPreserveDE._stepKwargs(kwargs, span, n)
+  local crossings::Bool = any(cb -> cb isa Union{DiffEqBase.ContinuousCallback, DiffEqBase.VectorContinuousCallback} &&
+                                    isEventCallback(cb), _callbackList(callbacks))
+  return crossings ? bound : (;)
 end
 
 "A callback's condition behind the wrappers of a type-erased callback (`_ErasedCall`, a FunctionWrapper)."
