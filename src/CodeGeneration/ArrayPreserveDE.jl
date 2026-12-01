@@ -1407,28 +1407,10 @@ A relation of `time` and an expression that changes only at events (`time > 0.6`
 discrete: `_isTimeRelation`): a time event at its exact time, as OpenModelica takes it, its hysteresis only the
 floating-point resolution of its operands (none at the initialization): of their size, not of a second, which is
 0.4 % of a pulse of 0.5 ps.
-
-Its crossing function changes sign at the first time where the relation's literal value is its new one: at the
-threshold for a non-strict relation (`time >= T`), one ulp after it for a strict one (`time > T`), whichever way it
-changes (time only grows, so no band against chattering is needed there). With the band's edge the event came
-3.7e-16 s after `time >= 0.2`: a timer's entry time `entry = time` of that event put its end `time >= entry + 0.8`
-past a sample tick at 1.0 (Buildings ReliefFanGroup: a fan's status, sampled every 20 s, one tick late at 1820, omc
-1800).
 """
-@inline function _timeRel(z, p, mode::Bool, k::Int, x, y, op)
-  _noCrossings(z) ||
-    _setCrossing!(z, k, Float64(((op === (>) || op === (>=)) ? float(y) - float(x) : float(x) - float(y)) +
-                                ((op === (>) || op === (<)) ? 1 : -1) * _tieOffset(x, y)))
-  return _relationAt(NO_CROSSINGS, p, mode, k, x, y, op, p.hyst[1] == 0,
-                     8 * eps(Float64) * max(_finiteAbs(x), _finiteAbs(y), floatmin(Float64)))
-end
-
-"""
-Less than the difference of the closest distinct values near a relation's operands: a quarter of the spacing of the
-floating-point numbers at the smaller one, so that the crossing function `zc ± offset` is not 0 at a tie and changes sign
-between the two adjacent numbers around it.
-"""
-_tieOffset(x, y)::Float64 = 0.25 * eps(Float64(min(_finiteAbs(x), _finiteAbs(y))))
+@inline _timeRel(z, p, mode::Bool, k::Int, x, y, op) =
+  _relationAt(z, p, mode, k, x, y, op, p.hyst[1] == 0,
+              8 * eps(Float64) * max(_finiteAbs(x), _finiteAbs(y), floatmin(Float64)))
 
 """
 A relation of continuous values in an initial algorithm (a lifted cluster's initial arm, `Op(:startRelation)`):

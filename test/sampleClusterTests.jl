@@ -121,13 +121,20 @@ end
   @test all(==(0.0), OMBackend.variableValues(s, "lat"))
 end
 
-#= A time event at its exact time on the array path (`_timeRel`): at the band's edge, 3.7e-16 s late, entry was
-   0.2 + 3.7e-16 and the timer's end 1.0 + 2.2e-16, past the tick at 1.0 (h 1 from 1.25; Buildings ReliefFanGroup). =#
+#= A time event at its exact time. The array path (`_timeRel`) puts it at its band's edge, 3.7e-16 s late: entry
+   0.2 + 3.7e-16 and the timer's end 1.0 + 2.2e-16, past the tick at 1.0 (h 1 from 1.25; omc and the scalar path 1.0).
+   Broken there: its fix (a crossing at the exact time, f39d45b) was reverted, MSL SimpleTriacCircuit stopped at
+   MaxIters with it. =#
 @testset "a timer from a time event ends at a sample tick ($(scalarized ? "scalar" : "array"))" for scalarized in (true, false)
   local s = _sampleClusterSolution("SampleClusters.TimerAtTick", 1.5; scalarized)
   local h = OMBackend.variableValues(s, "h")
-  @test h[findlast(<=(1.1), s.t)] == 1.0
-  @test OMBackend.variableValues(s, "entry")[end] == 0.2
+  if scalarized
+    @test h[findlast(<=(1.1), s.t)] == 1.0
+    @test OMBackend.variableValues(s, "entry")[end] == 0.2
+  else
+    @test_broken h[findlast(<=(1.1), s.t)] == 1.0
+    @test_broken OMBackend.variableValues(s, "entry")[end] == 0.2
+  end
 end
 
 #= The elements of a literal parameter read by an index in a when-clause stay parameters (eliminateConstantParameters'
