@@ -4639,6 +4639,53 @@ end DivideInLoop;
     @test _values(sol, ["y"]) ≈ [3.0] rtol = 1e-9
   end
 
+  #= A parameter of a component array bound to a call of the component's own record parameter (Buildings' volumes in
+     `vol[5]`: `cp_default = Medium.specificHeatCapacityCp(state_default)`): the record is typed as in the class and
+     its parts carry no dimensions, which its fields' arrays give (`recordFieldSizes`); each element's binding reads
+     its own component's record. Every element read the whole record, whose fields the scalarized model does not
+     have as arrays (UndefVarError `..._state_default_p`: Buildings' Boiler tutorials did not translate). =#
+  @testset "A component array's parameter of a call of its record parameter" begin
+    local recordParameter = Modelica"""
+      package RecordParameter
+        record S
+          Real p;
+          Real T;
+        end S;
+        function dens
+          input S s;
+          output Real d;
+        algorithm
+          d := s.p / 287;
+          d := d / s.T;
+        end dens;
+        model B
+          parameter Real p0 = 1e5;
+          final parameter S state = S(p = p0, T = 300);
+          final parameter Real rho = dens(state);
+        end B;
+        model V
+          parameter Real p0 = 1e5;
+          B b(p0 = p0);
+          Real m(start = 0, fixed = true);
+        equation
+          der(m) = b.rho;
+        end V;
+        model R
+          V v[2](p0 = {1e5, 2e5});
+        end R;
+        model M
+          R r;
+        end M;
+      end RecordParameter;
+    """
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("RecordParameter.M", OMFrontend.translateToSCode(recordParameter);
+                                                        scalarize = false)
+    local scalar = OMBackend.Passes.IndexReduction.scalarizeModel(
+      OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    @test [OMBackend.OMJLIR.toString(scalar.variables[Symbol("r.v[", k, "].b.rho")].binding) for k in 1:2] ==
+          ["RecordParameter.dens(r.v[1].b.state)", "RecordParameter.dens(r.v[2].b.state)"]
+  end
+
   #= Two initial assignments in a cycle of what they reach (`_initAlgPlan`): `tNext = k * len` reaches m through
      `y = m - tNext + len`, `k = integer(m / len) + 1` reads m. The one whose assigners have run goes first: k, then
      tNext. As written, tNext took k's start (70). Buildings' ConvertTime: the calendar time a period off. =#

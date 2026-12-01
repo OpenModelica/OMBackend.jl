@@ -1264,8 +1264,37 @@ function componentDimensions(x::IR.CREF, E::Elements)::Int
   local full::Union{Nothing, Vector{Int}} =
     get(E.sizes, IR.hasSubscripts(x.cref) ? unsubscriptedName(x.cref) : x.cref.name, nothing)
   full === nothing && IR.elementType(x.ty) isa IR.T_RECORD && (full = recordSizes(x.cref))
+  #= a record of a component array whose parts carry no types (the class's value: `vol.dynBal.state_default` in the
+     binding `cp_default = Medium.specificHeatCapacityCp(state_default)` of Buildings' volumes in `vol[5]`): the
+     dimensions of its fields' arrays before the fields' own. Read whole, every element's binding named the fields'
+     arrays, which the scalarized model does not have (UndefVarError `..._state_default_p`) =#
+  if (full === nothing || isempty(full)) && x.ty isa IR.T_RECORD && !IR.hasSubscripts(x.cref)
+    local byField::Union{Nothing, Vector{Int}} = recordFieldSizes(x.cref.name, x.ty, E)
+    byField === nothing || (full = byField)
+  end
   full === nothing && return 0
   return length(full) - count(s -> s isa IR.INDEX, allSubscripts(x.cref)) - length(IR.dimensions(x.ty))
+end
+
+"""
+The dimensions of the array of records named `name` (a record of type `ty` whose fields are array variables of `E`):
+those of its first field that is one, without the field's own (`[5]` of `vol.state.p`, `Real[5]`; of `vol.state.X`,
+`Real[5, 2]`, a field `X[2]`); through a record field in turn. `nothing` where no field is an array of `E`.
+"""
+function recordFieldSizes(name::Symbol, ty::IR.T_RECORD, E::Elements)::Union{Nothing, Vector{Int}}
+  for field in ty.fields
+    local fieldName::Symbol = Symbol(name, ".", field.name)
+    local sizes::Union{Nothing, Vector{Int}} = get(E.sizes, fieldName, nothing)
+    if sizes !== nothing
+      local own::Int = length(IR.dimensions(field.ty))
+      return own <= length(sizes) ? sizes[1:(end - own)] : nothing
+    end
+    if field.ty isa IR.T_RECORD
+      local inner::Union{Nothing, Vector{Int}} = recordFieldSizes(fieldName, field.ty, E)
+      inner === nothing || return inner
+    end
+  end
+  return nothing
 end
 
 """
