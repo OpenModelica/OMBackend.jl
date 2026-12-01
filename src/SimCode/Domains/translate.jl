@@ -2568,6 +2568,46 @@ _elementSubscripts(dims::Vector{Int})::Vector{Tuple{Vararg{Int}}} = isempty(dims
   vec(Tuple{Vararg{Int}}[reverse(t) for t in Iterators.product(reverse([1:d for d in dims])...)])
 
 """
+    _aliasStarts!(a0, g, placeholders) -> Nothing
+
+The start of a scalar algebraic variable without a start attribute: that of a variable it equals (`x = y`, both
+scalar and algebraic; through a chain of them), as omc gives an alias set the start of a member that has one. The
+loops' and blocks' first guesses come from these starts: Buildings DXSystems WetCoil's `coiCap.TEvaIn` (an input,
+no start) = `wetBul.TWetBul` (start 293), the unknown of the wet bulb's nonlinear equation, took 0 and the solve
+found its other root, 919 K. A start computed at the start (`placeholders`) is not taken.
+"""
+function _aliasStarts!(a0::Vector{Float64}, g::Gen, placeholders::Set{String})::Nothing
+  local scalarAlg = (x::IR) -> begin
+    (x isa Ref && !x.der && isempty(x.subs)) || return nothing
+    local info::Union{Nothing, VarInfo} = get(g.vars, x.name, nothing)
+    (info === nothing || info.kind !== :alg || !isempty(info.dims)) && return nothing
+    return info
+  end
+  local hasStart = (info::VarInfo) -> info.var.simVar.attributes.start !== nothing && !(info.var.simVar.name in placeholders)
+  local pairs::Vector{Tuple{VarInfo, VarInfo}} = Tuple{VarInfo, VarInfo}[]
+  for c in g.classes
+    local l = scalarAlg(c.lhs)
+    local r = scalarAlg(c.rhs)
+    (l === nothing || r === nothing || l === r) && continue
+    push!(pairs, (l, r))
+  end
+  isempty(pairs) && return nothing
+  #= the variables that have a start, own or taken: a chain passes it on, one pass per link =#
+  local started::Set{Int} = Set{Int}(i.offset for (l, r) in pairs for i in (l, r) if hasStart(i))
+  local changed::Bool = true
+  while changed
+    changed = false
+    for (l, r) in pairs, (from, to) in ((l, r), (r, l))
+      (from.offset in started && !(to.offset in started) && !(to.var.simVar.name in placeholders)) || continue
+      a0[to.offset + 1] = a0[from.offset + 1]
+      push!(started, to.offset)
+      changed = true
+    end
+  end
+  return nothing
+end
+
+"""
     domainSystem(sc) -> DomainSystem
 
 The domain level of the simulation code `sc` of a model with its arrays kept (`SimCode.lowerArraySystem`): its
@@ -2705,6 +2745,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
   for eq in sc.arrayEquations
     _addEquation!(g, eq, String[], NO_SLOTS)
   end
+  _aliasStarts!(a0, g, placeholders)
   #= the starts that read a parameter, the array code computes them again from overridden ones =#
   local startRules::Vector{Tuple{Symbol, Int, IR}} = Tuple{Symbol, Int, IR}[]
   local startFixed::Set{String} = Set{String}()

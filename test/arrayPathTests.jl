@@ -4554,4 +4554,26 @@ end DivideInLoop;
     local coupling::Vector{Float64} = [0.1 * ((i > 1 ? x[i - 1] : 0.0) - 2x[i] + (i < 10 ? x[i + 1] : 0.0)) for i in 1:10]
     @test maximum(abs.((1 .+ 0.1 .* (1:10)) .* x .^ 3 .+ 4x .- s .- coupling)) < 1e-12
   end
+
+  #= A loop's unknown without a start takes its alias's (`_aliasStarts!`, as omc): x = z, z(start = 3), x^2 - 3x + 2 = 0
+     has the roots 1 and 2; from x's own 0 Newton went to 1 (omc 2). Buildings DXSystems WetCoil: the wet bulb's
+     unknown, an input without a start, found 919 K. =#
+  @testset "A loop's unknown takes the start of its alias" begin
+    local aliasStart = Modelica"""
+      package AliasStart
+        model M
+          Real c[2] = {0.0 * time, 0.0};
+          Real x;
+          Real z(start = 3);
+        equation
+          x = z;
+          x * x - 3 * x + 2 = c[1];
+        end M;
+      end AliasStart;
+    """
+    name = _translateProgram(aliasStart, "AliasStart.M"; scalarized = false)
+    @test _arrayPathTaken(name)
+    sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test _values(sol, ["x", "z"]) ≈ [2.0, 2.0] rtol = 1e-9
+  end
 end
