@@ -15,4 +15,11 @@ import OMFrontend
   @test string(sol.retcode) == "Success"
   @test [sol(t; idxs = v) for (v, t) in ((:start_on, 1.5), (:start_on, 2.5), (:stop_on, 2.5), (:stop_on, 3.5), (:shut_on, 3.5), (:start_on, 3.5))] ==
         [1.0, 0.0, 1.0, 0.0, 1.0, 0.0]
+  #= A component an equation pins to a constant (`0 ~ b - false`: MSL StateGraphRoot's suspend through its ports)
+     takes its demoted member as representative, whatever preferKeep's order: a held one kept its dummy der equation,
+     one equation too many (Buildings StageIndex with the arrays kept, ExtraEquationsSystemException). =#
+  local CG = OMBackend.CodeGeneration
+  local (_, alias) = CG.eliminateIfEqRelays(Expr[:(0 ~ b - a), :(0 ~ b - c), :(0 ~ b - false)];
+                                            preferKeep = CG.OrderedSet([:a, :b, :c]), avoid = Set([:b]))
+  @test alias == Dict(:a => :b, :c => :b)
 end
