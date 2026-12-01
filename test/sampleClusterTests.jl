@@ -72,3 +72,13 @@ end
   local latch = _sampleClusterSolution("SampleClusters.TickLatch", 1.0)
   @test [latch(t; idxs = :lat_y) for t in (0.35, 0.45, 0.55, 0.65)] == [0.0, 1.0, 1.0, 0.0]
 end
+
+#= omc master: yi = 0.3, 0.3, 0.7 at 0.4, 0.6, 0.8 (PreRelation: the cluster's mixed solve read pre(u) as the u it had
+   just written, up false before `when up` read it: 0 throughout); yi = 0.25, 0.5, 0.75 at 0.3, 0.6, 0.8
+   (PreRelationTick: `up = u > pre(u)` was left an equation, pre(u) read as u: 0 throughout). =#
+@testset "events: a relation on pre() (CDL Integers.Change)" begin
+  local inCluster = _sampleClusterSolution("SampleClusters.PreRelation", 1.0)
+  @test [inCluster(t; idxs = :yi) for t in (0.4, 0.6, 0.8)] == [0.3, 0.3, 0.7]
+  local ticked = _sampleClusterSolution("SampleClusters.PreRelationTick", 1.0)
+  @test [ticked(t; idxs = :yi) for t in (0.3, 0.6, 0.8)] == [0.25, 0.5, 0.75]
+end

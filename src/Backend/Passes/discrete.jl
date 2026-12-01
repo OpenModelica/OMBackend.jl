@@ -596,6 +596,11 @@ function changeOfPreCondition(held::Vector{IR.CREF})::IR.Expression
                IR.Expression[changeCall(builtinCall(:pre, IR.Expression[h], IR.T_BOOLEAN())) for h in held])
 end
 
+"Whether a relation in `e` reads pre() (`u > pre(u)`)."
+relationReadsPre(@nospecialize(e::IR.Expression))::Bool =
+  IR.anyExp((@nospecialize(x::IR.Expression)) -> x isa IR.RELATION &&
+              IR.anyExp((@nospecialize(y::IR.Expression)) -> IR.isBuiltinCall(y, :pre), x), e)
+
 """
 One cluster of coupled discrete equations as a when-cluster: in topological order, the
 siblings read outside `pre()` inlined, an initial when-equation (`pre(member)` its start value,
@@ -631,7 +636,9 @@ function emitCluster!(out::Vector{IR.Equation}, cluster::Vector{Symbol}, candida
     push!(relations, rel)
   end
   local held = isempty(relations) ? preReads(body) : IR.CREF[]
-  local eventCalls = isempty(relations) && any(b -> callsAnyOf(b[2], (:edge, :change)), body)
+  #= A relation on pre() is an edge() or change() too: CDL Integers.Change's `up = u > pre(u)` of an Integer from a
+     table, left an equation, read pre(u) as u (false throughout). =#
+  local eventCalls = isempty(relations) && any(b -> callsAnyOf(b[2], (:edge, :change)) || relationReadsPre(b[2]), body)
   if isempty(relations) && !eventCalls && (isempty(held) || !preReadsCloseLoop(held, members, candidates, otherRefs, canon))
     foreach(n -> push!(out, candidates[n].equation), cluster)
     return nothing

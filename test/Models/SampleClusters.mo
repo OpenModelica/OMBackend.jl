@@ -230,4 +230,29 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       lat_y = not lat_clr and lat_u;
     end when;
   end TickLatch;
+  model PreRelation "CDL Integers.Change: up = u > pre(u) of a piecewise u in one cluster with it; yi the time of the last rise (0.3, 0.7)"
+    discrete Integer u;
+    Boolean up = u > pre(u);
+    discrete Real yi(start = 0, fixed = true);
+  initial equation
+    pre(u) = 0;
+  equation
+    u = if time < 0.3 then -1 elseif time < 0.5 then 1 elseif time < 0.7 then 0 else 1;
+    when up then
+      yi = time;
+    end when;
+  end PreRelation;
+
+  model PreRelationTick "up = u > pre(u) of an Integer a sampled when counts: yi the time of the last rise (0.25, 0.5, 0.75)"
+    discrete Integer u(start = 0, fixed = true);
+    Boolean up = u > pre(u);
+    discrete Real yi(start = 0, fixed = true);
+  equation
+    when sample(0.25, 0.25) then
+      u = pre(u) + 1;
+    end when;
+    when up then
+      yi = time;
+    end when;
+  end PreRelationTick;
 end SampleClusters;

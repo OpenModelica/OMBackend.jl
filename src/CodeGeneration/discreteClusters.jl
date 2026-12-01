@@ -55,7 +55,7 @@
 
 """
     DiscreteCluster(names, members, reads, nOperands, nPre, strict, exact, body, atStart, table, coupled = true,
-                    eventOnly = fill(false, length(strict)))
+                    eventOnly = fill(false, length(strict)), preMember = fill(false, length(strict)))
 
 A when-equation evaluated by the event iteration (see the top of the file).
 
@@ -83,6 +83,9 @@ A when-equation evaluated by the event iteration (see the top of the file).
   evaluates it, and its crossing is not located. Located, an Integer's
   round-off within a step (3.0000000000000004, a Rosenbrock step mixes rows)
   flipped `mod(n, 2) == 1` and back: an edge() of it fired at every step.
+- `preMember`: per relation, whether it reads pre() of a member (CDL Integers.Change's `up = u > pre(u)`): its
+  crossing function reads pre(m) as m in the state, which is pre(m) only until the body writes m. The mixed system keeps
+  it at its value from before the body's write (`_solveMixedSystem!`).
 """
 mutable struct DiscreteCluster
   names::Vector{String}
@@ -97,6 +100,7 @@ mutable struct DiscreteCluster
   table::Bool
   coupled::Bool
   eventOnly::Vector{Bool}
+  preMember::Vector{Bool}
   values::Any                # (u, p, t) -> all reads, for the problem's system
   crossings!::Any            # (out, u, p, t): per relation its crossing function and scale
   zs::Vector{Float64}        # the output of crossings!
@@ -110,9 +114,9 @@ mutable struct DiscreteCluster
 end
 
 DiscreteCluster(names, members, reads, nOperands, nPre, strict, exact, body, atStart, table, coupled = true,
-                eventOnly = fill(false, length(strict))) =
+                eventOnly = fill(false, length(strict)), preMember = fill(false, length(strict))) =
   DiscreteCluster(names, members, reads, nOperands, nPre, strict, exact, body, atStart, table, coupled, eventOnly,
-                  nothing, nothing, zeros(2 * length(strict)), Int[], fill(false, length(strict)),
+                  preMember, nothing, nothing, zeros(2 * length(strict)), Int[], fill(false, length(strict)),
                   zeros(Int8, length(strict)), fill(NaN, length(strict)), fill(1.0, length(strict)),
                   fill(Inf, length(strict)), fill(NaN, length(members)))
 
@@ -515,6 +519,11 @@ function _solveMixedSystem!(c::DiscreteCluster, integrator, pre, relPre, reinit)
     c.coupled && (_staleResolve!(integrator, reinit) || return changed)
     local before = copy(c.rel)
     _update!(c, integrator)
+    #= pre() of a member is fixed (MLS 8.6); its relation read the member just written: `u > pre(u)` turned false
+       before a when read it (CDL Integers.Change's up, `when up` never fired). =#
+    for k in eachindex(c.rel)
+      c.preMember[k] && (c.rel[k] = before[k])
+    end
     flipped .|= before .!= c.rel
   end
   @warn "[events] the discretes $(join(c.names, ", ")) did not settle at t = $(integrator.t); " *

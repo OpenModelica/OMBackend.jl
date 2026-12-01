@@ -1476,6 +1476,7 @@ function _discreteClusterSpec(cond::SC.Exp, rels::Vector{SC.RELATION}, assigns::
   local eventOnly = Bool[_withoutContinuousOperand(r, simCode) && !_expMentionsTime(r) for r in relations]
   local atStart = !_condHasInitial(cond) ? 0 : (table ? 2 : 1)
   local memberNames = String[string(d) for (d, _, _) in assigns]
+  local preMember = Bool[_readsPreOf(r, memberNames) for r in relations]
   local readNames = OrderedSet{String}(string(o) for o in operands)
   foreach(r -> SC.identifierNames!(readNames, r), relations)
   local coupled = _clusterCoupled(memberNames, readNames, graph)
@@ -1483,7 +1484,19 @@ function _discreteClusterSpec(cond::SC.Exp, rels::Vector{SC.RELATION}, assigns::
                                                    Any[$([d for (d, _, _) in assigns]...)],
                                                    Any[$(reads...)], $(length(operands)), $(length(preNames)),
                                                    $(strict), $(exact), $(_tieredBody(body)), $(atStart), $(table), $(coupled),
-                                                   $(eventOnly)))
+                                                   $(eventOnly), $(preMember)))
+end
+
+"Whether `e` reads pre() of one of `names`."
+function _readsPreOf(@nospecialize(e::SC.Exp), names::Vector{String})::Bool
+  local found::Base.RefValue{Bool} = Ref(false)
+  SC.foreachExp(e) do x
+    local n::Union{Nothing, String} = x isa SC.PRE ? SC.crefName(x.cref) :
+      (SC.isBuiltin(x, :pre) && length(x.args) == 1 && x.args[1] isa SC.EXP_CREF) ? SC.crefName(x.args[1].cref) : nothing
+    (n !== nothing && n in names) && (found[] = true)
+    nothing
+  end
+  return found[]
 end
 
 """
