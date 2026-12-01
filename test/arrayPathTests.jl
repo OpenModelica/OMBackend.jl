@@ -4603,6 +4603,42 @@ end DivideInLoop;
     @test exp(-5800.226 / T + 1.3914993 + T * (-4.8640239e-2 + T * (4.1764768e-5 - T * 1.4452093e-8)) + 6.5459673 * log(T)) ≈ 4004 rtol = 1e-8
   end
 
+  #= A record equation of a call's result in a for-equation's body (a component array's `c[i].s = mk(c[i].a)`) is the
+     equations of the record's fields, `r.f = call[k]` (`bodyRecordEquations`, as `expandEquations` writes one at the
+     top level). It stayed whole, and the array form of index reduction declined the model ("a RECORD_EQUATION with
+     arrays kept": Buildings' `ele[i].sta2_start = Medium.setState_pTX(...)`, 13 models). =#
+  @testset "A component array's record set by a call: by its fields" begin
+    local recordOfCall = Modelica"""
+      package RecordOfCall
+        record R
+          Real p;
+          Real T;
+        end R;
+        function mk
+          input Real a;
+          output R r;
+        algorithm
+          r.p := a;
+          r.T := 2 * a;
+        end mk;
+        model C
+          R s;
+          Real a = time;
+        equation
+          s = mk(a);
+        end C;
+        model M
+          C c[2];
+          Real y = c[1].s.T + c[2].s.p;
+        end M;
+      end RecordOfCall;
+    """
+    name = _translateProgram(recordOfCall, "RecordOfCall.M"; scalarized = false)
+    @test _arrayPathTaken(name)
+    sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test _values(sol, ["y"]) ≈ [3.0] rtol = 1e-9
+  end
+
   #= Two initial assignments in a cycle of what they reach (`_initAlgPlan`): `tNext = k * len` reaches m through
      `y = m - tNext + len`, `k = integer(m / len) + 1` reads m. The one whose assigners have run goes first: k, then
      tNext. As written, tNext took k's start (70). Buildings' ConvertTime: the calendar time a period off. =#
