@@ -129,3 +129,12 @@ end
   @test h[findlast(<=(1.1), s.t)] == 1.0
   @test OMBackend.variableValues(s, "entry")[end] == 0.2
 end
+
+#= The elements of a literal parameter read by an index in a when-clause stay parameters (eliminateConstantParameters'
+   dynamic reads): its elements were folded and the clause read their names (UndefVarError `val[1][1]`). =#
+@testset "a literal matrix's row by an index in a when ($(scalarized ? "scalar" : "array"))" for scalarized in (true, false)
+  local s = _sampleClusterSolution("SampleClusters.TableRow", 1.2; scalarized)
+  local y = (OMBackend.variableValues(s, "y[1]"), OMBackend.variableValues(s, "y[2]"))
+  @test (y[1][end], y[2][end]) == (0.0, 1.0)
+  @test (y[1][findlast(<(0.9), s.t)], y[2][findlast(<(0.9), s.t)]) == (1.0, 0.0)
+end

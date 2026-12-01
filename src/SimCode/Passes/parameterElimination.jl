@@ -305,6 +305,9 @@ function eliminateConstantParameters(simCode::SIM_CODE)::SIM_CODE
   for ifEq in simCode.ifEquations, b in ifEq.branches
     foreach(eq -> dynamicArrays!(dynamic, eq.exp), b.residualEquations)
   end
+  #= and the when-clauses' (CDL TimeTable's `y[:] = val[idx, :]`): with literal elements their names were read, no
+     variables (`val[1][1]` undefined) =#
+  foreach(w -> whenCrefNames!(OrderedSet{String}(), w.whenEquation; dynamic), simCode.whenEquations)
   dynamicallyIndexedElements!(kept, simCode, dynamic)
   if !isempty(TUNABLE_PARAMETERS[])
     union!(kept, TUNABLE_PARAMETERS[])

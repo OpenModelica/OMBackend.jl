@@ -362,4 +362,14 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       h = r;
     end when;
   end TimerAtTick;
+  model TableRow "a row of a literal Integer matrix by an index a tick sets (CDL Integers TimeTable's `y[:] = val[idx, :]`): y {1, 0} from 0.5, {0, 1} from 1"
+    parameter Integer val[3, 2] = [0, 0; 1, 0; 0, 1];
+    discrete Integer y[2](each start = 0, each fixed = true);
+    discrete Integer idx(start = 1, fixed = true);
+  equation
+    when sample(0.5, 0.5) then
+      idx = min(pre(idx) + 1, 3);
+      y = val[idx, :];
+    end when;
+  end TableRow;
 end SampleClusters;
