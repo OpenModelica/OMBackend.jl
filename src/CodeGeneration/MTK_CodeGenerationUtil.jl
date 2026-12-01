@@ -438,12 +438,24 @@ end
 
 """
 The condition of a noEvent if-expression as ifelse takes it: a Bool, or a symbolic Bool. A
-Boolean the backend holds as a Real (0 or 1: MSL ElastoGap's `contact`) is true above 1/2.
+Boolean the backend holds as a Real (0 or 1: MSL ElastoGap's `contact`) is true above 1/2, and so
+is the arithmetic of the logical operators (`a or b` is `a + b - a * b`, `expToJuliaExpMTK` of
+`LBINARY`): SymbolicUtils types `Bool + Bool` as a Bool, but rebuilt by a substitution
+(ModelingToolkit's `full_equations`) the term is an Int and ifelse refuses it ("Condition of
+`ifelse` must be a `Bool`": Buildings' `noEvent(if u > 1e-6 or u < -1e-6 then ...)`, 15 models).
 """
 _noEventCondition(c::Bool)::Bool = c
 _noEventCondition(c::Number)::Bool = !iszero(c)
-_noEventCondition(c::Symbolics.Num) = SymbolicUtils.symtype(Symbolics.unwrap(c)) <: Bool ? c : c > 0.5
-_noEventCondition(c::SymbolicUtils.BasicSymbolic) = SymbolicUtils.symtype(c) <: Bool ? c : c > 0.5
+_noEventCondition(c::Symbolics.Num) = _isSymbolicBool(Symbolics.unwrap(c)) ? c : c > 0.5
+_noEventCondition(c::SymbolicUtils.BasicSymbolic) = _isSymbolicBool(c) ? c : c > 0.5
+
+"Whether `x` is a Bool that stays one when rebuilt: a variable or a comparison, a logical operation."
+function _isSymbolicBool(x::SymbolicUtils.BasicSymbolic)::Bool
+  SymbolicUtils.symtype(x) <: Bool || return false
+  SymbolicUtils.iscall(x) || return true
+  return SymbolicUtils.operation(x) in (<, >, <=, >=, ==, !=, !, &, |, xor)
+end
+_isSymbolicBool(::Any)::Bool = false
 
 expToJuliaExpMTK(e::SC.CAST, simCode::SC.SIM_CODE)::Expr = quote $(generateCastExpressionMTK(e.ty, e.exp, simCode)) end
 

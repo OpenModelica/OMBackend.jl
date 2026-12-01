@@ -281,6 +281,13 @@ isdefined(@__MODULE__, :BackendTestMocks) || include(joinpath(@__DIR__, "Backend
       #= a matrix literal without rows (`fill(0.0, 0, 2)`, a table argument of Buildings' weather and file readers):
          the empty matrix; `first` of no rows was a BoundsError, and about 90 Buildings models did not translate =#
       @test value(mtk(SC.ARRAY_EXP(SC.TYPE_ARRAY(SC.TYPE_REAL(), [0, 2]), false, SC.Exp[]))) == zeros(0, 2)
+      #= a noEvent condition of an `or` (`a + b - a * b`, a Bool to SymbolicUtils) still a Bool once a substitution
+         rebuilds it: "Condition of `ifelse` must be a `Bool`" (Buildings' `noEvent(if u > e or u < -e then ...)`) =#
+      local Sy = CG.Symbolics
+      local u = Sy.variable(:u)
+      local orCond = let _a = u > 1e-6, _b = u < -1e-6; _a + _b - _a * _b end
+      local orIf = ifelse(CG.MTK_CodeGenerationUtil._noEventCondition(orCond), u, 1.0)
+      @test Sy.substitute(orIf, Dict(u => 3u)) isa Sy.Num
     end
 
     @testset "expToJuliaExp: the solver's arrays" begin
