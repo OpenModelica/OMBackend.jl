@@ -165,12 +165,20 @@ The largest step of a scalarized model's solve with crossing events (its continu
 caller gives one: the array code's (`ArrayPreserveDE._stepKwargs`), the crossing functions checked at least as often as
 OpenModelica checks them at its 500 output points. A hysteresis on a sine that dips below its lower limit for 8 s
 every 180 s, no states: the first steps grew past 100 s and the first dip at 130.9 fell between the checks.
+
+A model with `delay()` (`delays`): at most the span over OpenModelica's 500 output intervals, where OpenModelica's
+solver stops. The delay's history holds its argument at the step ends, linear between them: off by h^2/8 times the
+argument's second derivative. Buildings ReliefFan's moving average `(mu - delay(mu, 300))/300` (mu the integral of a
+ramp) was 0.009 high with steps of 50 s (omc 0.00016, steps of 7.2 s): its damper closed 1.7 s late.
 """
-function relationStepKwargs(problem, kwargs::Base.Pairs, tspan)::NamedTuple
+function relationStepKwargs(problem, kwargs::Base.Pairs, tspan; delays::Bool = false)::NamedTuple
+  local span::Tuple{Float64, Float64} = (Float64(tspan[1]), Float64(tspan[2]))
+  (delays && !haskey(kwargs, :dtmax) && span[2] != span[1]) &&
+    return (; dtmax = abs(span[2] - span[1]) / ArrayPreserveDE.OUTPUT_INTERVALS)
   local callbacks = hasproperty(problem, :kwargs) ? get(problem.kwargs, :callback, nothing) : nothing
   local n::Int = count(cb -> cb isa Union{DiffEqBase.ContinuousCallback, DiffEqBase.VectorContinuousCallback} &&
                              isEventCallback(cb), _callbackList(callbacks))
-  return ArrayPreserveDE._stepKwargs(kwargs, (Float64(tspan[1]), Float64(tspan[2])), n)
+  return ArrayPreserveDE._stepKwargs(kwargs, span, n)
 end
 
 "A callback's condition behind the wrappers of a type-erased callback (`_ErasedCall`, a FunctionWrapper)."

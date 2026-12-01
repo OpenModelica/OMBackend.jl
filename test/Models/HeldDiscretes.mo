@@ -64,4 +64,12 @@ package HeldDiscretes
   equation
     y = not pre(y) and u > 0.001 or pre(y) and u >= 0.0005;
   end HysteresisDip;
+  model MovingAverageRamp "CDL MovingAverage of a ramp: y = time - 0.15 after 0.3 (Buildings ReliefFan's building pressure)"
+    Real u = time;
+    Real mu(start = 0, fixed = true);
+    Real y;
+  equation
+    der(mu) = u;
+    y = (mu - delay(mu, 0.3))/0.3;
+  end MovingAverageRamp;
 end HeldDiscretes;

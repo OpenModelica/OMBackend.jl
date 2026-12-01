@@ -60,3 +60,12 @@ end
   @test any(y[i] == 0.0 for i in eachindex(sol.t) if 0.7 < sol.t[i] < 0.8)
   @test any(y[i] == 0.0 for i in eachindex(sol.t) if 1.7 < sol.t[i] < 1.8)
 end
+
+#= y = time - 0.15 after 0.3. The delay's history holds mu at the step ends, linear between them; with no events the
+   steps grew to 0.5 s and y was 0.38 off (Buildings ReliefFan: its damper closed 1.7 s late). relationStepKwargs bounds
+   a model with delay() at span/500, OpenModelica's output intervals: 7e-7. =#
+@testset "a moving average's delay history (scalar)" begin
+  local sol = heldDiscreteRun("HeldDiscretes.MovingAverageRamp")
+  local y = OMBackend.variableValues(sol, "y")
+  @test maximum(abs(y[i] - (sol.t[i] - 0.15)) for i in eachindex(sol.t) if sol.t[i] > 0.35) < 1.0e-5
+end
