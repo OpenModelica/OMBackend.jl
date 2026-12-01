@@ -269,11 +269,17 @@ mutable struct ArrayRuntimeState
   #= the problem starts a mode at a structural change (the model function's `starts`): its start time is the instant
      after the change's event, whose sample() ticks the mode before took (`_sampleStart!`) =#
   entered::Bool
+  #= per when-condition element (p.wnew's numbering): whether its instance's body ran in the current settle of the
+     event iteration (`_settle!`); and whether a pass held back a when whose condition reads what a body that had not
+     run yet writes (`_whenDependencies`) =#
+  whenFired::Vector{Bool}
+  deferred::Bool
 end
-ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0) =
+ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
-                    nothing, RootLogEntry[], false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false)
+                    nothing, RootLogEntry[], false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
+                    fill(false, nWhens), false)
 
 """
     InitialPass(on, x, r)
@@ -2438,6 +2444,69 @@ function _algorithmCode(g::Gen, ai::Int, tables::AlgorithmTables, a0::Vector{Flo
   return Expr(:block, stmts...)
 end
 
+"The discrete variables `x` reads, not in pre() (the value before the instant)."
+function _discreteReads!(out::Set{String}, g::Gen, @nospecialize(x::IR))::Set{String}
+  if x isa Ref
+    local info = get(g.vars, x.name, nothing)
+    (info !== nothing && info.kind == :discrete) && push!(out, x.name)
+    foreach(s -> _discreteReads!(out, g, s), x.subs)
+  elseif x isa Op
+    foreach(a -> _discreteReads!(out, g, a), x.args)
+  elseif x isa Rel
+    _discreteReads!(out, g, x.lhs); _discreteReads!(out, g, x.rhs)
+  elseif x isa EvFn
+    _discreteReads!(out, g, x.arg)
+  end
+  return out
+end
+
+"""
+    _whenDependencies(g) -> Vector{Vector{Int}}
+
+Per when class (not a lifted cluster), the when classes whose bodies write a discrete variable its condition reads,
+directly or through the discrete equations and the lifted clusters (pre() not followed); none where the two read each
+other's. In a pass of the event iteration all conditions are evaluated before the bodies run: a when on such a variable
+fired on its value from before the other body ran (CDL Proof's latch `when cheStaMea.y` on a value a TrueDelay's body
+turns false in the same pass: yLocFal true for 0.5 s; OpenModelica evaluates them in their sorted order). It waits while
+one of them has a body to run in the settle (`whens!`'s `_pend`), and reads its condition after.
+"""
+function _whenDependencies(g::Gen)::Vector{Vector{Int}}
+  local edges = Dict{String, Set{String}}()
+  local addEdges! = (lhs::String, reads::Set{String}) -> union!(get!(Set{String}, edges, lhs), reads)
+  local isDiscrete = (x::IR) -> x isa Ref && (local i = get(g.vars, x.name, nothing); i !== nothing && i.kind == :discrete)
+  #= `d = e` computes d; an alias `a = b` either side (holTru.u = cheStaMea.y) =#
+  for c::EqClass in g.classes
+    isDiscrete(c.lhs) && addEdges!((c.lhs::Ref).name, _discreteReads!(Set{String}(), g, c.rhs))
+    isDiscrete(c.rhs) && addEdges!((c.rhs::Ref).name, _discreteReads!(Set{String}(), g, c.lhs))
+  end
+  local writes = Vector{Set{String}}(undef, length(g.whens))
+  for (wi, w) in enumerate(g.whens)
+    writes[wi] = Set{String}(target.name for (kind, target, _) in w.body if kind == :assign)
+    w.everyEvent || continue
+    for (kind, target, value) in w.body
+      kind == :assign && addEdges!(target.name, _discreteReads!(Set{String}(), g, value))
+    end
+  end
+  local reach = (w::WhenClass) -> begin
+    local seen = _discreteReads!(Set{String}(), g, w.cond)
+    local todo = collect(seen)
+    while !isempty(todo)
+      for r in get(edges, pop!(todo), ())
+        r in seen || (push!(seen, r); push!(todo, r))
+      end
+    end
+    seen
+  end
+  local reached = Set{String}[w.everyEvent ? Set{String}() : reach(w) for w in g.whens]
+  local deps = [Int[] for _ in g.whens]
+  for (wi, w) in enumerate(g.whens), (wj, v) in enumerate(g.whens)
+    (wi == wj || w.everyEvent || v.everyEvent) && continue
+    (isempty(intersect(writes[wj], reached[wi])) || !isempty(intersect(writes[wi], reached[wj]))) && continue
+    push!(deps[wi], wj)
+  end
+  return deps
+end
+
 """
 Statement code of an algorithm; when-statements use wcond from `condBase` (nwhen per
 instance) and run their bodies only when fire (event iteration).
@@ -2989,6 +3058,18 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   end
   #= When-equations: each instance fires when its condition becomes true. =#
   local whenBody = Any[]; local whenConds = Any[]
+  #= per when class, the when classes whose bodies write what its condition reads through the discrete equations
+     (`_whenDependencies`): while one of them is about to run in a settle, it waits =#
+  local whenDeps::Vector{Vector{Int}} = _whenDependencies(g)
+  local influencers::Vector{Int} = sort!(unique!(reduce(vcat, whenDeps; init = Int[])))
+  local pendCode = Any[]
+  for wj in influencers
+    local wjc::WhenClass = g.whens[wj]
+    local n::Int = length(_condElements(wjc.cond)) * size(wjc.domain, 2)
+    local base::Int = whenCondBases[wj]
+    push!(pendCode, :(local $(Symbol("_pend", wj)) =
+                        any(k -> p.wnew[k] && !p.wcond[k] && !p.state.whenFired[k], $(base + 1):$(base + n))))
+  end
   #= the when-bodies' calls that read an external object, one entry per branch that has any: its when-equation and the
      calls (`objectCall!`, `replayObjects!`) =#
   local objectCalls = Tuple{Int, Expr}[]
@@ -3068,11 +3149,15 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       local logged::Vector{Any} = callIds[b] == 0 ? Any[] :
         Any[:(push!(p.state.objectLog, (Float64(t), $(callIds[b]), _col))),
             :(p.state.objectAt = length(p.state.objectLog))]
-      local blk = Expr(:block, logged..., stmtsOf[b]..., :(_fired = true))
+      local blk = Expr(:block, logged..., stmtsOf[b]..., :(_fired = true),
+                       (wi in influencers ? [:(p.state.whenFired[$k] = true) for k in ks] : Any[])...)
       #= a lifted cluster of discrete equations (`everyEvent`): wherever the discrete equations run in event mode, at
          every pass of every event and of the start's iteration (pre() the initial values), its conditions the events'
          sources =#
-      local guard = w.everyEvent ? :(mode || p.state.forced) : :(fire && ($(rises[b])))
+      local hold = isempty(whenDeps[wi]) ? nothing : foldl((x, y) -> :($x || $y), [Symbol("_pend", wj) for wj in whenDeps[wi]])
+      local guard = w.everyEvent ? :(mode || p.state.forced) :
+                    hold === nothing ? :(fire && ($(rises[b]))) :
+                    :(fire && ($(rises[b])) && !($hold && (p.state.deferred = true)))
       inst = inst === nothing ? Expr(:if, guard, blk) : Expr(b == 1 ? :if : :elseif, guard, blk, inst)
     end
     push!(whenConds, w.nslots == 0 ? _oneColumn(cond) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), cond))
@@ -3839,6 +3924,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         local _fired = false
         @inbounds begin
           $(whenConds...)
+          $(pendCode...)
           $(whenBody...)
         end
         return _fired
@@ -3885,7 +3971,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                            Matrix{Float64}[copy(G) for G in LOOP_GUESSES],
                            $(LoopWork){Float64}[$(LoopWork){Float64}(size(G, 1)) for G in LOOP_GUESSES],
                            $(InitialPass)(false, zeros(N_INIT_LOOPS), zeros(N_INIT_LOOPS)),
-                           $(ArrayRuntimeState)(N_SAMPLES, strings, N_DELAYS), @__MODULE__, code)
+                           $(ArrayRuntimeState)(N_SAMPLES, strings, N_DELAYS, $(nWhenInst)), @__MODULE__, code)
     end
 
     #= The Jacobian's sparsity pattern (`nothing`: dense), a new one per problem. =#

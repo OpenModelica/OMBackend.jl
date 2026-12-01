@@ -314,4 +314,21 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       y = u;
     end when;
   end TrueDelayArm;
+  model LatchAfterWhen "A latch on c = s and z, z a when's output that turns false at the instant s turns true: c never true (CDL Proof)"
+    Boolean s;
+    Boolean m;
+    Boolean z(start = true, fixed = true);
+    Boolean c;
+    Boolean lat(start = false, fixed = true);
+  equation
+    s = time >= 0.5;
+    m = time >= 0.5;
+    when m then
+      z = false;
+    end when;
+    c = s and z;
+    when c then
+      lat = true;
+    end when;
+  end LatchAfterWhen;
 end SampleClusters;

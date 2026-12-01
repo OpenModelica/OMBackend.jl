@@ -68,14 +68,21 @@ function _settle!(du::AbstractVector, a::AbstractVector, u::AbstractVector, p::A
   empty!(p.state.whenMemo)
   local rel0::Vector{Bool} = copy(p.rel); local d0::Vector{Float64} = copy(p.d)
   local flips::BitVector = falses(length(rel0))
+  fill!(p.state.whenFired, false)
   for pass::Int in 1:50
     local relBefore::Vector{Bool} = copy(p.rel); local dBefore::Vector{Float64} = copy(p.d)
     local rBefore::Vector{Float64} = copy(p.ureinit); local wBefore::Vector{Bool} = copy(p.wnew)
     local eBefore::Vector{Float64} = copy(p.evv)
+    p.state.deferred = false
     c.equations!(du, a, u, p, t, NO_CROSSINGS, true, fire)
     c.whens!(du, a, u, p, t, NO_CROSSINGS, true, fire)
-    (relBefore == p.rel && dBefore == p.d && rBefore == p.ureinit && wBefore == p.wnew && eBefore == p.evv) &&
-      return true
+    if relBefore == p.rel && dBefore == p.d && rBefore == p.ureinit && wBefore == p.wnew && eBefore == p.evv
+      p.state.deferred || return true
+      #= a when held back for another's body (`_whenDependencies`) reads its condition in the next pass; held back
+         with nothing else changing (the other's body gave the same values, or whens that wait for each other through
+         their bodies), it runs there =#
+      fill!(p.state.whenFired, true)
+    end
     pass > 25 && (flips .|= relBefore .!= p.rel)
     pass > 46 && _traceSettlePass(t, pass, (relBefore, dBefore, eBefore, wBefore, rBefore),
                                   (p.rel, p.d, p.evv, p.wnew, p.ureinit))

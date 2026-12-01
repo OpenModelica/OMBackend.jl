@@ -105,3 +105,10 @@ end
   local y = OMBackend.variableValues(s, "y")
   @test isapprox(s.t[findfirst(==(1.0), y)], 1.4633; atol = 1e-3)
 end
+
+#= omc master: lat = 0 throughout. The array path evaluated all when-conditions before the bodies: `when c` fired on
+   c = s and z with z from before `when m` set it false, and lat was 1 from 0.5. =#
+@testset "a when on what another when's body sets at the instant ($(scalarized ? "scalar" : "array"))" for scalarized in (true, false)
+  local s = _sampleClusterSolution("SampleClusters.LatchAfterWhen", 1.0; scalarized)
+  @test all(==(0.0), OMBackend.variableValues(s, "lat"))
+end
