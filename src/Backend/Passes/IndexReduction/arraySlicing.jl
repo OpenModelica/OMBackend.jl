@@ -669,7 +669,7 @@ equations are taken again (`scalarPartition`, from `cache` but for the unrolled 
 function splitView(model::IR.Model, view::Scalarized, split::Set{Symbol}, cache::Union{Nothing, ScalarCache})::Scalarized
   local old::Elements = view.elements
   local E::Elements = Elements(old.elements, old.sizes, old.array, old.arrays, old.structural,
-                               old.passesFollow, old.arrayNames, old.plain, old.rows, old.lazy, old.shared)
+                               old.passesFollow, old.arrayNames, old.plain, old.rows, old.lazy, old.shared, old.known)
   local splitElements::Vector{Vector{Symbol}} = Vector{Symbol}[old.elements[a] for a in split]
   for names::Vector{Symbol} in splitElements, n::Symbol in names
     delete!(E.array, n)

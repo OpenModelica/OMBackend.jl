@@ -286,11 +286,14 @@ end
         end TableRow;
       end ByIndex;
       """
-    #= `val[idx, :]`: the array index reduction declines a subscript that is not constant; the backend
-       scalarization selects its elements by the discrete idx (`selectElement`), it read val as a whole
-       (UndefVarError). idx: 1, 2 at 0.3, 3 at 0.6, 1 at 0.9 (CDL's Integer TimeTable) =#
+    #= `val[idx, :]`: the backend scalarization selects its elements by the discrete idx (`selectElement`), it read val
+       as a whole (UndefVarError). The array code takes the model: the array index reduction declined a subscript that
+       is not constant (now not one of an array of known values, `Elements.known`), `y[:]` is `y` (`crefParts`), the
+       when-equation assigns the row element by element (`_sliceElements`). Buildings' Templates Dampers and
+       EventSequencing ran scalarized for it. idx: 1, 2 at 0.3, 3 at 0.6, 1 at 0.9 (CDL's Integer TimeTable) =#
     for scalarized in ROUTES
       local rows::String = _translateProgram(program, "ByIndex.TableRow"; scalarized)
+      scalarized || @test _arrayPathTaken(rows)
       local sol = OMBackend.simulate(rows; tspan = (0.0, 1.0))
       @test sol.retcode == ReturnCode.Success
       @test [OMBackend.variableValues(sol, "y[2]")[1]; _values(sol, ["y[1]", "y[2]"])] == [4.0, 1.0, 4.0]

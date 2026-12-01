@@ -198,8 +198,11 @@ end
 function crefParts(cref::F.ComponentRef)::Vector{IR.CrefPart}
   local parts = IR.CrefPart[]
   while isvariant(cref, F.COMPONENT_REF_CREF)
-    push!(parts, IR.CrefPart(Symbol(F.name(cref.node)), IR.Subscript[lowerSubscript(s) for s in cref.subscripts],
-                             lowerType(cref.ty)))
+    local subscripts = IR.Subscript[lowerSubscript(s) for s in cref.subscripts]
+    #= all of each dimension (`y[:]`) is the part itself: as a target the passes take the array, not a slice of it
+       (CDL's TimeTable, `y[:] = val[idx, :]` in a when-equation and an initial equation) =#
+    all((s::IR.Subscript) -> s isa IR.WHOLE, subscripts) && empty!(subscripts)
+    push!(parts, IR.CrefPart(Symbol(F.name(cref.node)), subscripts, lowerType(cref.ty)))
     cref = cref.restCref
   end
   return reverse!(parts)

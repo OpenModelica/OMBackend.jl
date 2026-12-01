@@ -1932,6 +1932,29 @@ function _guarded(entry::Tuple{Symbol, Ref, IR}, guard::Union{Nothing, Slot})::T
 end
 
 """
+The elements (row-major) of an array variable by subscripts of which some are all of a dimension and the others scalar
+(`val[idx, :]`, a row of a matrix by an index known at run time: CDL's TimeTable): the variable at each index of those
+dimensions, the scalar subscripts as they are; nothing for another expression.
+"""
+function _sliceElements(g::Gen, e::SC.Exp)::Union{Nothing, Vector{SC.Exp}}
+  (e isa SC.ASUB && e.exp isa SC.EXP_CREF && isempty(e.exp.cref.subs)) || return nothing
+  local info::Union{Nothing, VarInfo} = get(g.vars, String(e.exp.cref.sym), nothing)
+  (info === nothing || length(info.dims) != length(e.subs)) && return nothing
+  any((s::SC.Exp) -> s isa SC.RANGE, e.subs) && return nothing
+  local whole::Vector{Int} = Int[k for (k, s) in enumerate(e.subs) if s isa SC.WHOLE_DIMENSION]
+  isempty(whole) && return nothing
+  local out::Vector{SC.Exp} = SC.Exp[]
+  for index in _elementSubscripts(info.dims[whole])
+    local subs::Vector{SC.Exp} = copy(e.subs)
+    for (k::Int, i) in zip(whole, index)
+      subs[k] = SC.ICONST(i)
+    end
+    push!(out, SC.ASUB(e.exp, subs))
+  end
+  return out
+end
+
+"""
 A when body's assignment to an array variable as a whole, element by element: `y := u` (MSL Clocked's
 AssignClockVectorized, its clocked when-clause lowered to a when-equation) `y[1] := u[1]; y[2] := u[2]`. The value an
 array variable as a whole or pre() of one (`_wholeArrayElements`), or an array literal (UpSample2's `FIR1.a :=
@@ -1941,6 +1964,7 @@ function _wholeArrayAssignments(g::Gen, st::SC.ASSIGN, ctx::Ctx)::Vector{Tuple{S
   local targets::Vector{SC.Exp} = something(_wholeArrayElements(g, st.left))
   local values::Union{Nothing, Vector{SC.Exp}} =
     st.right isa SC.ARRAY_EXP ? _rowMajorElements(st.right) : _wholeArrayElements(g, st.right)
+  values === nothing && (values = _sliceElements(g, st.right))
   values === nothing && return _arrayValueAssignments(g, targets, st, ctx)
   length(values) != length(targets) &&
     ns("a when-statement assigning the array $(_str(st.left)) the value $(_str(st.right))")
