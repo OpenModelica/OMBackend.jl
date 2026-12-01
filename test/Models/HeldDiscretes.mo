@@ -72,4 +72,29 @@ package HeldDiscretes
     der(mu) = u;
     y = (mu - delay(mu, 0.3))/0.3;
   end MovingAverageRamp;
+  function nextSwitch "The switch at or before t, whether it is on, and the next one"
+    input Real t;
+    input Real per;
+    output Real last;
+    output Boolean on;
+    output Real next;
+  protected
+    Real k;
+  algorithm
+    k := floor(t/per + 0.5);
+    last := k*per;
+    on := mod(k, 2) < 0.5;
+    next := (k + 1)*per;
+  end nextSwitch;
+  model SelfSchedTuple "A self-scheduling time when whose body is a tuple equation (Buildings OccupancySchedule): on toggles each 0.75 s"
+    discrete Real last;
+    discrete Real next;
+    Boolean on;
+  initial equation
+    (last, on, next) = nextSwitch(time, 0.75);
+  equation
+    when time >= pre(next) then
+      (last, on, next) = nextSwitch(time, 0.75);
+    end when;
+  end SelfSchedTuple;
 end HeldDiscretes;

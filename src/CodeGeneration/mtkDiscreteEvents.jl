@@ -953,22 +953,35 @@ function _selfSchedAffectParts(weq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE; atIn
   local retKws = Expr[]
   local modNames = Symbol[]
   local subst = Dict{Symbol, Any}()
-  for st in weq.whenEquation.body
-    st isa SC.ASSERT && (atInit || _uncheckedWhenAssert(st); continue)
-    st isa SC.ASSIGN || unsupported("this statement in a self-scheduling time when", st)
-    st.left isa SC.EXP_CREF || unsupported("this assignment in a self-scheduling time when", st)
-    local xn = SC.crefName(st.left.cref)
+  local set! = function (xn::String, value)
     local xsym = Symbol(xn)
     local vsym = Symbol("_v_", xn)
-    local value = _affectValue(st.right, obsAcc, simCode; initVal = atInit, subst)
     if xsym in modNames
       push!(stmts, :($(vsym) = $(value)))
-      continue
+      return
     end
     push!(stmts, :(local $(vsym) = $(value)))
     push!(retKws, Expr(:kw, xsym, vsym))
     push!(modNames, xsym)
     subst[xsym] = vsym
+  end
+  for st in weq.whenEquation.body
+    st isa SC.ASSERT && (atInit || _uncheckedWhenAssert(st); continue)
+    st isa SC.ASSIGN || unsupported("this statement in a self-scheduling time when", st)
+    if st.left isa SC.TUPLE
+      #= a function's outputs (Buildings' OccupancySchedule: `(tOcc, tNonOcc, occupied, tNext) =
+         getOutput(time, ...)`): the call once, each target its output or output element =#
+      local targets = MTK_CodeGenerationUtil._tupleEquationTargets(st.left, st.right)
+      targets === nothing && unsupported("this assignment in a self-scheduling time when", st)
+      local tsym = gensym(:tup)
+      push!(stmts, :(local $(tsym) = $(_affectValue(st.right, obsAcc, simCode; initVal = atInit, subst))))
+      for (cr, out, _) in targets
+        set!(SC.crefName(cr.cref), _tupleOutputRead(tsym, out))
+      end
+      continue
+    end
+    st.left isa SC.EXP_CREF || unsupported("this assignment in a self-scheduling time when", st)
+    set!(SC.crefName(st.left.cref), _affectValue(st.right, obsAcc, simCode; initVal = atInit, subst))
   end
   local retNT = Expr(:tuple, Expr(:parameters, retKws...))
   local fexpr = :((modified, observed, ctx, integrator) -> begin
@@ -982,12 +995,31 @@ function _selfSchedAffectParts(weq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE; atIn
 end
 
 """
+The read of a call's output (`TSUB(call, k)`, `_tupleEquationTargets`) or of an output's
+element (`ASUB(TSUB(call, k), j)`) from the call's value held in `tsym`.
+"""
+function _tupleOutputRead(tsym::Symbol, out::SC.Exp)::Expr
+  out isa SC.TSUB && return :($(tsym)[$(out.index)])
+  local j = (out::SC.ASUB).subs[1]::SC.ICONST
+  return :($(tsym)[$((out.exp::SC.TSUB).index)][$(j.value)])
+end
+
+"""
 Whether a self-scheduling when's body reads no pre() of a variable it sets: run again at a
 fixed time it gives the same values.
 """
 function _selfSchedIdempotent(weq::SC.WHEN_EQUATION)::Bool
   local body = weq.whenEquation.body
-  local assigned = Set{String}(SC.crefName(st.left.cref) for st in body if st isa SC.ASSIGN && st.left isa SC.EXP_CREF)
+  local assigned = Set{String}()
+  for st in body
+    st isa SC.ASSIGN || continue
+    if st.left isa SC.EXP_CREF
+      push!(assigned, SC.crefName(st.left.cref))
+    elseif st.left isa SC.TUPLE
+      local targets = MTK_CodeGenerationUtil._tupleEquationTargets(st.left, st.right)
+      targets === nothing || foreach(t -> push!(assigned, SC.crefName(first(t).cref)), targets)
+    end
+  end
   return !any(st -> st isa SC.ASSIGN && _expHasPreOf(st.right, assigned), body)
 end
 

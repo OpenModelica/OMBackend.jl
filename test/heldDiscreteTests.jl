@@ -71,3 +71,11 @@ end
   local y = OMBackend.variableValues(sol, "y")
   @test maximum(abs(y[i] - (sol.t[i] - 0.15)) for i in eachindex(sol.t) if sol.t[i] > 0.35) < 1.0e-5
 end
+
+#= omc master: next 0.75, 1.5, 2.25; on true, false, true. The tuple left side was refused ("this assignment in a
+   self-scheduling time when": Buildings OccupancySchedule, 9 models); the call runs once per event. =#
+@testset "a tuple equation in a self-scheduling time when (scalar)" begin
+  local sol = heldDiscreteRun("HeldDiscretes.SelfSchedTuple")
+  @test heldDiscreteValues(sol, :next) == [0.75, 1.5, 2.25]
+  @test heldDiscreteValues(sol, :on) == [1.0, 0.0, 1.0]
+end
