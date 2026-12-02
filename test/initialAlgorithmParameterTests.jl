@@ -20,6 +20,19 @@ import OMFrontend
   @test y0 + y0^3 ≈ 4 rtol = 1e-6
 end
 
+@testset "Bindings that read a parameter an initial equation assigns" begin
+  #= PInt (fixed = false) from y; scaFac = 4 / PInt, dp_pos = abs(6000 scaFac^2), k from dp_pos: from PInt's start
+     0.0 they gave no finite number, and DirectRHS refused them before the initialization assigned PInt (Buildings
+     TableData2DLoadDep: PInt_nominal from an external table). PInt = 4, k = 200 / sqrt(6000). =#
+  local file = joinpath(@__DIR__, "Models", "InitialAlgorithms.mo")
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("InitialAlgorithms.AssignedParameterFollowers",
+                                                      OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  local sol = OMBackend.simulate(OMBackend.canonicalName("InitialAlgorithms.AssignedParameterFollowers"); tspan = (0.0, 1.0),
+                                 reltol = 1e-8, abstol = 1e-8)
+  @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-200 / sqrt(6000)) rtol = 1e-6
+end
+
 @testset "An external object in the early initial pass" begin
   #= The table's initial when (MSL CombiTimeTable's next time event) reads its tableID: read as its start 0.0, the C
      call threw and the pass gave no values, so the step of integer(floor(u + 0.5)) started at 0 for -1 (Buildings
