@@ -190,6 +190,18 @@ end
     #= a residual small unscaled but not zero is solved still: its row's Jacobian is as small (MSL SMEE_LoadDump) =#
     local small = OMBackend.CodeGeneration.ArrayPreserveDE.scaledTrustRegionSolve((r, z) -> (r[1] = 1e-12 * (z[1] - 1); nothing), [0.0], [1.0])
     @test small[1] && small[2][1] ≈ 1.0
+    #= a relation's crossing at an event location's trial point the dense output put past the step's ends (a state 0
+       and 0.01 at them, -1e-12 between, a table's input asserted in [0, 1]; SystemDynamics World3): the state held
+       in the box of the ends =#
+    local cname = _arrayPathTranslate("ArrayPath.CrossingAtTableBound"; scalarized = false)
+    local csol = OMBackend.simulate(cname; tspan = (0.0, 1.0))
+    @test csol(0.3; idxs = :y) == 0 && csol(0.7; idxs = :y) == 1
+    local events::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local cinteg = events.DiffEqBase.init(csol.prob, OMBackend.Rodas5P(); dt = 0.1, adaptive = false)
+    events.DiffEqBase.step!(cinteg)
+    local cout = zeros(1)
+    events.conditions!(cout, [-1e-12], 0.05, cinteg)
+    @test cout[1] ≈ 0.05 atol = 1e-6
     #= a sample interval that is not finite is refused (its ticks did not end) =#
     local se = _arrayPathTranslate("ArrayPath.SampleEquation"; scalarized = false)
     @test_throws ErrorException OMBackend.resimulate(se; tspan = (0.0, 1.0), parameters = Dict{String, Any}("samplePeriod" => Inf))

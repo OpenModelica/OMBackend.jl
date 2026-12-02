@@ -207,6 +207,20 @@ package ArrayPath
     a.u = -0.1 * lim(a.y / 2);
     b.u = -0.1 * lim(b.y / 4);
   end InitAtTableBound;
+  model CrossingAtTableBound "a relation reading a table whose input is a state at its lower bound (SystemDynamics World3: a smoothing state 0, its dense output -1e-12 at an event location's trial point)"
+    function lim
+      input Real u;
+      output Real y;
+    algorithm
+      assert(u >= 0 and u <= 1, "Out of range");
+      y := u;
+    end lim;
+    Real x(start = 0, fixed = true);
+    Real y;
+  equation
+    der(x) = 0.1;
+    y = if lim(x) > 0.05 then 1 else 0;
+  end CrossingAtTableBound;
   model ParamDep
     parameter Real a = 2;
     parameter Real b = 3 * a;

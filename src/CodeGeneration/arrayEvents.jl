@@ -259,10 +259,30 @@ function _terminalEvent!(integrator::DiffEqBase.DEIntegrator)::Nothing
   return nothing
 end
 
-"The relations' and when-conditions' crossing functions at (u, t) into `out` (the relations' callback's condition)."
+"""
+    conditions!(out, u, t, integrator)
+
+The relations' and when-conditions' crossing functions at (u, t) into `out` (the relations' callback's condition).
+Where they throw at a trial point of the event location (an assert, a domain error: `_RHS_STEP_ERRORS`), once more
+with `u` held in the box of the step's end points: the dense output's dip past them is the interpolation's, not the
+solution's (SystemDynamics World3: a smoothing state 0 and 6.2e-10 at the step's ends, -1.0e-12 between, a table's
+input below its grid, Piecewise's assert "Out of range"). An error there stands.
+"""
 function conditions!(out::AbstractVector, u::AbstractVector, t::Real,
                      integrator::DiffEqBase.DEIntegrator)::Nothing
-  local p::ArrayModelParameters = integrator.p
+  try
+    _conditions!(out, u, t, integrator.p)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    local held::Vector{Float64} = clamp.(u, min.(integrator.uprev, integrator.u), max.(integrator.uprev, integrator.u))
+    held == u && rethrow()
+    _conditions!(out, held, t, integrator.p)
+  end
+  return nothing
+end
+
+"`conditions!` at (u, t) with the parameters `p`."
+function _conditions!(out::AbstractVector, u::AbstractVector, t::Real, p::ArrayModelParameters)::Nothing
   local c::ArrayModelCode = p.code
   local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
   c.crossingsOnly && (c.crossings!(du, p.abuf, u, p, t, CrossingOut(out), false); return nothing)
