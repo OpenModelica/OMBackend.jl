@@ -142,6 +142,10 @@ end
     @test _arrayPathTaken(cb)
     @test OMBackend.variableValues(OMBackend.resimulate(cb; tspan = (0.0, 1.0), parameters = Dict{String, Any}("lim" => 2.0)), "x")[end] ≈ 1.0 rtol = 1e-6
     @test_throws Exception OMBackend.resimulate(cb; tspan = (0.0, 1.0))
+    #= a call equation of a function with an output (0): made for its effects (its output was the condition: a TypeError
+       here, "assertion violated" on the scalarized path) =#
+    local co = _arrayPathTranslate("ArrayPath.CallWithOutput"; scalarized = false)
+    @test OMBackend.variableValues(OMBackend.simulate(co; tspan = (0.0, 1.0)), "x")[end] ≈ exp(-1) rtol = 1e-5
     #= a sample interval that is not finite is refused (its ticks did not end) =#
     local se = _arrayPathTranslate("ArrayPath.SampleEquation"; scalarized = false)
     @test_throws ErrorException OMBackend.resimulate(se; tspan = (0.0, 1.0), parameters = Dict{String, Any}("samplePeriod" => Inf))

@@ -149,6 +149,20 @@ package ArrayPath
       checkBelow(x, lim);
     end if;
   end CallInIfBranch;
+  impure function warnIf "an output that says whether x is in bounds (Buildings' warnIfPerformanceOutOfBounds): 0 here"
+    input Real x;
+    output Integer retVal;
+  algorithm
+    retVal := if x > 1.1 then 1 elseif x < 0.9 then -1 else 0;
+  end warnIf;
+  model CallWithOutput "a call equation of a function with an output: made for its effects, its output dropped"
+    parameter Real p = 1;
+    Real x(start = 1, fixed = true);
+  initial equation
+    warnIf(p);
+  equation
+    der(x) = -x;
+  end CallWithOutput;
   model ParamDep
     parameter Real a = 2;
     parameter Real b = 3 * a;
