@@ -184,6 +184,29 @@ package ArrayPath
       end for;
     end when;
   end ForInWhen;
+  model InitAtTableBound "a table's input at its upper bound at the start (SystemDynamics World2: NRFR = NR / NRI)"
+    function lim
+      input Real u;
+      output Real y;
+    algorithm
+      assert(u >= 0 and u <= 1, "Out of range");
+      y := u;
+    end lim;
+    block Integ "as MSL's Integrator: its start an initial equation"
+      parameter Real y_start = 1;
+      input Real u;
+      output Real y(start = y_start);
+    initial equation
+      y = y_start;
+    equation
+      der(y) = u;
+    end Integ;
+    Integ a(y_start = 2);
+    Integ b(y_start = 4);
+  equation
+    a.u = -0.1 * lim(a.y / 2);
+    b.u = -0.1 * lim(b.y / 4);
+  end InitAtTableBound;
   model ParamDep
     parameter Real a = 2;
     parameter Real b = 3 * a;

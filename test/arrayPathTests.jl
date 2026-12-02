@@ -184,6 +184,9 @@ end
     #= a for-equation in a when-equation: unrolled (it was refused when lowered; Buildings' ZonedBorefields, CDL) =#
     local fw = OMBackend.simulate(_arrayPathTranslate("ArrayPath.ForInWhen"; scalarized = false); tspan = (0.0, 2.5))
     @test [fw(t; idxs = Symbol("k[$i]")) for t in (0.5, 2.5) for i in 1:3] == [0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+    #= an initial system solved at its start: no unknown moved (a table's input at its bound asserted; SystemDynamics) =#
+    local tb = OMBackend.simulate(_arrayPathTranslate("ArrayPath.InitAtTableBound"; scalarized = false); tspan = (0.0, 1.0))
+    @test sort(tb.u[end]) ≈ [2 * exp(-0.05), 4 * exp(-0.025)] rtol = 1e-5
     #= a sample interval that is not finite is refused (its ticks did not end) =#
     local se = _arrayPathTranslate("ArrayPath.SampleEquation"; scalarized = false)
     @test_throws ErrorException OMBackend.resimulate(se; tspan = (0.0, 1.0), parameters = Dict{String, Any}("samplePeriod" => Inf))
