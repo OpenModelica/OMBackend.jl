@@ -163,6 +163,16 @@ package ArrayPath
   equation
     der(x) = -x;
   end CallWithOutput;
+  model IndexByMod "a parameter array read at mod() of a discrete Integer (CDL CalendarTime's days[mod(i, n) + 1])"
+    parameter Real days[3] = {10, 20, 30};
+    discrete Integer iDay(start = 1, fixed = true);
+    Real y;
+  equation
+    when sample(0, 1) then
+      iDay = mod(pre(iDay), size(days, 1)) + 1;
+    end when;
+    y = days[mod(iDay - 1, size(days, 1)) + 1];
+  end IndexByMod;
   model ParamDep
     parameter Real a = 2;
     parameter Real b = 3 * a;

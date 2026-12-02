@@ -1535,6 +1535,18 @@ end
   return @inbounds t[i]
 end
 
+"""
+A subscript computed as a Real (`mod`, `div` and `integer()` are lowered by floor/trunc, a Float64; Buildings' CDL
+CalendarTime and the occupancy predictors read `days[mod(i, n) + 1]`): its Int. A value that is no integer (NaN, a
+fraction) is an error.
+"""
+@inline _intSubscript(x::Real)::Int = isinteger(x) ? Int(x) : _nonIntegerSubscript(x)
+@noinline _nonIntegerSubscript(x::Real) = throw(ArgumentError("a subscript of value $(x), not an integer"))
+@inline _checkedSubscript(i::Real, n::Int, name::String)::Int = _checkedSubscript(_intSubscript(i), n, name)
+@inline _checkedIndex(a::AbstractArray, i::Vararg{Real, N}) where {N} = _checkedIndex(a, map(_intSubscript, i)...)
+@inline _checkedIndex(t::Tuple, i::Real) = _checkedIndex(t, _intSubscript(i))
+@inline _checkedAssign!(a::AbstractArray, v, i::Vararg{Real, N}) where {N} = _checkedAssign!(a, v, map(_intSubscript, i)...)
+
 "`a[i...] = v` with subscripts computed from variable values, checked."
 @inline function _checkedAssign!(a::AbstractArray, v, i::Vararg{Integer, N}) where {N}
   checkbounds(Bool, a, i...) || _indexError(a, i)

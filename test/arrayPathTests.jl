@@ -146,6 +146,9 @@ end
        here, "assertion violated" on the scalarized path) =#
     local co = _arrayPathTranslate("ArrayPath.CallWithOutput"; scalarized = false)
     @test OMBackend.variableValues(OMBackend.simulate(co; tspan = (0.0, 1.0)), "x")[end] ≈ exp(-1) rtol = 1e-5
+    #= a subscript of mod() of Integers: an Int (it was a Float64: MethodError of _checkedIndex; CDL CalendarTime) =#
+    local ib = OMBackend.simulate(_arrayPathTranslate("ArrayPath.IndexByMod"; scalarized = false); tspan = (0.0, 2.5))
+    @test [ib(t; idxs = :y) for t in (0.5, 1.5, 2.5)] == [20.0, 30.0, 10.0]
     #= a sample interval that is not finite is refused (its ticks did not end) =#
     local se = _arrayPathTranslate("ArrayPath.SampleEquation"; scalarized = false)
     @test_throws ErrorException OMBackend.resimulate(se; tspan = (0.0, 1.0), parameters = Dict{String, Any}("samplePeriod" => Inf))
