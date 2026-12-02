@@ -190,6 +190,12 @@ end
     #= a residual small unscaled but not zero is solved still: its row's Jacobian is as small (MSL SMEE_LoadDump) =#
     local small = OMBackend.CodeGeneration.ArrayPreserveDE.scaledTrustRegionSolve((r, z) -> (r[1] = 1e-12 * (z[1] - 1); nothing), [0.0], [1.0])
     @test small[1] && small[2][1] ≈ 1.0
+    #= a singular block's iterate: a row without a derivative at round-off (1.4e-14 against a row of scale 33:
+       Buildings Test4NodesFeeder BalancedStepUp.DD, NaN before) is consistent, one at 1e-6 is not =#
+    local apd::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local zj = apd._SPARSE.sparse([1], [1], [33.0], 2, 1)
+    @test apd._consistentResiduals([0.0, 1.4e-14], zj, [1.0], [1.0])
+    @test !apd._consistentResiduals([0.0, 1.0e-6], zj, [1.0], [1.0])
     #= a relation's crossing at an event location's trial point the dense output put past the step's ends (a state 0
        and 0.01 at them, -1e-12 between, a table's input asserted in [0, 1]; SystemDynamics World3): the state held
        in the box of the ends =#

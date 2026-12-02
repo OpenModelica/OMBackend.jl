@@ -296,8 +296,10 @@ _consistentIterate(s::BlockSolver)::Bool = _consistentResiduals(s.r, s.J, s.x, s
 
 Whether the residuals `r` at the iterate `x` are zero to round-off: each within 1e-8 of what the row's terms move by
 over the unknowns' size (its Jacobian row's entries times the unknowns, at least their nominal values); a row without
-a derivative has to be zero. The test of an iterate of least-norm steps (a singular Jacobian), whose step goes to zero
-where the residuals are only stationary: `blockSolve!`'s (`_consistentIterate`) and `loopFamilySolve!`'s.
+a derivative within `ZERO_ROW_ROUNDOFF` of the largest row's (Buildings Test4NodesFeeder BalancedStepUp.DD: a
+delta-delta transformer's current balance, its row without a derivative at 1.4e-14 against rows of 33, was NaN at
+every step). The test of an iterate of least-norm steps (a singular Jacobian), whose step goes to zero where the
+residuals are only stationary: `blockSolve!`'s (`_consistentIterate`) and `loopFamilySolve!`'s.
 """
 function _consistentResiduals(r::Vector{Float64}, J::_SPARSE.SparseMatrixCSC{Float64, Int}, x::Vector{Float64},
                               nominal::AbstractVector{Float64})::Bool
@@ -305,20 +307,26 @@ function _consistentResiduals(r::Vector{Float64}, J::_SPARSE.SparseMatrixCSC{Flo
   for j in axes(J, 2), k in _SPARSE.nzrange(J, j)
     scale[J.rowval[k]] += abs(J.nzval[k]) * max(nominal[j], abs(x[j]))
   end
-  return all(i::Int -> isfinite(r[i]) && abs(r[i]) <= 1.0e-8 * scale[i], eachindex(r))
+  return _withinRoundoff(r, scale)
 end
 
 "`_consistentResiduals` of a dense Jacobian (a loop family's, `loopFamilySolve!`)."
 function _consistentResiduals(r::Vector{Float64}, J::Matrix{Float64}, x::Vector{Float64},
                               nominal::AbstractVector{Float64})::Bool
-  for i in eachindex(r)
-    local scale::Float64 = 0.0
-    for j in axes(J, 2)
-      scale += abs(J[i, j]) * max(nominal[j], abs(x[j]))
-    end
-    (isfinite(r[i]) && abs(r[i]) <= 1.0e-8 * scale) || return false
+  local scale::Vector{Float64} = zeros(length(r))
+  for j in axes(J, 2), i in eachindex(r)
+    scale[i] += abs(J[i, j]) * max(nominal[j], abs(x[j]))
   end
-  return true
+  return _withinRoundoff(r, scale)
+end
+
+"A row without a derivative's residual, relative to the largest row's scale, that is round-off (`_consistentResiduals`)."
+const ZERO_ROW_ROUNDOFF = 1.0e-12
+
+"Whether each residual `r[i]` is within 1e-8 of its row's `scale[i]`, a row of scale 0 within `ZERO_ROW_ROUNDOFF` of the largest."
+function _withinRoundoff(r::Vector{Float64}, scale::Vector{Float64})::Bool
+  local floor::Float64 = ZERO_ROW_ROUNDOFF * maximum(scale; init = 0.0)
+  return all(i::Int -> isfinite(r[i]) && abs(r[i]) <= max(1.0e-8 * scale[i], floor), eachindex(r))
 end
 
 """
