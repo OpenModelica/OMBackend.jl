@@ -698,14 +698,17 @@ end
 """
 A PeriodicCallback for a Pulse-style periodic when: the body at the
 `integer((time-startTime)/period)` increments, t = startTime + n*period for the n in
-(tspan[1], stopTime]. `_firstEdge` is the first such instant assuming tspan[1] = 0 (Modelica's
-`integer` is floor), in (0, period]: a valid non-negative phase. A bare `phase =
+(tspan[1], stopTime]. `_firstEdge` is the first such instant after the generation's start
+`SC.BUILD_START_TIME[]` (Modelica's `integer` is floor), less that start: in (0, period], a
+valid non-negative phase (PeriodicCallback counts it from the solve's start; _startTimeGuard
+refuses another start). A bare `phase =
 mod(startTime, period)` with `initial_affect = false` dropped the first edge whenever
 startTime < 0 (-0.035), shifting the whole pulse train by one period.
 """
 function _emitPulsePeriodicWhen(eq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE, callbacks::Int, startTime::Float64, period::Float64)::Expr
   local body = eq.whenEquation.body
-  local _firstEdge = startTime + (floor(-startTime / period) + 1.0) * period
+  local t0::Float64 = SC.BUILD_START_TIME[]
+  local _firstEdge::Float64 = startTime + (floor((t0 - startTime) / period) + 1.0) * period - t0
   #= pre(v) from the state before the instant (instantPre), as the periodic sample() path. =#
   local whenStmts = Base.ScopedValues.with(MTK_CodeGenerationUtil.PRE_FROM_SNAPSHOT => true) do
     createWhenStatementsMTK(body, simCode)
@@ -908,11 +911,13 @@ end
 
 """
 (interval, phase, a tick at the initial time) of `sample(start, interval)`. The ticks are
-start + i*interval, i = 0, 1, ...: the phase is the first one from the initial time (taken as
-0). A start not known here is refused (generated code cannot read the parameters at module
-level); a negative one ticks from its first tick after 0 (sample(-0.15, 0.25) at 0.1, not
-0.25). A tick at the initial time is taken too, after the initialization (omc, Dymola: MSL
-RealFFT1's `when sample(0, Ts)` samples y(0) into its FFT buffer).
+start + i*interval, i = 0, 1, ...: the phase is the first one from the initial time, the
+generation's start `SC.BUILD_START_TIME[]` (PeriodicCallback counts it from the solve's start;
+_startTimeGuard refuses another start). A start not known here is refused (generated code
+cannot read the parameters at module level); an earlier one ticks from its first tick after the
+initial time (from 0, sample(-0.15, 0.25) at 0.1, not 0.25). A tick at the initial time is
+taken too, after the initialization (omc, Dymola: MSL RealFFT1's `when sample(0, Ts)` samples
+y(0) into its FFT buffer).
 """
 function _sampleClock(sampleCall::SC.CALL, simCode::SC.SIM_CODE)::Tuple{Any, Float64, Bool}
   local (start, interval) = (sampleCall.args[1], sampleCall.args[2])
@@ -922,7 +927,7 @@ function _sampleClock(sampleCall::SC.CALL, simCode::SC.SIM_CODE)::Tuple{Any, Flo
   #= one an initial algorithm assigns (CDL's samplers and pulses: t0) =#
   startValue === nothing && (startValue = SC.valueAtBuildStart(start, simCode))
   startValue === nothing && unsupported("a sample() start not known at the build", start)
-  local firstTick = startValue
+  local firstTick::Float64 = startValue - SC.BUILD_START_TIME[]
   if firstTick < 0
     intervalValue === nothing && unsupported("a negative sample() start with an interval not known at the build", sampleCall)
     firstTick += ceil(-firstTick / intervalValue) * intervalValue

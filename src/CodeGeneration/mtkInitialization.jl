@@ -400,8 +400,8 @@ OM.simulate's startTime), for a simulation from another start time. The parametr
 equations it solved that read `time` are refused (MSL Blocks.Math.Mean's t0 = time); one
 reading an unbound parameter is solved by the initialization, at the start time. Start values
 reading time: the build's u0, for the generation's start. The ticks of a sample() or a Pulse's
-period count from the start time (PeriodicCallback's phase: sample(0, 0.25) from 0.1 ticked at
-0.1, 0.35): refused for a start other than 0. The early initial algorithms run again at the
+period count from the generation's start (PeriodicCallback's phase: sample(0, 0.25) generated
+for 0 and solved from 0.1 ticked at 0.1, 0.35). The early initial algorithms run again at the
 start time, refused only where a value differs (a Pulse's count is the same over its first
 period). Nothing when there is neither.
 """
@@ -421,7 +421,7 @@ function _startTimeGuard(simCode::SC.SIM_CODE)::Expr
     :(tspan[1] == $(t0) || OMBackend.unsupported($(string("a start time other than ", t0, " (", join(unique(what), ", "),
                                                            " evaluated at the build, for time ", t0, ")")), tspan[1]))
   local periodicGuard = !_hasPeriodicWhen(simCode) ? :() :
-    :(tspan[1] == 0 || OMBackend.unsupported("a start time other than 0 with sample() or a periodic source (ticks counted from the start time)", tspan[1]))
+    :(tspan[1] == $(t0) || OMBackend.unsupported($(string("a start time other than ", t0, " with sample() or a periodic source (ticks counted from the start time)")), tspan[1]))
   local algorithmGuard = isempty(_earlyInitialAlgorithms(simCode)) ? :() :
     :(tspan[1] == $(t0) ||
       isequal(Base.invokelatest(__runInitialAlgorithmEarly!, $(t0)), Base.invokelatest(__runInitialAlgorithmEarly!, Float64(tspan[1]))) ||

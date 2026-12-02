@@ -56,4 +56,22 @@ end
   end
   @test OMBackend.variableValues(sol, "y")[end] ≈ 1.0
   @test_throws OMBackend.UnsupportedLowering OMBackend.simulate("StartAtTime"; tspan = (0.0, 1.0))
+  #= sample(0, 0.25) from 0.1: ticks at 0.25, 0.5, 0.75 (the phase counted from 0 gave 0.1, 0.35, ...) =#
+  local sampled = OMFrontend.OpenModelicaParser.Modelica"""
+    model SampleFromStart
+      discrete Integer n(start = 0, fixed = true);
+      discrete Real tLast(start = -1, fixed = true);
+    equation
+      when sample(0, 0.25) then
+        n = pre(n) + 1;
+        tLast = time;
+      end when;
+    end SampleFromStart;"""
+  local (sfm, scache) = OMFrontend.instantiateSCodeToFM("SampleFromStart", OMFrontend.translateToSCode(sampled))
+  local ssol = OMBackend.IMTKGen.withBuildStart(0.1) do
+    OMBackend.translate(sfm; functionList = OMFrontend.cacheToFunctionList(scache))
+    OMBackend.simulate("SampleFromStart"; tspan = (0.1, 0.9))
+  end
+  @test OMBackend.variableValues(ssol, "n")[end] == 3
+  @test OMBackend.variableValues(ssol, "tLast")[end] ≈ 0.75
 end
