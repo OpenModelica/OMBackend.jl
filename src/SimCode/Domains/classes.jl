@@ -359,6 +359,8 @@ mutable struct Gen
   structuralChanges::Vector{Tuple{Symbol, String, Symbol}}
   #= the functions called as impure (MLS 12.3; `_allOutputsCallIRx`): each call evaluated, none shared (`_shareCalls`) =#
   impure::Set{String}
+  #= the functions' inverse annotations (`_functionInverses`): what `_solveFor` solves `y = f(..., u, ...)` for `u` by =#
+  inverses::Dict{String, Vector{SC.FunctionInverse}}
 end
 
 "A relation of a template by its expression and scope (the iterators' slots, the element-wise dimensions)."
@@ -941,7 +943,10 @@ tuple-valued call only, and read literals, iterators, parameters and discrete va
 and each discrete value (or pre() of one) among them one such an algorithm assigns. They run before the initial
 system, which reads what they assign (MSL Engine1b_analytic: `rodLength = length(rRod_ia)`, `length = rodLength`, then
 the initial equation `positiveBranch = selectBranch(length, ...)`; MSL Noise's `r_raw = generator.random(pre(state))`,
-read by Variance's `mu = u`). The others run after it.
+read by Variance's `mu = u`). The others run after it. They may read the start time (`parameterAlgorithms!`'s t),
+call integer() and check with assert(): CDL Logical.Sources.Pulse computes its first sample t0 and its output y from
+`time`; run after the initial system, a Derivative block's `x = u - T*y_start/k` read y false (CDL PID: D.y = 10
+at t = 0, omc 0).
 """
 function _parameterAlgorithms(g::Gen)::BitVector
   local early::BitVector = falses(length(g.initAlgs))
@@ -995,6 +1000,9 @@ function _parameterAlgorithmBody!(acc::Vector{Ref}, body::Vector{Stmt}, g::Gen, 
       #= the local of a tuple-valued call, its outputs assigned from it: (cr, c0, c1) = f(...) (MSL
          Blocks.Continuous.Filter's coefficients, read by its steady-state initial equations der(x) = 0) =#
       _parameterAlgorithmReads!(acc, st.call)
+    elseif st isa SAssert
+      #= a check of what it computed (CDL Logical.Sources.Pulse's t0 <= time < t1) =#
+      _parameterAlgorithmReads!(acc, st.cond) && _parameterAlgorithmReads!(acc, st.msg)
     else
       false
     end
@@ -1007,7 +1015,8 @@ end
     _parameterAlgorithmReads!(acc, x) -> Bool
 
 The references the expression `x` of a parameter algorithm reads, into `acc`; false when `x` holds anything but
-literals, iterators, references, pre(), relations and operators other than sample() and initial(). Subscripts and the
+literals, time, iterators, references, pre(), relations, integer()/floor() and operators other than sample() and
+initial(). Subscripts and the
 operands of a relation are collected without that check.
 """
 function _parameterAlgorithmReads!(acc::Vector{Ref}, x::IR)::Bool
@@ -1024,7 +1033,10 @@ function _parameterAlgorithmReads!(acc::Vector{Ref}, x::IR)::Bool
   elseif x isa Op
     x.op in (:sample, :initial) && return false
     all(a::IR -> _parameterAlgorithmReads!(acc, a), x.args) || return false
-  elseif !(x isa Lit || x isa Slot)
+  elseif x isa EvFn
+    #= integer(), floor(): at the start no event =#
+    return _parameterAlgorithmReads!(acc, x.arg)
+  elseif !(x isa Lit || x isa Slot || x isa TimeIR)
     return false
   end
   return true
@@ -2730,20 +2742,46 @@ _nAccesses(x::IR) = length(accesses!(Ref[], x))
 
 """
 The equation lhs = rhs solved for its access number `pos` (accesses numbered over lhs,
-then rhs): the access and the expression it equals.
+then rhs): the access and the expression it equals. Through a call of a function with an inverse annotation for the
+argument that holds the access (`inverses`, by the function's name): `y = f(a1, ..., an)` is `ai = g(...)`, the
+inverse's call with `f`'s inputs as the arguments and its output as `y` (as omc, ExpressionSolve.solveInverse; the
+functions need not be exact inverses: Buildings' basicFlowFunction_m_flow and basicFlowFunction_dp differ by 14% in
+the laminar region, and omc and Dymola take the annotated one). An access read twice, once in each argument of one
+`homotopy(actual, simplified)` and not affine there: `homotopy` of the two arguments' solutions, the actual one's at
+λ = 1 (omc solves the simulation's equations with homotopy() as its actual argument; Buildings' flow resistances,
+`dp = homotopy(basicFlowFunction_m_flow(m_flow, ...), dp_nominal * m_flow / m_flow_nominal)`).
 """
-function _solveFor(lhs::IR, rhs::IR, pos::Int, text::String)
+function _solveFor(lhs::IR, rhs::IR, pos::Int, text::String, inverses::Dict{String, Vector{SC.FunctionInverse}})
   local acc::Vector{Ref} = accesses!(accesses!(Ref[], lhs), rhs)
   local key::String = irKey(acc[pos])
-  count(r::Ref -> irKey(r) == key, acc) > 1 && return _solveLinear(lhs, rhs, acc[pos], text)
+  local reads::Int = count(r::Ref -> irKey(r) == key, acc)
+  #= read more than once: affine, or (below) twice under one homotopy() =#
+  local twice::Bool = false
+  if reads > 1
+    (_affine(lhs, key) === nothing || _affine(rhs, key) === nothing) || return _solveLinear(lhs, rhs, acc[pos], text)
+    reads == 2 || ns("cannot solve for an unknown it reads nonlinearly in: $(text)")
+    twice = true
+  end
   local nl::Int = _nAccesses(lhs)
   local inLhs::Bool = pos <= nl
   local s::IR = inLhs ? lhs : rhs
   local o::IR = inLhs ? rhs : lhs
   local k::Int = inLhs ? pos : pos - nl
   while true
-    s isa Ref && k == 1 && return (s, o)
+    if s isa Ref && k == 1
+      twice && ns("cannot solve for an unknown it reads nonlinearly in: $(text)")
+      return (s, o)
+    end
     s isa Op || ns("cannot solve for an unknown in: $(text)")
+    if twice && s.op == :homotopy
+      local positions::Vector{Int} = Int[]
+      for a::IR in s.args
+        local inArgument::Vector{Int} = findall(r::Ref -> irKey(r) == key, accesses!(Ref[], a))
+        length(inArgument) == 1 || ns("cannot solve for an unknown it reads nonlinearly in: $(text)")
+        push!(positions, inArgument[1])
+      end
+      return (acc[pos], Op(:homotopy, IR[_solveFor(a, o, p, text, inverses)[2] for (a::IR, p::Int) in zip(s.args, positions)]))
+    end
     #= the argument holding access k =#
     local j::Int = 0; local before::Int = 0
     for (ai::Int, a::IR) in enumerate(s.args)
@@ -2771,12 +2809,59 @@ function _solveFor(lhs::IR, rhs::IR, pos::Int, text::String)
       o = Op(:*, IR[o, s.args[2]])
     elseif s.op == :/ && j == 2
       o = Op(:/, IR[s.args[1], o])
+    elseif s.op == :fcall
+      local inverse::Union{Nothing, IR} = _inverseCall(s, j - 1, o, inverses)
+      inverse === nothing && ns("cannot solve for an unknown under $(s.op) in: $(text)")
+      o = inverse
     else
       ns("cannot solve for an unknown under $(s.op) in: $(text)")
     end
     s = a
     k -= before
   end
+end
+
+"""
+The call `f(a1, ..., an)` (`call`, a `:fcall`: the function's name, then the arguments) equal to `value`, as its
+`input`-th argument's value by the function's inverse annotation for that input: the inverse's call of the arguments
+and `value`; `nothing` without one, or where the call's arguments are not the function's inputs one to one.
+"""
+function _inverseCall(call::Op, input::Int, value::IR, inverses::Dict{String, Vector{SC.FunctionInverse}})::Union{Nothing, IR}
+  isempty(inverses) && return nothing
+  local name::Lit = call.args[1]::Lit
+  local candidates::Union{Nothing, Vector{SC.FunctionInverse}} = get(inverses, String(name.v::Symbol), nothing)
+  candidates === nothing && return nothing
+  local k::Union{Nothing, Int} = findfirst(c::SC.FunctionInverse -> c.input == input, candidates)
+  k === nothing && return nothing
+  local inverse::SC.FunctionInverse = candidates[k]
+  all(a::Int -> a < length(call.args), inverse.arguments) || return nothing
+  return Op(:fcall, IR[Lit(Symbol(inverse.name)); IR[a == 0 ? value : call.args[a + 1] for a in inverse.arguments]])
+end
+
+"""
+    _functionInverses(functions) -> Dict{String, Vector{SC.FunctionInverse}}
+
+The inverse annotations `_solveFor` solves by, by function: those of a function of one output and as many arguments
+at its calls as inputs (none an array or a record a call passes as several), whose inverse is a function of the
+model with one output and as many inputs as the annotation gives arguments.
+"""
+function _functionInverses(functions::Vector{SC.ModelicaFunction})::Dict{String, Vector{SC.FunctionInverse}}
+  local inverses::Dict{String, Vector{SC.FunctionInverse}} = Dict{String, Vector{SC.FunctionInverse}}()
+  any(f::SC.ModelicaFunction -> !isempty(f.inverses), functions) || return inverses
+  local byName::Dict{String, SC.ModelicaFunction} = Dict{String, SC.ModelicaFunction}(f.name => f for f in functions)
+  local scalar = (vs::Vector{SC.FunctionVariable}) ->
+    all(v::SC.FunctionVariable -> isempty(v.dimensions) && v.ty isa Union{SC.TYPE_REAL, SC.TYPE_INTEGER, SC.TYPE_BOOL}, vs)
+  for f::SC.ModelicaFunction in functions
+    (isempty(f.inverses) || length(f.outputs) != 1 || !scalar(f.inputs) || !scalar(f.outputs)) && continue
+    local kept::Vector{SC.FunctionInverse} = SC.FunctionInverse[]
+    for inverse::SC.FunctionInverse in f.inverses
+      local h::Union{Nothing, SC.ModelicaFunction} = get(byName, inverse.name, nothing)
+      (h !== nothing && length(h.outputs) == 1 && length(h.inputs) == length(inverse.arguments) && scalar(h.inputs) &&
+       scalar(h.outputs)) && push!(kept, inverse)
+    end
+    isempty(kept) || (inverses[f.name] = kept)
+  end
+  return inverses
 end
 
 """

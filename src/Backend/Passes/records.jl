@@ -127,7 +127,11 @@ function bodyRecordEquations(body::Vector{IR.Equation})::Vector{IR.Equation}
       elseif rhs isa Union{IR.CREF, IR.RECORD}
         append!(out, recordEquations(lhs, rhs, eq.source))
       else
-        push!(out, eq)
+        #= of another value with a record reference on a side (a call's result: a component array's
+           `ele[i].sta_start = Medium.setState_pTX(...)`): by the reference's fields, `r.f = call[k]`, as
+           `expandEquations` writes one at the top level (`fieldEquations`); nothing splits it later =#
+        local byField::Union{Nothing, Vector{IR.Equation}} = fieldEquations(eq)
+        byField === nothing ? push!(out, eq) : append!(out, byField)
       end
     elseif eq isa IR.FOR_EQUATION
       push!(out, IR.FOR_EQUATION(eq.iterator, bodyRecordEquations(eq.body), eq.source, eq.attributes))

@@ -1401,6 +1401,16 @@ _whenAssigned(g::Gen, name::String)::Bool =
   any(w::WhenClass -> any(b::Tuple -> b[1] == :assign && b[2] isa Ref && b[2].name == name, w.body), g.whens)
 
 """
+Whether a when-equation other than a lifted cluster (`everyEvent`) assigns the variable `name`: `pre(v) = value` gives
+v too only there. A cluster gives its members at the initialization from their pre() (CDL GreaterThreshold's
+hysteresis `y = not pre(y) and u > t or ...`, `pre(y) = pre_y_start`): assigned, y was false over the true the cluster
+computed, and a Latch on it stayed false (G36 PlantRequests' chiller request).
+"""
+_heldWhenAssigned(g::Gen, name::String)::Bool =
+  any(w::WhenClass -> !w.everyEvent && any(b::Tuple -> b[1] == :assign && b[2] isa Ref && b[2].name == name, w.body),
+      g.whens)
+
+"""
 The left side `d` of an initial equation `d = value` read through the equations that compute `d`: a scalar discrete
 variable no when-equation assigns that is, by equations between such variables (`active = localActive`, a
 connection's `active = timer.u`), equal to one an equation gives as pre() of a variable
@@ -1536,7 +1546,7 @@ function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
       local target::IR = lhs isa Pre ? lhs.ref : lhs
       _initialAssignment(g, target, rhs) || continue
       local body::Vector{Stmt} = Stmt[]
-      (lhs isa Pre && !_whenAssigned(g, target.name)) || push!(body, SAssign(target::Ref, rhs))
+      (lhs isa Pre && !_heldWhenAssigned(g, target.name)) || push!(body, SAssign(target::Ref, rhs))
       lhs isa Pre && push!(body, SPreStart(target::Ref, rhs))
       push!(g.initAlgs, AlgClass(body, 0, NO_SLOTS, 0, 0, _eqText(eq)))
       deleteat!(pending, k)
@@ -1649,7 +1659,7 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
          one's (`_addInitialEquations!`; MSL Fluid's tank: `pre(aboveLevel[i]) = level_start >= height[i]`) =#
       local preTarget::Ref = (lhs::Pre).ref
       local preBody::Vector{Stmt} = Stmt[]
-      _whenAssigned(g, preTarget.name) && push!(preBody, SAssign(preTarget, rhs))
+      _heldWhenAssigned(g, preTarget.name) && push!(preBody, SAssign(preTarget, rhs))
       push!(preBody, SPreStart(preTarget, rhs))
       push!(g.initAlgs, AlgClass(preBody, nIter, idom, 0, 0, _eqText(eq)))
       return
@@ -1922,6 +1932,29 @@ function _guarded(entry::Tuple{Symbol, Ref, IR}, guard::Union{Nothing, Slot})::T
 end
 
 """
+The elements (row-major) of an array variable by subscripts of which some are all of a dimension and the others scalar
+(`val[idx, :]`, a row of a matrix by an index known at run time: CDL's TimeTable): the variable at each index of those
+dimensions, the scalar subscripts as they are; nothing for another expression.
+"""
+function _sliceElements(g::Gen, e::SC.Exp)::Union{Nothing, Vector{SC.Exp}}
+  (e isa SC.ASUB && e.exp isa SC.EXP_CREF && isempty(e.exp.cref.subs)) || return nothing
+  local info::Union{Nothing, VarInfo} = get(g.vars, String(e.exp.cref.sym), nothing)
+  (info === nothing || length(info.dims) != length(e.subs)) && return nothing
+  any((s::SC.Exp) -> s isa SC.RANGE, e.subs) && return nothing
+  local whole::Vector{Int} = Int[k for (k, s) in enumerate(e.subs) if s isa SC.WHOLE_DIMENSION]
+  isempty(whole) && return nothing
+  local out::Vector{SC.Exp} = SC.Exp[]
+  for index in _elementSubscripts(info.dims[whole])
+    local subs::Vector{SC.Exp} = copy(e.subs)
+    for (k::Int, i) in zip(whole, index)
+      subs[k] = SC.ICONST(i)
+    end
+    push!(out, SC.ASUB(e.exp, subs))
+  end
+  return out
+end
+
+"""
 A when body's assignment to an array variable as a whole, element by element: `y := u` (MSL Clocked's
 AssignClockVectorized, its clocked when-clause lowered to a when-equation) `y[1] := u[1]; y[2] := u[2]`. The value an
 array variable as a whole or pre() of one (`_wholeArrayElements`), or an array literal (UpSample2's `FIR1.a :=
@@ -1931,6 +1964,7 @@ function _wholeArrayAssignments(g::Gen, st::SC.ASSIGN, ctx::Ctx)::Vector{Tuple{S
   local targets::Vector{SC.Exp} = something(_wholeArrayElements(g, st.left))
   local values::Union{Nothing, Vector{SC.Exp}} =
     st.right isa SC.ARRAY_EXP ? _rowMajorElements(st.right) : _wholeArrayElements(g, st.right)
+  values === nothing && (values = _sliceElements(g, st.right))
   values === nothing && return _arrayValueAssignments(g, targets, st, ctx)
   length(values) != length(targets) &&
     ns("a when-statement assigning the array $(_str(st.left)) the value $(_str(st.right))")
@@ -2558,6 +2592,46 @@ _elementSubscripts(dims::Vector{Int})::Vector{Tuple{Vararg{Int}}} = isempty(dims
   vec(Tuple{Vararg{Int}}[reverse(t) for t in Iterators.product(reverse([1:d for d in dims])...)])
 
 """
+    _aliasStarts!(a0, g, placeholders) -> Nothing
+
+The start of a scalar algebraic variable without a start attribute: that of a variable it equals (`x = y`, both
+scalar and algebraic; through a chain of them), as omc gives an alias set the start of a member that has one. The
+loops' and blocks' first guesses come from these starts: Buildings DXSystems WetCoil's `coiCap.TEvaIn` (an input,
+no start) = `wetBul.TWetBul` (start 293), the unknown of the wet bulb's nonlinear equation, took 0 and the solve
+found its other root, 919 K. A start computed at the start (`placeholders`) is not taken.
+"""
+function _aliasStarts!(a0::Vector{Float64}, g::Gen, placeholders::Set{String})::Nothing
+  local scalarAlg = (x::IR) -> begin
+    (x isa Ref && !x.der && isempty(x.subs)) || return nothing
+    local info::Union{Nothing, VarInfo} = get(g.vars, x.name, nothing)
+    (info === nothing || info.kind !== :alg || !isempty(info.dims)) && return nothing
+    return info
+  end
+  local hasStart = (info::VarInfo) -> info.var.simVar.attributes.start !== nothing && !(info.var.simVar.name in placeholders)
+  local pairs::Vector{Tuple{VarInfo, VarInfo}} = Tuple{VarInfo, VarInfo}[]
+  for c in g.classes
+    local l = scalarAlg(c.lhs)
+    local r = scalarAlg(c.rhs)
+    (l === nothing || r === nothing || l === r) && continue
+    push!(pairs, (l, r))
+  end
+  isempty(pairs) && return nothing
+  #= the variables that have a start, own or taken: a chain passes it on, one pass per link =#
+  local started::Set{Int} = Set{Int}(i.offset for (l, r) in pairs for i in (l, r) if hasStart(i))
+  local changed::Bool = true
+  while changed
+    changed = false
+    for (l, r) in pairs, (from, to) in ((l, r), (r, l))
+      (from.offset in started && !(to.offset in started) && !(to.var.simVar.name in placeholders)) || continue
+      a0[to.offset + 1] = a0[from.offset + 1]
+      push!(started, to.offset)
+      changed = true
+    end
+  end
+  return nothing
+end
+
+"""
     domainSystem(sc) -> DomainSystem
 
 The domain level of the simulation code `sc` of a model with its arrays kept (`SimCode.lowerArraySystem`): its
@@ -2571,7 +2645,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
                 EqClass[], EqClass[], AlgClass[], Tuple{String, String, Bool}[], WhenClass[], AssertClass[], 0, 0, 0, 0,
                 -1000, false, Dict{Int, Int}(), AlgClass[], String[], AssertClass[], functionOutputs, Dict{String, String}(),
                 Set{String}(), Tuple{String, String}[], ObjectSlot[], false, DelaySite[], false,
-                Dict{String, SC.RECORD}(), Tuple{Symbol, String, Symbol}[], Set{String}())
+                Dict{String, SC.RECORD}(), Tuple{Symbol, String, Symbol}[], Set{String}(), _functionInverses(sc.functions))
   local stateNamesOrdered::Vector{String} = String[]; local algNamesOrdered::Vector{String} = String[]
   local discreteNamesOrdered::Vector{String} = String[]
   local u0::Vector{Float64} = Float64[]; local d0::Vector{Float64} = Float64[]; local a0::Vector{Float64} = Float64[]
@@ -2695,6 +2769,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
   for eq in sc.arrayEquations
     _addEquation!(g, eq, String[], NO_SLOTS)
   end
+  _aliasStarts!(a0, g, placeholders)
   #= the starts that read a parameter, the array code computes them again from overridden ones =#
   local startRules::Vector{Tuple{Symbol, Int, IR}} = Tuple{Symbol, Int, IR}[]
   local startFixed::Set{String} = Set{String}()

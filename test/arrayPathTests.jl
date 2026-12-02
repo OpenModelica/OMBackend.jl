@@ -2937,6 +2937,9 @@ end DivideInLoop;
                                                            real(:a), real(:b), I.T_REAL()))
     @test chosen(2) == real(:a)
     @test chosen(3) == real(:b)
+    #= of a call of a known size: the literal under the noEvent of a body inlined after index reduction (Buildings'
+       ConstantEffectiveness: `if size(noEvent({Xi[1]}), 1) == 2` stayed, and the array code declined the model) =#
+    @test R.foldTree(I.SIZE(I.CALL(:noEvent, I.Expression[a], vector, I.BUILTIN_CALL), I.INTEGER(1))) == I.INTEGER(2)
     #= a size along another dimension, or of what is no literal, stays =#
     @test R.foldTree(I.SIZE(a, I.INTEGER(2))) isa I.SIZE
     @test R.foldTree(I.SIZE(real(:a), I.INTEGER(1))) isa I.SIZE
@@ -4553,5 +4556,193 @@ end DivideInLoop;
     local x::Vector{Float64} = _values(sol, ["x[$i]" for i in 1:10]); local s::Vector{Float64} = _values(sol, ["s[$i]" for i in 1:10])
     local coupling::Vector{Float64} = [0.1 * ((i > 1 ? x[i - 1] : 0.0) - 2x[i] + (i < 10 ? x[i + 1] : 0.0)) for i in 1:10]
     @test maximum(abs.((1 .+ 0.1 .* (1:10)) .* x .^ 3 .+ 4x .- s .- coupling)) < 1e-12
+  end
+
+  #= A loop's unknown without a start takes its alias's (`_aliasStarts!`, as omc): x = z, z(start = 3), x^2 - 3x + 2 = 0
+     has the roots 1 and 2; from x's own 0 Newton went to 1 (omc 2). Buildings DXSystems WetCoil: the wet bulb's
+     unknown, an input without a start, found 919 K. =#
+  @testset "A loop's unknown takes the start of its alias" begin
+    local aliasStart = Modelica"""
+      package AliasStart
+        model M
+          Real c[2] = {0.0 * time, 0.0};
+          Real x;
+          Real z(start = 3);
+        equation
+          x = z;
+          x * x - 3 * x + 2 = c[1];
+        end M;
+      end AliasStart;
+    """
+    name = _translateProgram(aliasStart, "AliasStart.M"; scalarized = false)
+    @test _arrayPathTaken(name)
+    sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test _values(sol, ["x", "z"]) ≈ [2.0, 2.0] rtol = 1e-9
+  end
+
+  #= A loop no state derivative needs is solved at each accepted step (`logStepRoots!`), so a read of the solution
+     starts from roots near its time. It was solved in reads only, each from the roots of t = 0: pw = exp(...) for T at
+     pw = 4004 from T = 219 K (pw = 4), Newton's first step to 14000 K, the next to log of a negative number (DomainError
+     from `variableValues`; Buildings' TDewPoi_TDryBulPhi: NaN in all six signals). =#
+  @testset "A loop outside the right-hand side follows the run" begin
+    local dewPoint = Modelica"""
+      package DewPoint
+        model M
+          Real c[2] = {0.0 * time, 0.0};
+          Real pw = 4 + 4000 * time + c[1];
+          Real T(start = 219.25);
+        equation
+          pw = exp(-5800.226 / T + 1.3914993 + T * (-4.8640239e-2 + T * (4.1764768e-5 - T * 1.4452093e-8)) + 6.5459673 * log(T));
+        end M;
+      end DewPoint;
+    """
+    name = _translateProgram(dewPoint, "DewPoint.M"; scalarized = false)
+    @test _arrayPathTaken(name)
+    sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    local T::Float64 = _values(sol, ["T"])[1]
+    @test exp(-5800.226 / T + 1.3914993 + T * (-4.8640239e-2 + T * (4.1764768e-5 - T * 1.4452093e-8)) + 6.5459673 * log(T)) ≈ 4004 rtol = 1e-8
+  end
+
+  #= A record equation of a call's result in a for-equation's body (a component array's `c[i].s = mk(c[i].a)`) is the
+     equations of the record's fields, `r.f = call[k]` (`bodyRecordEquations`, as `expandEquations` writes one at the
+     top level). It stayed whole, and the array form of index reduction declined the model ("a RECORD_EQUATION with
+     arrays kept": Buildings' `ele[i].sta2_start = Medium.setState_pTX(...)`, 13 models). =#
+  @testset "A component array's record set by a call: by its fields" begin
+    local recordOfCall = Modelica"""
+      package RecordOfCall
+        record R
+          Real p;
+          Real T;
+        end R;
+        function mk
+          input Real a;
+          output R r;
+        algorithm
+          r.p := a;
+          r.T := 2 * a;
+        end mk;
+        model C
+          R s;
+          Real a = time;
+        equation
+          s = mk(a);
+        end C;
+        model M
+          C c[2];
+          Real y = c[1].s.T + c[2].s.p;
+        end M;
+      end RecordOfCall;
+    """
+    name = _translateProgram(recordOfCall, "RecordOfCall.M"; scalarized = false)
+    @test _arrayPathTaken(name)
+    sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test _values(sol, ["y"]) ≈ [3.0] rtol = 1e-9
+  end
+
+  #= A parameter of a component array bound to a call of the component's own record parameter (Buildings' volumes in
+     `vol[5]`: `cp_default = Medium.specificHeatCapacityCp(state_default)`): the record is typed as in the class and
+     its parts carry no dimensions, which its fields' arrays give (`recordFieldSizes`); each element's binding reads
+     its own component's record. Every element read the whole record, whose fields the scalarized model does not
+     have as arrays (UndefVarError `..._state_default_p`: Buildings' Boiler tutorials did not translate). =#
+  @testset "A component array's parameter of a call of its record parameter" begin
+    local recordParameter = Modelica"""
+      package RecordParameter
+        record S
+          Real p;
+          Real T;
+        end S;
+        function dens
+          input S s;
+          output Real d;
+        algorithm
+          d := s.p / 287;
+          d := d / s.T;
+        end dens;
+        model B
+          parameter Real p0 = 1e5;
+          final parameter S state = S(p = p0, T = 300);
+          final parameter Real rho = dens(state);
+        end B;
+        model V
+          parameter Real p0 = 1e5;
+          B b(p0 = p0);
+          Real m(start = 0, fixed = true);
+        equation
+          der(m) = b.rho;
+        end V;
+        model R
+          V v[2](p0 = {1e5, 2e5});
+        end R;
+        model M
+          R r;
+        end M;
+      end RecordParameter;
+    """
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("RecordParameter.M", OMFrontend.translateToSCode(recordParameter);
+                                                        scalarize = false)
+    local scalar = OMBackend.Passes.IndexReduction.scalarizeModel(
+      OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    @test [OMBackend.OMJLIR.toString(scalar.variables[Symbol("r.v[", k, "].b.rho")].binding) for k in 1:2] ==
+          ["RecordParameter.dens(r.v[1].b.state)", "RecordParameter.dens(r.v[2].b.state)"]
+  end
+
+  #= Two initial assignments in a cycle of what they reach (`_initAlgPlan`): `tNext = k * len` reaches m through
+     `y = m - tNext + len`, `k = integer(m / len) + 1` reads m. The one whose assigners have run goes first: k, then
+     tNext. As written, tNext took k's start (70). Buildings' ConvertTime: the calendar time a period off. =#
+  @testset "Initial assignments in a cycle: by their assigners" begin
+    local initialOrder = Modelica"""
+      package InitialOrder
+        model M
+          parameter Real len = 10;
+          discrete Real tNext;
+          Integer k(start = 7);
+          Real y;
+          Real m = time;
+        initial equation
+          k = integer(m / len) + 1;
+          tNext = k * len;
+        equation
+          when m > pre(tNext) then
+            k = pre(k) + 1;
+            tNext = k * len;
+          end when;
+          y = m - tNext + len;
+        end M;
+      end InitialOrder;
+    """
+    name = _translateProgram(initialOrder, "InitialOrder.M"; scalarized = false)
+    @test _arrayPathTaken(name)
+    sol = OMBackend.simulate(name; tspan = (0.0, 5.0))
+    @test _values(sol, ["k", "tNext", "y"]) ≈ [1.0, 10.0, 5.0] rtol = 1e-9
+  end
+
+  #= y = f(x, k), f with `inverse(x = g(y, k))`, solved for x as g(y, k) (`_solveFor`, as omc's solveInverse), also
+     where x is in both arguments of a homotopy(). Buildings' Damper: res.m_flow 0.1217 by Newton's method on
+     basicFlowFunction_m_flow, omc and Dymola 0.0834 by its inverse basicFlowFunction_dp. =#
+  @testset "An equation solved by a function's inverse annotation" begin
+    local D::Module = OMBackend.SimCode.Domains
+    local (x::D.Ref, y::D.Ref, k::D.Ref) = (D.Ref("x", D.IR[], false), D.Ref("y", D.IR[], false), D.Ref("k", D.IR[], false))
+    local inverses = Dict("f" => [OMBackend.SimCode.FunctionInverse(1, "g", [0, 2])])
+    local call::D.Op = D.Op(:fcall, D.IR[D.Lit(:f), x, k])
+    local inverse::D.Op = D.Op(:fcall, D.IR[D.Lit(:g), y, k])
+    local (target, value) = D._solveFor(y, call, 2, "y = f(x, k)", inverses)
+    @test target === x && D.irKey(value) == D.irKey(inverse)
+    (target, value) = D._solveFor(y, D.Op(:homotopy, D.IR[call, D.Op(:*, D.IR[k, x])]), 2, "y = homotopy(f(x, k), k * x)", inverses)
+    @test target === x && D.irKey(value) == D.irKey(D.Op(:homotopy, D.IR[inverse, D.Op(:/, D.IR[y, k])]))
+    #= no inverse for the second input: not solved =#
+    @test_throws D.NotSupported D._solveFor(y, call, 3, "y = f(x, k)", inverses)
+    #= a function is kept as a call for an inverse the array code solves by only (`solvesByInverse`): not for one of a
+       vector input (MSL Media's specificEnthalpy_pTX(p, T, X): kept, Inverse_sh_T stopped in its function's code) =#
+    local I::Module = OMBackend.OMJLIR
+    local variable = (name::Symbol, ty::I.ModelicaType) -> I.FunctionVariable(name, ty, nothing, Pair{Symbol, I.Expression}[])
+    local vector::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2)])
+    local fn = (name::Symbol, second::I.ModelicaType, fnInverses::Vector{I.FunctionInverse}) ->
+      I.ModelicaFunction(name, [variable(:u, I.T_REAL()), variable(:k, second)], [variable(:y, I.T_REAL())],
+                         I.FunctionVariable[], I.Statement[], nothing, I.FunctionDerivative[], false, false, I.NO_SOURCE,
+                         fnInverses)
+    local byName = Dict{Symbol, I.ModelicaFunction}(
+      :f => fn(:f, I.T_REAL(), [I.FunctionInverse(1, :g, [0, 2])]), :g => fn(:g, I.T_REAL(), I.FunctionInverse[]),
+      :fv => fn(:fv, vector, [I.FunctionInverse(1, :gv, [0, 2])]), :gv => fn(:gv, vector, I.FunctionInverse[]))
+    @test OMBackend.Passes.solvesByInverse(byName[:f], byName) && !OMBackend.Passes.solvesByInverse(byName[:fv], byName)
   end
 end

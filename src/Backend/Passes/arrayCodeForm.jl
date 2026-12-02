@@ -281,17 +281,41 @@ end
     inlineAfterIndexReduction!(model) -> Model
 
 The first partition's equations and initial equations with their calls inlined where the functions' algorithms run
-into one expression (MLS: InlineAfterIndexReduction, Inline; `inlinedEquation`); not of an external function or one
-with an assert (inlined, its check is lost: normalizeWithAssert). The relations of an inlined body generate no events
-(`IndexReduction.withoutEvents`).
+into one expression (MLS: InlineAfterIndexReduction, Inline; `inlinedEquation`); not of an external function, one
+with an assert (inlined, its check is lost: normalizeWithAssert) or one without Inline = true whose inverse annotation
+the array code solves by (`solvesByInverse`: as a call, `y = f(u)` is solved for `u` by the inverse,
+`Domains._solveFor`; inlined, by Newton's method on f's body, another value where the two are not exact inverses).
+The relations of an inlined body generate no events (`IndexReduction.withoutEvents`).
 """
 function inlineAfterIndexReduction!(model::IR.Model)::IR.Model
+  local byName::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
   local inlinable::Dict{Symbol, IR.ModelicaFunction} =
-    Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions if f.external === nothing && !hasAssert(f.body))
+    Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions
+                                      if f.external === nothing && (f.inline || !solvesByInverse(f, byName)) && !hasAssert(f.body))
   local partition::IR.Partition = model.continuous[1]
   partition.equations = IR.Equation[inlinedEquation(eq, inlinable) for eq in partition.equations]
   partition.initialEquations = IR.Equation[inlinedEquation(eq, inlinable) for eq in partition.initialEquations]
   return model
+end
+
+"""
+    solvesByInverse(f, byName) -> Bool
+
+Whether the array code solves an equation by an inverse annotation of `f` (`Domains._functionInverses`): `f` and the
+inverse's function, one of `byName`, of scalar inputs and one scalar output, the inverse's arguments as many as that
+function's inputs. Not MSL Media's `specificEnthalpy_pTX(p, T, X)` (`inverse(T = temperature_phX(p, h, X))`, X a
+vector): it is inlined as before.
+"""
+function solvesByInverse(f::IR.ModelicaFunction, byName::Dict{Symbol, IR.ModelicaFunction})::Bool
+  isempty(f.inverses) && return false
+  local scalar = (vs::Vector{IR.FunctionVariable}) ->
+    all((v::IR.FunctionVariable) -> v.ty isa Union{IR.T_REAL, IR.T_INTEGER, IR.T_BOOLEAN}, vs)
+  (length(f.outputs) == 1 && scalar(f.inputs) && scalar(f.outputs)) || return false
+  return any(f.inverses) do inverse::IR.FunctionInverse
+    local g::Union{Nothing, IR.ModelicaFunction} = get(byName, inverse.inverse, nothing)
+    g !== nothing && length(g.outputs) == 1 && length(g.inputs) == length(inverse.arguments) && scalar(g.inputs) &&
+      scalar(g.outputs)
+  end
 end
 
 "Whether statements hold an assert (also in branches and loops)."

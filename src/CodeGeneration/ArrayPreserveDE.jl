@@ -269,11 +269,18 @@ mutable struct ArrayRuntimeState
   #= the problem starts a mode at a structural change (the model function's `starts`): its start time is the instant
      after the change's event, whose sample() ticks the mode before took (`_sampleStart!`) =#
   entered::Bool
+  #= per when-condition element (p.wnew's numbering): whether its instance's body ran in the current settle of the
+     event iteration (`_settle!`); whether a pass held back a when whose condition reads what such a body writes
+     (`_whenDependencies`); and whether the pass is the one after a pass that changed nothing, where held whens run =#
+  whenFired::Vector{Bool}
+  deferred::Bool
+  quiet::Bool
 end
-ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0) =
+ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
-                    nothing, RootLogEntry[], false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false)
+                    nothing, RootLogEntry[], false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
+                    fill(false, nWhens), false, false)
 
 """
     InitialPass(on, x, r)
@@ -426,6 +433,9 @@ struct ArrayModelCode{EQ <: Function, WH <: Function, CR <: Function, DN <: Func
   hasStructural::Bool
   #= the asserts' relations on continuous values are crossings (assertCrossings!) =#
   hasCrossingAsserts::Bool
+  #= a loop the right-hand side does not solve (no state derivative needs it): solved at each accepted step for its
+     roots there (`logStepRoots!`) =#
+  loopsOutsideRhs::Bool
   nDelays::Int
   nSamples::Int
   #= per relation slot: a relation (not an event-generating function's crossing function), of time, the first slot of
@@ -1275,6 +1285,7 @@ function _variableValues(sol, name::String)
     local times = first.(p.dlog)
     #= an event saves its instant twice: before (left limit), then after =#
     local after(i) = i > 1 && sol.t[i - 1] == sol.t[i]
+    k in _equationDiscretes(m) && return [m.pointValues(sol.u[i], p, sol.t[i], after(i))[2][k] for i in eachindex(sol.t)]
     return [p.dlog[_dlogIndex(times, sol.t[i], p.tend[1], after(i))][2][k] for i in eachindex(sol.t)]
   end
   local params::Dict{String, Int} = _parameterIndex(m)
@@ -1282,6 +1293,10 @@ function _variableValues(sol, name::String)
   q > 0 && return fill(p.values[q], length(sol.t))
   return nothing
 end
+
+"The discrete variables a model's algorithms assign (`EQUATION_DISCRETES`), in the latest world: the module is newer."
+_equationDiscretes(model::Module)::BitSet =
+  Base.invokelatest(isdefined, model, :EQUATION_DISCRETES) ? Base.invokelatest(getglobal, model, :EQUATION_DISCRETES) : BitSet()
 
 #= The symbolic system of an array model's ODEFunction: names for solution indexing
    (sol[:x], sol(t; idxs = Symbol("c[2].T")), sol.ps[:k]), states as variables, algebraic and discrete
@@ -1363,6 +1378,7 @@ function SII.observed(sys::ArraySystem, x)
     return (u, p, t) -> (Base.@invokelatest model.algebraics(u, p, t))[i]
   end
   kind == :param && return (_, p, _) -> p.values[i]
+  i in _equationDiscretes(model) && return (u, p, t) -> (Base.@invokelatest model.pointValues(u, p, t))[2][i]
   return (_, p, t) -> begin
     local times = first.(p.dlog)
     isempty(times) ? NaN : p.dlog[_dlogIndex(times, t, p.tend[1])][2][i]
@@ -2438,6 +2454,72 @@ function _algorithmCode(g::Gen, ai::Int, tables::AlgorithmTables, a0::Vector{Flo
   return Expr(:block, stmts...)
 end
 
+"The discrete variables `x` reads, not in pre() (the value before the instant)."
+function _discreteReads!(out::Set{String}, g::Gen, @nospecialize(x::IR))::Set{String}
+  if x isa Ref
+    local info = get(g.vars, x.name, nothing)
+    (info !== nothing && info.kind in (:discrete, :alg)) && push!(out, x.name)
+    foreach(s -> _discreteReads!(out, g, s), x.subs)
+  elseif x isa Op
+    foreach(a -> _discreteReads!(out, g, a), x.args)
+  elseif x isa Rel
+    _discreteReads!(out, g, x.lhs); _discreteReads!(out, g, x.rhs)
+  elseif x isa EvFn
+    _discreteReads!(out, g, x.arg)
+  end
+  return out
+end
+
+"""
+    _whenDependencies(g) -> Vector{Vector{Int}}
+
+Per when class (not a lifted cluster), the when classes whose bodies write a discrete variable its condition reads,
+directly or through the equations (discrete and algebraic) and the lifted clusters (pre() not followed); none where the
+two read each other's. In a pass of the event iteration all conditions are evaluated before the bodies run: a when on such a variable
+fired on its value from before the other body ran (CDL Proof's latch `when cheStaMea.y` on a value a TrueDelay's body
+turns false in the same pass: yLocFal true for 0.5 s; OpenModelica evaluates them in their sorted order). It waits while
+one of them has a body to run in the settle (`whens!`'s `_pend`), and after one ran (`_ran`) until a pass changes nothing
+(`_settle!`'s `quiet`): what the body wrote reaches the condition through the equations and the lifted clusters, a pass
+each (CDL TuningMonitor: a relation on `sub.y = mul.y - sam.y` after a TriggeredSampler's body).
+"""
+function _whenDependencies(g::Gen)::Vector{Vector{Int}}
+  local edges = Dict{String, Set{String}}()
+  local addEdges! = (lhs::String, reads::Set{String}) -> union!(get!(Set{String}, edges, lhs), reads)
+  local isDiscrete = (x::IR) -> x isa Ref && (local i = get(g.vars, x.name, nothing); i !== nothing && i.kind in (:discrete, :alg))
+  #= `d = e` computes d; an alias `a = b` either side (holTru.u = cheStaMea.y); algebraics too: a relation on
+     `sub.y = mul.y - sam.y` reads what a sampler's body writes (TuningMonitor) =#
+  for c::EqClass in g.classes
+    isDiscrete(c.lhs) && addEdges!((c.lhs::Ref).name, _discreteReads!(Set{String}(), g, c.rhs))
+    isDiscrete(c.rhs) && addEdges!((c.rhs::Ref).name, _discreteReads!(Set{String}(), g, c.lhs))
+  end
+  local writes = Vector{Set{String}}(undef, length(g.whens))
+  for (wi, w) in enumerate(g.whens)
+    writes[wi] = Set{String}(target.name for (kind, target, _) in w.body if kind == :assign)
+    w.everyEvent || continue
+    for (kind, target, value) in w.body
+      kind == :assign && addEdges!(target.name, _discreteReads!(Set{String}(), g, value))
+    end
+  end
+  local reach = (w::WhenClass) -> begin
+    local seen = _discreteReads!(Set{String}(), g, w.cond)
+    local todo = collect(seen)
+    while !isempty(todo)
+      for r in get(edges, pop!(todo), ())
+        r in seen || (push!(seen, r); push!(todo, r))
+      end
+    end
+    seen
+  end
+  local reached = Set{String}[w.everyEvent ? Set{String}() : reach(w) for w in g.whens]
+  local deps = [Int[] for _ in g.whens]
+  for (wi, w) in enumerate(g.whens), (wj, v) in enumerate(g.whens)
+    (wi == wj || w.everyEvent || v.everyEvent) && continue
+    (isempty(intersect(writes[wj], reached[wi])) || !isempty(intersect(writes[wi], reached[wj]))) && continue
+    push!(deps[wi], wj)
+  end
+  return deps
+end
+
 """
 Statement code of an algorithm; when-statements use wcond from `condBase` (nwhen per
 instance) and run their bodies only when fire (event iteration).
@@ -2856,9 +2938,12 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
           eachindex(familyTemplates))
   #= a family's solve for some of its members: its call (`loopFamilySolve!`) with them =#
   local familyCall::Function = (f::Int, ms::Vector{Int}) -> Expr(:call, (loopBodies[f]::Expr).args..., ms)
+  #= whether a loop is solved in the equations and not in the right-hand side (`ArrayModelCode.loopsOutsideRhs`) =#
+  local loopsOutsideRhs::Base.RefValue{Bool} = Base.RefValue(false)
   local callFamily!::Function = function (f::Int, members::Vector{Int}, neededMembers::Vector{Int}, crossingMembers::Vector{Int},
                                           checkedMembers::Vector{Int})
     push!(body, familyCall(f, members))
+    length(neededMembers) < length(members) && (loopsOutsideRhs[] = true)
     isempty(neededMembers) || push!(rhsBody, familyCall(f, neededMembers))
     isempty(crossingMembers) || push!(condBody, familyCall(f, crossingMembers))
     isempty(checkedMembers) || push!(assertRowBody, familyCall(f, checkedMembers))
@@ -2942,6 +3027,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       call = :(p.pass.on ? $(_passBlock!)(p.blocks[$kb], $(copy(residual)), p.pass, $base, du, a, u, p, t, fire) : $call)
     end
     push!(body, call)
+    needed[rs[1]] || (loopsOutsideRhs[] = true)
     needed[rs[1]] && push!(rhsBody, copy(call))
     relNeeded[rs[1]] && push!(condBody, copy(call))
     assertNeeded[rs[1]] && push!(assertRowBody, copy(call))
@@ -2989,6 +3075,21 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   end
   #= When-equations: each instance fires when its condition becomes true. =#
   local whenBody = Any[]; local whenConds = Any[]
+  #= per when class, the when classes whose bodies write what its condition reads through the equations
+     (`_whenDependencies`): while one of them is about to run in a settle, or ran in it, it waits for a pass that
+     changes nothing (`_settle!`): what the body wrote reaches the condition through the equations and the lifted
+     clusters, a pass each =#
+  local whenDeps::Vector{Vector{Int}} = _whenDependencies(g)
+  local influencers::Vector{Int} = sort!(unique!(reduce(vcat, whenDeps; init = Int[])))
+  local pendCode = Any[]
+  for wj in influencers
+    local wjc::WhenClass = g.whens[wj]
+    local n::Int = length(_condElements(wjc.cond)) * size(wjc.domain, 2)
+    local base::Int = whenCondBases[wj]
+    push!(pendCode, :(local $(Symbol("_pend", wj)) =
+                        any(k -> p.wnew[k] && !p.wcond[k] && !p.state.whenFired[k], $(base + 1):$(base + n))))
+    push!(pendCode, :(local $(Symbol("_ran", wj)) = any(k -> p.state.whenFired[k], $(base + 1):$(base + n))))
+  end
   #= the when-bodies' calls that read an external object, one entry per branch that has any: its when-equation and the
      calls (`objectCall!`, `replayObjects!`) =#
   local objectCalls = Tuple{Int, Expr}[]
@@ -3068,11 +3169,18 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       local logged::Vector{Any} = callIds[b] == 0 ? Any[] :
         Any[:(push!(p.state.objectLog, (Float64(t), $(callIds[b]), _col))),
             :(p.state.objectAt = length(p.state.objectLog))]
-      local blk = Expr(:block, logged..., stmtsOf[b]..., :(_fired = true))
+      local blk = Expr(:block, logged..., stmtsOf[b]..., :(_fired = true),
+                       (wi in influencers ? [:(p.state.whenFired[$k] = true) for k in ks] : Any[])...)
       #= a lifted cluster of discrete equations (`everyEvent`): wherever the discrete equations run in event mode, at
          every pass of every event and of the start's iteration (pre() the initial values), its conditions the events'
          sources =#
-      local guard = w.everyEvent ? :(mode || p.state.forced) : :(fire && ($(rises[b])))
+      #= it waits while one of them is about to run, and after one ran until a pass changed nothing (`quiet`) =#
+      local hold = isempty(whenDeps[wi]) ? nothing :
+        :($(foldl((x, y) -> :($x || $y), [Symbol("_pend", wj) for wj in whenDeps[wi]])) ||
+          !p.state.quiet && $(foldl((x, y) -> :($x || $y), [Symbol("_ran", wj) for wj in whenDeps[wi]])))
+      local guard = w.everyEvent ? :(mode || p.state.forced) :
+                    hold === nothing ? :(fire && ($(rises[b]))) :
+                    :(fire && ($(rises[b])) && !($hold && (p.state.deferred = true)))
       inst = inst === nothing ? Expr(:if, guard, blk) : Expr(b == 1 ? :if : :elseif, guard, blk, inst)
     end
     push!(whenConds, w.nslots == 0 ? _oneColumn(cond) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), cond))
@@ -3372,6 +3480,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     const STATE_INDEX = $(_nameIndex(stateNamesOrdered))
     const ALGEBRAIC_INDEX = $(_nameIndex(algNamesOrdered))
     const DISCRETE_INDEX = $(_nameIndex(discreteNamesOrdered))
+    #= the discrete variables the algorithms assign: computed in equations!, between the events too (a tuple call's
+       Integer outputs, `(y, yIdx) = Modelica.Math.Vectors.sort(u)`); a point reads them from there (`pointValues`) =#
+    const EQUATION_DISCRETES = $(BitSet(k for perAlg in algDOuts for perInst in perAlg for k in perInst))
     const PARAMETER_VALUES = $(paramValues)
     const FLAT_PARAMETERS = $(flatValues)
     $(objectDefs...)
@@ -3756,7 +3867,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
        An event's two points read the delays at their jumps as the left and (`right`) the right limits, the event's
        values (delays.jl `DelayLimit`): MSL CompareLosslessLines' reflected wave at 12.5 ns read 0 at both, its next
        step's 5 V 0.36 ns later. =#
-    function algebraics(u, p, t, right::Bool = false)
+    algebraics(u, p, t, right::Bool = false) = pointValues(u, p, t, right)[1]
+
+    #= the algebraic and the discrete values at a point: the discrete ones the equations compute (`EQUATION_DISCRETES`)
+       from there, the others the log's =#
+    function pointValues(u, p, t, right::Bool = false)
       local a = similar(u, $nAlg)
       local times = first.(p.dlog)
       local k = isempty(times) ? 0 : $(_dlogIndex)(times, t, p.tend[1], right)
@@ -3779,7 +3894,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       finally
         delays.limit = limit
       end
-      return a
+      return (a, q.d)
     end
 
     #= the event iteration and callbacks, the asserts during a solve, the initial system: one method for every model
@@ -3839,6 +3954,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         local _fired = false
         @inbounds begin
           $(whenConds...)
+          $(pendCode...)
           $(whenBody...)
         end
         return _fired
@@ -3848,7 +3964,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
 
     const CODE = $(ErasedArrayModelCode)(equations!, whens!, crossings!, delayNow!, initialResiduals!, initialAlgorithms!,
                                          checkAsserts, replayObjects!, USES_LEFT, CROSSINGS_ONLY, $(hasTerminate),
-                                         $(!isempty(g.structuralChanges)), $(nCross > 0), N_DELAYS, N_SAMPLES, RELATION_SLOT,
+                                         $(!isempty(g.structuralChanges)), $(nCross > 0), $(loopsOutsideRhs[]), N_DELAYS,
+                                         N_SAMPLES, RELATION_SLOT,
                                          TIME_SLOT, RELATION_INSTANCE, INIT_UNKNOWNS, INIT_PARAMS, N_INIT, INIT_ROWS,
                                          INIT_REDUNDANT, INIT_REDUNDANT_TEXTS, INIT_LOOP_PLACES, INIT_READS, $(clusterPre),
                                          ASSERTS)
@@ -3885,7 +4002,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                            Matrix{Float64}[copy(G) for G in LOOP_GUESSES],
                            $(LoopWork){Float64}[$(LoopWork){Float64}(size(G, 1)) for G in LOOP_GUESSES],
                            $(InitialPass)(false, zeros(N_INIT_LOOPS), zeros(N_INIT_LOOPS)),
-                           $(ArrayRuntimeState)(N_SAMPLES, strings, N_DELAYS), @__MODULE__, code)
+                           $(ArrayRuntimeState)(N_SAMPLES, strings, N_DELAYS, $(nWhenInst)), @__MODULE__, code)
     end
 
     #= The Jacobian's sparsity pattern (`nothing`: dense), a new one per problem. =#
@@ -3915,14 +4032,20 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         $(isempty(clusterPre) ? nothing :
           :(local (uStart, preStart, used, guessStart) =
               (copy(u0), p.dpre[$clusterPre], p.d[$clusterPre], loopGuesses(p))))
+        #= the initialization: initial() true (MLS 3.7.4.2) wherever its equations, algorithms and clusters read it
+           (Buildings DisableDedicated's `clr = if initial() then false else edge(u)` read by a latch's initial
+           equation: read false, clr was the edge, true, and the latch started false; omc true) =#
+        USES_INITIAL && (p.initPhase[1] = true)
         length(INIT_ROWS) > 0 && (u0 = initialize(u0, p, tspan[1]))
         isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
         $(isempty(initAlgBody) ? nothing : :(initialAlgorithms!(u0, p, tspan[1])))
         $(isempty(clusterPre) ? nothing : :(u0 = initialClusters!(uStart, u0, p, tspan[1], preStart, used, guessStart)))
+        p.initPhase[1] = false
         $(isempty(freeStartStmts) ? nothing : :(freeParameterStarts!(p)))
       end
       N_SAMPLES == 0 || sampleSchedule!(p)
       if N_RELATIONS > 0 || N_WHENS > 0 || N_DISCRETE_UNKNOWNS > 0
+        $(isempty(clusterPre) ? nothing : :(local dInit = p.d[$clusterPre]))
         #= the initialization's solution: pre() is the start values, no when fires on its condition =#
         startSolution!(u0, p, tspan[1], false) ||
           error("array model: the relations and discrete values at the start do not settle")
@@ -3936,6 +4059,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         #= the event iteration that follows the initialization: pre() takes the initialized values, and a when whose
            condition that turns true fires (MSL Digital's gates: y = pre(auxiliary_n) leaves its start, the delay's
            change(x) fires and schedules the output, as OpenModelica) =#
+        $(isempty(clusterPre) ? nothing : :(entered || latchInitialized!(u0, p, tspan[1], dInit)))
         eventIteration!(u0, p, tspan[1], true) || error("array model: the events at the start do not settle")
       end
       $(_checkBlocksSolved)(p)
@@ -4315,7 +4439,7 @@ _hasOp(x::IR, op::Symbol)::Bool = x isa Op && (x.op == op || any(a::IR -> _hasOp
     _initAlgPlan(g) -> (order, refresh)
 
 The initial algorithms in an order that runs each after those whose assignments reach what it reads (as written
-otherwise, and for a cycle), as the initialization solves them: an initial section reading another arm's target ran
+otherwise; in a cycle the first whose direct assigners have run, else as written), as the initialization solves them: an initial section reading another arm's target ran
 first and read its start (MSL OnDelay's `delaySignal := u` before `u := time >= 0`: false; the MTK code runs it late,
 true). An assignment reaches a variable directly, or through the equations that compute it (a connection between two
 blocks: MSL Digital's gate reads `x`, equal to the source's `y` by a connect equation; before the source it read the
@@ -4380,9 +4504,11 @@ function _initAlgPlan(g::Gen)::Tuple{Vector{AlgClass}, BitVector}
     foreach(nm::String -> push!(get!(() -> Int[], reaching, nm), j), downstream[j])
   end
   local waitsFor::Vector{Set{Int}} = Set{Int}[Set{Int}() for _ in 1:n]
+  #= those that assign what it reads, of `waitsFor` =#
+  local assigners::Vector{Set{Int}} = Set{Int}[Set{Int}() for _ in 1:n]
   for i::Int in 1:n, nm::String in reads[i]
     for j::Int in get(assigning, nm, Int[])
-      (j != i && _elementsMeet(readElements[i][nm], writeElements[j][nm])) && push!(waitsFor[i], j)
+      (j != i && _elementsMeet(readElements[i][nm], writeElements[j][nm])) && (push!(waitsFor[i], j); push!(assigners[i], j))
     end
     for j::Int in get(reaching, nm, Int[])
       j == i || push!(waitsFor[i], j)
@@ -4395,6 +4521,11 @@ function _initAlgPlan(g::Gen)::Tuple{Vector{AlgClass}, BitVector}
   local stale::Set{String} = copy(computed)
   while length(order) < n
     local ready::Union{Nothing, Int} = findfirst(i::Int -> !done[i] && all(j::Int -> done[j], waitsFor[i]), 1:n)
+    #= a cycle: the first whose assigners have run. What an assignment reaches through the equations is every
+       variable of an equation its target is in, also one that does not depend on it: `tNext = k * len` reached `m`
+       of `y = m - tNext + len`, so `k = integer(m / len) + 1` waited for it and it for k; as written, tNext took
+       k's start (Buildings' ConvertTime: the calendar time a period off) =#
+    ready === nothing && (ready = findfirst(i::Int -> !done[i] && all(j::Int -> done[j], assigners[i]), 1:n))
     local k::Int = ready === nothing ? findfirst(!, done) : ready
     done[k] = true
     push!(order, algs[k])

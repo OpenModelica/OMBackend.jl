@@ -19,3 +19,53 @@ import OMFrontend
   local y0 = OMBackend.variableValues(sol, "y")[1]
   @test y0 + y0^3 ≈ 4 rtol = 1e-6
 end
+
+@testset "Bindings that read a parameter an initial equation assigns" begin
+  #= PInt (fixed = false) from y; scaFac = 4 / PInt, dp_pos = abs(6000 scaFac^2), k from dp_pos: from PInt's start
+     0.0 they gave no finite number, and DirectRHS refused them before the initialization assigned PInt (Buildings
+     TableData2DLoadDep: PInt_nominal from an external table). PInt = 4, k = 200 / sqrt(6000). =#
+  local file = joinpath(@__DIR__, "Models", "InitialAlgorithms.mo")
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("InitialAlgorithms.AssignedParameterFollowers",
+                                                      OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  local sol = OMBackend.simulate(OMBackend.canonicalName("InitialAlgorithms.AssignedParameterFollowers"); tspan = (0.0, 1.0),
+                                 reltol = 1e-8, abstol = 1e-8)
+  @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-200 / sqrt(6000)) rtol = 1e-6
+end
+
+@testset "An external object in the early initial pass" begin
+  #= The table's initial when (MSL CombiTimeTable's next time event) reads its tableID: read as its start 0.0, the C
+     call threw and the pass gave no values, so the step of integer(floor(u + 0.5)) started at 0 for -1 (Buildings
+     CDL Integers.Validation.Less): x(1) = 0.5 for 0 (Models/ArrayPath.mo). A periodic table's output read after the
+     run read its C object's last event interval: u = 0 after t = 0.5 for 2 - 2t (TablePeriodic; Buildings VDI6007
+     TestCase1's reference.y 323.25 K throughout). =#
+  local file = joinpath(@__DIR__, "Models", "ArrayPath.mo")
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableRounded",
+                                                      OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  local sol = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableRounded"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(sol, "k")[1] == -1
+  @test OMBackend.variableValues(sol, "x")[end] ≈ 0.0 atol = 1e-6
+  #= With an initial algorithm section the early pass left out the table's initial when: k(0) = 0, x(1) = 0.5. =#
+  local (fmS, cacheS) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableSection",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmS; functionList = OMFrontend.cacheToFunctionList(cacheS))
+  local solS = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableSection"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(solS, "k")[1] == -1
+  @test OMBackend.variableValues(solS, "x")[end] ≈ 0.0 atol = 1e-6
+  #= A derivative annotation on a function of an external object: the rule, and the time derivative 2 at the start
+     (a central difference across the table's start read 0 before it: 1). =#
+  local (fmD, cacheD) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableSlope",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmD; functionList = OMFrontend.cacheToFunctionList(cacheD))
+  local probD = first(OMBackend.getMTKProblem(OMBackend.canonicalName("ArrayPath.TableSlope")))
+  local dT = zeros(length(probD.u0))
+  probD.f.tgrad(dT, probD.u0, probD.p, 0.0)
+  local xD = OMBackend.CodeGeneration.ModelingToolkit.SymbolicIndexingInterface.variable_index(probD, :x)
+  @test dT[xD] ≈ 2.0
+  local (fmP, cacheP) = OMFrontend.instantiateSCodeToFM("ArrayPath.TablePeriodic",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmP; functionList = OMFrontend.cacheToFunctionList(cacheP))
+  local solP = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TablePeriodic"); tspan = (0.0, 1.0), saveat = 0.125)
+  @test OMBackend.variableValues(solP, "u") ≈ [t <= 0.5 ? 2t : 2 - 2t for t in solP.t] atol = 1e-12
+end

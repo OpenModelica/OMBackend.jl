@@ -1485,12 +1485,26 @@ struct FunctionDerivative <: Node
 end
 
 """
+    FunctionInverse(input, inverse, arguments)
+
+An annotation inverse (MLS 12.8) of a function `y = f(u1, ..., un)`: its `input`-th input is
+`inverse(a1, ..., am)`, each argument an input of `f` by position or its output (`0`):
+`inverse(u1 = g(y, u2))` is `(1, :g, [0, 2])`.
+"""
+struct FunctionInverse
+  input::Int
+  inverse::Symbol
+  arguments::Vector{Int}
+end
+
+"""
     ModelicaFunction(name, inputs, outputs, locals, body, external, derivatives, impure,
-                     inline, source)
+                     inline, source[, inverses])
 
 A function the model calls: its inputs, outputs and protected variables in declaration
 order, its algorithm (empty for an external function), its external clause, its derivative
-annotations and its prefixes (`inline`: Inline = true).
+annotations, its prefixes (`inline`: Inline = true) and its inverse annotations (none by
+default).
 """
 struct ModelicaFunction
   name::Symbol
@@ -1503,7 +1517,13 @@ struct ModelicaFunction
   impure::Bool
   inline::Bool
   source::Source
+  inverses::Vector{FunctionInverse}
 end
+
+ModelicaFunction(name::Symbol, inputs::Vector{FunctionVariable}, outputs::Vector{FunctionVariable},
+                 locals::Vector{FunctionVariable}, body::Vector{Statement}, external::Union{Nothing, ExternalDeclaration},
+                 derivatives::Vector{FunctionDerivative}, impure::Bool, inline::Bool, source::Source) =
+  ModelicaFunction(name, inputs, outputs, locals, body, external, derivatives, impure, inline, source, FunctionInverse[])
 
 #= ==================================================================================== =#
 #= Partitions and the model                                                             =#

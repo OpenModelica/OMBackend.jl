@@ -116,7 +116,8 @@ mapValues(::G, s::Union{RETURN, BREAK, AGENTIC_RECOMPILATION, TRANSITION}) where
     splitTupleResidual(e)
 
 `(a, b, ...) - f(...)` as `a - f(...)[1]`, `b - f(...)[2]`, ... (a discarded output left
-out); `nothing` for another shape, or a target that is an array or a record.
+out; an array output's elements `{c[1], c[2]}` as `c[1] - f(...)[3][1]`, ...); `nothing` for
+another shape, or a target that is an array or a record.
 """
 function splitTupleResidual(e::Exp)::Union{Nothing, Vector{Exp}}
   (e isa BINARY && e.op === OP_SUB && e.exp1 isa TUPLE && e.exp2 isa CALL) || return nothing
@@ -126,6 +127,16 @@ function splitTupleResidual(e::Exp)::Union{Nothing, Vector{Exp}}
   #= the targets by their positions in the result (a record target is its fields, `expandRecordArguments`) =#
   for (k, target) in enumerate(e.exp1.elements)
     target isa WILD && continue
+    #= an array output as an array of its elements' references (scalarized: CDL Reals.Sort's `({y[1], y[2]},
+       {yIdx[1], yIdx[2]}) = Modelica.Math.Vectors.sort(...)`): each element `y[j] - f(...)[k][j]` =#
+    if target isa ARRAY_EXP && k <= length(call.ty.types) && call.ty.types[k] isa TYPE_ARRAY &&
+       all(x -> x isa EXP_CREF && !(x.ty isa Union{TYPE_ARRAY, TYPE_COMPLEX}), target.elements)
+      local outTy = call.ty.types[k]
+      for (j, x) in enumerate(target.elements)
+        push!(out, BINARY(x, OP_SUB, ASUB(TSUB(call, k, outTy), Exp[ICONST(j)])))
+      end
+      continue
+    end
     target isa EXP_CREF || return nothing
     target.ty isa Union{TYPE_ARRAY, TYPE_COMPLEX} && return nothing
     push!(out, BINARY(target, OP_SUB, TSUB(call, k, target.ty)))

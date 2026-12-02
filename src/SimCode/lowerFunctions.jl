@@ -67,14 +67,18 @@ function simFunction(f::FlattenedFunction)::ModelicaFunction
   local d = isempty(fn.derivatives) ? nothing : first(fn.derivatives)
   local derivative = d === nothing ? nothing : FunctionDerivative(String(codeName(d.derivative)), d.excludedInputs, f.nInputs)
   local name = String(codeName(fn.name))
+  #= the inverses' arguments are the inputs by position: not of a function whose record inputs became their fields =#
+  local inverses = f.nInputs == length(fn.inputs) ?
+    FunctionInverse[FunctionInverse(i.input, String(codeName(i.inverse)), i.arguments) for i in fn.inverses] : FunctionInverse[]
   if fn.external === nothing
     local body = Statement[removeSmooth(s) for s in simStatements(names, fn.body)]
-    return MODELICA_FUNCTION(name, variables(fn.inputs), variables(fn.outputs), variables(fn.locals), body, derivative)
+    return MODELICA_FUNCTION(name, variables(fn.inputs), variables(fn.outputs), variables(fn.locals), body, derivative, inverses)
   end
   local x = fn.external
   local call = ExternalCall(x.name, x.language, simExps(names, x.arguments),
                             x.output === nothing ? nothing : simCrefExp(names, x.output, IR.T_UNKNOWN()), x.annotation)
-  return EXTERNAL_MODELICA_FUNCTION(name, variables(fn.inputs), variables(fn.outputs), variables(fn.locals), call, derivative)
+  return EXTERNAL_MODELICA_FUNCTION(name, variables(fn.inputs), variables(fn.outputs), variables(fn.locals), call, derivative,
+                                    inverses)
 end
 
 "The names a function's references are known by: its variables' (and `time`, `pi`, `e`)."
@@ -150,7 +154,7 @@ function flattenRecordParameters(fn::IR.ModelicaFunction)::FlattenedFunction
   end
   local locals = isempty(fields) ? fn.locals : IR.FunctionVariable[flattenedVariable(l, fields) for l in fn.locals]
   return FlattenedFunction(IR.ModelicaFunction(fn.name, inputs, outputs, locals, body, fn.external, fn.derivatives,
-                                               fn.impure, fn.inline, fn.source), nInputs)
+                                               fn.impure, fn.inline, fn.source, fn.inverses), nInputs)
 end
 
 recordTypeOf(ty::IR.ModelicaType)::Union{Nothing, IR.T_RECORD} =

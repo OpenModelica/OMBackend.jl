@@ -158,6 +158,32 @@ function isEventCallback(@nospecialize(cb))::Bool
   return !(condition isa AlgebraicStepControl || condition isa NotAnEvent)
 end
 
+"""
+    relationStepKwargs(problem, kwargs, tspan) -> NamedTuple
+
+The largest step of a scalarized model's solve with crossing events (its continuous event callbacks) or `delay()`
+(`delays`), unless the caller gives one: the span over OpenModelica's 500 output intervals, where OpenModelica's solver
+stops (DASSL steps to each output point). The crossing functions are checked at least as often as OpenModelica checks
+them: a hysteresis on a sine that dips below its lower limit for 8 s every 180 s, no states: the first steps grew past
+100 s and the first dip at 130.9 fell between the checks. The values between the step ends come from the dense output:
+a kink of an algebraic variable inside a step (a limiter reached, `noEvent`) is rounded there. Buildings CHPs
+EnergyConversion: with the array code's bound (`ArrayPreserveDE._stepKwargs`, 9/500 of the span: 54 s) the fuel flow
+at 420 s was 0.00415 (Dymola and omc 0.00428, step ends 409 and 463 s). The delay's history holds its argument at the
+step ends, linear between them: off by h^2/8 times the argument's second derivative. Buildings ReliefFan's moving
+average `(mu - delay(mu, 300))/300` (mu the integral of a ramp) was 0.009 high with steps of 50 s (omc 0.00016, steps
+of 7.2 s): its damper closed 1.7 s late.
+"""
+function relationStepKwargs(problem, kwargs::Base.Pairs, tspan; delays::Bool = false)::NamedTuple
+  local span::Tuple{Float64, Float64} = (Float64(tspan[1]), Float64(tspan[2]))
+  (haskey(kwargs, :dtmax) || span[2] == span[1]) && return (;)
+  local bound::NamedTuple = (; dtmax = abs(span[2] - span[1]) / ArrayPreserveDE.OUTPUT_INTERVALS)
+  delays && return bound
+  local callbacks = hasproperty(problem, :kwargs) ? get(problem.kwargs, :callback, nothing) : nothing
+  local crossings::Bool = any(cb -> cb isa Union{DiffEqBase.ContinuousCallback, DiffEqBase.VectorContinuousCallback} &&
+                                    isEventCallback(cb), _callbackList(callbacks))
+  return crossings ? bound : (;)
+end
+
 "A callback's condition behind the wrappers of a type-erased callback (`_ErasedCall`, a FunctionWrapper)."
 _conditionFunction(@nospecialize(c))::Any =
   c isa _ErasedCall ? c.f : c isa DiffEqBase.FunctionWrapper ? c.obj[] : c
@@ -465,6 +491,34 @@ function _control!(c::AlgebraicStepControl, w::AlgebraicWork, integrator)
     (c.lastDt, c.lastErr) = capped ? (abs(dt), err) : (0.0, 0.0)
   end
   _projectStepEnd!(w, c.rows, F, integrator)
+  return nothing
+end
+
+"""
+The algebraic unknowns at an event's time inside a step (`change_t_via_interpolation!` of a `HeldBack`), before the
+save of its left limit and the affects: projected onto their equations as at a step end. The dense output there is
+not on them: a step across a kink of an algebraic unknown (a limiter at its bound, a table's breakpoint) rounds it.
+Buildings AgentPump1PipeExample: the pump signal max(TSouOut - 283.65, 0) reaches 0 at 1350 s, where a hysteresis
+switches; the step 1090..1350+ saved 0.0314 as its left limit (Dymola 0), and 0.4754 at the table's breakpoint at 900
+(0.5). Only with the step control active (a Rodas method on the mass-matrix form, `opts.isoutofdomain` its
+`AlgebraicDomainCheck`); no change where Newton does not converge.
+"""
+function _projectAtEvent!(integrator)::Nothing
+  local check = integrator.opts.isoutofdomain
+  check isa AlgebraicDomainCheck || return nothing
+  local c::AlgebraicStepControl = check.control
+  (c.active && c.work !== nothing) || return nothing
+  _projectEventState!(c, c.work, integrator)
+  return nothing
+end
+
+function _projectEventState!(c::AlgebraicStepControl, w::AlgebraicWork, integrator)::Nothing
+  local u = integrator.u
+  copyto!(w.u, u)
+  _newtonFromStepEnd!(w, c.rows, integrator) || return nothing
+  for k in c.rows
+    u[k] = w.u[k]
+  end
   return nothing
 end
 

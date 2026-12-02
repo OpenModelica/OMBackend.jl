@@ -385,6 +385,16 @@ function _affectValue(@nospecialize(e::SC.Exp), obsAcc::Dict{Symbol, Symbol}, si
   e isa Union{SC.ICONST, SC.RCONST} && return Float64(e.value)
   e isa Union{SC.BCONST, SC.SCONST} && return e.value
   e isa SC.ENUM_LITERAL && return Float64(e.index)
+  if SC.isBuiltin(e, :pre) && first(e.args) isa SC.ARRAY_EXP
+    #= pre() of an array of variables, element by element (Buildings Wang2005Occupancy: a random generator's
+       state, `random(pre(state))` with its 33 Integers) =#
+    local elems = Any[]
+    for x in (first(e.args)::SC.ARRAY_EXP).elements
+      x isa SC.EXP_CREF || throw(_UnsupportedInAffect(e))
+      push!(elems, rec(SC.PRE(x.cref, x.ty)))
+    end
+    return Expr(:vect, elems...)
+  end
   if e isa SC.PRE || SC.isBuiltin(e, :pre)
     local nm = _preReadName(e)
     nm === nothing && throw(_UnsupportedInAffect(e))
@@ -465,10 +475,15 @@ function _affectCall(e::SC.CALL, rec::R, recb::B, initVal::Union{Bool, Symbol}) 
   name === :integer && return :(OMBackend.CodeGeneration.AlgorithmicCodeGeneration.modelica_integer($(rec(e.args[1]))))
   name in (:abs, :sign, :sqrt) && return :($(name)($(rec(e.args[1]))))
   if name in (:min, :max)
-    #= min/max of an array (one argument) is not lowered here =#
+    #= of an array (one argument): its least or greatest element (Buildings' refrigerant cycle, a when's
+       `min(cat(1, {QCooInt_flow[1]}, {0.001 * QCoo_flow_nominal}))`) =#
+    length(e.args) == 1 && return :($(name === :min ? :minimum : :maximum)($(rec(e.args[1]))))
     length(e.args) == 2 || throw(_UnsupportedInAffect(e))
     return :($(name)($(rec(e.args[1])), $(rec(e.args[2]))))
   end
+  #= the dimension an Integer, as the equations' modelica_cat (read as a value it was a Float64) =#
+  (name === :cat && first(e.args) isa SC.ICONST) &&
+    return :(OMBackend.CodeGeneration.AlgorithmicCodeGeneration.modelica_cat($((first(e.args)::SC.ICONST).value), $(map(rec, e.args[2:end])...)))
   name === :noEvent && return rec(e.args[1])
   name === :smooth && return rec(e.args[2])
   name === :String && return AlgorithmicCodeGeneration.modelicaStringCall(e.args, rec)
@@ -953,22 +968,35 @@ function _selfSchedAffectParts(weq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE; atIn
   local retKws = Expr[]
   local modNames = Symbol[]
   local subst = Dict{Symbol, Any}()
-  for st in weq.whenEquation.body
-    st isa SC.ASSERT && (atInit || _uncheckedWhenAssert(st); continue)
-    st isa SC.ASSIGN || unsupported("this statement in a self-scheduling time when", st)
-    st.left isa SC.EXP_CREF || unsupported("this assignment in a self-scheduling time when", st)
-    local xn = SC.crefName(st.left.cref)
+  local set! = function (xn::String, value)
     local xsym = Symbol(xn)
     local vsym = Symbol("_v_", xn)
-    local value = _affectValue(st.right, obsAcc, simCode; initVal = atInit, subst)
     if xsym in modNames
       push!(stmts, :($(vsym) = $(value)))
-      continue
+      return
     end
     push!(stmts, :(local $(vsym) = $(value)))
     push!(retKws, Expr(:kw, xsym, vsym))
     push!(modNames, xsym)
     subst[xsym] = vsym
+  end
+  for st in weq.whenEquation.body
+    st isa SC.ASSERT && (atInit || _uncheckedWhenAssert(st); continue)
+    st isa SC.ASSIGN || unsupported("this statement in a self-scheduling time when", st)
+    if st.left isa SC.TUPLE
+      #= a function's outputs (Buildings' OccupancySchedule: `(tOcc, tNonOcc, occupied, tNext) =
+         getOutput(time, ...)`): the call once, each target its output or output element =#
+      local targets = MTK_CodeGenerationUtil._tupleEquationTargets(st.left, st.right)
+      targets === nothing && unsupported("this assignment in a self-scheduling time when", st)
+      local tsym = gensym(:tup)
+      push!(stmts, :(local $(tsym) = $(_affectValue(st.right, obsAcc, simCode; initVal = atInit, subst))))
+      for (cr, out, _) in targets
+        set!(SC.crefName(cr.cref), _tupleOutputRead(tsym, out))
+      end
+      continue
+    end
+    st.left isa SC.EXP_CREF || unsupported("this assignment in a self-scheduling time when", st)
+    set!(SC.crefName(st.left.cref), _affectValue(st.right, obsAcc, simCode; initVal = atInit, subst))
   end
   local retNT = Expr(:tuple, Expr(:parameters, retKws...))
   local fexpr = :((modified, observed, ctx, integrator) -> begin
@@ -982,12 +1010,31 @@ function _selfSchedAffectParts(weq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE; atIn
 end
 
 """
+The read of a call's output (`TSUB(call, k)`, `_tupleEquationTargets`) or of an output's
+element (`ASUB(TSUB(call, k), j)`) from the call's value held in `tsym`.
+"""
+function _tupleOutputRead(tsym::Symbol, out::SC.Exp)::Expr
+  out isa SC.TSUB && return :($(tsym)[$(out.index)])
+  local j = (out::SC.ASUB).subs[1]::SC.ICONST
+  return :($(tsym)[$((out.exp::SC.TSUB).index)][$(j.value)])
+end
+
+"""
 Whether a self-scheduling when's body reads no pre() of a variable it sets: run again at a
 fixed time it gives the same values.
 """
 function _selfSchedIdempotent(weq::SC.WHEN_EQUATION)::Bool
   local body = weq.whenEquation.body
-  local assigned = Set{String}(SC.crefName(st.left.cref) for st in body if st isa SC.ASSIGN && st.left isa SC.EXP_CREF)
+  local assigned = Set{String}()
+  for st in body
+    st isa SC.ASSIGN || continue
+    if st.left isa SC.EXP_CREF
+      push!(assigned, SC.crefName(st.left.cref))
+    elseif st.left isa SC.TUPLE
+      local targets = MTK_CodeGenerationUtil._tupleEquationTargets(st.left, st.right)
+      targets === nothing || foreach(t -> push!(assigned, SC.crefName(first(t).cref)), targets)
+    end
+  end
   return !any(st -> st isa SC.ASSIGN && _expHasPreOf(st.right, assigned), body)
 end
 
@@ -1025,8 +1072,16 @@ function createSelfSchedulingTimeWhenEvents(simCode::SC.SIM_CODE)::Vector{Expr}
          monotone time event is one-directional, so a single edge is correct and avoids
          double-firing. =#
       local zc = transformToMTKContinuousCondition(rel, simCode)
+      #= Exactly 0 counts as before the event: DiffEqBase applies one continuous callback per step,
+         and a crossing that starts at 0 is not one (`prev_sign != 0`). Where another event took
+         the instant (Buildings VDI6007 TestCase1: assEqu's window and two tables at 3600 s), the
+         tables' crossings started the next step at 0 and were lost: nextTimeEvent stayed 3600
+         and the tables' outputs held their first values. So were tables whose nextTimeEvent started at
+         0 (Buildings DXSystems SingleSpeed's retry without the hard start: `t - 0` at t = 0). Now they
+         fire an ulp after the instant. =#
+      local crossing = :(ifelse(-($(zc)) > 0, -($(zc)), min(-($(zc)), -floatmin(Float64))))
       push!(events, :(ModelingToolkit.SymbolicContinuousCallback(
-        (-($(zc)) ~ 0),
+        ($(crossing) ~ 0),
         ModelingToolkit.ImperativeAffect($(fn), $(modN); observed = $(obs), skip_checks = true);
         affect_neg = nothing,
         initialize = $(k == 1 ? initAffect : nothing),
@@ -1468,6 +1523,7 @@ function _discreteClusterSpec(cond::SC.Exp, rels::Vector{SC.RELATION}, assigns::
   local eventOnly = Bool[_withoutContinuousOperand(r, simCode) && !_expMentionsTime(r) for r in relations]
   local atStart = !_condHasInitial(cond) ? 0 : (table ? 2 : 1)
   local memberNames = String[string(d) for (d, _, _) in assigns]
+  local preMember = Bool[_readsPreOf(r, memberNames) for r in relations]
   local readNames = OrderedSet{String}(string(o) for o in operands)
   foreach(r -> SC.identifierNames!(readNames, r), relations)
   local coupled = _clusterCoupled(memberNames, readNames, graph)
@@ -1475,7 +1531,19 @@ function _discreteClusterSpec(cond::SC.Exp, rels::Vector{SC.RELATION}, assigns::
                                                    Any[$([d for (d, _, _) in assigns]...)],
                                                    Any[$(reads...)], $(length(operands)), $(length(preNames)),
                                                    $(strict), $(exact), $(_tieredBody(body)), $(atStart), $(table), $(coupled),
-                                                   $(eventOnly)))
+                                                   $(eventOnly), $(preMember)))
+end
+
+"Whether `e` reads pre() of one of `names`."
+function _readsPreOf(@nospecialize(e::SC.Exp), names::Vector{String})::Bool
+  local found::Base.RefValue{Bool} = Ref(false)
+  SC.foreachExp(e) do x
+    local n::Union{Nothing, String} = x isa SC.PRE ? SC.crefName(x.cref) :
+      (SC.isBuiltin(x, :pre) && length(x.args) == 1 && x.args[1] isa SC.EXP_CREF) ? SC.crefName(x.args[1].cref) : nothing
+    (n !== nothing && n in names) && (found[] = true)
+    nothing
+  end
+  return found[]
 end
 
 """

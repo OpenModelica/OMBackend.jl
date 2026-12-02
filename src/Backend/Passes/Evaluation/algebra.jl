@@ -158,10 +158,20 @@ function foldScalar(x::IR.Expression)::IR.Expression
     return negate(x.exp)
   elseif x isa IR.IF_EXPRESSION
     return ifThenElse(x.condition, x.thenExp, x.elseExp, x.ty)
-  elseif x isa IR.SIZE && x.exp isa IR.ARRAY && x.dimension isa IR.INTEGER && x.dimension.value == 1
+  elseif x isa IR.SIZE && x.dimension isa IR.INTEGER
     #= `size({a, b}, 1)`: the literal's elements' number (`if size({Xi[1]}, 1) == 2 then ... else ...`, a state record
        chosen by the mass fractions' number in MSL Fluid: its condition is a literal's then, `ifThenElse`) =#
-    return IR.INTEGER(length(x.exp.elements))
+    (x.exp isa IR.ARRAY && x.dimension.value == 1) && return IR.INTEGER(length(x.exp.elements))
+    #= of a call of a known size (`size(noEvent({Xi[1]}), 1)`: the literal under the noEvent of a body inlined after
+       index reduction, Buildings' ConstantEffectiveness; the if-expression stayed and the array code declined it) =#
+    if x.exp isa IR.CALL
+      local ty::IR.ModelicaType = x.exp.ty
+      local k::Int = x.dimension.value
+      if ty isa IR.T_ARRAY && 1 <= k <= length(ty.dimensions)
+        local n::Union{Nothing, Int} = IR.dimensionSize(ty.dimensions[k])
+        n === nothing || return IR.INTEGER(n)
+      end
+    end
   end
   return x
 end

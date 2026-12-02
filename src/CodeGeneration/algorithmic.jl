@@ -594,7 +594,10 @@ end
 The derivative rule of `func`'s derivative annotation (CodeGeneration.FUNCTION_DERIVATIVE_RULES):
 the derivative function and, in order, the inputs whose derivatives it takes (the Real ones
 without zeroDerivative/noDerivative). Scalar inputs only: flattened records move the
-positions.
+positions. An external object is one input (TYPE_COMPLEX, no record): MSL's time tables
+(`getTimeTableValueNoDer2(tableID, ...)`, LinearSegments) had no rule, and the time
+derivative was a central difference across the table's start, where the table reads its
+offset (Buildings VDI6007 TestCase11's setpoint: 1.8e6 K/s at t = 0, Rodas' steps 1e-12 s).
 """
 function _functionDerivativeRuleExpr(func::SC.ModelicaFunction, functions::Vector{SC.ModelicaFunction})
   local d = func.derivative
@@ -602,7 +605,7 @@ function _functionDerivativeRuleExpr(func::SC.ModelicaFunction, functions::Vecto
   length(func.inputs) == d.nInputs || return nothing
   local withDer = Int[]
   for (i, v) in enumerate(func.inputs)
-    (_funcParamIsArray(v) || v.ty isa SC.TYPE_COMPLEX) && return nothing
+    (_funcParamIsArray(v) || (v.ty isa SC.TYPE_COMPLEX && v.ty.isRecord)) && return nothing
     v.ty isa SC.TYPE_REAL && !(i in d.excludedInputs) && push!(withDer, i)
   end
   local k = findfirst(g -> g.name == d.name, functions)
@@ -811,11 +814,27 @@ getPid has none (pid = ModelicaInternal_getpid()).
 """
 function namespaceifyExternalFunction(expr::Expr)::Expr
   if expr.head === :(=)
-    local callExpr = last(expr.args)
-    return Expr(:(=), expr.args[1], Expr(:call, _externalFunction(callExpr.args[1]), _externalPtrArgs(callExpr.args[2:end])...))
+    return Expr(:(=), expr.args[1], _externalCall(last(expr.args)))
   end
   expr.head === :call || error("namespaceifyExternalFunction: not a call: $(expr)")
-  return Expr(:call, _externalFunction(expr.args[1]), _externalPtrArgs(expr.args[2:end])...)
+  return _externalCall(expr)
+end
+
+"""
+The call of an external C function. An MSL CombiTimeTable's value and next event calls get the
+table's reference, through _combiTimeTableGet and _combiTimeTableNext (mtkExternals.jl): they keep
+its C object's event interval in step with the variables of the call.
+"""
+function _externalCall(callExpr::Expr)::Expr
+  local name = callExpr.args[1]
+  local f = _externalFunction(name)
+  local args = callExpr.args[2:end]
+  local nextName::Symbol = CodeGeneration._COMBI_TIME_TABLE_NEXT
+  if !isempty(args) && (name in CodeGeneration._COMBI_TIME_TABLE_VALUES || name === nextName)
+    local wrapper = name === nextName ? :_combiTimeTableNext : :_combiTimeTableGet
+    return Expr(:call, :(OMBackend.CodeGeneration.$wrapper), f, args[1], _externalPtrArgs(args[2:end])...)
+  end
+  return Expr(:call, f, _externalPtrArgs(args)...)
 end
 
 #= ==================================================================================== =#

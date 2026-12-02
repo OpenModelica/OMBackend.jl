@@ -68,14 +68,24 @@ function _settle!(du::AbstractVector, a::AbstractVector, u::AbstractVector, p::A
   empty!(p.state.whenMemo)
   local rel0::Vector{Bool} = copy(p.rel); local d0::Vector{Float64} = copy(p.d)
   local flips::BitVector = falses(length(rel0))
+  fill!(p.state.whenFired, false)
+  local quiet::Bool = false
   for pass::Int in 1:50
     local relBefore::Vector{Bool} = copy(p.rel); local dBefore::Vector{Float64} = copy(p.d)
     local rBefore::Vector{Float64} = copy(p.ureinit); local wBefore::Vector{Bool} = copy(p.wnew)
     local eBefore::Vector{Float64} = copy(p.evv)
+    p.state.deferred = false
+    p.state.quiet = quiet; quiet = false
     c.equations!(du, a, u, p, t, NO_CROSSINGS, true, fire)
     c.whens!(du, a, u, p, t, NO_CROSSINGS, true, fire)
-    (relBefore == p.rel && dBefore == p.d && rBefore == p.ureinit && wBefore == p.wnew && eBefore == p.evv) &&
-      return true
+    if relBefore == p.rel && dBefore == p.d && rBefore == p.ureinit && wBefore == p.wnew && eBefore == p.evv
+      p.state.deferred || return true
+      #= a when held back for another's body (`_whenDependencies`): the pass changed nothing, what that body wrote has
+         reached its condition; it runs in the next pass. Held back there too, by whens that wait for each other
+         through their bodies: the next pass runs them all =#
+      p.state.quiet && fill!(p.state.whenFired, true)
+      quiet = true
+    end
     pass > 25 && (flips .|= relBefore .!= p.rel)
     pass > 46 && _traceSettlePass(t, pass, (relBefore, dBefore, eBefore, wBefore, rBefore),
                                   (p.rel, p.d, p.evv, p.wnew, p.ureinit))
@@ -99,6 +109,26 @@ function startSolution!(u::AbstractVector, p::ArrayModelParameters, t::Real, fir
   p.ureinit .= u
   p.wcond .= p.wnew
   return true
+end
+
+"""
+    latchInitialized!(u, p, t, dInit) -> Nothing
+
+After the initialization's solution (`startSolution!`), before the event iteration that follows it: the lifted
+clusters' variables back at their initialized values `dInit`, and the when-conditions' latches taken on them. The
+solution's sweeps run the clusters with pre() the initialized values (`initialAlgorithms!`): the iteration's first pass.
+A when whose condition that pass turns true then fires in the iteration, as in OpenModelica (CDL VariablePulse's
+`when trigger then y = u` on `trigger = pre(greThr.y)`: the latch took true, and the TriggeredSampler never sampled).
+"""
+function latchInitialized!(u::AbstractVector, p::ArrayModelParameters, t::Real, dInit::Vector{Float64})::Nothing
+  local c::ArrayModelCode = p.code
+  p.d[c.clusterPre] == dInit && return nothing
+  local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
+  p.d[c.clusterPre] .= dInit
+  c.equations!(du, a, u, p, t, NO_CROSSINGS, false)
+  c.whens!(du, a, u, p, t, NO_CROSSINGS, false, false)
+  p.wcond .= p.wnew
+  return nothing
 end
 
 """
@@ -253,15 +283,29 @@ end
 
 The loops' roots at the end of an accepted step, logged (_logRoots!). After an event at that time p holds the roots of
 the event iteration's passes (the states before the reinit with the new discrete values): the right-hand side at the
-state the next step starts from gives the roots the run goes on with.
+state the next step starts from gives the roots the run goes on with. A model with a loop the right-hand side does
+not solve (`loopsOutsideRhs`: no state derivative needs it): the equations at the step, each such loop from its roots
+of the step before, as omc goes from output point to output point. Its roots stayed the start's, and a read of the
+solution started Newton's method from them at every time (Buildings' TDewPoi_TDryBulPhi, pW = exp(...) solved for
+T: from the 219 K of t = 0 the first step at 302 K's pressure went to 14000 K, then to log of a negative number). An
+error of the equations at a trial point there leaves the last step's roots.
 """
 function logStepRoots!(integrator::DiffEqBase.DEIntegrator)::Nothing
   local p::ArrayModelParameters = integrator.p
   local t::Float64 = integrator.t
-  if p.state.leftLimit[1] == t
+  local afterEvent::Bool = p.state.leftLimit[1] == t
+  if afterEvent || p.code.loopsOutsideRhs
     local u::AbstractVector = integrator.u
     local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
-    p.code.equations!(du, a, u, p, t, NO_CROSSINGS, false)
+    if afterEvent
+      p.code.equations!(du, a, u, p, t, NO_CROSSINGS, false)
+    else
+      try
+        p.code.equations!(du, a, u, p, t, NO_CROSSINGS, false)
+      catch err
+        err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      end
+    end
   end
   _logRoots!(p, t)
   return nothing
@@ -594,7 +638,7 @@ end
 The names the model's module binds to the functions of this file: its own code and the callbacks it builds call them
 by these names.
 """
-const _EVENT_FUNCTIONS = (:_settle!, :startSolution!, :eventIteration!, :_terminateReached!, :_eventAt!,
+const _EVENT_FUNCTIONS = (:_settle!, :startSolution!, :latchInitialized!, :eventIteration!, :_terminateReached!, :_eventAt!,
                           :_terminalEvent!, :conditions!, :_startHysteresis!, :logStepRoots!, :_logDiscretes!,
                           :_atSampleInstant, :affectCrossing!, :affectSample!, :_sampleTick, :_nextSampleStop,
                           :_sampleStart!, :_sampleDue, :affect!, :relationsChanged, :_delayLeft!, :_delayJumps!,

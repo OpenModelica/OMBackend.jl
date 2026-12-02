@@ -43,4 +43,15 @@ import OMFrontend
     @test sol(0.4; idxs = :z) == 2.0
     @test sol(1.0; idxs = :z) ≈ 3 + log(2.0) atol = 1e-6
   end
+
+  #= An if-equation decided at compile time (pruneConstantConditions) left its variables irreducible: unknowns
+     guessed 0 where the branch computes them, and the initialization's first residual called the function with
+     that guess (Buildings TableData2DLoadDep: MSL interpolate's "Abscissa table vector values must be increasing"). =#
+  @testset "an if-equation decided at compile time" begin
+    local file = joinpath(@__DIR__, "Models", "LazyBranches.mo")
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("LazyBranches.ConstantCondition", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+    local sc = OMBackend.mtkSimCode(OMBackend.omjlirModel(fm; functionList = OMFrontend.cacheToFunctionList(cache)))
+    @test isempty(sc.ifEquations)
+    @test isempty(sc.irreducibleVariables)
+  end
 end

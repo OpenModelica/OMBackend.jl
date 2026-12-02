@@ -422,6 +422,28 @@ function eliminateIfEqRelays(equations::Vector{Expr};
             parent[keep] = keep
         end
     end
+    #= A component an equation pins to a constant (`0 ~ x - false`: MSL StateGraphRoot's `suspend = false`, read
+       through the ports' `subgraphStatePort.suspend`) is defined by it: its representative a member the demotion
+       made algebraic, where it has one, first in `preferKeep`'s order. A held member kept its dummy der equation as
+       representative, one equation too many (Buildings StageIndex with the arrays kept: the equations' order chose
+       `sta[1]` over the demoted `sta[3]`, ExtraEquationsSystemException). =#
+    local pinned = Set{Symbol}()
+    if !isempty(avoid)
+        foreach(eq -> (s = _constantPinnedSymbol(eq); s === nothing || push!(pinned, s)), non_relay)
+        local rank = Dict{Symbol,Int}(s => i for (i, s) in enumerate(preferKeep))
+        local members = Dict{Symbol,Vector{Symbol}}()
+        for k in keys(parent)
+            push!(get!(Vector{Symbol}, members, getroot(k)), k)
+        end
+        for (r, ms) in members
+            (r in avoid || !any(in(pinned), ms)) && continue
+            local cands = sort(filter(in(avoid), ms); by = m -> (get(rank, m, typemax(Int)), string(m)))
+            isempty(cands) && continue
+            local keep = first(cands)
+            parent[r] = keep
+            parent[keep] = keep
+        end
+    end
     #= A component whose representative is to be avoided and that no other equation reads (it has none once the
        relays are gone; one another equation defines is a representative as before: MSL Digital's auxiliaries)
        re-rooted onto its first other member (by name) that is not. =#
@@ -433,7 +455,7 @@ function eliminateIfEqRelays(equations::Vector{Expr};
             push!(get!(Vector{Symbol}, members, getroot(k)), k)
         end
         for (r, ms) in members
-            (r in avoid && !(r in others)) || continue
+            (r in avoid && !(r in others) && !any(in(pinned), ms)) || continue
             local i = findfirst(m -> !(m in avoid), sort(ms; by = string))
             i === nothing && continue
             local keep = sort(ms; by = string)[i]
@@ -448,6 +470,32 @@ function eliminateIfEqRelays(equations::Vector{Expr};
     end
     resolved = [_substSyms(eq, alias) for eq in non_relay]
     return (resolved, alias)
+end
+
+"""
+The variable an equation `x ~ c`, `c ~ x` or `0 ~ x - c` (`0 ~ c - x`) pins to a constant `c` (literals and
+arithmetic of them: `false`, `-(-false)`), `nothing` for another equation.
+"""
+function _constantPinnedSymbol(@nospecialize(eq))::Union{Nothing, Symbol}
+    local e = _unwrapBlock(eq)
+    (e isa Expr && e.head === :call && length(e.args) == 3 && e.args[1] === :~) || return nothing
+    local (l, r) = (_unwrapBlock(e.args[2]), _unwrapBlock(e.args[3]))
+    if _isZeroLiteral(l) && r isa Expr && r.head === :call && length(r.args) == 3 && r.args[1] === :-
+        (l, r) = (_unwrapBlock(r.args[2]), _unwrapBlock(r.args[3]))
+    end
+    local x = _simpleLeafSymbol(l)
+    x !== nothing && _isConstantExpr(r) && return x
+    x = _simpleLeafSymbol(r)
+    x !== nothing && _isConstantExpr(l) && return x
+    return nothing
+end
+
+"Whether `x` is a literal or arithmetic and logical negation of literals."
+function _isConstantExpr(@nospecialize(x))::Bool
+    x = _unwrapBlock(x)
+    x isa Union{Bool, Number} && return true
+    (x isa Expr && x.head === :call && x.args[1] in (:+, :-, :*, :/, :!)) || return false
+    return all(_isConstantExpr, x.args[2:end])
 end
 
 "The symbols an expression reads, added to `out`."

@@ -55,7 +55,7 @@
 
 """
     DiscreteCluster(names, members, reads, nOperands, nPre, strict, exact, body, atStart, table, coupled = true,
-                    eventOnly = fill(false, length(strict)))
+                    eventOnly = fill(false, length(strict)), preMember = fill(false, length(strict)))
 
 A when-equation evaluated by the event iteration (see the top of the file).
 
@@ -83,6 +83,9 @@ A when-equation evaluated by the event iteration (see the top of the file).
   evaluates it, and its crossing is not located. Located, an Integer's
   round-off within a step (3.0000000000000004, a Rosenbrock step mixes rows)
   flipped `mod(n, 2) == 1` and back: an edge() of it fired at every step.
+- `preMember`: per relation, whether it reads pre() of a member (CDL Integers.Change's `up = u > pre(u)`): its
+  crossing function reads pre(m) as m in the state, which is pre(m) only until the body writes m. The mixed system keeps
+  it at its value from before the body's write (`_solveMixedSystem!`).
 """
 mutable struct DiscreteCluster
   names::Vector{String}
@@ -97,6 +100,7 @@ mutable struct DiscreteCluster
   table::Bool
   coupled::Bool
   eventOnly::Vector{Bool}
+  preMember::Vector{Bool}
   values::Any                # (u, p, t) -> all reads, for the problem's system
   crossings!::Any            # (out, u, p, t): per relation its crossing function and scale
   zs::Vector{Float64}        # the output of crossings!
@@ -110,9 +114,9 @@ mutable struct DiscreteCluster
 end
 
 DiscreteCluster(names, members, reads, nOperands, nPre, strict, exact, body, atStart, table, coupled = true,
-                eventOnly = fill(false, length(strict))) =
+                eventOnly = fill(false, length(strict)), preMember = fill(false, length(strict))) =
   DiscreteCluster(names, members, reads, nOperands, nPre, strict, exact, body, atStart, table, coupled, eventOnly,
-                  nothing, nothing, zeros(2 * length(strict)), Int[], fill(false, length(strict)),
+                  preMember, nothing, nothing, zeros(2 * length(strict)), Int[], fill(false, length(strict)),
                   zeros(Int8, length(strict)), fill(NaN, length(strict)), fill(1.0, length(strict)),
                   fill(Inf, length(strict)), fill(NaN, length(members)))
 
@@ -204,7 +208,10 @@ function _shiftCrossings!(out, zs::Vector{Float64}, rel::Vector{Bool}, exact::Ve
       out[k] = eventOnly[k] ? 1.0 : zs[2k - 1]
       continue
     end
-    peak[k] = max(peak[k], abs(zs[2k - 1]) / max(abs(zs[2k]), 1.0))
+    local scale::Float64 = max(abs(zs[2k]), 1.0)
+    peak[k] = max(peak[k], abs(zs[2k - 1]) / scale)
+    #= Past the whole band on its own side it no longer hovers (`_hover!`): H again. =#
+    band[k] > 1.0 && (rel[k] ? -zs[2k - 1] : zs[2k - 1]) > _HOVER_BAND * H * scale && (band[k] = 1.0)
     out[k] = zs[2k - 1] + H * band[k] * zs[2k] * (1 - 2 * rel[k])
   end
   return nothing
@@ -227,8 +234,13 @@ back and forth: MSL OpenerWithArc's arc-out relation `abs(i) <= abs(v)*Goff`
 compares the two sides of its arc-off equation `i = Goff*v` (v an algebraic
 unknown of the DAE), an event every 0.25 ms (MSL IMC_YDarc: 46 000 to 2 s).
 OpenModelica solves the algebraic operands of its relations from the states.
-Leaving the band, at its edge, the relation is past half of it: H again.
-Decided by the relation's own values, not by what it reads: the tolerance for
+Leaving the band, at its edge, the relation is past half of it: H again; so
+too past the whole band on its own side (`_shiftCrossings!`): Buildings
+VDI6007 TestCase11's hysteresis `u > uHigh` (uHigh = 1e-7) hovered at night
+with the controller's output at 0, flipped at the morning's setpoint step and
+kept the band (1e-6) through the day's output of 0.9; in the evening, under
+`u < uLow` (uLow = -1e-7), it held true and the hysteresis switched back and
+forth at one instant. Decided by the relation's own values, not by what it reads: the tolerance for
 every relation reading an algebraic unknown delayed a timer's output on its
 threshold by the band (MSL Thyristor1Pulse_R fired 2e-4 s late at the default
 tolerance) and RobotR3 FullRobot's `time >= path.endTime + swingTime`.
@@ -507,6 +519,11 @@ function _solveMixedSystem!(c::DiscreteCluster, integrator, pre, relPre, reinit)
     c.coupled && (_staleResolve!(integrator, reinit) || return changed)
     local before = copy(c.rel)
     _update!(c, integrator)
+    #= pre() of a member is fixed (MLS 8.6); its relation read the member just written: `u > pre(u)` turned false
+       before a when read it (CDL Integers.Change's up, `when up` never fired). =#
+    for k in eachindex(c.rel)
+      c.preMember[k] && (c.rel[k] = before[k])
+    end
     flipped .|= before .!= c.rel
   end
   @warn "[events] the discretes $(join(c.names, ", ")) did not settle at t = $(integrator.t); " *

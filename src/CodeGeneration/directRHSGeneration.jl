@@ -188,7 +188,13 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
   # Resolve parameter values first: _buildStateVector substitutes symbolic
   # parameter references in initial conditions, and an empty system needs
   # only them.
-  local resolvedParams::Dict{String, Float64} = _resolveParamValues(pars; used = Set{String}(variableName.(params)))
+  #= Not refused: a parameter bound to one the initialization computes (assigned or free), which follows it
+     (`follow!`, below). From the root's start value its binding may give no finite number: Buildings'
+     TableData2DLoadDep scales by 1 / P_nominal, P_nominal = interpolate(PLR, PInt_nominal, 1), PInt_nominal
+     (fixed = false) from an external table in an initial equation, 0.0 before. =#
+  local followers = last(_dependentParameterNames(pars, union(Set{String}(assignedParameters), Set{String}(freeParameters))))
+  local resolvedParams::Dict{String, Float64} =
+    _resolveParamValues(pars; used = setdiff(Set{String}(variableName.(params)), followers))
   #= Parameters an initialization equation defines (fixed = false): assigned
      from u at the initial state (in the DAE init solve, at each evaluation).
      A row may read another assigned parameter: evaluating again settles a
@@ -207,6 +213,11 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
   local dependents = _parameterDependents(pars, params,
                                           union(assignedNames, OrderedSet{String}(variableName(params[k]) for k in freeIdx));
                                           resolvedParams=resolvedParams)
+  #= A follower of the system without a finite value that no dependent row computes would be 0.0: refused. =#
+  local computed = dependents === nothing ? Set{String}() : Set{String}(variableName(params[k]) for k in dependents[2])
+  local orphans = String[nm for nm in (variableName(p) for p in params)
+                         if nm in followers && !isfinite(get(resolvedParams, nm, NaN)) && !(nm in computed)]
+  isempty(orphans) || OMBackend.unsupported("parameters that do not resolve to finite numbers", join(orphans, ", "))
   isempty(setdiff(freeParameters, variableName.(params))) ||
     @debug "DirectRHS: free parameters not among the system's: $(setdiff(freeParameters, variableName.(params)))"
   local unknownParamNames::OrderedSet{String} = union(assignedNames, OrderedSet{String}(variableName(params[k]) for k in freeIdx),
@@ -290,7 +301,20 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
                                 hardInitialValues=hardInitialValues,
                                 observedEquations=observedEquations)
   local p_vec = _buildParamVector(params, pars; resolvedParams=resolvedParams)
-  _evaluateDiscreteInitialRows!(u0, reducedSystem, states, params, p_vec, Float64(tspan[1]), valuesMayDiffer)
+  #= The followers from the roots' start values, as the entry probes and the Jacobian's read them (with free roots
+     only, no assignment runs before those). =#
+  if follow! !== nothing
+    try
+      follow!(p_vec)
+    catch e
+      OMBackend._fallback(e, :followAtEntry)
+    end
+  end
+  #= A discrete's initial row reading a follower without a finite value from the start values: the row is evaluated
+     once, here, before the initialization assigns the root. =#
+  local unsettled = Set{String}(nm for nm in followers if !isfinite(get(resolvedParams, nm, NaN)))
+  _evaluateDiscreteInitialRows!(u0, reducedSystem, states, params, p_vec, Float64(tspan[1]), valuesMayDiffer;
+                                unsettled = unsettled)
   #= A run with other tunable parameter values (DAE_REINIT, below). =#
   local (resolvedAt, entryAt, followTunable!) =
     _runEntry(reducedSystem; states, params, pars, finalInitialValues, systemGuesses, resolvedParams,
@@ -727,7 +751,8 @@ tNext stayed 0, the weather file's time a year ahead. Evaluated on the entry sta
 again until none changes (tNext reads k).
 """
 function _evaluateDiscreteInitialRows!(u0::Vector{Float64}, reducedSystem, states, params, p_vec::Vector{Float64},
-                                       t0::Float64, discreteNames::AbstractSet{String})::Vector{Float64}
+                                       t0::Float64, discreteNames::AbstractSet{String};
+                                       unsettled::AbstractSet{String} = Set{String}())::Vector{Float64}
   local stateIdx::Dict{String, Int} = Dict{String, Int}(variableName(st) => i for (i, st) in enumerate(states))
   local idxs = Int[]
   local exprs = Any[]
@@ -743,6 +768,12 @@ function _evaluateDiscreteInitialRows!(u0::Vector{Float64}, reducedSystem, state
   local iv = ModelingToolkit.get_iv(reducedSystem)
   local keep = _inlineObservedRows!(exprs, reducedSystem, states, params, iv)
   isempty(keep) && return u0
+  if !isempty(unsettled)
+    local reads = String[nm for r in keep for nm in (variableName(v) for v in Symbolics.get_variables(exprs[r]))
+                         if nm in unsettled]
+    isempty(reads) || OMBackend.unsupported("a discrete's initial equation reading a parameter the initialization computes",
+                                            join(unique(reads), ", "))
+  end
   local rows = try
     _exprToRTGFunction(Symbolics.build_function(exprs[keep], states, params, iv; expression = Val{true})[1])
   catch e
@@ -848,7 +879,9 @@ function _runEntry(reducedSystem; states, params, pars, finalInitialValues, syst
                                      if nm in entryParams && !(nm in unknownParamNames) &&
                                         _tryToFloat64(get(parsByName, nm, nothing)) !== nothing]
   local entryPars::Vector{Tuple{Any, Any, String}} = Tuple{Any, Any, String}[(k, v, variableName(k)) for (k, v) in pars if variableName(k) in entryParams]
-  local used = Set{String}(paramNames)
+  #= Those the initialization computes and their followers (unknownParamNames) are not refused, as in
+     buildDirectRHSProblem. =#
+  local used = Set{String}(nm for nm in paramNames if !(nm in unknownParamNames))
   local resolvedAt = pv -> begin
     local changed = Dict{String, Float64}(nm => Float64(pv[k]) for (nm, k) in valueIdx
                                           if Float64(pv[k]) != get(resolvedParams, nm, nothing))
@@ -1168,27 +1201,22 @@ end
 
 
 """
-Parameters whose binding reads `roots` (directly or through other such
-parameters): `spring.spring.c = spring.c` for the free spring.c of the MSL
-InitSpringConstant. _buildParamVector resolved them from the roots' start
-values; a root the initialization changes must carry them along. Returns
-`(depFunc, depIdxs, depNames)` with `depFunc(p)` the values of `p[depIdxs]`
-from the roots in `p` and `depNames` every dependent (in `params` or not),
-or nothing. A dependent that still reads a name outside `params` after
-substitution is left out.
+    _dependentParameterNames(pars, roots) -> (valByName, deps)
+
+The bindings of `pars` by name (unwrapped), and the names of those whose binding reads one of `roots`, directly or
+through other such parameters.
 """
-function _parameterDependents(pars, params, roots::AbstractSet{String};
-                              resolvedParams::Union{Dict{String,Float64},Nothing}=nothing)
-  isempty(roots) && return nothing
+function _dependentParameterNames(pars, roots::AbstractSet{String})::Tuple{OrderedDict{String, Any}, OrderedSet{String}}
   local valByName = OrderedDict{String, Any}()
   for (k, v) in pars
     valByName[variableName(k)] = v isa Symbolics.Num ? Symbolics.unwrap(v) : v
   end
+  local deps = OrderedSet{String}()
+  isempty(roots) && return (valByName, deps)
   local reads = Dict{String, Vector{String}}(
     name => (v isa Number ? String[] :
              String[nm for nm in (variableName(x) for x in Symbolics.get_variables(v)) if nm !== nothing])
     for (name, v) in valByName)
-  local deps = OrderedSet{String}()
   local grew = true
   while grew
     grew = false
@@ -1199,6 +1227,24 @@ function _parameterDependents(pars, params, roots::AbstractSet{String};
       grew = true
     end
   end
+  return (valByName, deps)
+end
+
+"""
+Parameters whose binding reads `roots` (directly or through other such
+parameters): `spring.spring.c = spring.c` for the free spring.c of the MSL
+InitSpringConstant. _buildParamVector resolved them from the roots' start
+values (or left them at 0.0 where those give no finite number); a root the
+initialization changes must carry them along. Returns
+`(depFunc, depIdxs, depNames)` with `depFunc(p)` the values of `p[depIdxs]`
+from the roots in `p` and `depNames` every dependent (in `params` or not),
+or nothing. A dependent that still reads a name outside `params` after
+substitution is left out.
+"""
+function _parameterDependents(pars, params, roots::AbstractSet{String};
+                              resolvedParams::Union{Dict{String,Float64},Nothing}=nothing)
+  isempty(roots) && return nothing
+  local (valByName, deps) = _dependentParameterNames(pars, roots)
   isempty(deps) && return nothing
   local paramIdx::Dict{String, Int} = Dict{String, Int}(variableName(p) => i for (i, p) in enumerate(params))
   #= Each dependent in terms of the roots and the parameters that stay: other

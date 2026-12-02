@@ -91,7 +91,11 @@ function expToJuliaBoolMTK(cond::SC.Exp, simCode::SC.SIM_CODE; cachedChange::Boo
       local arg = only(cond.args)
       cond.name === :noEvent && return expToJuliaBoolMTK(arg, simCode; cachedChange)
       local curr = expToJuliaBoolMTK(arg, simCode; cachedChange)
-      local prev = _preValueLookup(arg, simCode; cachedChange)
+      #= An expression on time: its value at the step's start, the left limit of a time event (CDL TrueFalseHold's
+         `edge(time >= pre(entryTimeTrue) + trueHoldDuration)`; as pre() of its references only, the expression
+         itself, and the hold never ended). =#
+      local prev = (!(arg isa SC.EXP_CREF) && "time" in SC.allCrefNames(arg)) ? :(let t = integrator.tprev; $(curr) end) :
+                   _preValueLookup(arg, simCode; cachedChange)
       #= `!= 0`: a Boolean discrete is a Float64 (0.0/1.0) in the state vector =#
       return cond.name === :change ? :(($(curr)) != ($(prev))) : :((($(curr)) != 0) && !((($(prev)) != 0)))
     end
@@ -434,12 +438,24 @@ end
 
 """
 The condition of a noEvent if-expression as ifelse takes it: a Bool, or a symbolic Bool. A
-Boolean the backend holds as a Real (0 or 1: MSL ElastoGap's `contact`) is true above 1/2.
+Boolean the backend holds as a Real (0 or 1: MSL ElastoGap's `contact`) is true above 1/2, and so
+is the arithmetic of the logical operators (`a or b` is `a + b - a * b`, `expToJuliaExpMTK` of
+`LBINARY`): SymbolicUtils types `Bool + Bool` as a Bool, but rebuilt by a substitution
+(ModelingToolkit's `full_equations`) the term is an Int and ifelse refuses it ("Condition of
+`ifelse` must be a `Bool`": Buildings' `noEvent(if u > 1e-6 or u < -1e-6 then ...)`, 15 models).
 """
 _noEventCondition(c::Bool)::Bool = c
 _noEventCondition(c::Number)::Bool = !iszero(c)
-_noEventCondition(c::Symbolics.Num) = SymbolicUtils.symtype(Symbolics.unwrap(c)) <: Bool ? c : c > 0.5
-_noEventCondition(c::SymbolicUtils.BasicSymbolic) = SymbolicUtils.symtype(c) <: Bool ? c : c > 0.5
+_noEventCondition(c::Symbolics.Num) = _isSymbolicBool(Symbolics.unwrap(c)) ? c : c > 0.5
+_noEventCondition(c::SymbolicUtils.BasicSymbolic) = _isSymbolicBool(c) ? c : c > 0.5
+
+"Whether `x` is a Bool that stays one when rebuilt: a variable or a comparison, a logical operation."
+function _isSymbolicBool(x::SymbolicUtils.BasicSymbolic)::Bool
+  SymbolicUtils.symtype(x) <: Bool || return false
+  SymbolicUtils.iscall(x) || return true
+  return SymbolicUtils.operation(x) in (<, >, <=, >=, ==, !=, !, &, |, xor)
+end
+_isSymbolicBool(::Any)::Bool = false
 
 expToJuliaExpMTK(e::SC.CAST, simCode::SC.SIM_CODE)::Expr = quote $(generateCastExpressionMTK(e.ty, e.exp, simCode)) end
 
@@ -908,6 +924,14 @@ function handleArrayExp(e::SC.ARRAY_EXP, simCode::SC.SIM_CODE)::Expr
   end
   if values !== nothing
     length(dims) >= 2 || return quote $[values...] end
+    #= no rows (`fill(0.0, 0, 2)`: a table argument without rows, in the data of Buildings' weather reader and file
+       readers): the empty array of its dimensions; `first` of no rows was a BoundsError, and the model did not
+       translate =#
+    if isempty(values)
+      local element::Type = !(e.ty isa SC.TYPE_ARRAY) ? Float64 : e.ty.elementType isa SC.TYPE_INTEGER ? Int :
+                            e.ty.elementType isa SC.TYPE_BOOL ? Bool : Float64
+      return quote $(zeros(element, Int[max(d, 0) for d in dims]...)) end
+    end
     local arr = ndims(first(values)) >= 2 ? stack(values; dims = 1) : Matrix(transpose(stack(values)))
     return quote $(arr) end
   end
@@ -941,8 +965,9 @@ the other branch into the result, MSL ContinuousMean's `noEvent(if time >= t_0 +
 in the equations (the initialization has its own), `homotopy` as the blend in λ where the
 continuation acts (`HOMOTOPY_BLEND`), `Integer` of an enumeration the identity (it is its
 index already), `sample` in a when body whether the instant is a tick (`if sampleTrigger` at
-`when {occ, sampleTrigger}`); another by its implementation (MODELICA_BUILTIN_FUNCTIONS) or its
-name.
+`when {occ, sampleTrigger}`), `edge(v)` and `change(v)` there against pre(v) (CDL TrueFalseHold's
+`entryTimeTrue = if edge(y) then time else pre(entryTimeTrue)`: the stub outside a body, false, kept
+it at the start); another by its implementation (MODELICA_BUILTIN_FUNCTIONS) or its name.
 """
 function _builtinCallMTK(e::SC.CALL, simCode::SC.SIM_CODE)::Expr
   local lower = (@nospecialize(x::SC.Exp)) -> expToJuliaExpMTK(x, simCode)
@@ -966,6 +991,10 @@ function _builtinCallMTK(e::SC.CALL, simCode::SC.SIM_CODE)::Expr
     return lower(e.args[1])
   elseif name === :sample && PRE_FROM_SNAPSHOT[]
     return :(OMBackend.CodeGeneration._isSampleInstant(integrator.t, $(lower(e.args[1])), $(lower(e.args[2]))))
+  elseif name in (:edge, :change) && PRE_FROM_SNAPSHOT[] && length(e.args) == 1
+    local now = lower(e.args[1])
+    local before::Expr = _preExpr(e.args[1], simCode)
+    return name === :edge ? :((($now) != 0) && !(($before) != 0)) : :(($now) != ($before))
   elseif name === :String
     #= a String parameter's binding (createStringParameterAssignments): the argument types
        from the expressions, not from the values =#

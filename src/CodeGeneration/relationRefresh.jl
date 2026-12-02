@@ -735,6 +735,41 @@ function _needsIteration(e::EventIteration, integrator)
   return any(d -> _holds(d, integrator), e.discreteWhens)
 end
 
+"Per integrator: the time of an instant and the sample whens' affects that ran at it (`_tickRan!`)."
+const _INSTANT_TICKS = WeakKeyDict{Any, Tuple{Float64, Vector{Any}}}()
+
+"""
+A sample when's affect ran at this instant (codeGen.jl `_periodicWhen`, a body `_rerunnableTick` allows): the event
+iteration runs it again where what it reads changed (`_rerunTicks!`).
+"""
+function _tickRan!(integrator, @nospecialize(affect!))::Nothing
+  ismutable(integrator) || return nothing
+  local entry = get(_INSTANT_TICKS, integrator, nothing)
+  if entry === nothing || entry[1] != integrator.t
+    _INSTANT_TICKS[integrator] = (Float64(integrator.t), Any[affect!])
+  else
+    any(a -> a === affect!, entry[2]) || push!(entry[2], affect!)
+  end
+  return nothing
+end
+
+"""
+The sample whens' affects that ran at this instant, again, in their order: whether one changed the state. Their
+PeriodicCallbacks run before the event iteration, each on the state the ones before it left (MLS 8.6: the equations
+of an instant hold together). G36 TrimAndRespond's unit delay took its input `u_internal = u` before the sampler of
+the same tick changed the request count u reads (omc 115, 130 here). pre() is the instant's (instantPre).
+"""
+function _rerunTicks!(integrator)::Bool
+  ismutable(integrator) || return false
+  local entry = get(_INSTANT_TICKS, integrator, nothing)
+  (entry === nothing || entry[1] != integrator.t) && return false
+  local before::AbstractVector = copy(integrator.u)
+  for a in copy(entry[2])
+    a(integrator)
+  end
+  return !isequal(before, integrator.u)
+end
+
 """
 Phases 1 and 2 of a sweep (see the top of the file); the first of an
 instant reads pre() from the state before it (instantPre). Whether
@@ -783,6 +818,10 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
   local moves::Int = 0
   local evaluatedAt::Vector{Int} = zeros(Int, length(e.clusters))
   local wrote::Vector{Bool} = fill(false, length(e.clusters))
+  #= Per discrete when: the state after its body last ran in this sweep (nothing: it has not fired), and whether no
+     other when assigns what it assigns. =#
+  local ranOn::Vector{Union{Nothing, AbstractVector}} = fill(nothing, length(e.discreteWhens))
+  local single::Union{Nothing, Vector{Bool}} = nothing
   for _ in 1:e.limit
     local stale::Bool = false       # the algebraic unknowns, for a coupled cluster or a discrete when next
     local whenStale::Bool = false   # the same after a discrete when, for a coupled cluster next
@@ -792,6 +831,8 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
     for a in e.relationWhens
       _whenFire!(a, integrator, pre) && (changed = true; stale = true; relationFired = true; moves += 1)
     end
+    #= The sample whens that ticked at this instant, again on the state now (`_rerunTicks!`). =#
+    _rerunTicks!(integrator) && (changed = true; fired = whenStale = true; moves += 1)
     for item in e.order
       if item > 0
         local c::DiscreteCluster = e.clusters[item]
@@ -808,10 +849,27 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
       else
         local d::DiscreteWhenAffect = e.discreteWhens[-item]
         stale && (_staleResolve!(integrator, e.reinit); stale = whenStale = false; moves += 1)
-        _holdsInSweep(d, integrator) || continue
+        if !_holdsInSweep(d, integrator)
+          #= It fired in an earlier pass of this sweep and the state changed since: its body again, with the same
+             pre() and without its condition (its edge is taken), so its equation holds with the instant's values
+             (MLS 8.6). A pass runs a cluster once: Buildings StageCompletion's latch `when {clr, u}` fired on u
+             with the clr of the cluster before the other latch, which the same change cleared, and stayed false
+             (omc, which sorts the equations: true). Not where another when assigns its variables: an algorithm's
+             whens run as its statements do. =#
+          local last::Union{Nothing, AbstractVector} = ranOn[-item]
+          (last === nothing || isequal(integrator.u, last)) && continue
+          single === nothing && (single = _singleWriters(e.discreteWhens))
+          single[-item] || continue
+          local stale0::AbstractVector = copy(integrator.u)
+          d.affect!(integrator, pre)
+          ranOn[-item] = copy(integrator.u)
+          isequal(integrator.u, stale0) || (fired = whenStale = true; moves += 1)
+          continue
+        end
         local before::AbstractVector = copy(integrator.u)
         d.affect!(integrator, pre)
         changed = true
+        ranOn[-item] = copy(integrator.u)
         isequal(integrator.u, before) || (fired = whenStale = true; moves += 1)
       end
     end
@@ -835,6 +893,15 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
     fill!(evaluatedAt, moves)
   end
   return changed
+end
+
+"Per discrete when: whether no other when assigns what it assigns (`_sweep!`: only those run their body again)."
+function _singleWriters(whens::Vector{DiscreteWhenAffect})::Vector{Bool}
+  local count::Dict{String, Int} = Dict{String, Int}()
+  for d::DiscreteWhenAffect in whens, w::String in unique(d.writes)
+    count[w] = get(count, w, 0) + 1
+  end
+  return Bool[all(w::String -> count[w] == 1, d.writes) for d::DiscreteWhenAffect in whens]
 end
 
 """
@@ -1014,7 +1081,7 @@ unknowns follow it first, as after a continuous event.
 """
 _terminated(integrator) = integrator.sol.retcode == ModelingToolkit.SciMLBase.ReturnCode.Terminated
 
-function _iterate!(e::EventIteration, integrator, resolve::Bool = false)
+function _iterate!(e::EventIteration, integrator, resolve::Bool = false; endInstant::Bool = true)
   #= The left limit, before the algebraic unknowns follow another callback's
      change, with the clusters' members at their held values (`_putBack!`);
      whether the callbacks before the iteration changed the state. =#
@@ -1024,10 +1091,13 @@ function _iterate!(e::EventIteration, integrator, resolve::Bool = false)
     _iterateInstant!(e, integrator, resolve, !isequal(pre, integrator.u))
   finally
     foreach(c -> _hold!(c, integrator), e.clusters)
-    _endInstant!(integrator)
+    endInstant && _endInstant!(integrator)
   end
   return nothing
 end
+
+"Whether the step that ended at the integrator's time stopped at a tstop: a time event (a sample()'s tick)."
+_atTimeEvent(integrator)::Bool = hasproperty(integrator, :just_hit_tstop) && integrator.just_hit_tstop
 
 function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected::Bool; retried::Bool = false)
   #= The selections of the if-relations' literals below only where nothing
@@ -1124,11 +1194,20 @@ function _initialize!(e::EventIteration, integrator)
   #= A new solve (a re-simulation reuses the callbacks): no instant repeated yet, no degenerate restart. =#
   e.instant[] = (NaN, 0)
   e.stall[] = (NaN, 0)
+  local atInit = copy(integrator.u)
   _initializeRelations!(e, integrator)
+  #= A cluster's start run with initial() false (a lifted cluster's: `pre(member)` the values in u) is the first pass
+     of the iteration after the initialization: the members it changed keep their initialization values in pre() and in
+     the whens' latches. CDL VariablePulse's change detector `trigger = pre(greThr.y)` turned true there; the latch of
+     `when trigger then y = u` took that, and the TriggeredSampler never sampled (OpenModelica: it samples at t = 0). =#
+  local stepped = Int[k for c in e.clusters if c.atStart == 1 for k in c.memberIndex
+                      if k != 0 && !isequal(atInit[k], integrator.u[k])]
   local start = integrator.u
-  if !isempty(moved)
+  if !isempty(moved) || !isempty(stepped)
     start = copy(integrator.u)
-    start[moved] = before[moved]
+    isempty(moved) || (start[moved] = before[moved])
+    start[stepped] = atInit[stepped]
+    instantPre(integrator)
     _INSTANT_PRE[integrator].u = start
   end
   for d in e.discreteWhens
@@ -1395,6 +1474,12 @@ function _cycleGroups(before::Vector{Vector{Int}})::Vector{Int}
 end
 
 """
+A sample() clock's callback. Two of them alone have an event iteration too: a tick's when can read what another of the
+same instant changes (`_rerunTicks!`).
+"""
+_isPeriodic(@nospecialize(cb))::Bool = cb isa DiffEqBase.DiscreteCallback && cb.affect! isa DiffEqCallbacks.PeriodicCallbackAffect
+
+"""
     withRelationRefresh(callbacks, problem, hSym, entries) -> callbacks
 
 Add the event iteration over the buffered relations: the if-equation
@@ -1428,7 +1513,7 @@ function withRelationRefresh(callbacks, problem, hSym::Symbol, entries::Vector)
      gate's inputs, MSL Digital Adder4), and only the iteration solves them again
      before it reads them. =#
   ifRelations === nothing && isempty(relationWhens) && isempty(clusters) && isempty(discreteWhens) &&
-    !_eventsOnAlgebraicUnknowns(problem) && return callbacks
+    !_eventsOnAlgebraicUnknowns(problem) && count(_isPeriodic, kept) < 2 && return callbacks
   local n = (ifRelations === nothing ? 0 : length(ifRelations)) + length(relationWhens) + length(discreteWhens) +
             sum((length(c.rel) + length(c.members) for c in clusters); init = 0)
   local reinit = any(c -> c.table, clusters) ? tableClusterInitAlg() : nothing
@@ -1447,7 +1532,17 @@ function withRelationRefresh(callbacks, problem, hSym::Symbol, entries::Vector)
                                             iteration solves the algebraic variables itself. =#
                                          save_positions = (false, true),
                                          initializealg = ModelingToolkit.SciMLBase.NoInit())
-  return _joinCallbacks(kept..., cb)
+  any(c -> c isa DiffEqBase.DiscreteCallback, kept) || return _joinCallbacks(kept..., cb)
+  #= At a time event the relations first, before the discrete callbacks (a sample()'s when) read them: the
+     relations of a step that ended at the event's time are those of its left limit, and the when read
+     `time >= 1800` false at its tick at 1800 (Buildings Occupants: a BooleanStep's occupancy at a
+     sample(t0, 120), the window's probability 0 where omc and Dymola computed it). The instant stays
+     open: pre() in the callbacks after it is the state before it. =#
+  local before = DiffEqBase.DiscreteCallback((_, _, integrator) -> _atTimeEvent(integrator) && _needsIteration(e, integrator),
+                                             integrator -> _iterate!(e, integrator, false; endInstant = false);
+                                             save_positions = (false, false),
+                                             initializealg = ModelingToolkit.SciMLBase.NoInit())
+  return _joinCallbacks(before, kept..., cb)
 end
 
 """

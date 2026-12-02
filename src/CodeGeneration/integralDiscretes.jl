@@ -73,18 +73,22 @@ function ModelingToolkit.SciMLBase.change_t_via_interpolation!(integrator::Ordin
                                                                modifySaveEndpoint::Type{Val{T}}, h::HeldBack) where {T}
   local general = Tuple{OrdinaryDiffEq.OrdinaryDiffEqCore.ODEIntegrator, Any, Type{Val{T}}, Any}
   local record::Union{Nothing, _InstantPre} = _heldRecord(integrator)
-  if record === nothing || t == integrator.t
+  t == integrator.t &&
+    return invoke(ModelingToolkit.SciMLBase.change_t_via_interpolation!, general, integrator, t, modifySaveEndpoint, h)
+  if record === nothing
     invoke(ModelingToolkit.SciMLBase.change_t_via_interpolation!, general, integrator, t, modifySaveEndpoint, h)
-    return nothing
+  else
+    record.moving = true
+    try
+      invoke(ModelingToolkit.SciMLBase.change_t_via_interpolation!, general, integrator, t, modifySaveEndpoint, h)
+      #= Still moving: no re-initialization ran (an ODE). =#
+      record.moving && _heldBack!(record, integrator)
+    finally
+      record.moving = false
+    end
   end
-  record.moving = true
-  try
-    invoke(ModelingToolkit.SciMLBase.change_t_via_interpolation!, general, integrator, t, modifySaveEndpoint, h)
-    #= Still moving: no re-initialization ran (an ODE). =#
-    record.moving && _heldBack!(record, integrator)
-  finally
-    record.moving = false
-  end
+  #= The algebraic unknowns on their equations at the event's time, with the held discretes back. =#
+  _projectAtEvent!(integrator)
   return nothing
 end
 

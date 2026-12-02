@@ -231,6 +231,10 @@ end
     @test values(:t1) ≈ 15.25
     #= without the equations, R0 reads its default 0: the quaternion of the zero matrix =#
     @test _Ev.StartValues(model.variables, model.functions)(Symbol("Q0[4]")) ≈ -0.5
+    #= a Boolean value as 1 or 0: a relation, its negation (a Boolean parameter's binding; Buildings Movers'
+       `haveWMot_nominal = WMot_nominal > eps` had no value, and the models left the array path) =#
+    local above = _IRM.RELATION(_IRM.CREF(_IRM.ComponentRef(:s1, _IRM.T_REAL()), _IRM.T_REAL()), _IRM.GREATER, _IRM.REAL(1.0), 0)
+    @test _Ev.evaluate(above, values) == 1.0 && _Ev.evaluate(_IRM.LUNARY(_IRM.NOT, above), values) == 0.0
     #= flat values: a matrix product, a record field, an element of an array of a call =#
     local run = _Ev.Interpretation(values)
     local real = (x::Float64) -> _IRM.REAL(x)

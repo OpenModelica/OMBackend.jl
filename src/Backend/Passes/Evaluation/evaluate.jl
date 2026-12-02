@@ -524,12 +524,18 @@ end
     evaluate(e, values) -> Union{Nothing, Float64}
 
 The value of the scalar expression `e`, its references by `values(name)` (`time` is 0);
-`nothing` where it does not evaluate here (an array, an unknown function, an unknown value).
+`nothing` where it does not evaluate here (an array, an unknown function, an unknown value). A Boolean one (a literal,
+a relation, a logical expression: `evaluateCondition`) as 1 or 0: a Boolean parameter's binding (Buildings Movers'
+`haveWMot_nominal = WMot_nominal > eps`, which had no value and was computed at each start).
 """
 function evaluate(@nospecialize(e::IR.Expression), values::StartValues)::Union{Nothing, Float64}
   e isa IR.REAL && return e.value
   e isa IR.INTEGER && return Float64(e.value)
   e isa IR.BOOLEAN && return e.value ? 1.0 : 0.0
+  if e isa Union{IR.RELATION, IR.LBINARY, IR.LUNARY}
+    local holds::Union{Nothing, Bool} = evaluateCondition(e, values)
+    return holds === nothing ? nothing : holds ? 1.0 : 0.0
+  end
   e isa IR.ENUM_LITERAL && return Float64(e.index)
   if e isa IR.CREF
     e.cref.name === :time && return 0.0

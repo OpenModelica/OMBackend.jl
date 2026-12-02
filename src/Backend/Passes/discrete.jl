@@ -596,11 +596,18 @@ function changeOfPreCondition(held::Vector{IR.CREF})::IR.Expression
                IR.Expression[changeCall(builtinCall(:pre, IR.Expression[h], IR.T_BOOLEAN())) for h in held])
 end
 
+"Whether a relation in `e` reads pre() (`u > pre(u)`)."
+relationReadsPre(@nospecialize(e::IR.Expression))::Bool =
+  IR.anyExp((@nospecialize(x::IR.Expression)) -> x isa IR.RELATION &&
+              IR.anyExp((@nospecialize(y::IR.Expression)) -> IR.isBuiltinCall(y, :pre), x), e)
+
 """
 One cluster of coupled discrete equations as a when-cluster: in topological order, the
 siblings read outside `pre()` inlined, an initial when-equation (`pre(member)` its start value,
 `initial()` true) and a when-equation on `change()` of the cluster's relations with a
-continuous operand (`initial()` false). A cluster without an event source stays equations,
+continuous operand (`initial()` kept: false after the initialization; the array code runs the cluster in its
+initialization too, where it is true: Buildings DisableDedicated's `clr = if initial() then false else edge(u)`, read
+false there, cleared the latch it starts). A cluster without an event source stays equations,
 but one with `edge()` or `change()` and a latch whose `pre()` reads come back (StateGraph's
 `localActive = pre(newActive)` through a Parallel): the event iteration evaluates a lifted
 cluster at every pass of every event.
@@ -629,7 +636,9 @@ function emitCluster!(out::Vector{IR.Equation}, cluster::Vector{Symbol}, candida
     push!(relations, rel)
   end
   local held = isempty(relations) ? preReads(body) : IR.CREF[]
-  local eventCalls = isempty(relations) && any(b -> callsAnyOf(b[2], (:edge, :change)), body)
+  #= A relation on pre() is an edge() or change() too: CDL Integers.Change's `up = u > pre(u)` of an Integer from a
+     table, left an equation, read pre(u) as u (false throughout). =#
+  local eventCalls = isempty(relations) && any(b -> callsAnyOf(b[2], (:edge, :change)) || relationReadsPre(b[2]), body)
   if isempty(relations) && !eventCalls && (isempty(held) || !preReadsCloseLoop(held, members, candidates, otherRefs, canon))
     foreach(n -> push!(out, candidates[n].equation), cluster)
     return nothing
@@ -637,7 +646,7 @@ function emitCluster!(out::Vector{IR.Equation}, cluster::Vector{Symbol}, candida
   local condition = isempty(relations) ? changeOfPreCondition(held) : changeCondition(relations)
   local folded = isempty(initialPre) ? members : union(members, initialPre)
   local initBody = IR.Statement[IR.ASSIGNMENT(lhs, replaceInitial(foldPreOfMembers(r, folded, starts), true), s) for (lhs, r, s) in body]
-  local runBody = IR.Statement[IR.ASSIGNMENT(lhs, replaceInitial(r, false), s) for (lhs, r, s) in body]
+  local runBody = IR.Statement[IR.ASSIGNMENT(lhs, r, s) for (lhs, r, s) in body]
   local source = body[1][3]
   push!(out, initialWhen(initBody, source))
   push!(out, IR.WHEN_EQUATION([IR.WhenBranch(IR.Expression[condition], false, false, runBody)], IR.REGULAR_WHEN, source,

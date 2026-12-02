@@ -99,8 +99,40 @@ function substituted(e::ASUB, rs::Replacements)::Union{Nothing, Exp}
     r === nothing || return replacementExp(r)
   end
   local r = get(rs, base, nothing)
-  r === nothing && return nothing
+  r === nothing && return elementsSubstituted(e, rs)
   return negatedIf(ASUB(r.ref, Exp[substitute(s, rs) for s in e.subs]), r.negated)
+end
+
+"""
+A vector read by a scalar subscript that is not a literal, its elements replaced one by one (each its own
+replacement): the vector of the elements' references, each its replacement or itself (a variable of its own, as
+`elementsBySubscript` names it), subscripted; the code generation selects among variables (`_variableSelectionExpr`).
+Buildings CDL Routing.BooleanExtractor's `y = u[min(nin, max(1, index))]` with `u[1..3]` connected to other signals:
+the read kept the eliminated vector `u` (a reference to no variable). `nothing` where no element is replaced, or
+where one is replaced by an expression or a negated reference (no variable to select).
+"""
+function elementsSubstituted(e::ASUB, rs::Replacements)::Union{Nothing, Exp}
+  local ty = e.exp.ty
+  (length(e.subs) == 1 && ty isa TYPE_ARRAY && length(ty.dims) == 1) || return nothing
+  local sub = only(e.subs)
+  (sub isa Union{ICONST, WHOLE_DIMENSION, RANGE, ARRAY_EXP} || typeOf(sub) isa TYPE_ARRAY) && return nothing
+  local cref = (e.exp::EXP_CREF).cref
+  local elements = Exp[]
+  local any = false
+  for k in 1:only(ty.dims)
+    local key = elementKey(cref, Int[k])
+    local rk = get(rs, key, nothing)
+    if rk === nothing
+      local ref = cref.ref === nothing ? nothing : IR.elementCref(cref.ref, Int[k])
+      push!(elements, EXP_CREF(SimCref(Symbol(key), Int[], ref), ty.elementType))
+    else
+      (rk.negated || !(rk.ref isa EXP_CREF)) && return nothing
+      any = true
+      push!(elements, rk.ref)
+    end
+  end
+  any || return nothing
+  return ASUB(ARRAY_EXP(ty, true, elements), Exp[substitute(sub, rs)])
 end
 
 function substituted(e::DER, rs::Replacements)::Union{Nothing, Exp}

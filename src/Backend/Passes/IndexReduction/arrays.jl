@@ -228,7 +228,8 @@ sides of a scalar equation are plain (`isPlain`), by the equation (its identity)
 equations (`Evaluation.RowSource`). `nothing`: every equation written. `shared`: the elements and element variables
 the views of one reduction share (`ElementCache`). An object of its own (mutable, its fields constant): passed to a
 call chosen at run time (an equation's kind, a closure) an immutable one of 11 fields was copied to the heap at each
-(a heated rod: 1.2 KB a cell).
+(a heated rod: 1.2 KB a cell). `known`: the arrays that are parameters or constants with a value before the
+simulation (not `fixed = false`): an equation may read one by a subscript known at run time only (`danglingReference`).
 """
 mutable struct Elements
   const elements::Dict{Symbol, Vector{Symbol}}
@@ -242,6 +243,7 @@ mutable struct Elements
   const rows::Union{Nothing, EquationShapes}
   const lazy::IdDict{IR.Equation, Union{Nothing, LazyBody}}
   const shared::Union{Nothing, ElementCache}
+  const known::Set{Symbol}
 end
 
 "The reference of the element `name` of `E` as the scalarized model names it (its array's `ArrayElements`)."
@@ -425,7 +427,10 @@ function elements(variables::IR.VariableSet; passesFollow::Bool = false,
                      shared === nothing ? IdDict{Vector{IR.CrefPart}, Symbol}() : shared.arrayNames,
                      IdDict{IR.Equation, Tuple{Bool, Bool}}(), rows,
                      (passesFollow || shared === nothing) ? IdDict{IR.Equation, Union{Nothing, LazyBody}}() : shared.lazy,
-                     passesFollow ? nothing : shared)
+                     passesFollow ? nothing : shared,
+                     Set{Symbol}(v.name for v in variables
+                                 if v.ty isa IR.T_ARRAY && v.kind isa Union{IR.PARAMETER, IR.CONSTANT} &&
+                                    !(v.attributes.fixed isa IR.BOOLEAN && !v.attributes.fixed.value)))
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   #= room for the elements (the table grown an element at a time: 11 of 41 MiB of a heated rod's view) =#
   sizehint!(E.array, sum(elementCountHint, variables; init = 0))
@@ -556,7 +561,7 @@ made of), a new `Elements`; `E` not changed. NotHandled for an added array that 
 """
 function extendedElements(E::Elements, added::Vector{IR.Variable}, variables::IR.VariableSet)::Elements
   local out = Elements(copy(E.elements), copy(E.sizes), copy(E.array), copy(E.arrays), E.structural, E.passesFollow,
-                       E.arrayNames, E.plain, E.rows, E.lazy, E.shared)
+                       E.arrayNames, E.plain, E.rows, E.lazy, E.shared, E.known)
   local derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}} = Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}[]
   for v in added
     v.ty isa IR.T_ARRAY || continue
@@ -743,14 +748,20 @@ end
     danglingReference(e, E) -> Union{Nothing, Symbol}
 
 A reference in `e` to an array that the scalarized model has as elements only, by a subscript that is not literal
-(`x[n]`, `n` a parameter): an equation may not keep one (an algorithm's loop may: `x[i]`). `nothing` if none.
+(`x[n]`, `n` a parameter): an equation may not keep one (an algorithm's loop may: `x[i]`). `nothing` if none. Not a
+reference to an array of known values (`E.known`: a parameter matrix's row by an index a when-equation sets, CDL's
+TimeTable `y = val[idx, :]` in its initial equations): no unknown is behind it, the equation reads the subscript's
+variables.
 """
 function danglingReference(e::IR.Expression, E::Elements)::Union{Nothing, Symbol}
   local found = Ref{Union{Nothing, Symbol}}(nothing)
   IR.foreachExp(e) do x
     #= an element variable's reference (most of them, in a scalarized expression) before the tests that allocate =#
-    (found[] === nothing && x isa IR.CREF && IR.hasSubscripts(x.cref) && !haskey(E.array, x.cref.name) &&
-     IR.literalIndices(allSubscripts(x.cref)) === nothing && haskey(E.sizes, unsubscriptedName(x.cref))) && (found[] = x.cref.name)
+    if found[] === nothing && x isa IR.CREF && IR.hasSubscripts(x.cref) && !haskey(E.array, x.cref.name) &&
+       IR.literalIndices(allSubscripts(x.cref)) === nothing
+      local array::Symbol = unsubscriptedName(x.cref)
+      (haskey(E.sizes, array) && !(array in E.known)) && (found[] = x.cref.name)
+    end
     nothing
   end
   return found[]
@@ -1253,8 +1264,37 @@ function componentDimensions(x::IR.CREF, E::Elements)::Int
   local full::Union{Nothing, Vector{Int}} =
     get(E.sizes, IR.hasSubscripts(x.cref) ? unsubscriptedName(x.cref) : x.cref.name, nothing)
   full === nothing && IR.elementType(x.ty) isa IR.T_RECORD && (full = recordSizes(x.cref))
+  #= a record of a component array whose parts carry no types (the class's value: `vol.dynBal.state_default` in the
+     binding `cp_default = Medium.specificHeatCapacityCp(state_default)` of Buildings' volumes in `vol[5]`): the
+     dimensions of its fields' arrays before the fields' own. Read whole, every element's binding named the fields'
+     arrays, which the scalarized model does not have (UndefVarError `..._state_default_p`) =#
+  if (full === nothing || isempty(full)) && x.ty isa IR.T_RECORD && !IR.hasSubscripts(x.cref)
+    local byField::Union{Nothing, Vector{Int}} = recordFieldSizes(x.cref.name, x.ty, E)
+    byField === nothing || (full = byField)
+  end
   full === nothing && return 0
   return length(full) - count(s -> s isa IR.INDEX, allSubscripts(x.cref)) - length(IR.dimensions(x.ty))
+end
+
+"""
+The dimensions of the array of records named `name` (a record of type `ty` whose fields are array variables of `E`):
+those of its first field that is one, without the field's own (`[5]` of `vol.state.p`, `Real[5]`; of `vol.state.X`,
+`Real[5, 2]`, a field `X[2]`); through a record field in turn. `nothing` where no field is an array of `E`.
+"""
+function recordFieldSizes(name::Symbol, ty::IR.T_RECORD, E::Elements)::Union{Nothing, Vector{Int}}
+  for field in ty.fields
+    local fieldName::Symbol = Symbol(name, ".", field.name)
+    local sizes::Union{Nothing, Vector{Int}} = get(E.sizes, fieldName, nothing)
+    if sizes !== nothing
+      local own::Int = length(IR.dimensions(field.ty))
+      return own <= length(sizes) ? sizes[1:(end - own)] : nothing
+    end
+    if field.ty isa IR.T_RECORD
+      local inner::Union{Nothing, Vector{Int}} = recordFieldSizes(fieldName, field.ty, E)
+      inner === nothing || return inner
+    end
+  end
+  return nothing
 end
 
 """
@@ -1504,7 +1544,8 @@ end
 "`E` for equations all written (no `Elements.rows`), its tables shared."
 written(E::Elements)::Elements =
   E.rows === nothing ? E :
-  Elements(E.elements, E.sizes, E.array, E.arrays, E.structural, E.passesFollow, E.arrayNames, E.plain, nothing, E.lazy, E.shared)
+  Elements(E.elements, E.sizes, E.array, E.arrays, E.structural, E.passesFollow, E.arrayNames, E.plain, nothing, E.lazy, E.shared,
+           E.known)
 
 "An equation's attributes `a` without the link to its derivative (an equation of the array model)."
 unlinked(a::IR.EquationAttributes)::IR.EquationAttributes = IR.EquationAttributes(a.kind, a.differentiated, nothing, a.derivativeLink)

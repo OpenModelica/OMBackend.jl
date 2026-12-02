@@ -62,6 +62,71 @@ function _initialEquation(ieq::SC.Equation)::SC.EQUATION
   return ieq
 end
 
+"The variable `v` of `pre(v)`, else nothing."
+function _preTargetName(@nospecialize(e::SC.Exp))::Union{Nothing, String}
+  e isa SC.PRE && return SC.crefName(e.cref)
+  (SC.isBuiltin(e, :pre) && length(e.args) == 1 && e.args[1] isa SC.EXP_CREF) && return SC.crefName(e.args[1].cref)
+  return nothing
+end
+
+"Whether `e` calls `initial()`."
+function _callsInitial(@nospecialize(e::SC.Exp))::Bool
+  local found::Base.RefValue{Bool} = Ref(false)
+  SC.foreachExp(x -> (SC.isBuiltin(x, :initial) && (found[] = true); nothing), e)
+  return found[]
+end
+
+"""
+The variables whose `pre()` an initial equation `pre(v) = e` gives without giving v (MLS 8.6: v and pre(v) are
+unknowns of the initialization): v is assigned by a when-equation's `initial()` branch, which gives v there, or no
+when-equation assigns v and no equation reads pre(v): its own equation gives v, which pre(v) does not enter. As
+`v = e` beside them, CDL TrueDelay's `pre(u) = false` and `pre(t_next) = time - 1000` contradicted `u = true` and the
+`when initial()` branch's `t_next = time + delayTime`; the initialization's least squares moved a unit delay on the
+same loop off its fixed start (G36 TrimAndRespond: uniDel.y = 60 for 120). Nothing to compute without an initial
+equation on pre().
+"""
+function _preOnlyTargets(simCode::SC.SIM_CODE)::Set{String}
+  local out::Set{String} = Set{String}()
+  local candidates::Set{String} = Set{String}()
+  for ieq in simCode.initialEquations
+    ieq isa SC.EQUATION || continue
+    local n::Union{Nothing, String} = _preTargetName(ieq.lhs)
+    n === nothing || push!(candidates, n)
+  end
+  isempty(candidates) && return out
+  local assigned::Set{String} = Set{String}()
+  local atInit::Set{String} = Set{String}()
+  for w::SC.WHEN_EQUATION in simCode.whenEquations
+    local b::Union{Nothing, SC.WHEN_STMTS} = w.whenEquation
+    while b !== nothing
+      local initial::Bool = _callsInitial(b.condition)
+      for s in b.body
+        (s isa SC.ASSIGN && s.left isa SC.EXP_CREF) || continue
+        local n::String = SC.crefName(s.left.cref)
+        push!(assigned, n)
+        initial && push!(atInit, n)
+      end
+      b = b.elsewhenPart
+    end
+  end
+  local preRead::Set{String} = Set{String}()
+  for r::SC.RESIDUAL_EQUATION in simCode.residualEquations
+    SC.foreachExp(r.exp) do x
+      local n::Union{Nothing, String} = _preTargetName(x)
+      n === nothing || push!(preRead, n)
+      nothing
+    end
+  end
+  for n in candidates
+    (n in atInit || (!(n in assigned) && !(n in preRead))) && push!(out, n)
+  end
+  return out
+end
+
+"Whether the initial equation `ieq` is `pre(v) = e` of a variable in `preOnly` (`_preOnlyTargets`)."
+_givesPreOnly(@nospecialize(ieq::SC.Equation), preOnly::Set{String})::Bool =
+  !isempty(preOnly) && ieq isa SC.EQUATION && (local n = _preTargetName(ieq.lhs); n !== nothing && n in preOnly)
+
 """
   Generates initial equations as Symbolics `lhs ~ rhs` Equation forms suitable
   for passing to MTK's `initialization_eqs` kwarg of `System(...)`. Unlike the
@@ -73,7 +138,9 @@ end
 """
 function generateInitialEquationsAsConstraints(initialEqs::Vector{SC.Equation}, simCode::SC.SIM_CODE)::Vector{Expr}
   local result = Expr[]
+  local preOnly::Set{String} = _preOnlyTargets(simCode)
   for ieq in initialEqs
+    _givesPreOnly(ieq, preOnly) && continue
     if ieq isa SC.ARRAY_EQUATION
       @debug "[MTK GEN: initialConstraints] skipping an array equation (array constraints not yet lowered to scalar `~` form)"
       continue
@@ -170,7 +237,9 @@ constraint. A plain unknown is its variable.
 """
 function generateInitialEquations(initialEqs::Vector{SC.Equation}, simCode::SC.SIM_CODE; parameterAssignment::Bool = true)::Vector{Expr}
   local initialEqsExps = Expr[]
+  local preOnly::Set{String} = _preOnlyTargets(simCode)
   for ieq in initialEqs
+    _givesPreOnly(ieq, preOnly) && continue
     ieq isa SC.ARRAY_EQUATION &&
       error("generateInitialEquations: unexpected unexpanded array equation in initial equations — this is a compiler bug upstream")
     isParametricOnlyEquation(ieq, simCode) && continue
@@ -380,16 +449,18 @@ _expMentionsTime(@nospecialize(e::SC.Exp))::Bool = SC.anyExp(_isTimeCref, e)
 
 """
 The initial algorithms the early pass runs: the sections (`initial algorithm`, an
-algorithm's `when initial()`), else the other initial arms; less those reading a derivative:
+algorithm's `when initial()`) and the other initial arms; less those reading a derivative:
 der() reads the problem, which the early pass runs before. A section reading one is refused
 (generateInitialAlgorithmEarlyFunction); the other initial arms the runtime pass runs
-(_initialDerivativeReads). Not the sections the runtime pass runs (_lateSections).
+(_initialDerivativeReads). Not the sections the runtime pass runs (_lateSections). The other
+arms were left out where a model had a section: a table's first next event (MSL CombiTimeTable's
+`when {time >= pre(nextTimeEvent), initial()}`) started at 0, and a floor of the table's output
+at the start was read with it (ArrayPath.TableSection: k(0) = 0 for -1).
 """
 function _earlyInitialAlgorithms(simCode::SC.SIM_CODE)::Vector{SC.INITIAL_ALGORITHM}
   local late = _lateSections(simCode)
-  local sections = any(ia -> ia.section && !(ia in late), simCode.initialAlgorithms) ?
-    filter(ia -> ia.section && !(ia in late), simCode.initialAlgorithms) : filter(ia -> !(ia in late), simCode.initialAlgorithms)
-  return any(_readsDerivative, sections) ? filter(!_readsDerivative, sections) : sections
+  local early = filter(ia -> !(ia in late), simCode.initialAlgorithms)
+  return any(_readsDerivative, early) ? filter(!_readsDerivative, early) : early
 end
 
 """
@@ -816,13 +887,16 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
   readsDer > 0 && OMBackend.unsupported("an initial algorithm reading der()", readsDer)
   local lhsNames = OrderedSet{String}()
   local rhsNames = OrderedSet{String}()
-  #= What the sections read (not the other initial arms, which the pass runs where a model has
-     no section). =#
+  #= What the sections read (not the other initial arms). =#
   local sectionReads = OrderedSet{String}()
-  for ia in _earlyInitialAlgorithms(simCode)
+  local early = _earlyInitialAlgorithms(simCode)
+  for ia in early
     _collectInitAlgNames!(lhsNames, rhsNames, ia)
     ia.section && _collectInitAlgNames!(OrderedSet{String}(), sectionReads, ia)
   end
+  #= With a section, an arm that throws (a call that fails before the initialization) gives up its
+     own values only, not the section's. =#
+  local guardArms = any(ia -> ia.section, early)
   local noEarlyPass = quote
     function __runInitialAlgorithmEarly!(t0::Float64 = 0.0)
       return Dict{Symbol, Float64}()
@@ -863,6 +937,14 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
         continue
       end
       push!(prefetches, :(local $(Symbol("_alg_" * name)) = $(paramLit)))
+      continue
+    end
+    #= An external object or a record (a table's `tableID`): its module-level value
+       (createDataStructureAssignments). It was read as its start, 0.0, the table's call threw,
+       and the pass gave no values: the floors of a table's output started at 0 (Buildings CDL
+       Integers.Validation.Less, `reaToInt.y` 0 at t = 0 for -1). =#
+    if sv.varKind isa SC.DATA_STRUCTURE && sv.varKind.bindExp !== nothing
+      push!(prefetches, :(local $(Symbol("_alg_" * name)) = $(Symbol(sv.name))))
       continue
     end
     #= A String parameter (the MSL TraceSubstances sensors' `substanceName`;
@@ -907,14 +989,19 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
   end
   local stmts = Expr[]
   local seenLHS = copy(lhsNames)
-  for ia in _earlyInitialAlgorithms(simCode)
+  for ia in early
     if ia.section
       for s in AlgorithmicCodeGeneration.inCodeView(() -> AlgorithmicCodeGeneration.generateStatements(ia.statements), simCode)
         push!(stmts, _qualifyInvokedFunctions(_renameAlgIdentifiers(s, renamedNames)))
       end
     else
-      foreach(op -> push!(stmts, _qualifyInvokedFunctions(_initialWhenOpToJuliaEarly(op, simCode, renamedNames, seenLHS))),
-              ia.statements)
+      local ops = Expr[_qualifyInvokedFunctions(_initialWhenOpToJuliaEarly(op, simCode, renamedNames, seenLHS))
+                       for op in ia.statements]
+      guardArms ? push!(stmts, :(try
+                                   $(ops...)
+                                 catch _e
+                                   OMBackend._fallback(_e, :initAlgEarlyArm; impact = :result)
+                                 end)) : append!(stmts, ops)
     end
   end
   #= A safety net: _earlyInitialAlgorithms leaves out the sections reading a derivative (der()

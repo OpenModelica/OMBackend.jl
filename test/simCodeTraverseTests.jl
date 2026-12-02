@@ -167,6 +167,16 @@ isdefined(@__MODULE__, :BackendTestMocks) || include(joinpath(@__DIR__, "Backend
       local x1 = SC.ASUB(x, SC.Exp[SC.ICONST(1)])
       @test SC.substitute(x1, xy) == SC.ASUB(y, SC.Exp[SC.ICONST(1)])
       @test SC.substitute(x1, alias("x[1]", "y")) == y
+      #= a vector read by a subscript that is not a literal, its elements replaced one by one: the vector of the
+         replacements subscripted (Buildings CDL BooleanExtractor `u[min(nin, max(1, index))]`) =#
+      local u = ref("u", SC.TYPE_ARRAY(SC.TYPE_REAL(), [3]))
+      local uk = SC.ASUB(u, SC.Exp[ref("k", SC.TYPE_INTEGER())])
+      @test SC.substitute(uk, replacements(["u[1]" => (y, false, false), "u[3]" => (ref("w"), false, false)])) ==
+            SC.ASUB(SC.ARRAY_EXP(u.ty, true, SC.Exp[y, ref("u[2]"), ref("w")]), SC.Exp[ref("k", SC.TYPE_INTEGER())])
+      #= kept: no element replaced, one replaced by a negated reference (no variable to select), a literal subscript =#
+      @test SC.substitute(uk, alias("v", "y")) == uk
+      @test SC.substitute(uk, replacements(["u[1]" => (y, false, false), "u[3]" => (ref("w"), true, false)])) == uk
+      @test SC.substitute(SC.ASUB(u, SC.Exp[SC.ICONST(2)]), alias("u[1]", "y")) == SC.ASUB(u, SC.Exp[SC.ICONST(2)])
     end
 
     @testset "substitute: a parameter's or a frozen state's value" begin
@@ -278,6 +288,16 @@ isdefined(@__MODULE__, :BackendTestMocks) || include(joinpath(@__DIR__, "Backend
       @test value(ifx; x = 3.0) == 1.0 && value(ifx; x = -1.0) == 2.0
       @test value(mtk(ref("time")); t = 0.25) == 0.25
       @test value(mtk(SC.DER(SC.SimCref(:s))); D = f -> 2f, s = 1.5) == 3.0
+      #= a matrix literal without rows (`fill(0.0, 0, 2)`, a table argument of Buildings' weather and file readers):
+         the empty matrix; `first` of no rows was a BoundsError, and about 90 Buildings models did not translate =#
+      @test value(mtk(SC.ARRAY_EXP(SC.TYPE_ARRAY(SC.TYPE_REAL(), [0, 2]), false, SC.Exp[]))) == zeros(0, 2)
+      #= a noEvent condition of an `or` (`a + b - a * b`, a Bool to SymbolicUtils) still a Bool once a substitution
+         rebuilds it: "Condition of `ifelse` must be a `Bool`" (Buildings' `noEvent(if u > e or u < -e then ...)`) =#
+      local Sy = CG.Symbolics
+      local u = Sy.variable(:u)
+      local orCond = let _a = u > 1e-6, _b = u < -1e-6; _a + _b - _a * _b end
+      local orIf = ifelse(CG.MTK_CodeGenerationUtil._noEventCondition(orCond), u, 1.0)
+      @test Sy.substitute(orIf, Dict(u => 3u)) isa Sy.Num
     end
 
     @testset "expToJuliaExp: the solver's arrays" begin
@@ -295,6 +315,17 @@ isdefined(@__MODULE__, :BackendTestMocks) || include(joinpath(@__DIR__, "Backend
       @test value(ifx; x = u) == 1.0
       #= der() is no expression over the solver's arrays =#
       @test_throws OMBackend.UnsupportedLowering gen(SC.DER(SC.SimCref(:s)))
+    end
+
+    @testset "an affect body's min and max of an array, a cat of vectors" begin
+      #= Buildings TableData2DLoadDepSHC's `min(cat(1, QCooInt_flow, {deltaX * QCoo_flow_nominal}))`, its vector of one
+         element scalarized by the backend: min of one argument was refused, cat had no rule =#
+      local sc = M.mockSimCode([M.simVar("x", SC.ALG_VARIABLE(0))])
+      local vec = (es...) -> SC.ARRAY_EXP(SC.TYPE_ARRAY(SC.TYPE_REAL(), [length(es)]), true, SC.Exp[es...])
+      local xc = call(:cat, SC.ICONST(1), vec(x), vec(R(2.0)))
+      local affect = e -> CG._affectValue(e, Dict{Symbol, Symbol}(), sc)
+      @test value(affect(call(:min, xc)); observed = (x = 1.5,), OMBackend = OMBackend) == 1.5
+      @test value(affect(call(:max, xc)); observed = (x = 1.5,), OMBackend = OMBackend) == 2.0
     end
 
     @testset "the checks of the simulation code" begin
