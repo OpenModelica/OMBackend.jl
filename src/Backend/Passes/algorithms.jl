@@ -1508,13 +1508,15 @@ end
     AlgorithmRun(assigned, realStarts)
 
 An algorithm section run symbolically: the values of the variables assigned so far; every
-scalar name it assigns and the names of their wholes (`x` of `x[2]`, `r` of `r.a`); the
-variables read in der(), edge() or change(), whose argument is the variable itself.
+scalar name it assigns and the names of their wholes (`x` of `x[2]`, `r` of `r.a`); the targets' references without
+their subscripts (`paths`: `c.a.x` of `c[1].a.x[2]`); the variables read in der(), edge() or change(), whose argument
+is the variable itself.
 """
 struct AlgorithmRun
   values::Dict{Symbol, IR.Expression}
   assigned::Set{Symbol}
   wholes::Set{Symbol}
+  paths::Set{Symbol}
   realStarts::Dict{Symbol, IR.Expression}
   readAsVariable::Set{Symbol}
 end
@@ -1523,14 +1525,32 @@ end
     AlgorithmRun(ops, assigned, realStarts)
 
 The run of the lowered statements `ops` (their assignments' targets `assigned`): the wholes of each target's
-reference (`wholesOf`).
+reference (`wholesOf`), its path (`unsubscriptedPath`).
 """
 function AlgorithmRun(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, realStarts::Dict{Symbol, IR.Expression})
   local wholes::Set{Symbol} = Set{Symbol}()
+  local paths::Set{Symbol} = Set{Symbol}()
   for op in ops
-    op isa IR.ASSIGNMENT && union!(wholes, wholesOf((op.lhs::IR.CREF).cref))
+    op isa IR.ASSIGNMENT || continue
+    local cref::IR.ComponentRef = (op.lhs::IR.CREF).cref
+    union!(wholes, wholesOf(cref))
+    push!(paths, unsubscriptedPath(cref))
   end
-  return AlgorithmRun(Dict{Symbol, IR.Expression}(), Set{Symbol}(assigned), wholes, realStarts, Set{Symbol}())
+  return AlgorithmRun(Dict{Symbol, IR.Expression}(), Set{Symbol}(assigned), wholes, paths, realStarts, Set{Symbol}())
+end
+
+"The name of `cref` without its subscripts (`c.a.x` of `c[1].a.x[2]`)."
+unsubscriptedPath(cref::IR.ComponentRef)::Symbol = IR.ComponentRef(IR.CrefPart[IR.unsubscriptedPart(p) for p in cref.parts]).name
+
+"Whether the path `p` is one of `paths`, a part of one (`c.r` of `c.r.a`) or has one as a part (`c.r.a` of `c.r`)."
+function pathOverlaps(p::Symbol, paths::Set{Symbol})::Bool
+  p in paths && return true
+  local s::String = String(p)
+  for q in paths
+    local t::String = String(q)
+    (startswith(s, t * ".") || startswith(t, s * ".")) && return true
+  end
+  return false
 end
 
 """
@@ -1581,9 +1601,11 @@ function algorithmValue(e::IR.Expression, run::AlgorithmRun; variables::Set{Symb
       return (preCall(IR.CREF(cref, x.ty)), false)
     end
     name in run.wholes && unsupported("a read of a whole array or record that an algorithm section assigns part by part", x)
-    #= x[j]: one of the elements the section assigns, chosen by the index (its array by its parts, `elementBase`) =#
+    #= x[j]: one of the elements the section assigns, chosen by the index (its array by its parts, `elementBase`; a
+       target of its path: `c[1].a.y[:]` is none of `c[1].a.x[2]`'s) =#
     local base::Symbol = elementBase(cref)
-    if base !== name && base in run.wholes && any(s -> !IR.isLiteralSubscript(s), IR.subscripts(cref))
+    if base !== name && base in run.wholes && any(s -> !IR.isLiteralSubscript(s), IR.subscripts(cref)) &&
+       pathOverlaps(unsubscriptedPath(cref), run.paths)
       local elements = scalarizedCref(IR.CREF(cref, x.ty), Int[], x)
       elements isa IR.IF_EXPRESSION || unsupported("this read of an array an algorithm section assigns", x)
       return (elementValues(elements, x, run, variables), false)

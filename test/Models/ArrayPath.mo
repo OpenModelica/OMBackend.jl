@@ -184,6 +184,17 @@ package ArrayPath
       end for;
     end when;
   end ForInWhen;
+  model AlgSiblingRead "an array of components, its algorithm assigning one array and reading another by a slice"
+    model C
+      parameter Real q[2, 3] = {{1, 2, 3}, {4, 5, 6}};
+      Real y[2, 3];
+    algorithm
+      for i in 1:2 loop
+        y[i, 1:3] := time * q[i, 1:3];
+      end for;
+    end C;
+    C c[2];
+  end AlgSiblingRead;
   model InitAtTableBound "a table's input at its upper bound at the start (SystemDynamics World2: NRFR = NR / NRI)"
     function lim
       input Real u;

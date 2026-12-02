@@ -696,13 +696,15 @@ end
 
 """
 The reference to the element `index` of the array of records `cref` names: the subscripts on the parts whose types
-are arrays (`s.pin[2].i`).
+are arrays (`s.pin[2].i`); a part of no dimensions as it is (`c[1]` of a component array its type does not give:
+`withoutFixedElementParts`).
 """
 function recordElementCref(cref::IR.ComponentRef, index::Vector{Int})::IR.ComponentRef
   local parts::Vector{IR.CrefPart} = IR.CrefPart[]
   local k::Int = 0
   for p in cref.parts
     local n::Int = length(IR.dimensions(p.ty))
+    n == 0 && (push!(parts, p); continue)
     push!(parts, IR.CrefPart(p.name, IR.Subscript[IR.INDEX(IR.INTEGER(i)) for i in index[k + 1:k + n]], p.ty))
     k += n
   end
@@ -722,9 +724,32 @@ function recordReference(e::IR.CREF)::IR.Expression
   element isa IR.T_RECORD || return e
   local sizes::Union{Nothing, Vector{Int}} = recordSizes(e.cref)
   (sizes === nothing || isempty(sizes)) && return e
-  local selection::Union{Nothing, Vector{Union{Int, Vector{Int}}}} = referenceSelection(e.cref, sizes)
+  local selecting::Union{Nothing, IR.ComponentRef} = withoutFixedElementParts(e.cref)
+  selecting === nothing && return e
+  local selection::Union{Nothing, Vector{Union{Int, Vector{Int}}}} = referenceSelection(selecting, sizes)
   selection === nothing && return e
   return selectedRecords(e.cref, Int[], selection, sizes, element)
+end
+
+"""
+    withoutFixedElementParts(cref) -> Union{Nothing, ComponentRef}
+
+`cref` without the subscripts of its parts whose types have no dimensions (`c[1]` of `c[1].g[2].r`, a component
+array its part's type does not give: `recordSizes` counts none of it), the subscripts of the dimensions `recordSizes`
+counts; `nothing` where such a subscript is not literal.
+"""
+function withoutFixedElementParts(cref::IR.ComponentRef)::Union{Nothing, IR.ComponentRef}
+  any(p -> isempty(IR.dimensions(p.ty)) && !isempty(p.subscripts), cref.parts) || return cref
+  local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(cref.parts))
+  for (j::Int, p::IR.CrefPart) in enumerate(cref.parts)
+    if isempty(IR.dimensions(p.ty)) && !isempty(p.subscripts)
+      all(IR.isLiteralSubscript, p.subscripts) || return nothing
+      parts[j] = IR.CrefPart(p.name, IR.Subscript[], p.ty)
+    else
+      parts[j] = p
+    end
+  end
+  return IR.ComponentRef(parts)
 end
 
 "The records of the array `cref` names that `selection` picks after `index`: `selectedElements` of record references."
