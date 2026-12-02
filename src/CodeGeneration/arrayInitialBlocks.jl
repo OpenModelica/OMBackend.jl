@@ -70,9 +70,10 @@ LightningImpulse: T10 ~ 4e-7 and tau ~ 1e-5 beside eta ~ 1), each residual by it
 solved in a trust region (OpenModelica's hybrid dogleg): undamped Newton ran to LightningImpulse's degenerate root
 (tau1 = tau2, eta = 0).
 
-`z0` itself where its residual is within the tolerance (`INITIAL_SOLVE_ABSTOL`): the system is solved, no unknown
-moved (SystemDynamics World2: `y = y_start` blocks, a step past a state's start put a table's input at 1 + 1e-7,
-outside its [0, 1], and its assert stopped the initialization).
+`z0` itself where its residual is zero: the system is solved under any scaling, no unknown moved (SystemDynamics
+World2: `y = y_start` blocks, a step past a state's start put a table's input at 1 + 1e-7, outside its [0, 1], and its
+assert stopped the initialization). Not a residual within the tolerance unscaled: a row of small Jacobian entries is
+not solved there (MSL SMEE_LoadDump: its relations at the start then did not settle).
 """
 function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{Float64},
                                 scale::Vector{Float64})::Tuple{Bool, Vector{Float64}, Any}
@@ -80,7 +81,7 @@ function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{F
   local rp::Vector{Float64} = similar(z0)
   local rows::Vector{Float64} = zeros(length(z0))
   residual!(r0, z0)
-  all(r -> abs(r) <= INITIAL_SOLVE_ABSTOL, r0) && return (true, copy(z0), NonlinearSolve.SciMLBase.ReturnCode.Success)
+  all(iszero, r0) && return (true, copy(z0), NonlinearSolve.SciMLBase.ReturnCode.Success)
   for k::Int in eachindex(z0)
     local zp::Vector{Float64} = copy(z0)
     local h::Float64 = 1.0e-7 * max(abs(z0[k]) / scale[k], 1.0)
@@ -96,7 +97,7 @@ function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{F
   return (NonlinearSolve.SciMLBase.successful_retcode(sol), sol.u .* scale, sol.retcode)
 end
 
-"The absolute tolerance of `scaledTrustRegionSolve`'s residual (unscaled at the start, scaled in the solve)."
+"The absolute tolerance of `scaledTrustRegionSolve`'s scaled residual."
 const INITIAL_SOLVE_ABSTOL = 1e-10
 
 """

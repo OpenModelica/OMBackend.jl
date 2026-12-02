@@ -187,6 +187,9 @@ end
     #= an initial system solved at its start: no unknown moved (a table's input at its bound asserted; SystemDynamics) =#
     local tb = OMBackend.simulate(_arrayPathTranslate("ArrayPath.InitAtTableBound"; scalarized = false); tspan = (0.0, 1.0))
     @test sort(tb.u[end]) ≈ [2 * exp(-0.05), 4 * exp(-0.025)] rtol = 1e-5
+    #= a residual small unscaled but not zero is solved still: its row's Jacobian is as small (MSL SMEE_LoadDump) =#
+    local small = OMBackend.CodeGeneration.ArrayPreserveDE.scaledTrustRegionSolve((r, z) -> (r[1] = 1e-12 * (z[1] - 1); nothing), [0.0], [1.0])
+    @test small[1] && small[2][1] ≈ 1.0
     #= a sample interval that is not finite is refused (its ticks did not end) =#
     local se = _arrayPathTranslate("ArrayPath.SampleEquation"; scalarized = false)
     @test_throws ErrorException OMBackend.resimulate(se; tspan = (0.0, 1.0), parameters = Dict{String, Any}("samplePeriod" => Inf))
