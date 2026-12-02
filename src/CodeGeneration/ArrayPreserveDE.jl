@@ -495,7 +495,7 @@ mutable struct ArrayModelParameters{C <: ArrayModelCode}
   const wnew::Vector{Bool}           #= when-conditions of the current pass, before the bodies run =#
   const dlog::Vector{Tuple{Float64, Vector{Float64}}}   #= from each event on: discrete values, then relations and event-function values =#
   const evv::Vector{Float64}         #= values of the event-generating functions (_evfn), by relation number =#
-  const hyst::Vector{Float64}        #= [H]: the relations' hysteresis (_rel); 0 (literal relations) while initializing =#
+  const hyst::Vector{Float64}        #= [H, band of relation 1, ...]: the relations' hysteresis (_rel); H 0 (literal relations) while initializing; a band 1 (H), `_HOVER_BAND` where the relation hovers (`_hover!`) =#
   const tend::Vector{Float64}        #= [stop time]: a solution read there gives the final values (_dlogIndex) =#
   const homotopy::Vector{Float64}    #= [λ] of homotopy(): 1 (actual) but in the continuation (homotopyStart!) =#
   const abuf::Vector{Float64}        #= the algebraic variables of a right-hand side evaluated on Float64 (RHS!): no buffer per call =#
@@ -1402,8 +1402,50 @@ literal value at an exact zero the same way, `_update!`; a true relation is not 
 would chatter). With H = 0 (initialization) it is evaluated literally.
 """
 _finiteAbs(x) = (local v = abs(float(x)); v < 1.0e300 ? v : 0.0)   #= as Float64: abs(typemin(Int)) stays negative =#
-@inline _rel(z, p, mode::Bool, k::Int, x, y, op) =
-  _relationAt(z, p, mode, k, x, y, op, p.hyst[1] == 0, p.hyst[1] * (1 + max(_finiteAbs(x), _finiteAbs(y))))
+@inline function _rel(z, p, mode::Bool, k::Int, x, y, op)
+  local hyst::Vector{Float64} = p.hyst
+  local scale::Float64 = 1 + max(_finiteAbs(x), _finiteAbs(y))
+  local band::Float64 = length(hyst) > k ? @inbounds(hyst[k + 1]) : 1.0
+  band == 1.0 || (band = _leaveHover!(p, k, x, y, op, hyst[1] * scale))
+  return _relationAt(z, p, mode, k, x, y, op, hyst[1] == 0, hyst[1] * band * scale)
+end
+
+"""
+The band of a relation's hysteresis, relative to H, where it hovers on its boundary: an event iteration in which it
+switched back and forth and no combination of the relations gave itself back (`_hover!`).
+"""
+const _HOVER_BAND = 1.0e4
+
+"""
+    _hover!(p, slots) -> Bool
+
+The relations `slots` hover: their hysteresis band `_HOVER_BAND` times H, so that each keeps its value until its
+crossing function leaves the band (`_leaveHover!`). The array path's form of the scalarized path's `_hover!`
+(discreteClusters.jl). Buildings VDI6007 TestCase11: MSL Hysteresis `u > uHigh` (uHigh = 1e-7) on a PI output that a
+switch of the hysteresis' own output moves from 2.2e-7 (heating) to -1.19e-7 (cooling, below uLow = -1e-7): no
+combination settles. Whether any band changed (none where H is 0 or they hover already).
+"""
+function _hover!(p, slots::Vector{Int})::Bool
+  local hyst::Vector{Float64} = p.hyst
+  local changed::Bool = false
+  for k::Int in slots
+    (hyst[1] > 0 && length(hyst) > k && hyst[k + 1] == 1.0) || continue
+    hyst[k + 1] = _HOVER_BAND
+    changed = true
+  end
+  return changed
+end
+
+"""
+The band of hovering relation `k` (`_hover!`): H again (1) where its crossing function is past the whole band on its
+own side (`Hs`: H scaled by its operands), as the scalarized path's `_shiftCrossings!`.
+"""
+@noinline function _leaveHover!(p, k::Int, x, y, op, Hs::Float64)::Float64
+  local zc = (op === (>) || op === (>=)) ? float(y) - float(x) : float(x) - float(y)
+  (p.rel[k] ? -zc : zc) > _HOVER_BAND * Hs || return p.hyst[k + 1]
+  p.hyst[k + 1] = 1.0
+  return 1.0
+end
 
 """
 A relation of `time` and an expression that changes only at events (`time > 0.6`, `time < T0 + Trising` with T0

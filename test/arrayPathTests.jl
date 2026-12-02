@@ -202,6 +202,12 @@ end
     local cout = zeros(1)
     events.conditions!(cout, [-1e-12], 0.05, cinteg)
     @test cout[1] ≈ 0.05 atol = 1e-6
+    #= a hysteresis that switches back and forth at its crossing (no combination settles): its relations hover, it
+       switches at its upper limit and holds (reltol 1e-6: H 1e-10; stopped there before) =#
+    local hname = _arrayPathTranslate("ArrayPath.HoverHysteresis"; scalarized = false)
+    local hsol = OMBackend.simulate(hname; tspan = (0.0, 1.0), reltol = 1e-6, abstol = 1e-8)
+    @test OMBackend.SciMLBase.successful_retcode(hsol.retcode) && hsol.t[end] == 1.0
+    @test hsol(0.4; idxs = :y) == 0 && hsol(0.6; idxs = :y) == 1
     #= a sample interval that is not finite is refused (its ticks did not end) =#
     local se = _arrayPathTranslate("ArrayPath.SampleEquation"; scalarized = false)
     @test_throws ErrorException OMBackend.resimulate(se; tspan = (0.0, 1.0), parameters = Dict{String, Any}("samplePeriod" => Inf))

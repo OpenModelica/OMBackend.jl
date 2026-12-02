@@ -91,7 +91,11 @@ function _settle!(du::AbstractVector, a::AbstractVector, u::AbstractVector, p::A
                                   (p.rel, p.d, p.evv, p.wnew, p.ureinit))
   end
   searched && return false
-  _searchRelations!(du, a, u, p, t, fire, rel0, d0, flips, c.relationInstance, c.relationSlot) || return false
+  _searchRelations!(du, a, u, p, t, fire, rel0, d0, flips, c.relationInstance, c.relationSlot) &&
+    return _settle!(du, a, u, p, t, fire, true)
+  #= none gives itself back: the relations that kept changing hover (`_hover!`), from their values before the sweeps =#
+  _hover!(p, findall(flips)) || return false
+  p.rel .= rel0; p.d .= d0
   return _settle!(du, a, u, p, t, fire, true)
 end
 
@@ -291,10 +295,13 @@ function _conditions!(out::AbstractVector, u::AbstractVector, t::Real, p::ArrayM
   return nothing
 end
 
-"At the start of a solve: the relations' hysteresis for its tolerance and span."
+"At the start of a solve: the relations' hysteresis for its tolerance and span, each relation's band H (`_hover!`)."
 function _startHysteresis!(::DiffEqBase.SciMLBase.DECallback, ::AbstractVector, ::Real,
                           integrator::DiffEqBase.DEIntegrator)::Nothing
-  integrator.p.hyst[1] = _hysteresis(integrator)
+  local hyst::Vector{Float64} = integrator.p.hyst
+  hyst[1] = _hysteresis(integrator)
+  resize!(hyst, 1 + length(integrator.p.rel))
+  fill!(view(hyst, 2:length(hyst)), 1.0)
   return nothing
 end
 

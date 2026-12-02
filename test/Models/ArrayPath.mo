@@ -221,6 +221,15 @@ package ArrayPath
     der(x) = 0.1;
     y = if lim(x) > 0.05 then 1 else 0;
   end CrossingAtTableBound;
+  model HoverHysteresis "a hysteresis whose output moves its input from above its upper limit to below its lower one (Buildings VDI6007 TestCase11's heating/cooling switch): no combination of its relations settles"
+    Real x(start = 0, fixed = true);
+    Boolean y(start = false, fixed = true);
+    Real u;
+  equation
+    der(x) = 1;
+    u = x - 0.5 - (if y then 3.2e-7 else 0.0);
+    y = not pre(y) and u > 1e-7 or pre(y) and u >= -1e-7;
+  end HoverHysteresis;
   model ParamDep
     parameter Real a = 2;
     parameter Real b = 3 * a;
