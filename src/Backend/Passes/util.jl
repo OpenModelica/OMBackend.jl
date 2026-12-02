@@ -143,7 +143,7 @@ allSubscripts(cref::IR.ComponentRef)::Vector{IR.Subscript} = IR.Subscript[s for 
 
 The value of an Integer expression of literals, `+`, `-` and `*` (`2 - 1` after a loop's
 iterator was replaced), of an element of a range or an array literal of them (`(1:2 - 1)[1]`, the
-frontend's element of a slice; `{1, 2, 2}[k]`) and of a sum of them over a range
+frontend's element of a slice; `{1, 2, 2}[k]`, `{{1, 2, 2}}[1, k]`) and of a sum of them over a range
 (`sum({1, 2, 2}[k] for k in 1:(1 - 1))`, Buildings' layer offsets of `conExtWin[1].opa.Q_flow`: 0);
 `nothing` for another.
 """
@@ -154,9 +154,15 @@ function foldInteger(e::IR.Expression)::Union{Nothing, Int}
     local k::Union{Nothing, Int} = foldInteger(e.subscripts[1].exp)
     return (values === nothing || k === nothing || !(1 <= k <= length(values))) ? nothing : values[k]
   end
-  if e isa IR.SUBSCRIPTED && e.exp isa IR.ARRAY && length(e.subscripts) == 1 && e.subscripts[1] isa IR.INDEX
-    local j::Union{Nothing, Int} = foldInteger(e.subscripts[1].exp)
-    return (j === nothing || !(1 <= j <= length(e.exp.elements))) ? nothing : foldInteger(e.exp.elements[j])
+  if e isa IR.SUBSCRIPTED && e.exp isa IR.ARRAY && all(s -> s isa IR.INDEX, e.subscripts)
+    #= an index per level of the literal (`{{1, 2, 2}}[1, k]`: an array of components' layer sizes) =#
+    local x::IR.Expression = e.exp
+    for s::IR.Subscript in e.subscripts
+      local j::Union{Nothing, Int} = foldInteger((s::IR.INDEX).exp)
+      (x isa IR.ARRAY && j !== nothing && 1 <= j <= length(x.elements)) || return nothing
+      x = x.elements[j]
+    end
+    return foldInteger(x)
   end
   if e isa IR.REDUCTION && e.reducer === :sum && length(e.iterators) == 1
     local over::Union{Nothing, Vector{Int}} = rangeValues(e.iterators[1].range)

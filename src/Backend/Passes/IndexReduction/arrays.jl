@@ -456,7 +456,72 @@ function elements(variables::IR.VariableSet; passesFollow::Bool = false,
     end
   end
   addDerivedArrays!(E, derived)
+  addStructuralElements!(E, variables)
   return E
+end
+
+"""
+    addStructuralElements!(E, variables)
+
+The values of the elements of the structural Integer array parameters of `variables` whose binding is an array of
+Integers (also through the structural parameters, `withStructural`), into `E.structural` by the elements' names: a
+loop's range read by an element (Buildings ThermalZones.Detailed: `for k in 1:roo.conExtWin[i2].opa.lay[i1].nSta`,
+`lay.nSta = {2, 2, 2}`) is then constant at the iterators' values (`iterationRange`). A binding shaped as the
+trailing dimensions of the array is the same for each element of the leading ones, the enclosing component arrays
+(`w.lay.nSta :: Integer[2, 3] = {2, 2, 2}`): its values repeat (the elements' names are in row-major order).
+"""
+function addStructuralElements!(E::Elements, variables::IR.VariableSet)::Nothing
+  for v in variables
+    (v.kind isa IR.PARAMETER && v.kind.structural && v.ty isa IR.T_ARRAY && IR.elementType(v.ty) isa IR.T_INTEGER &&
+     v.binding !== nothing) || continue
+    local names::Union{Nothing, Vector{Symbol}} = get(E.elements, v.name, nothing)
+    names === nothing && continue
+    local binding::IR.Expression = withStructural(v.binding, E.structural)
+    local values::Union{Nothing, Vector{Int}} = integerLeaves(binding)
+    (values === nothing || isempty(values)) && continue
+    length(values) == length(names) || sharedOverLeading(binding, v.ty) || continue
+    for (j::Int, n::Symbol) in enumerate(names)
+      E.structural[n] = values[(j - 1) % length(values) + 1]
+    end
+  end
+  return nothing
+end
+
+"Whether the array literal `e`'s shape is the trailing dimensions (sizes) of `ty`, fewer than all."
+function sharedOverLeading(@nospecialize(e::IR.Expression), ty::IR.T_ARRAY)::Bool
+  local shape::Vector{Int} = Int[]
+  local x::IR.Expression = e
+  while x isa IR.ARRAY
+    push!(shape, length(x.elements))
+    isempty(x.elements) && break
+    x = x.elements[1]
+  end
+  local dims = ty.dimensions
+  (isempty(shape) || length(shape) >= length(dims)) && return false
+  for (k::Int, s::Int) in enumerate(shape)
+    local d::IR.Dimension = dims[length(dims) - length(shape) + k]
+    (d isa IR.DIM_SIZE && d.size == s) || return false
+  end
+  return true
+end
+
+"The Integers of the array literal `e` (nested) in row-major order (`foldInteger` of each); `nothing` where one is not."
+function integerLeaves(@nospecialize(e::IR.Expression))::Union{Nothing, Vector{Int}}
+  local out::Vector{Int} = Int[]
+  return integerLeaves!(out, e) ? out : nothing
+end
+
+function integerLeaves!(out::Vector{Int}, @nospecialize(e::IR.Expression))::Bool
+  if e isa IR.ARRAY
+    for x::IR.Expression in e.elements
+      integerLeaves!(out, x) || return false
+    end
+    return true
+  end
+  local k::Union{Nothing, Int} = foldInteger(e)
+  k === nothing && return false
+  push!(out, k)
+  return true
 end
 
 "The number of elements of the array variable `v` where its dimensions are sizes (0 for another): for size hints."
@@ -496,11 +561,15 @@ function structuralValues(variables::IR.VariableSet)::Dict{Symbol, Int}
   return values
 end
 
-"`e` with the references to the structural parameters of `values` (`structuralValues`) replaced by their values."
+"""
+`e` with the references to the structural parameters of `values` (`structuralValues`) replaced by their values; an
+element of a structural array by literal subscripts too (`addStructuralElements!`).
+"""
 function withStructural(e::IR.Expression, values::Dict{Symbol, Int})::IR.Expression
   isempty(values) && return e
   local replace = (@nospecialize(x::IR.Expression)) -> begin
-    (x isa IR.CREF && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) || return x
+    (x isa IR.CREF && haskey(values, x.cref.name) &&
+     (!IR.hasSubscripts(x.cref) || all(IR.isLiteralSubscript, IR.subscripts(x.cref)))) || return x
     return IR.INTEGER(values[x.cref.name])
   end
   return IR.mapExp(replace, e)

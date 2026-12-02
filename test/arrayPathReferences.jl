@@ -71,6 +71,7 @@ const SCALARIZED_REFERENCES = Dict{String, Vector{Float64}}(
   "ArrayPath.RecordIfField | x, w[1].re, w[1].im, w[2].re, w[2].im | (0.0, 1.0) | " => [0.36787944511171483, 0.0, 0.36787944511171483, -0.36787944511171483, 0.0],
   "ArrayPath.ComponentAlgorithms | c[1].n, c[2].n, x | (0.0, 0.95) | " => [3.0, 9.0, 0.3867410234569419],
   "ArrayPath.EnumSubscriptCluster | y, k, x | (0.0, 1.0) | " => [2.735759072638706, 2.0, 0.367879536319353],
+  "ArrayPath.ElementLoopRange | w[2].lay[1].T[2], w[1].lay[3].T[1] | (0.0, 1.0) | " => [0.1353353016229346, 0.36787944171966497],
   "ReversedInitialAssignment | y, last | (0.0, 0.4) | " => [3.0, 3.0],
   "ReversedInitialAssignment | y, last | (0.0, 0.9) | " => [3.6065306608304706, 3.6065306608304706],
   "InitialIfAssignment | y, mode | (0.0, 0.5) | " => [1.2130613216609443, 2.0],

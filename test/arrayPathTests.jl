@@ -1639,6 +1639,12 @@ end DivideInLoop;
     local (se, ae, _) = _bothWays("ArrayPath.EnumSubscriptCluster", ["y", "k", "x"])
     @test isapprox(ae, [2 * exp(-1) + 2, 2.0, exp(-1)]; atol = 1e-5)
     @test maximum(abs.(se .- ae)) < 1e-5
+    #= `for i in 1:w[$i2].lay[$i1].nSta`: the range is constant at each element, the binding `w.lay.nSta = {2, 2, 2}`
+       shared by the elements of w (`addStructuralElements!`; was "a for-equation over a range that is not constant":
+       Buildings ThermalZones.Detailed) =#
+    local (sl, al, _) = _bothWays("ArrayPath.ElementLoopRange", ["w[2].lay[1].T[2]", "w[1].lay[3].T[1]"])
+    @test isapprox(al, [exp(-2), exp(-1)]; atol = 1e-5)
+    @test maximum(abs.(sl .- al)) < 1e-5
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin

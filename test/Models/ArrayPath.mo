@@ -3515,4 +3515,20 @@ package ArrayPath
     k = if tHigh[1] > 0 then (if b then 2 else 1) else 0;
     y = gain[Logic3.High] * x + k;
   end EnumSubscriptCluster;
+  model ElementLoopRange "a loop over a structural parameter of each element of nested component arrays (Buildings' SingleLayer nSta): w.lay.nSta = {2, 2, 2} for each w; der(T[i]) = -i T[i]"
+    model L
+      parameter Integer nSta2 = 1;
+      parameter Boolean atSurface = false;
+      final parameter Integer nSta = max(nSta2, if atSurface then 2 else 1);
+      Real T[nSta](each start = 1, each fixed = true);
+    equation
+      for i in 1:nSta loop
+        der(T[i]) = -i * T[i];
+      end for;
+    end L;
+    model W
+      L lay[3](nSta2 = {1, 2, 1}, atSurface = {true, false, true});
+    end W;
+    W w[2];
+  end ElementLoopRange;
 end ArrayPath;
