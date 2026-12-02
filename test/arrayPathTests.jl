@@ -181,6 +181,9 @@ end
     @test _arrayPathTaken(sf)
     @test OMBackend.variableValues(OMBackend.simulate(sf; tspan = (0.0, 1.0)), "x")[end] ≈ exp(-1) rtol = 1e-5
     @test_throws ErrorException OMBackend.resimulate(sf; tspan = (0.0, 1.0), parameters = Dict{String, Any}("fileName" => "w.mos"))
+    #= a for-equation in a when-equation: unrolled (it was refused when lowered; Buildings' ZonedBorefields, CDL) =#
+    local fw = OMBackend.simulate(_arrayPathTranslate("ArrayPath.ForInWhen"; scalarized = false); tspan = (0.0, 2.5))
+    @test [fw(t; idxs = Symbol("k[$i]")) for t in (0.5, 2.5) for i in 1:3] == [0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
     #= a sample interval that is not finite is refused (its ticks did not end) =#
     local se = _arrayPathTranslate("ArrayPath.SampleEquation"; scalarized = false)
     @test_throws ErrorException OMBackend.resimulate(se; tspan = (0.0, 1.0), parameters = Dict{String, Any}("samplePeriod" => Inf))

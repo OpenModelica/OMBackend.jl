@@ -543,8 +543,18 @@ function whenStatements(eqs::Vector{F.Equation})::Vector{IR.Statement}
         end
       end
       push!(out, IR.IF_STATEMENT(branches, elseBody, source))
+    elseif isvariant(eq, F.EQUATION_FOR) && MetaModelica.isSome(eq.range)
+      #= a for-equation of a range that evaluates (`for i in 1:n loop k[i] = ...; end for` of Buildings' ZonedBorefields
+         and CDL): unrolled, its iterator replaced by each value, as the frontend unrolls one in an equation section
+         (Flatten.unrollForLoop) =#
+      local rangeIt = F.RangeIterator_fromExp(F.evalExp(eq.range.value, F.EVALTARGET_RANGE(F.Equation_info(eq))))
+      while F.hasNext(rangeIt)
+        local value
+        (rangeIt, value) = F.next(rangeIt)
+        append!(out, whenStatements(F.replaceIteratorList(collect(eq.body), eq.iterator, value)))
+      end
     else
-      #= An array, record or for-equation in a when-equation =#
+      #= An array or record equation in a when-equation =#
       error("OMJLIR lowering: $(F.toString(eq)) in a when-equation is not supported")
     end
   end

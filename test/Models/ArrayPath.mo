@@ -173,6 +173,17 @@ package ArrayPath
     end when;
     y = days[mod(iDay - 1, size(days, 1)) + 1];
   end IndexByMod;
+  model ForInWhen "a for-equation in a when-equation: a one-hot vector of a sampled index"
+    discrete Integer idx(start = 1, fixed = true);
+    discrete Integer k[3](each start = 0, each fixed = true);
+  equation
+    when sample(0, 1) then
+      idx = mod(pre(idx), 3) + 1;
+      for i in 0:2 loop
+        k[i + 1] = if idx == i + 1 then 1 else 0;
+      end for;
+    end when;
+  end ForInWhen;
   model ParamDep
     parameter Real a = 2;
     parameter Real b = 3 * a;
