@@ -3064,11 +3064,12 @@ function _tryToFloat64(val; resolvedParams::Union{Dict{String,Float64},Nothing}=
     OMBackend._fallback(_e, :_tryToFloat64_1)
     return nothing
   end
-  #= A start value reading time: the build's start time, 0 (u0 is built once;
-     _startTimeGuard refuses another start time). It was 0.0 with a warning. =#
+  #= A start value reading time: the build's start time, SC.BUILD_START_TIME[] (u0 is built
+     once; _startTimeGuard refuses another start time). =#
   local timeVars::Vector{Any} = Any[v for v in freeVars if isIndependentVariable(v)]
   if !isempty(timeVars)
-    return _tryToFloat64(Symbolics.substitute(unwrapped, Dict{Any, Any}(v => 0.0 for v in timeVars));
+    local t0::Float64 = SC.BUILD_START_TIME[]
+    return _tryToFloat64(Symbolics.substitute(unwrapped, Dict{Any, Any}(v => t0 for v in timeVars));
                          resolvedParams = resolvedParams)
   end
   if resolvedParams !== nothing

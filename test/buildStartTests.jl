@@ -35,3 +35,25 @@ import OMFrontend
   @test isapprox(xEnd(OMBackend.simulate("BuildStart"; tspan = (0.0, 1.0), tol...)), exp(-1.0); rtol = 1e-7)
   @test start("BuildStart") == 0.0
 end
+
+#= A parametric initial equation reading time (`t0 = time`, CDL TimeTable, MSL Mean) is solved at the code
+   generation's start (OM.simulate translates inside withBuildStart at its startTime); was refused for any start
+   other than 0. Another start than the generation's is still refused. =#
+@testset "Parametric time read at the generation's start" begin
+  local program = OMFrontend.OpenModelicaParser.Modelica"""
+    model StartAtTime
+      parameter Real t0(fixed = false);
+      Real y;
+    initial equation
+      t0 = time;
+    equation
+      y = time - t0;
+    end StartAtTime;"""
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("StartAtTime", OMFrontend.translateToSCode(program))
+  local sol = OMBackend.IMTKGen.withBuildStart(5.0) do
+    OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+    OMBackend.simulate("StartAtTime"; tspan = (5.0, 6.0))
+  end
+  @test OMBackend.variableValues(sol, "y")[end] ≈ 1.0
+  @test_throws OMBackend.UnsupportedLowering OMBackend.simulate("StartAtTime"; tspan = (0.0, 1.0))
+end

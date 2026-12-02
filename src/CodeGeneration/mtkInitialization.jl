@@ -395,16 +395,18 @@ function _collectInitAlgNames!(lhs::OrderedSet{String}, rhs::OrderedSet{String},
 end
 
 """
-What the build evaluated at time 0, for a simulation from another start time. The
-parametric initial equations it solved that read `time` are refused (MSL Blocks.Math.Mean's
-t0 = time gave 0 with any start time); one reading an unbound parameter is solved by the
-initialization, at the start time. Start values reading time: the build's u0, for time 0.
-The ticks of a sample() or a Pulse's period count from the start time (PeriodicCallback's
-phase: sample(0, 0.25) from 0.1 ticked at 0.1, 0.35). The early initial algorithms run
-again at the start time, refused only where a value differs (a Pulse's count is the same
-over its first period). Nothing when there is neither.
+What the code generation evaluated at its start time `SC.BUILD_START_TIME[]` (0 unless
+OM.simulate's startTime), for a simulation from another start time. The parametric initial
+equations it solved that read `time` are refused (MSL Blocks.Math.Mean's t0 = time); one
+reading an unbound parameter is solved by the initialization, at the start time. Start values
+reading time: the build's u0, for the generation's start. The ticks of a sample() or a Pulse's
+period count from the start time (PeriodicCallback's phase: sample(0, 0.25) from 0.1 ticked at
+0.1, 0.35): refused for a start other than 0. The early initial algorithms run again at the
+start time, refused only where a value differs (a Pulse's count is the same over its first
+period). Nothing when there is neither.
 """
 function _startTimeGuard(simCode::SC.SIM_CODE)::Expr
+  local t0::Float64 = SC.BUILD_START_TIME[]
   local what = String[]
   for ieq in simCode.initialEquations
     (isParametricOnlyEquation(ieq, simCode) && !_readsUnboundParameter(ieq, simCode)) || continue
@@ -416,14 +418,14 @@ function _startTimeGuard(simCode::SC.SIM_CODE)::Expr
     (start !== nothing && _expMentionsTime(start)) && push!(what, name * "'s start value")
   end
   local equationGuard = isempty(what) ? :() :
-    :(tspan[1] == 0 || OMBackend.unsupported($(string("a start time other than 0 (", join(unique(what), ", "),
-                                                      " evaluated at the build, for time 0)")), tspan[1]))
+    :(tspan[1] == $(t0) || OMBackend.unsupported($(string("a start time other than ", t0, " (", join(unique(what), ", "),
+                                                           " evaluated at the build, for time ", t0, ")")), tspan[1]))
   local periodicGuard = !_hasPeriodicWhen(simCode) ? :() :
     :(tspan[1] == 0 || OMBackend.unsupported("a start time other than 0 with sample() or a periodic source (ticks counted from the start time)", tspan[1]))
   local algorithmGuard = isempty(_earlyInitialAlgorithms(simCode)) ? :() :
-    :(tspan[1] == 0 ||
-      isequal(Base.invokelatest(__runInitialAlgorithmEarly!, 0.0), Base.invokelatest(__runInitialAlgorithmEarly!, Float64(tspan[1]))) ||
-      OMBackend.unsupported("a start time other than 0 (initial algorithm values evaluated at the build, for time 0, that differ)", tspan[1]))
+    :(tspan[1] == $(t0) ||
+      isequal(Base.invokelatest(__runInitialAlgorithmEarly!, $(t0)), Base.invokelatest(__runInitialAlgorithmEarly!, Float64(tspan[1]))) ||
+      OMBackend.unsupported($(string("a start time other than ", t0, " (initial algorithm values evaluated at the build, for time ", t0, ", that differ)")), tspan[1]))
   return quote
     $(equationGuard)
     $(periodicGuard)
@@ -861,7 +863,7 @@ end
 """
     generateInitialAlgorithmEarlyFunction(simCode) -> Expr
 
-Emit `function __runInitialAlgorithmEarly!(t0 = 0.0) -> Dict{Symbol, Float64}` that executes
+Emit `function __runInitialAlgorithmEarly!(t0 = SC.BUILD_START_TIME[]) -> Dict{Symbol, Float64}` that executes
 the initial algorithms of `_earlyInitialAlgorithms` procedurally at module-load time
 (Modelica §11.4: statements run sequentially, the left side's final value becomes the
 variable's initial value).
@@ -872,7 +874,7 @@ statement by statement (`_initialWhenOpToJuliaEarly`); either renamed (`_renameA
 to prefix every name with `_alg_`, so the locals do not collide with the Symbolics `Num`
 bindings of the same name in the surrounding model scope.
 
-The body is wrapped in `let time = t0 ... end` (the build runs it for time 0, _startTimeGuard
+The body is wrapped in `let time = t0 ... end` (the build runs it for its start, _startTimeGuard
 again for the start time). A name the right sides read gets a pre-seeded `_alg_<name>`: a
 parameter its statically folded binding, a String its value, a fixed variable its start,
 another its start or 0.0; every left side starts at its start value. After the body, each left
@@ -898,7 +900,7 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
      own values only, not the section's. =#
   local guardArms = any(ia -> ia.section, early)
   local noEarlyPass = quote
-    function __runInitialAlgorithmEarly!(t0::Float64 = 0.0)
+    function __runInitialAlgorithmEarly!(t0::Float64 = $(SC.BUILD_START_TIME[]))
       return Dict{Symbol, Float64}()
     end
   end
@@ -1015,7 +1017,7 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
     push!(captures, :(try; _results[$(qn)] = Float64($(k === nothing ? algSym : :($(algSym)[$(k)]))); catch _e; OMBackend._fallback(_e, :initAlgEarlyCapture); nothing; end))
   end
   return quote
-    function __runInitialAlgorithmEarly!(t0::Float64 = 0.0)
+    function __runInitialAlgorithmEarly!(t0::Float64 = $(SC.BUILD_START_TIME[]))
       local _results = Dict{Symbol, Float64}()
       try
         let time = t0

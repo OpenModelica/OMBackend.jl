@@ -1671,11 +1671,13 @@ function _tupleEquationTargets(lhs::SC.Exp, rhs::SC.Exp)::Union{Nothing, Vector{
 end
 
 """
-`e` with `time` read as 0.0, the start time of the build.
+`e` with `time` read as the start time of the build, `SC.BUILD_START_TIME[]`.
 """
-_timeAtBuildStart(e::SC.Exp)::SC.Exp =
-  SC.mapExp((@nospecialize(x::SC.Exp)) ->
-              (x isa SC.EXP_CREF && x.cref.sym === :time && isempty(x.cref.subs)) ? SC.RCONST(0.0) : x, e)
+function _timeAtBuildStart(e::SC.Exp)::SC.Exp
+  local t0::Float64 = SC.BUILD_START_TIME[]
+  return SC.mapExp((@nospecialize(x::SC.Exp)) ->
+                     (x isa SC.EXP_CREF && x.cref.sym === :time && isempty(x.cref.subs)) ? SC.RCONST(t0) : x, e)
+end
 
 """
 `(p1, p2, ...) = f(...)`, every free parameter of the equation alone on the left and none in
@@ -1733,9 +1735,9 @@ The initial equations that only involve parameters (no states or algebraic varia
 numerically for their free parameters (`fixed = false`, no binding): the table bound to the
 solved values, to a fixed point (each pass may bind a free parameter another equation reads;
 at most one pass per equation finishes a chain in the worst order), then the coupled ones
-(`_solveCoupledParametricInitialEquations!`). At the build the start time is 0 (`t0 = time`,
-MSL Blocks.Math.Mean; simulateFromBuild refuses another start time for such a model,
-_startTimeGuard).
+(`_solveCoupledParametricInitialEquations!`). `time` is the build's start time,
+`SC.BUILD_START_TIME[]` (`t0 = time`, MSL Blocks.Math.Mean; the model refuses another start
+time, _startTimeGuard).
 """
 function solveParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
   local ht = simCode.stringToSimVarHT

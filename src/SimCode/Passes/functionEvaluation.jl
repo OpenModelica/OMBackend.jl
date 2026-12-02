@@ -649,14 +649,22 @@ end
 #= Values at the start of the build                                                     =#
 #= ==================================================================================== =#
 
-"The memo of `initialAlgorithmEnvironment`: the simulation code it was computed for (kept, compared by identity), its environment and interpretation."
-const INITIAL_ALGORITHM_ENVIRONMENT = Ref{Union{Nothing, Tuple{SIM_CODE, Env, Interpretation}}}(nothing)
+"""
+The start time the code is generated for: what reads `time` before the simulation (a
+parametric initial equation's `t0 = time`, a start value, an early initial algorithm) is
+evaluated at it. 0 unless set by `IMTKGen.withBuildStart` (OM.simulate translates inside it at
+its startTime); the generated model refuses another start (`_startTimeGuard`).
+"""
+const BUILD_START_TIME = Ref(0.0)
+
+"The memo of `initialAlgorithmEnvironment`: the simulation code it was computed for (kept, compared by identity), the start time, its environment and interpretation."
+const INITIAL_ALGORITHM_ENVIRONMENT = Ref{Union{Nothing, Tuple{SIM_CODE, Float64, Env, Interpretation}}}(nothing)
 
 """
     initialAlgorithmEnvironment(simCode)
 
-The initial algorithms interpreted at the start time 0 (the build's, as for the sample()
-ticks), with the values of the parameters that have one: what they assign (CDL's samplers set
+The initial algorithms interpreted at the start time `BUILD_START_TIME[]` (the build's), with
+the values of the parameters that have one: what they assign (CDL's samplers set
 their sample start so, from a free parameter). An algorithm the interpretation does not follow
 assigns nothing. Memoized for the simulation code being generated (by identity: the memo keeps
 it, so its identity is not a later one's, as an `objectid` would be after the GC reused its
@@ -664,9 +672,10 @@ fields' memory).
 """
 function initialAlgorithmEnvironment(simCode::SIM_CODE)::Tuple{Env, Interpretation}
   local cached = INITIAL_ALGORITHM_ENVIRONMENT[]
-  cached !== nothing && cached[1] === simCode && return (cached[2], cached[3])
+  local t0::Float64 = BUILD_START_TIME[]
+  cached !== nothing && cached[1] === simCode && cached[2] == t0 && return (cached[3], cached[4])
   local ctx = Interpretation(simCode)
-  local env = Env(IR.ComponentRef(:time) => 0.0)
+  local env = Env(IR.ComponentRef(:time) => t0)
   for (_, (_, v)) in simCode.stringToSimVarHT
     (hasBindingExp(v) && v.ref !== nothing) || continue
     local x = tryEvalNumeric(v.varKind.bindExp, simCode)
@@ -682,14 +691,14 @@ function initialAlgorithmEnvironment(simCode::SIM_CODE)::Tuple{Env, Interpretati
       err isa InterpretationBail || _fallback(err, :initialAlgorithmInterpretation; expect = MethodError)
     end
   end
-  INITIAL_ALGORITHM_ENVIRONMENT[] = (simCode, env, ctx)
+  INITIAL_ALGORITHM_ENVIRONMENT[] = (simCode, t0, env, ctx)
   return (env, ctx)
 end
 
 """
     valueAtBuildStart(e, simCode)
 
-The value of `e` at the start time 0 from the parameters' values and what the initial
+The value of `e` at the start time `BUILD_START_TIME[]` from the parameters' values and what the initial
 algorithms assign (`initialAlgorithmEnvironment`), the model's function calls interpreted;
 `nothing` if it is not known.
 """

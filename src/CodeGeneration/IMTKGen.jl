@@ -49,8 +49,9 @@ const SC = SimCode
    cached problem for a tspan from that start. A simulation from another start builds there
    once and caches that build (buildAt!). OM.simulate builds at its startTime at translate
    (withBuildStart); a model translated at 0 and simulated from another start (OMBackend.simulate,
-   OMCompiler.simulate) builds twice, then reuses. =#
-const IMTK_BUILD_START = Ref(0.0)
+   OMCompiler.simulate) builds twice, then reuses. The code generation evaluates what reads time
+   before the simulation at it too (the same Ref, SimCode.BUILD_START_TIME). =#
+const IMTK_BUILD_START = SC.BUILD_START_TIME
 _buildTspan() = (IMTK_BUILD_START[], IMTK_BUILD_START[] + 1.0)
 
 """
