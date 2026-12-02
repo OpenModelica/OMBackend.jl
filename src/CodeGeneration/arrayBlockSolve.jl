@@ -94,6 +94,8 @@ first) and counters (residual evaluations, Jacobians, failed solves).
 `held`: of a linear loop, the discrete state at its last Jacobian (`_holdDiscretes!`), which its kept factors are for.
 `nominal`: the iteration variables' nominal values (1 without the attribute), the scale of the differences, the steps
 and the varied starts below 1 in size: as in OpenModelica's solvers, max(nominal, |x|) where the scale was max(1, |x|).
+`start`: the start values (the guess the solver was made with), the last guess where none from the last solution
+converges.
 """
 mutable struct BlockSolver
   const groups::Vector{Vector{Int}}
@@ -114,6 +116,7 @@ mutable struct BlockSolver
   const h::Vector{Float64}
   const held::Vector{Float64}
   const nominal::Vector{Float64}
+  const start::Vector{Float64}
   solved::Bool
   rsolved::Float64
   residuals::Int
@@ -130,7 +133,7 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
   local c::BlockSolver = BlockSolver(Vector{Int}[copy(g) for g in s.groups], copy(s.J), s.dense, s.linear, copy(s.factors), copy(s.pivots),
                                      nothing, s.dense && s.factored, s.rankDeficient, copy(s.y), copy(s.x), copy(s.r),
                                      copy(s.rp), copy(s.xp),
-                                     copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), s.solved, s.rsolved,
+                                     copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), copy(s.start), s.solved, s.rsolved,
                                      s.residuals, s.jacobians,
                                      s.failures)
   dict[s] = c
@@ -146,7 +149,7 @@ function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vec
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),
-                     Float64[], copy(nominal), false, -1.0, 0, 0, 0)
+                     Float64[], copy(nominal), copy(guess), false, -1.0, 0, 0, 0)
 end
 
 "A solve without parameters (the solver's own tests): its residuals read no discrete state (`_holdDiscretes!`)."
@@ -224,6 +227,16 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
        each step lands as far on the other side): steps shortened until the residuals fall (`_blockDamped!`) =#
     s.x .= s.y
     ok = _blockAttempt!(s, residual!, args, :damped)
+  end
+  if !(ok && !s.rankDeficient) && s.solved
+    #= the last solution a guess from which no Newton converges (Buildings HeatPumpDHWTank: the tank's valve loop,
+       its pressures 303359 from the last solution, 300132 from the start values; the run stopped, every step
+       rejected): from the start values, as OpenModelica's solvers retry =#
+    for kind in (:full, :damped)
+      s.x .= s.start
+      ok = _blockAttempt!(s, residual!, args, kind)
+      (ok && !s.rankDeficient) && break
+    end
   end
   if !(ok && !s.rankDeficient) && !s.solved
     #= start values at which the residuals are stationary in an unknown (a MOSFET's current at a drain-source

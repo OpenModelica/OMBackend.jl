@@ -1273,6 +1273,14 @@ end DivideInLoop;
     generation.blockSolve!(varied, even!, zeros(1), zeros(2), zeros(1), nothing, 0.0, generation.NO_CROSSINGS, false, false)
     @test varied.failures == 0
     @test isapprox(varied.x, [5.0, 0.0]; atol = 1e-8)
+    #= a last solution from which no Newton converges (sqrt(y) - 1 at y = -4: its residual throws): from the start
+       values, as OpenModelica retries (Buildings HeatPumpDHWTank's valve loop: every step rejected, the run stopped) =#
+    local rooted! = (res, y, du, a, u, p, t, z, mode, fire) -> (res[1] = sqrt(y[1]) - 1.0; a[1] = y[1]; nothing)
+    local kept = generation.BlockSolver(generation._SPARSE.sparse(ones(1, 1)), [1], [0.5])
+    kept.y .= -4.0; kept.solved = true
+    generation.blockSolve!(kept, rooted!, zeros(1), zeros(1), zeros(1), nothing, 0.0, generation.NO_CROSSINGS, false, false)
+    @test kept.failures == 0
+    @test isapprox(kept.x[1], 1.0; atol = 1e-8)
   end
 
   @testset "A small loop stationary at its start values: varied as OpenModelica, no least-squares non-solution" begin
