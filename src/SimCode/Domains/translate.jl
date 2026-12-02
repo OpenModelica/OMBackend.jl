@@ -2903,6 +2903,14 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
   #= arrays it keeps: of its own, or (rolled components too) of a model whose index was reduced in array form; the
      components of a model of index 1 are rolled for nothing it keeps (its loops the scalar path's) =#
   local keepsArrays::Bool = sc.indexReduced || any(((_, (_, v)),) -> SC.isOwnArray(v), sc.stringToSimVarHT)
+  #= the parameters the observed filter asks for (a validation's reference signals, `SC.requestedNames`) held whether
+     the code reads them or not, as the scalar path keeps them: one whose readers' bindings took its value
+     (Buildings HeatPumpDHWTank's heaPum.COP_nominal, 2.3 in heaPum.heaPum.etaCarnot_nominal_internal) =#
+  for nm in SC.requestedNames(sc)
+    local info::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
+    (info !== nothing && info.kind == :param && info.vtype != :other && info.var.value !== nothing &&
+     !(nm in g.startComputed)) && _paramValue!(g, nm)
+  end
   domainPasses!(g)
   return DomainSystem(g, u0, d0, a0, aNominal, fixedMask, stateNamesOrdered, algNamesOrdered, discreteNamesOrdered,
                       keepsArrays, startRules, sort!(collect(startFixed)), !isempty(placeholders))

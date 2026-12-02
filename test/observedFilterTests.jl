@@ -58,6 +58,19 @@ end
   @test sol(0.8; idxs = :y) ≈ 2.6 atol = 1e-5
 end
 
+#= The array path held only the parameters its code reads: a parameter of the filter no equation reads had no value
+   in the solution (Buildings HeatPumpDHWTank's heaPum.COP_nominal, its value taken into the binding that read it). =#
+@testset "An observed filter keeps a parameter no equation reads, on the array path" begin
+  local file::String = joinpath(@__DIR__, "Models", "ObservedFilter.mo")
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ObservedFilter.UnreadParameterArray",
+                                                      OMFrontend.translateToSCode(OMFrontend.parseFile(file)); scalarize = false)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = false, observedFilter = ["^k\$"])
+  local name::String = OMBackend.canonicalName("ObservedFilter.UnreadParameterArray")
+  @test name in OMBackend.ARRAY_PRESERVE_DE_MODELS
+  local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+  @test sol(0.5; idxs = :k) == 2.3
+end
+
 #= An equation affect (ModelingToolkit's AffectSystem: `m ~ Pre(m) + w`) reads the observed w: the observed filter keeps
    it (eventReadVariables). =#
 @testset "The variables an equation affect reads" begin

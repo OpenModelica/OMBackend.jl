@@ -54,4 +54,11 @@ package ObservedFilter "Observed equations kept for an observed filter (performS
     der(x) = if up then 2 else 1;
     y = 2 * x;
   end ClusterOfConstantObserved;
+  model UnreadParameterArray "a parameter no equation reads, named by the filter, on the array path (Buildings HeatPumpDHWTank's heaPum.COP_nominal: its value taken into the binding that read it)"
+    parameter Real k = 2.3;
+    parameter Real a = 1;
+    Real x[2](each start = 1, each fixed = true);
+  equation
+    der(x) = -a * x;
+  end UnreadParameterArray;
 end ObservedFilter;

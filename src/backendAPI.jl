@@ -664,7 +664,7 @@ function _arrayReductionStep(f::Function, name::String, decline::Function;
 end
 
 """
-    generateReducedArrayPreserveDETargetCode(name, reduced) -> Union{Nothing, Tuple{String, Expr}}
+    generateReducedArrayPreserveDETargetCode(name, reduced; observedFilter = nothing) -> Union{Nothing, Tuple{String, Expr}}
 
 The array ODE module of the model `name` (canonical) whose index was reduced in array form (`reduced`,
 `reducedArrayModel`; not changed): its derivative unknowns solved in array form
@@ -674,8 +674,11 @@ model (`_registerArrayPreserveDEModule!`), recorded in ARRAY_PRESERVE_DE_MODELS 
 `nothing` where it is outside the array code's scope (ARRAY_PRESERVE_DE_GENERATION off, tunable parameters,
 an algebraic loop left, ...): the reason logged and recorded (`declineArrayPath!`, "array code after
 index reduction"), and the caller scalarizes the reduced model.
+`observedFilter`: the translation's (a validation's reference signals), whose parameters the array code holds
+(`SimCode.Domains.domainSystem`) as the scalar path does.
 """
-function generateReducedArrayPreserveDETargetCode(name::String, reduced::OMJLIR.Model)::Union{Nothing, Tuple{String, Expr}}
+function generateReducedArrayPreserveDETargetCode(name::String, reduced::OMJLIR.Model;
+                                                 observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing)::Union{Nothing, Tuple{String, Expr}}
   local decline::Function = (reason::String) -> begin
     @info "[backendAPI] array code after index reduction not taken for $(name): $(reason)"
     declineArrayPath!(name, "array code after index reduction", reason)
@@ -684,7 +687,7 @@ function generateReducedArrayPreserveDETargetCode(name::String, reduced::OMJLIR.
   ARRAY_PRESERVE_DE_GENERATION[] || return decline("switched off (OMBackend.ARRAY_PRESERVE_DE_GENERATION)")
   isempty(TUNABLE_PARAMETERS[]) || return decline("withTunableParameters (the ModelingToolkit path's tunable sets)")
   local (modelName::Union{Nothing, String}, modelCode::Union{String, Expr}) = try
-    _arrayModuleCode(reduced, name)
+    _arrayModuleCode(reduced, name; observedFilter)
   catch err
     isFatal(err) && rethrow()
     return decline(_arrayCodeReason(name, err))
@@ -703,7 +706,8 @@ simulation code (`SimCode.lowerArraySystem`). `owner`: the model whose build own
 mode's: the model of the modes).
 """
 function _arrayModuleCode(reduced::OMJLIR.Model, moduleName::String;
-                          owner::String = moduleName)::Tuple{Union{Nothing, String}, Union{String, Expr}}
+                          owner::String = moduleName,
+                          observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing)::Tuple{Union{Nothing, String}, Union{String, Expr}}
   #= what is solved unevenly is taken in the compact forms first (`Passes.IndexReduction.SolveForms`: arrays in
      pieces, for-equations over runs of their iterations, literal subscripts beside iterators). Where the array code
      does not take the result and such a form was used, once more without them (those arrays split, those
@@ -712,18 +716,19 @@ function _arrayModuleCode(reduced::OMJLIR.Model, moduleName::String;
      the scalarized route and stopped at MaxIters) =#
   local forms::Passes.IndexReduction.SolveForms = Passes.IndexReduction.SolveForms()
   local taken::Union{Nothing, Tuple{Union{Nothing, String}, Union{String, Expr}}} = try
-    _arrayModuleCodeOf(reduced, moduleName, owner, forms)
+    _arrayModuleCodeOf(reduced, moduleName, owner, forms, observedFilter)
   catch err
     (isFatal(err) || !forms.used[]) && rethrow()
     nothing
   end
   (taken !== nothing && (taken[1] !== nothing || !forms.used[])) && return taken
-  return _arrayModuleCodeOf(reduced, moduleName, owner, Passes.IndexReduction.SolveForms(false, Ref(false)))
+  return _arrayModuleCodeOf(reduced, moduleName, owner, Passes.IndexReduction.SolveForms(false, Ref(false)), observedFilter)
 end
 
 "`_arrayModuleCode` with what is solved unevenly taken in the forms `forms`."
 function _arrayModuleCodeOf(reduced::OMJLIR.Model, moduleName::String, owner::String,
-                            forms::Passes.IndexReduction.SolveForms)::Tuple{Union{Nothing, String}, Union{String, Expr}}
+                            forms::Passes.IndexReduction.SolveForms,
+                            observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing)::Tuple{Union{Nothing, String}, Union{String, Expr}}
   #= solvedInArrays splits arrays in place (splitArrays!), a split that throws part-way leaves its model half split:
      a copy, so the scalarized fallback reads `reduced` as reduced =#
   local working::OMJLIR.Model = Passes.IndexReduction.workingModel(reduced)
@@ -732,6 +737,8 @@ function _arrayModuleCodeOf(reduced::OMJLIR.Model, moduleName::String, owner::St
   local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working; shared, forms)
   Passes.arrayCodeForm!(solved)
   local sc::SimCode.SIM_CODE = @BACKEND_PERFLOG "[backendAPI] array simulation code" SimCode.lowerArraySystem(solved; shared)
+  #= the observed filter's parameters (a validation's reference signals) held by the array code (`domainSystem`) =#
+  observedFilter === nothing || (sc = SimCode.update(sc; observedFilter = _observedFilterStrings(observedFilter)))
   return @BACKEND_PERFLOG "[backendAPI] array code (after index reduction)" CodeGeneration.ArrayPreserveDE.generateArrayPreserveDECode(sc, moduleName; owner)
 end
 
