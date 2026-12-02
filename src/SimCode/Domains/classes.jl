@@ -527,11 +527,13 @@ end
 Whether a condition depends on loop indices and parameters only, by what `_evalStatic` evaluates (no call of a
 Modelica function, `:fcall`: such a condition is evaluated when the model runs). Not a parameter with fixed = false:
 the initialization computes it, so a condition on it is evaluated when the model runs (MSL DCPowerSupply's
-`if cp then`, cp from an initial algorithm).
+`if cp then`, cp from an initial algorithm). Nor a parameter computed at each start (`startComputed`: the
+translation has no value of it, an external call's): Buildings' weather reader's `canRepeatWeatherFile`, from the
+file's time span (omc: a condition whose binding has an external call is not structural).
 """
 _isStatic(g::Gen, x::IR)::Bool =
   x isa Lit || x isa Slot ||
-  (x isa Ref && !x.der && g.vars[x.name].kind == :param && !(x.name in g.freeParams) &&
+  (x isa Ref && !x.der && g.vars[x.name].kind == :param && !(x.name in g.freeParams) && !(x.name in g.startComputed) &&
    all(s -> _isStatic(g, s), x.subs)) ||
   (x isa Op && !(x.op in (:initial, :sample, :fcall)) && all(a -> _isStatic(g, a), x.args))
 

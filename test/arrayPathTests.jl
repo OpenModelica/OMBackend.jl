@@ -149,6 +149,38 @@ end
     #= a subscript of mod() of Integers: an Int (it was a Float64: MethodError of _checkedIndex; CDL CalendarTime) =#
     local ib = OMBackend.simulate(_arrayPathTranslate("ArrayPath.IndexByMod"; scalarized = false); tspan = (0.0, 2.5))
     @test [ib(t; idxs = :y) for t in (0.5, 1.5, 2.5)] == [20.0, 30.0, 10.0]
+    #= a Boolean parameter of Strings calls on a String parameter (MSL tables' isCsvExt), used structurally: its value at
+       the build (it was computed at the start: the array path declined; Buildings' weather and table models). length:
+       the runtime's; findLast: written in MSL (its body here a stand-in, not called). fileName is structural then: an
+       override is refused (n read the new name while isCsv kept the old one's value). =#
+    local strings = Modelica"""
+    package Modelica package Utilities package Strings
+      function length
+        input String string; output Integer result;
+        external "C" result = ModelicaStrings_length(string);
+      end length;
+      function findLast
+        input String string; input String searchString; input Integer startIndex = 0; input Boolean caseSensitive = true;
+        output Integer index;
+      algorithm
+        index := 0;
+      end findLast;
+    end Strings; end Utilities; end Modelica;
+    model StringFold
+      parameter String fileName = "weather.csv";
+      parameter Boolean isCsv = Modelica.Utilities.Strings.findLast(fileName, ".CSV", caseSensitive = false) + 3 ==
+        Modelica.Utilities.Strings.length(fileName);
+      Real x(start = 1, fixed = true);
+      Real n;
+    equation
+      if isCsv then der(x) = -x; else der(x) = x; end if;
+      n = Modelica.Utilities.Strings.length(fileName);
+    end StringFold;
+    """
+    local sf = _translateProgram(strings, "StringFold"; scalarized = false)
+    @test _arrayPathTaken(sf)
+    @test OMBackend.variableValues(OMBackend.simulate(sf; tspan = (0.0, 1.0)), "x")[end] ≈ exp(-1) rtol = 1e-5
+    @test_throws ErrorException OMBackend.resimulate(sf; tspan = (0.0, 1.0), parameters = Dict{String, Any}("fileName" => "w.mos"))
     #= a sample interval that is not finite is refused (its ticks did not end) =#
     local se = _arrayPathTranslate("ArrayPath.SampleEquation"; scalarized = false)
     @test_throws ErrorException OMBackend.resimulate(se; tspan = (0.0, 1.0), parameters = Dict{String, Any}("samplePeriod" => Inf))

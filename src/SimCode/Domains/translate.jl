@@ -473,6 +473,93 @@ function _stringCallValue(g::Gen, call::SC.CALL, seen::Set{String})::Union{Nothi
   return value isa AbstractString ? String(value) : nothing
 end
 
+"The Modelica.Utilities.Strings functions of an Integer or Boolean result written in MSL (an algorithm), as MSL 4.1.0 has them."
+function _mslStringFunction(name::String, a::Vector{Any})::Any
+  local eq(x::String, y::String, cs::Bool)::Bool = cs ? x == y : lowercase(x) == lowercase(y)
+  local sub(s::String, i::Int, j::Int)::String = String(codeunits(s)[i:j])
+  if name == "Modelica_Utilities_Strings_isEqual" && length(a) == 3
+    return eq(a[1], a[2], a[3])
+  elseif name == "Modelica_Utilities_Strings_isEmpty" && length(a) == 1
+    return all(isspace, a[1]::String)
+  elseif name in ("Modelica_Utilities_Strings_find", "Modelica_Utilities_Strings_findLast") && length(a) == 4
+    local (s::String, t::String, start::Int, cs::Bool) = (a[1], a[2], a[3], a[4])
+    local (n::Int, m::Int) = (ncodeunits(s), ncodeunits(t))
+    if name == "Modelica_Utilities_Strings_find"
+      for i in start:(n - m + 1)
+        eq(sub(s, i, i + m - 1), t, cs) && return i
+      end
+    else
+      for i in ((start == 0 || start > n - m + 1) ? n - m + 1 : start):-1:1
+        eq(sub(s, i, i + m - 1), t, cs) && return i
+      end
+    end
+    return 0
+  end
+  return nothing
+end
+
+"The operators `_stringFoldValue` evaluates."
+const _STRING_FOLD_OPS = Dict{SC.OpKind, Function}(SC.OP_EQUAL => (==), SC.OP_NEQUAL => (!=), SC.OP_LESS => (<),
+  SC.OP_LESSEQ => (<=), SC.OP_GREATER => (>), SC.OP_GREATEREQ => (>=), SC.OP_ADD => (+), SC.OP_SUB => (-),
+  SC.OP_MUL => (*), SC.OP_AND => (&), SC.OP_OR => (|))
+
+"""
+The translated value of a parameter binding that reads Strings, where the code needs it (MSL 4.1.0 tables' `isCsvExt =
+if tableOnFile then Strings.findLast(fileName, ".csv", caseSensitive = false) + 3 == Strings.length(fileName) else
+false`: the table object is made of it): literals, parameters of a literal binding or of one this evaluates, if-
+expressions, relations, Integer arithmetic, String concatenation, and/or/not, and the Modelica.Utilities.Strings
+functions of the runtime library (`MODELICA_UTILITIES_TO_RUNTIME_C`, its `ModelicaStrings_` ones: not the impure
+random numbers) or written in MSL (`_mslStringFunction`). Nothing for anything else, or where the evaluation throws (the
+parameter is computed at each start then). `seen`: the parameters whose value is being looked up; `reads`: the
+parameters the value was made of (structural: an override of one would not reach it).
+"""
+function _stringFoldValue(sc::SC.SIM_CODE, e::SC.Exp, seen::Set{String}, reads::Set{String})::Any
+  e isa Union{SC.SCONST, SC.ICONST, SC.BCONST} && return e.value
+  if e isa SC.EXP_CREF
+    local nm::String = String(e.cref.sym)
+    (isempty(e.cref.subs) && !(nm in seen) && haskey(sc.stringToSimVarHT, nm)) || return nothing
+    local k::SC.SimVarType = sc.stringToSimVarHT[nm][2].varKind
+    k isa Union{SC.PARAMETER, SC.STRING} || return nothing
+    local b::Union{Nothing, SC.Exp} = (k isa SC.PARAMETER && k.value isa Union{SC.SCONST, SC.ICONST, SC.BCONST}) ? k.value : k.bindExp
+    b === nothing && return nothing
+    push!(reads, nm)
+    return _stringFoldValue(sc, b, union(seen, (nm,)), reads)
+  elseif e isa SC.IFEXP
+    local c::Any = _stringFoldValue(sc, e.cond, seen, reads)
+    c isa Bool || return nothing
+    return _stringFoldValue(sc, c ? e.thenExp : e.elseExp, seen, reads)
+  elseif e isa Union{SC.RELATION, SC.BINARY, SC.LBINARY}
+    local x::Any = _stringFoldValue(sc, e.exp1, seen, reads)
+    local y::Any = _stringFoldValue(sc, e.exp2, seen, reads)
+    (x === nothing || y === nothing) && return nothing
+    local f::Union{Nothing, Function} = (x isa String && e.op == SC.OP_ADD) ? (*) : get(_STRING_FOLD_OPS, e.op, nothing)
+    (f === nothing || !(x isa Union{Int, Bool, String} && typeof(x) == typeof(y))) && return nothing
+    return try f(x, y) catch; nothing end
+  elseif e isa SC.LUNARY && e.op == SC.OP_NOT
+    local u::Any = _stringFoldValue(sc, e.exp, seen, reads)
+    return u isa Bool ? !u : nothing
+  elseif e isa SC.CALL
+    local args::Vector{Any} = Any[]
+    for a::SC.Exp in e.args
+      local v::Any = _stringFoldValue(sc, a, seen, reads)
+      v === nothing && return nothing
+      push!(args, v)
+    end
+    local name::String = String(e.name)
+    local runtime::Union{Nothing, Symbol} =
+      get(_OMBACKEND.CodeGeneration.AlgorithmicCodeGeneration.MODELICA_UTILITIES_TO_RUNTIME_C, name, nothing)
+    try
+      runtime === nothing && return _mslStringFunction(name, args)
+      startswith(String(runtime), "ModelicaStrings_") || return nothing
+      local r::Any = getfield(_OMBACKEND.CodeGeneration.OMRuntimeExternalC, runtime)(map(x -> x isa Bool ? Int(x) : x, args)...)
+      return r isa AbstractString ? String(r) : r isa Integer ? Int(r) : nothing
+    catch
+      return nothing
+    end
+  end
+  return nothing
+end
+
 """
 The external object that `name` is, through its references to others (`tableID = table.tableID`), and its constructor's
 call; nothing where it is none.
@@ -2701,7 +2788,14 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
           length(dims) == 1 ? starts : permutedims(reshape(starts, reverse(dims)...), length(dims):-1:1)
       elseif vtype != :other
         local constant::Union{Nothing, SC.Exp} = sv.varKind isa SC.PARAMETER ? sv.varKind.value : nothing
-        if constant === nothing
+        #= a binding that reads Strings (a table's isCsvExt): its value at the translation =#
+        local reads::Set{String} = Set{String}()
+        local folded::Any = (constant === nothing && isempty(dims) && vtype in (:int, :bool) && sv.varKind isa SC.PARAMETER &&
+                             sv.varKind.bindExp !== nothing) ? _stringFoldValue(sc, sv.varKind.bindExp, Set{String}((nm,)), reads) : nothing
+        if folded isa (vtype == :int ? Int : Bool)
+          value = folded
+          union!(g.structural, reads)
+        elseif constant === nothing
           #= no value the translation evaluates, but a binding (an impure call: Borefields' TemperatureResponseMatrix):
              computed from it at each start (`parameterBindings`), a placeholder of its shape until then =#
           SC.bindingOf(sv.varKind) === nothing && ns("the value of parameter $(elementNames[1])")
