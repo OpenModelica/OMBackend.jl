@@ -64,6 +64,50 @@ package ParametricInitFunctions
   equation
     der(x) = -q * x;
   end FreeOfStringParameter;
+  impure function bounds "Two outputs of an impure function (Buildings' clusterBoreholes: k-means from a random start)"
+    input Integer n;
+    output Integer lo;
+    output Integer hi;
+  algorithm
+    lo := 1;
+    hi := n - 1;
+  end bounds;
+  function grid "Times and squares; the if keeps the frontend from folding it (Buildings' gFunction: tGFun, g)"
+    input Integer n;
+    output Real t[n];
+    output Real y[n];
+  algorithm
+    for i in 1:n loop
+      if n > 0 then
+        t[i] := 0.25 * i;
+        y[i] := i * i;
+      else
+        t[i] := 0;
+        y[i] := 0;
+      end if;
+    end for;
+  end grid;
+  model TablesAtInit "Tuple initial equations; their arrays indexed by pre(k) and by k in a when (Buildings' GFunction models)"
+    parameter Integer n = 4;
+    final parameter Integer lo(fixed = false);
+    final parameter Integer hi(fixed = false);
+    final parameter Real tt[n](each fixed = false);
+    final parameter Real tab[n](each fixed = false);
+    discrete Integer k(start = 1, fixed = true);
+    discrete Real tNext(start = 0, fixed = true);
+    Real y;
+    Real x(start = 0, fixed = true);
+  initial equation
+    (lo, hi) = bounds(n);
+    (tt, tab) = grid(n);
+  equation
+    y = lo * (tab[pre(k)] + tab[pre(k) + 1]);
+    der(x) = y;
+    when time >= 0.25 * pre(k) then
+      k = min(pre(k) + 1, hi);
+      tNext = tt[k + 1];
+    end when;
+  end TablesAtInit;
 end ParametricInitFunctions;
 """
 
@@ -94,4 +138,19 @@ end
   local sol = OMBackend.simulate(OMBackend.canonicalName("ParametricInitFunctions.FreeOfStringParameter"); tspan = (0.0, 1.0))
   #= p = 2, q = 1: x = exp(-t) =#
   @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-1.0) rtol = 1e-5
+end
+
+#= Buildings' GFunction models: tuple initial equations of an impure function, `(labels, cluSiz) =
+   clusterBoreholes(...)`, and of a pure one with 152 parameter outputs, evaluated once at the build; their arrays
+   indexed by an expression of pre(k) in an equation (`dspline[pre(k) + 1]`) and by k in a when (`tGFun[k + 1]`).
+   Before: a MethodError on the impure row, an UndefVarError on the indexed arrays. =#
+@testset "Tuple initial equations; their arrays indexed by pre(k) and in a when" begin
+  local scode = OMFrontend.translateToSCode(PARAMETRIC_INIT_FUNCTIONS)
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ParametricInitFunctions.TablesAtInit", scode; scalarize = true)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  local sol = OMBackend.simulate(OMBackend.canonicalName("ParametricInitFunctions.TablesAtInit"); tspan = (0.0, 1.0))
+  local at(v, t) = OMBackend.variableValues(sol, v)[findfirst(>=(t), sol.t)]
+  #= tab = {1, 4, 9, 16}, tt = {0.25, 0.5, 0.75, 1}; k = 1, 2, 3 from t = 0, 0.25, 0.5 =#
+  @test [at("y", t) for t in (0.1, 0.3, 0.6, 0.9)] ≈ [5, 13, 25, 25]
+  @test [at("tNext", t) for t in (0.3, 0.6)] ≈ [0.75, 1.0]
 end

@@ -780,7 +780,7 @@ function _dynamicSubscriptLookup(ref::SC.IR.ComponentRef, simCode::SC.SIM_CODE):
   for p::SC.IR.CrefPart in ref.parts[k + 1:end]
     SC.IR.literalIndices(p.subscripts) === nothing && return nothing
   end
-  local index::Vector{Union{Int, Symbol}} = Union{Int, Symbol}[]
+  local index::Vector{DynamicIndex} = DynamicIndex[]
   for s::SC.IR.Subscript in ref.parts[k].subscripts
     local i::Union{Nothing, Int, Symbol} = _dynamicIndex(s, simCode)
     i === nothing && return nothing
@@ -792,15 +792,17 @@ end
 """
     _dynamicSubscriptLookup(ref, subs, simCode)
 
-The array reference `ref` subscripted by the expressions `subs` (an `ASUB`'s: literal Integers and variables), after
-the literal subscripts of its last part (no other part subscripted): `_dynamicElementLookup`; nothing otherwise.
+The array reference `ref` subscripted by the expressions `subs` (an `ASUB`'s: literal Integers, variables, other
+Integer expressions as their code: Buildings GFunction_1borehole_5meters' `dspline[pre(k) + 1]`, dspline computed by
+the initialization), after the literal subscripts of its last part (no other part subscripted):
+`_dynamicElementLookup`; nothing otherwise.
 """
 function _dynamicSubscriptLookup(ref::SC.IR.ComponentRef, subs::Vector{SC.Exp}, simCode::SC.SIM_CODE)::Union{Expr, Nothing}
   local array::SC.IR.ComponentRef = SC.IR.upToFirstSubscripted(ref)
   length(array.parts) == length(ref.parts) || return nothing
   local own::Union{Nothing, Vector{Int}} = SC.IR.literalIndices(SC.IR.subscripts(ref))
   own === nothing && return nothing
-  local index::Vector{Union{Int, Symbol}} = Union{Int, Symbol}[own...]
+  local index::Vector{DynamicIndex} = DynamicIndex[own...]
   for s::SC.Exp in subs
     if s isa SC.ICONST
       push!(index, s.value)
@@ -808,12 +810,17 @@ function _dynamicSubscriptLookup(ref::SC.IR.ComponentRef, subs::Vector{SC.Exp}, 
       local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(simCode.stringToSimVarHT, SC.crefName(s.cref), nothing)
       entry === nothing && return nothing
       push!(index, Symbol(last(entry).name))
-    else
+    elseif s isa SC.WHOLE_DIMENSION
       return nothing
+    else
+      push!(index, expToJuliaExpMTK(s, simCode))
     end
   end
   return _dynamicElementLookup(array, index, SC.IR.CrefPart[], simCode)
 end
+
+"An index of `_dynamicElementLookup`: a literal, a variable's symbol, the code of an Integer expression."
+const DynamicIndex = Union{Int, Symbol, Expr}
 
 "The identifier of the element `index` of the array reference `array` followed by the parts `fields` (`identifierOf`)."
 _elementIdentifier(simCode::SC.SIM_CODE, array::SC.IR.ComponentRef, index::Vector{Int}, fields::Vector{SC.IR.CrefPart})::String =
@@ -837,7 +844,7 @@ extent of each dimension from the element variables), indexed at run time; for e
 (`fixed = false` parameters the initialization computes, variables), one subscript a variable, the element the index
 selects among their variables; nothing otherwise. The elements by their references' identifiers (`identifierOf`).
 """
-function _dynamicElementLookup(array::SC.IR.ComponentRef, index::Vector{Union{Int, Symbol}}, fields::Vector{SC.IR.CrefPart},
+function _dynamicElementLookup(array::SC.IR.ComponentRef, index::Vector{DynamicIndex}, fields::Vector{SC.IR.CrefPart},
                                simCode::SC.SIM_CODE)::Union{Expr, Nothing}
   all(i -> i isa Int, index) && return nothing
   local ht::SC.HT = simCode.stringToSimVarHT
@@ -864,6 +871,17 @@ function _dynamicElementLookup(array::SC.IR.ComponentRef, index::Vector{Union{In
     push!(symbols, Symbol(last(entry).name))
   end
   return quote $(_selectionChain(symbols, index[d])) end
+end
+
+"""
+The values of the array of parameters `e` (one or two dimensions), all known at the build, or nothing.
+"""
+function _knownArray(e::SC.EXP_CREF, simCode::SC.SIM_CODE)::Union{Nothing, Array{Float64}}
+  e.ty isa SC.TYPE_ARRAY || return nothing
+  local dims::Vector{Int} = (e.ty::SC.TYPE_ARRAY).dims
+  (1 <= length(dims) <= 2 && all(>(0), dims)) || return nothing
+  local names = map(I::CartesianIndex -> SC.crefName(e.cref, collect(Int, Tuple(I))), CartesianIndices(Tuple(dims)))
+  return _knownValues(names, simCode)
 end
 
 """
@@ -1691,6 +1709,9 @@ parameters' values, else the output's expression (its symbolic term did not fold
 String argument, the instance name). Not an impure f (one call for each output).
 """
 function _bindTupleOfFreeParameters!(lhs::SC.Exp, rhs::SC.Exp, freeParams::Vector{String}, simCode::SC.SIM_CODE)::Bool
+  (lhs isa SC.TUPLE && rhs isa SC.CALL) || return false
+  _bindTupleByEvaluation!(lhs, rhs, freeParams, simCode) && return true
+  rhs.kind === SC.CALL_IMPURE_FUNCTION && return false
   local targets = _tupleEquationTargets(lhs, rhs)
   targets === nothing && return false
   local binds = Tuple{String, SC.Exp, SC.SType}[(SC.crefName(t.cref), e, ty) for (t, e, ty) in targets]
@@ -1702,6 +1723,54 @@ function _bindTupleOfFreeParameters!(lhs::SC.Exp, rhs::SC.Exp, freeParams::Vecto
     local (idx, sv) = ht[name]
     local value = ty isa SC.TYPE_REAL ? SC.valueAtBuildStart(element, simCode) : nothing
     ht[name] = (idx, SC.withKind(sv, SC.PARAMETER(value === nothing ? element : SC.RCONST(value))))
+  end
+  return true
+end
+
+"""
+`(p1, {p2[1], p2[2]}, _) = f(...)`, its free parameters alone on the left and none in the call: the call evaluated
+once at the build, its arguments' parameters by their bindings, each p bound to its output's (element's) number. An
+impure f is called once (Buildings' `(labels, cluSiz) = clusterBoreholes(...)`, a k-means with a random start); a
+pure one once for all its outputs (Buildings' `(tGFun, gFun) = gFunction(...)`, 152 parameters: bound each to its
+element of the call, the parameters reading them expanded to a call per element, and the build did not end in 9 min).
+False where an argument is not known at the build, the call fails or an output is not a number.
+"""
+function _bindTupleByEvaluation!(lhs::SC.TUPLE, rhs::SC.CALL, freeParams::Vector{String}, simCode::SC.SIM_CODE)::Bool
+  #= (name, output k, its element j; 0 for the output itself) =#
+  local binds = Tuple{String, Int, Int}[]
+  for (k, t) in enumerate(lhs.elements)
+    if t isa SC.WILD
+      continue
+    elseif t isa SC.EXP_CREF
+      push!(binds, (SC.crefName(t.cref), k, 0))
+    elseif t isa SC.ARRAY_EXP && all(e -> e isa SC.EXP_CREF, t.elements)
+      for (j, e) in enumerate(t.elements)
+        push!(binds, (SC.crefName((e::SC.EXP_CREF).cref), k, j))
+      end
+    else
+      return false
+    end
+  end
+  local names = String[first(b) for b in binds]
+  (!isempty(names) && allunique(names) && issetequal(names, freeParams)) || return false
+  any(c -> c in names, SC.allCrefNames(rhs)) && return false
+  local shouldEval = Ref(true)
+  local substituted = _substituteBoundParameters(rhs, simCode; shouldEval)
+  shouldEval[] || return false
+  local value = try
+    _evalInCodeGeneration(expToJuliaExpMTK(substituted, simCode))
+  catch err
+    OMBackend._fallback(err, :tupleAtBuild; expect = Union{UndefVarError, MethodError, ErrorException})
+    return false
+  end
+  (value isa Tuple && length(value) >= length(lhs.elements)) || return false
+  local numbers = Any[j == 0 ? value[k] : (value[k] isa AbstractArray && j <= length(value[k]) ? value[k][j] : nothing)
+                      for (_, k, j) in binds]
+  all(x -> x isa Real && !(x isa Bool), numbers) || return false
+  local ht = simCode.stringToSimVarHT
+  for ((name, _, _), x) in zip(binds, numbers)
+    local (idx, sv) = ht[name]
+    ht[name] = (idx, SC.withKind(sv, SC.PARAMETER(x isa Integer ? SC.ICONST(Int(x)) : SC.RCONST(Float64(x)))))
   end
   return true
 end
