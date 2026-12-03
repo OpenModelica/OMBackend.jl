@@ -1055,6 +1055,7 @@ function _restartStepSize!(integrator::OrdinaryDiffEq.OrdinaryDiffEqCore.ODEInte
   end
   #= proposed: `integrator.dt` stays the step's that ended at the event (`_autoDtReset!`) =#
   integrator.dtpropose = integrator.tdir * dt
+  _endFoldRunAt!(integrator)
   return nothing
 end
 
