@@ -3558,7 +3558,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= the ones the translation knew nothing of (a scalar, or a whole call's result): a parameter with a value computed
        without them (an if-branch not taken) =#
     const START_OPAQUE = Set{Symbol}($(Symbol[g.paramSyms[nm] for nm in g.startComputed
-                                              if haskey(g.paramSyms, nm) && get(bindingKinds, nm, :none) in (:scalar, :each, :value)]))
+                                              if haskey(g.paramSyms, nm) && get(bindingKinds, nm, :none) in (:scalar, :each, :value, :components)]))
     const U0 = $(u0)
     #= the large algebraic loops (blockSolve!), in schedule order: their residuals' sparsity in their unknowns, its
        column colors, the unknowns' start values =#
@@ -4746,7 +4746,8 @@ function _bindingCode(g::Gen, b::ParameterBinding)
   b = ParameterBinding(b.name, b.deps, b.kind, IR[_stringValues!(g, x) for x in b.values])
   try
     #= a parameter read per component (`:components`) under its symbol with `_all`: the component's part its symbol =#
-    local whole = (d::String) -> d in perComponent ? Symbol(g.paramSyms[d], "_all") : g.paramSyms[d]
+    #= `#` keeps it apart from another parameter's symbol (`c.a_all`) =#
+    local whole = (d::String) -> d in perComponent ? Symbol(g.paramSyms[d], "#all") : g.paramSyms[d]
     local locals::Vector{Expr} = Expr[:(local $(whole(d))::$(typeof(_paramValue!(g, d))) = vals[$(QuoteNode(g.paramSyms[d]))])
                                       for d in b.deps]
     local value::Any = if b.kind in (:scalar, :value)

@@ -218,6 +218,8 @@ function _componentCall(g::Gen, b::SC.Exp, dims::Vector{Int})::Union{Nothing, Tu
     (info !== nothing && info.kind == :param) || return nothing
     local own::Int = length(info.dims) - (x.ty isa SC.TYPE_ARRAY ? length(x.ty.dims) : 0)
     own == 0 && return nothing
+    #= a String or an external object: not among the binding's parameters (`_bindingDeps`), its code has no value =#
+    info.vtype == :other && (consistent[] = false)
     (own == ncomp && info.dims[1:ncomp] == dims[1:ncomp]) || (consistent[] = false)
     name in fields || push!(fields, name)
     nothing
@@ -1595,6 +1597,8 @@ function _initialElementAssignment(g::Gen, lhs::IR, rhs::IR)::Bool
   local info::VarInfo = g.vars[lhs.name]
   (info.kind == :discrete && length(lhs.subs) == length(info.dims)) || return false
   all(x::IR -> x isa Union{Lit, Slot}, lhs.subs) || return false
+  #= one an equation computes (`d = pre(e)`) is not assigned at the start: that equation would overwrite it =#
+  _whenAssigned(g, lhs.name) || return false
   return all(r::Ref -> r.name != lhs.name && !(r.name in g.freeParams), accesses!(Ref[], rhs))
 end
 
@@ -1827,8 +1831,12 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
        out once per class (`_reductionIRx`), so the loop unrolled, the iterator its value; over a range of the outer
        iterators per group of the outer columns with the same values (`_rangeGroups`) =#
     if _reductionOver(eq.body, eq.iterator.name)
-      for (values::StepRange{Int, Int}, sub::Matrix{Int}) in _rangeGroups(g, eq.iterator.range, iters, idom),
-          value in values, b in eq.body
+      #= a top-level initial one: its equations would miss the initial assignments of `_addInitialEquations!` =#
+      (initial && nIter == 0) && ns("an initial for-equation with a reduction over its iterator")
+      local groups::Vector{Tuple{StepRange{Int, Int}, Matrix{Int}}} = _rangeGroups(g, eq.iterator.range, iters, idom)
+      local copies::Int = sum((x::Tuple{StepRange{Int, Int}, Matrix{Int}}) -> length(x[1]), groups; init = 0) * length(eq.body)
+      copies <= Passes.MAX_ELEMENT_TERMS || ns("a for-equation with a reduction over its iterator, unrolled to $(copies) equations")
+      for (values::StepRange{Int, Int}, sub::Matrix{Int}) in groups, value in values, b in eq.body
         _addEquation!(g, _withIteratorValue(b, eq.iterator.name, value), iterNames, sub; initial = initial)
       end
       return
@@ -2548,8 +2556,10 @@ for-equation of the same iterator keeps its own in its body.
 """
 function _withIteratorValue(eq::SC.Equation, name::Symbol, value::Int)::SC.Equation
   local isIterator::Function = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)
+  #= a reduction of its own iterator of that name keeps it (`sum(b[i] for i in 1:2)`, as `_iteratorVisitor`) =#
   local valued::Function = (e::SC.Exp) -> first(SC.traverseExpTopDown(e, (x::SC.Exp, acc::Nothing) ->
-    isIterator(x) ? (SC.ICONST(value), false, acc) : (x, true, acc), nothing))
+    isIterator(x) ? (SC.ICONST(value), false, acc) :
+    (x isa SC.REDUCTION && any(it::SC.Iterator -> it.name === name, x.iterators)) ? (x, false, acc) : (x, true, acc), nothing))
   local valuedAll::Function = (eqs::Vector{SC.Equation}) ->
     SC.Equation[_withIteratorValue(x, name, value) for x in eqs]
   if eq isa SC.EQUATION
