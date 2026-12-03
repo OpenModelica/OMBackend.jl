@@ -75,3 +75,16 @@ end
   @test OMBackend.variableValues(ssol, "n")[end] == 3
   @test OMBackend.variableValues(ssol, "tLast")[end] ≈ 0.75
 end
+
+@testset "A build on a large stack; KLU once a sparse LU refuses a changed pattern" begin
+  #= compiling a large model's build function overflowed the default stack without Julia frames (Buildings'
+     Borefields.Examples.Borefields, a 14 MB model function): the build runs on a task of BUILD_STACK_BYTES =#
+  local deep = (f, n) -> n == 0 ? 0 : 1 + f(f, n - 1)
+  @test OMBackend.IMTKGen._onLargeStack(() -> deep(deep, 1_000_000)) == 1_000_000
+  @test_throws ArgumentError OMBackend.IMTKGen._onLargeStack(() -> throw(ArgumentError("raised as it was")))
+  #= "snlu! requires the same sparsity pattern" after an event: solved again with KLU, once =#
+  local klu = OMBackend.IMTKGen._withKLU(OMBackend.defaultSolver())
+  @test klu.linsolve isa OMBackend.CodeGeneration.LinearSolve.KLUFactorization
+  @test OMBackend.IMTKGen._withKLU(klu) === nothing
+  @test OMBackend.IMTKGen._isSparsityPatternError(ArgumentError("snlu! requires the same sparsity pattern as the analyzed matrix"))
+end

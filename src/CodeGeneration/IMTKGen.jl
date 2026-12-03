@@ -231,6 +231,25 @@ function _buildHash(OMB::Module, modelCode::Expr)::UInt64
                OMB.DIRECT_JAC_TREE_NODE_LIMIT[], OMB.DIRECT_JAC_FUNCTION_NODE_LIMIT[], OMB.DIRECT_RHS_TYPE_ERASE[]))
 end
 
+"The stack of a build's task (`_onLargeStack`): 256 MiB, reserved, not committed."
+const BUILD_STACK_BYTES = 256 * 1024 * 1024
+
+"""
+    _onLargeStack(f)
+
+`f()` on a task with a stack of `BUILD_STACK_BYTES`; its exception rethrown as raised. Compiling a large model's build
+function overflowed the default stack in the compiler: a StackOverflowError without Julia frames (Buildings'
+Borefields.Examples.Borefields and DHC Series*Flow: a 14 MB model function, 4503 parameter statements; built on a
+1 GiB stack in 52 s).
+"""
+function _onLargeStack(f::Function)
+  local t = Task(f, BUILD_STACK_BYTES)
+  schedule(t)
+  wait(t; throw = false)
+  istaskfailed(t) && throw(t.exception)
+  return fetch(t)
+end
+
 """
     _cacheBuild!(OMB, modelName, cname, buildHash)
 
@@ -238,10 +257,12 @@ Invoke the evaluated module's `<name>Model(_buildTspan())` (runs structural_simp
 `BUILT_HASH`, the post-simplify System in `REDUCED_SYSTEMS` and the pristine parameters. Throws when the build fails.
 """
 function _cacheBuild!(OMB::Module, modelName::String, cname::String, buildHash::UInt64)::Nothing
-  local build = () -> Base.invokelatest() do
-    local mod = getfield(OMB, Symbol(modelName))
-    local modelFn = getfield(mod, Symbol(string(modelName, "Model")))
-    modelFn(_buildTspan())
+  local build = () -> _onLargeStack() do
+    Base.invokelatest() do
+      local mod = getfield(OMB, Symbol(modelName))
+      local modelFn = getfield(mod, Symbol(string(modelName, "Model")))
+      modelFn(_buildTspan())
+    end
   end
   #= A derivative of a call without a derivative annotation that the index reduction
      needs: once more with the numeric partials (CodeGeneration.NUMERIC_PARTIALS). By the
@@ -387,15 +408,37 @@ function simulateIMTK(modelName::String, tspan, solver; parameters = nothing, kw
       #= A user interrupt or a violated Modelica assert must propagate, not
          trigger a retry of the same solve; the fallback cannot apply `parameters`. =#
       (e isa InterruptException || e isa OMB.CodeGeneration.ModelicaAssertionError || parameters !== nothing) && rethrow()
+      #= The default sparse LU refuses a Jacobian whose pattern changed ("snlu! requires the same sparsity
+         pattern", after an event): once more with KLU, which checks the pattern (Buildings' Borefields). =#
+      local klu = _isSparsityPatternError(e) ? _withKLU(solver) : nothing
+      if klu !== nothing
+        @info "[IMTK] the sparse LU refused a changed pattern; solving again with KLU" model = modelName
+        return simulateIMTK(modelName, tspan, klu; parameters, kwargs...)
+      end
       OMB._fallback(e, :imtkCachedSolve, impact = :result)
       @warn "[IMTK] cached-build solve failed; falling back to module simulate" model = modelName exception = e
     end
   end
   parameters === nothing ||
     error("simulating $(modelName) with `parameters` needs its cached build (translate it in IMTK mode)")
-  return Base.invokelatest() do
-    getfield(OMB, Symbol(cname)).simulate(tspan, solver; kwargs...)
+  #= on a large stack: the module's simulate builds the model again (`_onLargeStack`) =#
+  return _onLargeStack() do
+    Base.invokelatest() do
+      getfield(OMB, Symbol(cname)).simulate(tspan, solver; kwargs...)
+    end
   end
+end
+
+"Whether `e` is the sparse LU's refusal of a matrix of another sparsity pattern than the one it analyzed."
+_isSparsityPatternError(@nospecialize(e))::Bool =
+  e isa ArgumentError && occursin("same sparsity pattern", e.msg)
+
+"`solver` with KLU (its pattern checked at each factorization) as its linear solver; `nothing` for a solver without a
+`linsolve` or with one chosen."
+function _withKLU(@nospecialize(solver))
+  (hasfield(typeof(solver), :linsolve) && solver.linsolve === nothing) || return nothing
+  local klu = CodeGeneration.LinearSolve.KLUFactorization(; check_pattern = true)
+  return CodeGeneration.Setfield.set(solver, CodeGeneration.Setfield.PropertyLens{:linsolve}(), klu)
 end
 
 """
