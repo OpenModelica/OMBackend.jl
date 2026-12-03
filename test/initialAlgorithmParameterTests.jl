@@ -84,4 +84,10 @@ end
   OMBackend.translate(fmC; functionList = OMFrontend.cacheToFunctionList(cacheC))
   local solC = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.CurveOfTable"); tspan = (0.0, 1.0))
   @test OMBackend.variableValues(solC, "x")[end] ≈ 5.0 rtol = 1e-4
+  #= A parameter on the left of an ordinary equation stays in the system (MSL FluxTubes, DrumBoiler). y(1) = 1.5. =#
+  local (fmL, cacheL) = OMFrontend.instantiateSCodeToFM("ArrayPath.ParameterLeft",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmL; functionList = OMFrontend.cacheToFunctionList(cacheL))
+  local solL = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.ParameterLeft"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(solL, "y")[end] ≈ 1.5 rtol = 1e-4
 end

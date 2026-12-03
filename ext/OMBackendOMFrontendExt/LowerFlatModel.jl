@@ -887,8 +887,8 @@ end
 """
     _parameterEquation(eq)
 
-Whether an equation of the equation section assigns a parameter: a record parameter's binding the frontend could not
-split, of a non-structural parameter (an external function's value), `pk = curvePeak(V, {1, 2})` with `V` from a
+Whether an equation of the equation section assigns a parameter from parameters only: a record parameter's binding
+the frontend could not split, of a non-structural parameter (an external function's value), `pk = curvePeak(V, {1, 2})` with `V` from a
 table's object (Buildings' `peak_internal = Euler.getPeak(...)` over the ETS heat pump's tables). omc's flat model has
 it there too, the fields `fixed = false`; it is an initial equation (the system has no unknown in it: MTK's "equations
 of a system must involve the unknowns").
@@ -897,7 +897,10 @@ function _parameterEquation(@nospecialize(eq::F.Equation))::Bool
   isvariant(eq, F.EQUATION_EQUALITY) || return false
   local lhs = eq.lhs
   isvariant(lhs, F.CREF_EXPRESSION) || return false
-  return F.nodeVariability(lhs.cref) <= F.Variability.NON_STRUCTURAL_PARAMETER
+  F.nodeVariability(lhs.cref) <= F.Variability.NON_STRUCTURAL_PARAMETER || return false
+  #= and no unknown on the right: a parameter's given value in an ordinary equation stays (MSL FluxTubes'
+     `mmf_PM.V_m = port_p.V_m - port_n.V_m`, DrumBoiler's `evaporator.V_t = V_l + V_v`) =#
+  return F.variability(eq.rhs) <= F.Variability.NON_STRUCTURAL_PARAMETER
 end
 
 "`lowerFlatModel`, the complex types lowered once per class (`COMPLEX_TYPES`)."

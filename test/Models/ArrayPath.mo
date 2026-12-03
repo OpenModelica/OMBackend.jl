@@ -2959,6 +2959,16 @@ package ArrayPath
     d := 1 / (x[2] - x[1]);
   end curveSlope;
 
+  model ParameterLeft "a parameter on the left of an ordinary equation (MSL FluxTubes' mmf_PM.V_m = port_p.V_m - port_n.V_m): an equation of the system, not of the initialization; a = V + x = 1 + t, x(1) = 0.5 + 1 = 1.5 for y = integral of a"
+    parameter Real V = 1;
+    Real a;
+    Real x(start = 0, fixed = true);
+    Real y(start = 0, fixed = true);
+  equation
+    V = a - x;
+    der(x) = 1;
+    der(y) = a;
+  end ParameterLeft;
   model CurveOfTable "a pump's curve case from a table's object (Buildings' FlowMachineInterface over the heat pump's tables): s = 2, curve = 1; the branches of curve 2 call curveSlope of {0, 0}, an error; pk = curvePeak(V, ...) an equation of the equation section (V non-structural, omc too); pk2 a record if-equation of a call (Buildings' peak_internal), its fields the call's by position; v = peak V_flow = 2, w = slope 0.5, d1 = 0.5, pk2.V_flow = 2: x = 5 at t = 1"
     parameter TimeTable tab = TimeTable("NoName", "NoName", [0, 0; 2, 1], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
     parameter Real s = timeTableTmax(tab);
