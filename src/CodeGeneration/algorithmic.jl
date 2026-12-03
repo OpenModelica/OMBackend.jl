@@ -639,6 +639,8 @@ positions. An external object is one input (TYPE_COMPLEX, no record): MSL's time
 (`getTimeTableValueNoDer2(tableID, ...)`, LinearSegments) had no rule, and the time
 derivative was a central difference across the table's start, where the table reads its
 offset (Buildings VDI6007 TestCase11's setpoint: 1.8e6 K/s at t = 0, Rodas' steps 1e-12 s).
+With it the Real zeroDerivative inputs (FUNCTION_ZERO_DERIVATIVE_INPUTS): the partial by one is
+the numeric one.
 """
 function _functionDerivativeRuleExpr(func::SC.ModelicaFunction, functions::Vector{SC.ModelicaFunction})
   local d = func.derivative
@@ -651,8 +653,11 @@ function _functionDerivativeRuleExpr(func::SC.ModelicaFunction, functions::Vecto
   end
   local k = findfirst(g -> g.name == d.name, functions)
   (k === nothing || length(functions[k].inputs) != d.nInputs + length(withDer)) && return nothing
-  return :(OMBackend.CodeGeneration.FUNCTION_DERIVATIVE_RULES[$(QuoteNode(Symbol(func.name)))] =
-           ($(QuoteNode(Symbol(d.name))), $(withDer)))
+  local zeroInputs = Int[i for i in d.zeroInputs if func.inputs[i].ty isa SC.TYPE_REAL]
+  return quote
+    OMBackend.CodeGeneration.FUNCTION_DERIVATIVE_RULES[$(QuoteNode(Symbol(func.name)))] = ($(QuoteNode(Symbol(d.name))), $(withDer))
+    OMBackend.CodeGeneration.FUNCTION_ZERO_DERIVATIVE_INPUTS[$(QuoteNode(Symbol(func.name)))] = $(zeroInputs)
+  end
 end
 
 #=

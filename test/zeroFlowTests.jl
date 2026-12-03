@@ -88,4 +88,23 @@ _zfResiduals(sc) = [sprint(show, r.exp) for r in sc.residualEquations]
       @test OMBackend.variableValues(sol, "E")[end] ≈ E rtol = 1e-5
     end
   end
+
+  @testset "a flow function's zeroDerivative input that follows the flow" begin
+    #= x = valveDp(m, 1 + m^2), derivative(zeroDerivative = k): the Jacobian's partial by k numeric, not 0
+       (CodeGeneration.FUNCTION_ZERO_DERIVATIVE_INPUTS); with 0 the entry by m was 0.561 for 0.435 and the solve took
+       334717 steps (Buildings FlowDistributionPumpControl: Unstable at 207 s) =#
+    local (fm, functions) = _zfFlat("ValveOpening")
+    OMBackend.translate(fm; functionList = functions)
+    local sol = OMBackend.simulate(OMBackend.canonicalName("ZeroFlow.ValveOpening"); tspan = (0.0, 0.5), reltol = 1e-8, abstol = 1e-8)
+    @test sol.retcode == OMBackend.CodeGeneration.ModelingToolkit.SciMLBase.ReturnCode.Success
+    @test length(sol.t) < 1000
+    local (f, p, u) = (sol.prob.f, sol.prob.p, sol.u[1])
+    local J = similar(f.jac_prototype, Float64)
+    f.jac(J, u, p, 0.0)
+    #= the valve's row, by m (the unknown of the mass matrix's zero) =#
+    local m = only(OMBackend.CodeGeneration._algebraicRows(f))
+    local (plus, minus, h) = (similar(u), similar(u), 1e-6)
+    local v = copy(u); v[m] += h; f(plus, v, p, 0.0); v[m] -= 2h; f(minus, v, p, 0.0)
+    @test J[m, m] ≈ (plus[m] - minus[m]) / (2h) rtol = 1e-6
+  end
 end

@@ -414,6 +414,15 @@ Base.hash(w::ModelicaFunctionWrapper{N}, h::UInt) where {N} = hash(N, hash(w.nam
    derivatives it takes), set by the generated functions (generateFunctions). =#
 const FUNCTION_DERIVATIVE_RULES = Dict{Symbol, Tuple{Symbol, Vector{Int}}}()
 
+#= The Real zeroDerivative inputs of a function in FUNCTION_DERIVATIVE_RULES, by position. The
+   annotation holds only where they are constant (MLS 12.7.1), so the partial by one is the
+   numeric one, not 0: Buildings' basicFlowFunction_m_flow(m_flow, k, m_flow_turbulent) with
+   zeroDerivative = k, in a valve whose k follows its opening, a controller's output. Without
+   it the Jacobian entry of FlowDistributionPumpControl's valve by its flow was 59761 for
+   92396: the projection's Newton converged linearly, Rodas stopped Unstable at 207 s.
+   noDerivative inputs keep 0: the derivative function covers them. =#
+const FUNCTION_ZERO_DERIVATIVE_INPUTS = Dict{Symbol, Vector{Int}}()
+
 function Symbolics.derivative_rule(w::ModelicaFunctionWrapper{N}, ::Val{N},
                                    args::SymbolicUtils.ROArgsT{Symbolics.VartypeT}, ::Val{I}) where {N, I}
   local rule = get(FUNCTION_DERIVATIVE_RULES, w.name, nothing)
@@ -421,7 +430,10 @@ function Symbolics.derivative_rule(w::ModelicaFunctionWrapper{N}, ::Val{N},
   dw === nothing && return NUMERIC_PARTIALS[] ? _partialTerm(ModelicaFunctionPartial{N, 1}(w.name, (I,)), args) : nothing
   local withDer = rule[2]
   local k = findfirst(==(I), withDer)
-  k === nothing && return Symbolics.SConst(0)
+  if k === nothing
+    return NUMERIC_PARTIALS[] && I in get(FUNCTION_ZERO_DERIVATIVE_INPUTS, w.name, Int[]) ?
+           _partialTerm(ModelicaFunctionPartial{N, 1}(w.name, (I,)), args) : Symbolics.SConst(0)
+  end
   local r = Symbolics.unwrap(dw(args..., ntuple(j -> j == k ? 1.0 : 0.0, length(withDer))...))
   return r isa SymbolicUtils.BasicSymbolic ? r : Symbolics.SConst(r)
 end

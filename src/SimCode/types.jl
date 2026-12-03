@@ -808,17 +808,22 @@ struct FunctionVariable <: Node
 end
 
 """
-    FunctionDerivative(name, excludedInputs, nInputs)
+    FunctionDerivative(name, excludedInputs, nInputs[, zeroInputs])
 
 A function's derivative annotation of order 1 (MLS 12.7.1): the derivative function, the
 inputs (by position) without a derivative input in it (zeroDerivative, noDerivative), the
-function's number of inputs (as declared, before its records are flattened).
+function's number of inputs (as declared, before its records are flattened), and the
+zeroDerivative inputs among the excluded ones.
 """
 struct FunctionDerivative <: Node
   name::String
   excludedInputs::Vector{Int}
   nInputs::Int
+  zeroInputs::Vector{Int}
 end
+
+FunctionDerivative(name::String, excludedInputs::Vector{Int}, nInputs::Int) =
+  FunctionDerivative(name, excludedInputs, nInputs, Int[])
 
 """
     FunctionInverse(input, name, arguments)
