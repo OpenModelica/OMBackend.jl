@@ -148,6 +148,9 @@ const MODELICA_BUILTIN_FUNCTIONS = Dict{String, Symbol}(
   "delay"        => :modelica_delay,
   "homotopy"     => :modelica_homotopy,
   "semiLinear"   => :modelica_semiLinear,
+
+  #= --- OpenModelica's ModelicaServices --- =#
+  "OpenModelica_uriToFilename" => :modelica_uriToFilename,
 )
 
 """
@@ -648,3 +651,31 @@ modelica_homotopy(actual, simplified, λ) = ifelse(λ >= 1, actual, λ * actual 
 Modelica: semiLinear(x, k_pos, k_neg) = if x >= 0 then k_pos*x else k_neg*x.
 """
 modelica_semiLinear(x, k_pos, k_neg) = ifelse(x >= 0, k_pos * x, k_neg * x)
+
+"""
+    modelica_uriToFilename(uri) -> String
+
+OpenModelica.Scripting.uriToFilename, which MSL's `Modelica.Utilities.Files.loadResource` calls (OpenModelica's
+ModelicaServices; Buildings' `getAbsolutePath`): the file of a `modelica://Package.Sub/path` URI where the frontend
+loaded the library from (`OMBackend.resolveModelicaURI`), the path of a `file://` URI, or the string itself. An existing
+path as its real path (a directory with a trailing `/` where the URI has one), as omc's runtime
+(`OpenModelica_uriToFilename_impl`). An error for an empty string, another scheme, or a `modelica://` URI that no
+frontend resolves.
+"""
+function modelica_uriToFilename(uri::AbstractString)::String
+  isempty(uri) && error("Malformed URI (got an empty string)")
+  local path::String
+  if startswith(lowercase(uri), "modelica://")
+    local resolve::Function = CodeGeneration.OMBackend.resolveModelicaURI
+    applicable(resolve, String(uri)) || error("Failed to look up URI $(uri): no frontend resolves it")
+    path = resolve(String(uri))
+  elseif startswith(lowercase(uri), "file://")
+    path = String(chop(uri; head = 7, tail = 0))
+  else
+    occursin("://", uri) && error("Unknown URI schema: $(uri)")
+    path = String(uri)
+  end
+  ispath(path) || return path
+  local real::String = realpath(path)
+  return (isdir(real) && endswith(uri, "/") && !endswith(real, "/")) ? real * "/" : real
+end

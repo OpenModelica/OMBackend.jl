@@ -27,4 +27,14 @@ import OMBackend
     @test_throws ArgumentError String_(3.0, "d")
     @test_throws ArgumentError String_(3.0, "s")
   end
+  #= OpenModelica.Scripting.uriToFilename of MSL's loadResource (Buildings' getAbsolutePath: UndefVarError before) =#
+  @testset "uriToFilename" begin
+    local uri = OMBackend.CodeGeneration.AlgorithmicCodeGeneration.modelica_uriToFilename
+    local dir::String = realpath(mktempdir())
+    @test uri("file://" * dir) == dir
+    @test uri(dir * "/") == dir * "/"
+    @test uri("/no/such/file") == "/no/such/file"
+    @test_throws ErrorException uri("http://example.org/x")
+    @test_throws ErrorException uri("")
+  end
 end
