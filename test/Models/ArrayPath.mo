@@ -2567,6 +2567,15 @@ package ArrayPath
     end when;
   end WhenArrayTarget;
 
+  model SliceSumByIterator "a for-equation summing a slice by its iterator (Buildings' DHC FlowDistribution); x = 3, 2.5, 1.5 at 1"
+    Real u[3] = {time, 2 * time, 3 * time};
+    Real x[3](each start = 0, each fixed = true);
+  equation
+    for i in 1:3 loop
+      der(x[i]) = sum(u[i:3]);
+    end for;
+  end SliceSumByIterator;
+
   model WhenIfArrayTarget "WhenArrayTarget, the array assigned in the branches of an if: d + 1 at 0.25, doubled at 0.75"
     discrete Real d[2](start = {3, 4}, each fixed = true);
     Real x(start = 0, fixed = true);

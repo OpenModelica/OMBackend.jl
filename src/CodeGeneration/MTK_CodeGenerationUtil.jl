@@ -417,7 +417,8 @@ function expToJuliaExpMTK(e::SC.IFEXP, simCode::SC.SIM_CODE)::Expr
   local a = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.thenExp, simCode))
   local b = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.elseExp, simCode))
   (_ifexpBranchIsNonReal(e.thenExp) || _ifexpBranchIsNonReal(e.elseExp)) && return :(ifelse(Bool($(c)), $(a), $(b)))
-  (_dividesByVariable(e.thenExp) || _dividesByVariable(e.elseExp)) &&
+  #= not of array branches: Symbolics' ifelse of a Num condition takes scalars =#
+  (!(SC.typeOf(e.thenExp) isa SC.TYPE_ARRAY) && (_dividesByVariable(e.thenExp) || _dividesByVariable(e.elseExp))) &&
     return :(ifelse(OMBackend.CodeGeneration.MTK_CodeGenerationUtil._noEventCondition($(c)), $(a), $(b)))
   return :($(c) * $(a) + (1 - $(c)) * $(b))
 end
@@ -431,7 +432,10 @@ well, and at a zero denominator its term in `c * a + (1 - c) * b` is `0 * Inf`, 
 `m_flowInv` at zero flow: DHC FlowDistributionPumpControl NaN at its start).
 """
 _dividesByVariable(e::SC.Exp)::Bool =
-  SC.anyExp((x::SC.Exp) -> x isa SC.BINARY && x.op === SC.OP_DIV && !(x.exp2 isa SC.ValueLiteral), e)
+  SC.anyExp((x::SC.Exp) -> x isa SC.BINARY && x.op === SC.OP_DIV && !_isLiteral(x.exp2), e)
+
+"A literal or its negation (`-2.0`)."
+_isLiteral(e::SC.Exp)::Bool = e isa SC.ValueLiteral || (e isa SC.UNARY && e.exp isa SC.ValueLiteral)
 
 """
     _ifexpBranchIsNonReal(e)

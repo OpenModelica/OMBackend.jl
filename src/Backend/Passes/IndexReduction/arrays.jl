@@ -1225,8 +1225,8 @@ function plainReference(x::IR.CREF, values::Dict{Symbol, Int}, E::Elements)::Tup
   element === nothing || return (element, true)
   isempty(values) && return (elementReference(x, E), false)
   local parts::Vector{IR.CrefPart} =
-    IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
-                                                 for s in p.subscripts], p.ty) for p in x.cref.parts]
+    IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
+                for p in x.cref.parts]
   return (elementReference(IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), E), false)
 end
 

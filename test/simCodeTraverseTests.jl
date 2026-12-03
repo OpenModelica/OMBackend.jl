@@ -291,6 +291,9 @@ isdefined(@__MODULE__, :BackendTestMocks) || include(joinpath(@__DIR__, "Backend
       local away = SC.LBINARY(SC.RELATION(x, SC.OP_GREATER, R(1e-3), 0), SC.OP_OR, SC.RELATION(x, SC.OP_LESS, R(-1e-3), 1))
       local inv = mtk(SC.IFEXP(away, SC.BINARY(R(1.0), SC.OP_DIV, x), R(0.0)))
       @test value(inv; x = 0.0, OMBackend = OMBackend) == 0.0 && value(inv; x = 2.0, OMBackend = OMBackend) == 0.5
+      #= array branches keep the blend: Symbolics' ifelse of a Num condition takes scalars =#
+      local vec = SC.ARRAY_EXP(SC.TYPE_ARRAY(SC.TYPE_REAL(), [2]), false, SC.Exp[SC.BINARY(R(1.0), SC.OP_DIV, x), x])
+      @test !occursin("ifelse", string(mtk(SC.IFEXP(away, vec, vec))))
       @test value(mtk(ref("time")); t = 0.25) == 0.25
       @test value(mtk(SC.DER(SC.SimCref(:s))); D = f -> 2f, s = 1.5) == 3.0
       #= a matrix literal without rows (`fill(0.0, 0, 2)`, a table argument of Buildings' weather and file readers):

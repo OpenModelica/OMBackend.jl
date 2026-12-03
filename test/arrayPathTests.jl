@@ -2017,6 +2017,16 @@ end DivideInLoop;
     end
   end
 
+  @testset "Scalarized by the backend: a slice by a for-equation's iterator" begin
+    #= `sum(u[i:3])` in a for-equation, the array form off: the element view replaced the iterator in index
+       subscripts only, `u[i:3]` kept `i` free (3 reference violations) =#
+    withenv("OMBACKEND_ARRAY_INDEX_REDUCTION" => "false") do
+      local name::String = _arrayPathTranslate("ArrayPath.SliceSumByIterator"; scalarized = false)
+      @test name in OMBackend.BACKEND_SCALARIZED_MODELS
+      @test _values(OMBackend.simulate(name; tspan = (0.0, 1.0)), ["x[1]", "x[2]", "x[3]"]) ≈ [3.0, 2.5, 1.5] atol = 1e-6
+    end
+  end
+
   @testset "Scalarized by the backend: reductions of no elements, elements of a row of a table" begin
     local I::Module = OMBackend.OMJLIR
     #= sum and product of no elements are 0 and 1 (a tank's sum(topPorts.m_flow) without top ports: with the arrays
