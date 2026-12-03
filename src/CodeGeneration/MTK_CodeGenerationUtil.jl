@@ -417,8 +417,21 @@ function expToJuliaExpMTK(e::SC.IFEXP, simCode::SC.SIM_CODE)::Expr
   local a = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.thenExp, simCode))
   local b = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.elseExp, simCode))
   (_ifexpBranchIsNonReal(e.thenExp) || _ifexpBranchIsNonReal(e.elseExp)) && return :(ifelse(Bool($(c)), $(a), $(b)))
+  (_dividesByVariable(e.thenExp) || _dividesByVariable(e.elseExp)) &&
+    return :(ifelse(OMBackend.CodeGeneration.MTK_CodeGenerationUtil._noEventCondition($(c)), $(a), $(b)))
   return :($(c) * $(a) + (1 - $(c)) * $(b))
 end
+
+"""
+    _dividesByVariable(e) -> Bool
+
+Whether `e` divides by an expression that is not a literal. The branch an if-expression does not take is evaluated as
+well, and at a zero denominator its term in `c * a + (1 - c) * b` is `0 * Inf`, NaN: such an if-expression is an
+`ifelse` (Buildings' inverseXRegularized, `if x > delta or x < -delta then 1 / x else ...` at `x = 0`, a volume's
+`m_flowInv` at zero flow: DHC FlowDistributionPumpControl NaN at its start).
+"""
+_dividesByVariable(e::SC.Exp)::Bool =
+  SC.anyExp((x::SC.Exp) -> x isa SC.BINARY && x.op === SC.OP_DIV && !(x.exp2 isa SC.ValueLiteral), e)
 
 """
     _ifexpBranchIsNonReal(e)
