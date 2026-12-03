@@ -2024,6 +2024,10 @@ end DivideInLoop;
       local name::String = _arrayPathTranslate("ArrayPath.SliceSumByIterator"; scalarized = false)
       @test name in OMBackend.BACKEND_SCALARIZED_MODELS
       @test _values(OMBackend.simulate(name; tspan = (0.0, 1.0)), ["x[1]", "x[2]", "x[3]"]) ≈ [3.0, 2.5, 1.5] atol = 1e-6
+      #= a parameter's `sum(mUni[1:n])`: the constant parameters folded the elements of mUni, not the slice, which
+         read the dropped element (UndefVarError `dis[1]_mUni[1]`; Buildings' SeriesConstantFlow) =#
+      local sums::String = _arrayPathTranslate("ArrayPath.SliceSumParameters"; scalarized = false)
+      @test _values(OMBackend.simulate(sums; tspan = (0.0, 1.0)), ["dis[1].x[1]", "dis[2].x[1]"]) ≈ [6.0, 4.0] .* (1 - exp(-1)) atol = 1e-6
     end
   end
 

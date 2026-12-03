@@ -2576,6 +2576,20 @@ package ArrayPath
     end for;
   end SliceSumByIterator;
 
+  model SliceSumParameter "a parameter summing a slice of an array parameter by a parameter (FlowDistribution's mDis_flow_nominal)"
+    final parameter Integer n = 1;
+    parameter Real mTot = 4;
+    parameter Real mUni[:] = fill(mTot / n, n);
+    final parameter Real mDis[n] = {sum(mUni[i:n]) for i in 1:n};
+    Real x[n](each start = 0, each fixed = true);
+  equation
+    der(x) = mDis - x;
+  end SliceSumParameter;
+
+  model SliceSumParameters "SliceSumParameter vectorized: the slice mUni[1:n] reaches the backend; x = 6, 4 times 1 - e^-1 at 1"
+    SliceSumParameter dis[2](mTot = {6, 4});
+  end SliceSumParameters;
+
   model WhenIfArrayTarget "WhenArrayTarget, the array assigned in the branches of an if: d + 1 at 0.25, doubled at 0.75"
     discrete Real d[2](start = {3, 4}, each fixed = true);
     Real x(start = 0, fixed = true);
