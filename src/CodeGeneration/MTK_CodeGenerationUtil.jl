@@ -810,10 +810,11 @@ function _dynamicSubscriptLookup(ref::SC.IR.ComponentRef, subs::Vector{SC.Exp}, 
       local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(simCode.stringToSimVarHT, SC.crefName(s.cref), nothing)
       entry === nothing && return nothing
       push!(index, Symbol(last(entry).name))
-    elseif s isa SC.WHOLE_DIMENSION
-      return nothing
-    else
+    elseif SC.typeOf(s) isa SC.TYPE_INTEGER
       push!(index, expToJuliaExpMTK(s, simCode))
+    else
+      #= a range, an array of indices, a whole dimension: not one element =#
+      return nothing
     end
   end
   return _dynamicElementLookup(array, index, SC.IR.CrefPart[], simCode)
@@ -1736,16 +1737,19 @@ element of the call, the parameters reading them expanded to a call per element,
 False where an argument is not known at the build, the call fails or an output is not a number.
 """
 function _bindTupleByEvaluation!(lhs::SC.TUPLE, rhs::SC.CALL, freeParams::Vector{String}, simCode::SC.SIM_CODE)::Bool
-  #= (name, output k, its element j; 0 for the output itself) =#
-  local binds = Tuple{String, Int, Int}[]
+  rhs.ty isa SC.TYPE_TUPLE && length(rhs.ty.types) >= length(lhs.elements) || return false
+  local types::Vector{SC.SType} = rhs.ty.types
+  #= (name, output k, its element j; 0 for the output itself, its declared type Integer) =#
+  local binds = Tuple{String, Int, Int, Bool}[]
   for (k, t) in enumerate(lhs.elements)
     if t isa SC.WILD
       continue
-    elseif t isa SC.EXP_CREF
-      push!(binds, (SC.crefName(t.cref), k, 0))
-    elseif t isa SC.ARRAY_EXP && all(e -> e isa SC.EXP_CREF, t.elements)
+    elseif t isa SC.EXP_CREF && !(types[k] isa SC.TYPE_ARRAY)
+      push!(binds, (SC.crefName(t.cref), k, 0, types[k] isa SC.TYPE_INTEGER))
+    elseif t isa SC.ARRAY_EXP && types[k] isa SC.TYPE_ARRAY && length(types[k].dims) == 1 &&
+           all(e -> e isa SC.EXP_CREF, t.elements)
       for (j, e) in enumerate(t.elements)
-        push!(binds, (SC.crefName((e::SC.EXP_CREF).cref), k, j))
+        push!(binds, (SC.crefName((e::SC.EXP_CREF).cref), k, j, types[k].elementType isa SC.TYPE_INTEGER))
       end
     else
       return false
@@ -1754,6 +1758,8 @@ function _bindTupleByEvaluation!(lhs::SC.TUPLE, rhs::SC.CALL, freeParams::Vector
   local names = String[first(b) for b in binds]
   (!isempty(names) && allunique(names) && issetequal(names, freeParams)) || return false
   any(c -> c in names, SC.allCrefNames(rhs)) && return false
+  #= a tunable parameter's value at the build would be frozen in the bindings =#
+  _readsTunableParameter(rhs, simCode) && return false
   local shouldEval = Ref(true)
   local substituted = _substituteBoundParameters(rhs, simCode; shouldEval)
   shouldEval[] || return false
@@ -1764,13 +1770,17 @@ function _bindTupleByEvaluation!(lhs::SC.TUPLE, rhs::SC.CALL, freeParams::Vector
     return false
   end
   (value isa Tuple && length(value) >= length(lhs.elements)) || return false
-  local numbers = Any[j == 0 ? value[k] : (value[k] isa AbstractArray && j <= length(value[k]) ? value[k][j] : nothing)
-                      for (_, k, j) in binds]
-  all(x -> x isa Real && !(x isa Bool), numbers) || return false
+  #= an array output as long as its targets (a matrix, a shorter vector: not bound) =#
+  for (k, t) in enumerate(lhs.elements)
+    t isa SC.ARRAY_EXP && !(value[k] isa AbstractVector && length(value[k]) == length(t.elements)) && return false
+  end
+  local numbers = Any[j == 0 ? value[k] : value[k][j] for (_, k, j, _) in binds]
+  all(x -> x isa Real && !(x isa Bool) && isfinite(x), numbers) || return false
   local ht = simCode.stringToSimVarHT
-  for ((name, _, _), x) in zip(binds, numbers)
+  for ((name, _, _, asInteger), x) in zip(binds, numbers)
     local (idx, sv) = ht[name]
-    ht[name] = (idx, SC.withKind(sv, SC.PARAMETER(x isa Integer ? SC.ICONST(Int(x)) : SC.RCONST(Float64(x)))))
+    #= the declared type, not the number's: a Real output computed as 0 is Real =#
+    ht[name] = (idx, SC.withKind(sv, SC.PARAMETER(asInteger ? SC.ICONST(round(Int, x)) : SC.RCONST(Float64(x)))))
   end
   return true
 end
