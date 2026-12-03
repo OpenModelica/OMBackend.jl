@@ -378,6 +378,47 @@ function generateOutputDefaults(outputs::Vector{SC.FunctionVariable})::Vector{Ex
   return decls
 end
 
+"""
+    _declarationOrder(outputs, locals) -> Vector{Tuple{FunctionVariable, Bool}}
+
+The outputs and the locals in the order their declarations are emitted (`true` for an output): as declared, the outputs
+first, a variable after the ones its default, field defaults or dimensions read; a cycle keeps the declared order.
+Buildings' motorEfficiencyCurve: the output `motorEfficiency_yMot(eta = zeros(nPoi))` read the protected constant
+`nPoi` declared after it, an UndefVarError.
+"""
+function _declarationOrder(outputs::Vector{SC.FunctionVariable}, locals::Vector{SC.FunctionVariable})::Vector{Tuple{SC.FunctionVariable, Bool}}
+  local vars = Tuple{SC.FunctionVariable, Bool}[[(v, true) for v in outputs]; [(v, false) for v in locals]]
+  local index = Dict{String, Int}(v.name => i for (i, (v, _)) in enumerate(vars))
+  local reads = Vector{Vector{Int}}(undef, length(vars))
+  local forward = false
+  for (i, (v, _)) in enumerate(vars)
+    local names = SC.OrderedSet{String}()
+    v.default === nothing || SC.crefNames!(names, v.default)
+    foreach(d -> SC.crefNames!(names, last(d)), v.fieldDefaults)
+    foreach(d -> SC.crefNames!(names, d), v.dimensions)
+    reads[i] = Int[index[n] for n in names if haskey(index, n) && index[n] != i]
+    forward |= any(>(i), reads[i])
+  end
+  forward || return vars
+  local order = Int[]
+  local state = zeros(Int8, length(vars))
+  local visit = (visit::Function, i::Int) -> begin
+    state[i] == 0 || return nothing
+    state[i] = 1
+    foreach(j -> visit(visit, j), reads[i])
+    state[i] = 2
+    push!(order, i)
+    return nothing
+  end
+  foreach(i -> visit(visit, i), eachindex(vars))
+  return vars[order]
+end
+
+"The declarations of a Modelica function's outputs and locals, in `_declarationOrder`."
+_declarations(outputs::Vector{SC.FunctionVariable}, locals::Vector{SC.FunctionVariable})::Vector{Expr} =
+  Expr[d for (v, isOutput) in _declarationOrder(outputs, locals)
+       for d in (isOutput ? generateOutputDefaults([v]) : generateLocals([v]))]
+
 #= ==================================================================================== =#
 #= Functions                                                                            =#
 #= ==================================================================================== =#
@@ -408,8 +449,8 @@ function generateFunctions(functions::Vector{SC.ModelicaFunction};
       local inputConversions = vcat(generateArrayConversions(func.inputs), generateIntegerInputConversions(func.inputs))
       local returnExpr = length(outputs) > 1 ? Expr(:tuple, outputs...) : length(outputs) == 1 ? outputs[1] : nothing
       _CURRENT_RETURN_EXPR[] = returnExpr
-      local statements::Expr = Expr(:block, inputConversions..., generateOutputDefaults(func.outputs)...,
-                                    generateLocals(func.locals)..., generateStatements(func.statements)...,
+      local statements::Expr = Expr(:block, inputConversions..., _declarations(func.outputs, func.locals)...,
+                                    generateStatements(func.statements)...,
                                     :(return $(returnExpr)))
       _scalarizeLiteralIndexedLocals!(_directCalls!(statements), func.locals)
     elseif func.external.language == "FORTRAN 77"
