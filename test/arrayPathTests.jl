@@ -4833,6 +4833,49 @@ end DivideInLoop;
           ["RecordParameter.dens(r.v[1].b.state)", "RecordParameter.dens(r.v[2].b.state)"]
   end
 
+  #= The same in a 2-D component array inside a component array (Buildings' discretized coils, `hexReg[2].ele[1, 3]`:
+     `rho1_nominal = Medium1.density(sta1_nominal)`): the binding's `reg.ele.sta` has its part `reg` typed unknown,
+     so its parts gave [1, 3] of the [2, 1, 3] its fields have; `reg[i].ele.sta` read every `ele`'s record
+     (UndefVarError `hex_hexReg[1]_ele[1][1]_sta1_nominal`). =#
+  @testset "A 2-D component array's parameter of a call of its record parameter" begin
+    local gridRecord = Modelica"""
+      package GridRecord
+        record State
+          Real p;
+          Real T;
+        end State;
+        function density
+          input State s;
+          output Real d;
+        algorithm
+          d := s.p / (287 * s.T);
+        end density;
+        model Elem
+          parameter Real T0 = 300;
+          parameter State sta = State(p = 1e5, T = T0);
+          parameter Real rho = density(sta);
+          Real x(start = 1, fixed = true);
+        equation
+          der(x) = -rho * x;
+        end Elem;
+        model Reg
+          parameter Real T0 = 300;
+          Elem ele[1, 3](each T0 = T0);
+        end Reg;
+        model Coil
+          Reg reg[2](T0 = {300, 330});
+        end Coil;
+      end GridRecord;
+    """
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("GridRecord.Coil", OMFrontend.translateToSCode(gridRecord);
+                                                        scalarize = false)
+    local scalar = OMBackend.Passes.IndexReduction.scalarizeModel(
+      OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    @test [OMBackend.OMJLIR.toString(scalar.variables[Symbol("reg[", i, "].ele[1,", j, "].rho")].binding)
+           for i in 1:2 for j in 1:3] ==
+          ["GridRecord.density(reg[$i].ele[1,$j].sta)" for i in 1:2 for j in 1:3]
+  end
+
   #= Two initial assignments in a cycle of what they reach (`_initAlgPlan`): `tNext = k * len` reaches m through
      `y = m - tNext + len`, `k = integer(m / len) + 1` reads m. The one whose assigners have run goes first: k, then
      tNext. As written, tNext took k's start (70). Buildings' ConvertTime: the calendar time a period off. =#

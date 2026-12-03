@@ -1380,9 +1380,14 @@ function componentDimensions(x::IR.CREF, E::Elements)::Int
      binding `cp_default = Medium.specificHeatCapacityCp(state_default)` of Buildings' volumes in `vol[5]`): the
      dimensions of its fields' arrays before the fields' own. Read whole, every element's binding named the fields'
      arrays, which the scalarized model does not have (UndefVarError `..._state_default_p`) =#
-  if (full === nothing || isempty(full)) && x.ty isa IR.T_RECORD && !IR.hasSubscripts(x.cref)
+  #= so where a part's type gives fewer: `reg.ele.sta` of a binding in `reg[2].ele[1, 3]`, its part `reg` typed
+     unknown, gave [1, 3]; `reg[i].ele.sta` then read every `ele`'s record (Buildings' discretized coils,
+     `hexReg[1].ele[1, 3]`: UndefVarError `hex_hexReg[1]_ele[1][1]_sta1_nominal`) =#
+  if x.ty isa IR.T_RECORD && !IR.hasSubscripts(x.cref)
     local byField::Union{Nothing, Vector{Int}} = recordFieldSizes(x.cref.name, x.ty, E)
-    byField === nothing || (full = byField)
+    if byField !== nothing && (full === nothing || length(byField) > length(full))
+      full = byField
+    end
   end
   full === nothing && return 0
   return length(full) - count(s -> s isa IR.INDEX, allSubscripts(x.cref)) - length(IR.dimensions(x.ty))
