@@ -1656,6 +1656,11 @@ end DivideInLoop;
     local (se, ae, _) = _bothWays("ArrayPath.EmptySumIndex", ["l[1].T[1]", "l[1].T[3]", "l[2].T[3]"])
     @test isapprox(ae, [exp(-1), exp(-2), exp(-4)]; atol = 1e-5)
     @test maximum(abs.(se .- ae)) < 1e-5
+    #= a for-range of an element's own parameter, `for i in s[\$i1].n + 1:2` (Buildings' SingleLayer in MultiLayer,
+       `1:lay.nSta[\$i2, \$i1]`, Case600FF): the array code was declined ("for range"; `_dependentDomain`) =#
+    local (sd, ad, _) = _bothWays("ArrayPath.DependentRange", ["s[1].T[1]", "s[1].T[2]", "s[2].T[2]"])
+    @test isapprox(ad, [exp(-1), 1.0, exp(-2)]; atol = 1e-5)
+    @test maximum(abs.(sd .- ad)) < 1e-5
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin

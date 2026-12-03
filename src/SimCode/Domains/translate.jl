@@ -1434,6 +1434,37 @@ function _literalRange(e::SC.Exp)::Union{Nothing, StepRange{Int, Int}}
   return (e.start::SC.ICONST).value:s:(e.stop::SC.ICONST).value
 end
 
+"""
+The domain of a for-equation whose range reads structural parameters and the outer iterators (`iters`, the rows of
+`idom`): for each column of `idom` the range's values there, each a column of the outer values and the value (an
+element's own count of a component array's layers, `for i in 1:lay.nSta[\$i2, \$i1]`: Buildings' SingleLayer in
+MultiLayer, Case600FF). The code depends on the parameters read (`_evalStatic`). NotSupported for another range: one
+reading a parameter the initialization computes or a function call (`_isStatic`), a Boolean range, a step 0.
+"""
+function _dependentDomain(g::Gen, range::SC.Exp, iters::Dict{String, Int}, idom::Matrix{Int})::Matrix{Int}
+  range isa SC.RANGE || ns("for range $(_str(range))")
+  local ctx::Ctx = Ctx(iters, Int[])
+  local bound = (e::SC.Exp) -> begin
+    local x::IR = _folded(toIR(g, e, ctx))
+    _isStatic(g, x) || ns("for range $(_str(range))")
+    x
+  end
+  local start::IR = bound(range.start)
+  local stop::IR = bound(range.stop)
+  local step::Union{Nothing, IR} = range.step === nothing ? nothing : bound(range.step)
+  local columns::Vector{Vector{Int}} = Vector{Int}[]
+  for j in 1:size(idom, 2)
+    local values = (_evalStatic(g, start, idom, j), step === nothing ? 1 : _evalStatic(g, step, idom, j),
+                    _evalStatic(g, stop, idom, j))
+    (all(v -> v isa Integer && !(v isa Bool), values) && values[2] != 0) || ns("for range $(_str(range))")
+    for v in values[1]:values[2]:values[3]
+      push!(columns, [idom[:, j]; v])
+    end
+  end
+  isempty(columns) && return Matrix{Int}(undef, size(idom, 1) + 1, 0)
+  return reduce(hcat, columns)
+end
+
 "An equation of the simulation code in a text (a class's): `lhs = rhs`, another as it prints."
 _eqText(eq::SC.EQUATION)::String = string(_str(eq.lhs), " = ", _str(eq.rhs))
 
@@ -1701,10 +1732,9 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
   local nIter::Int = length(iterNames)
   if eq isa SC.FOR_EQUATION
     local range::Union{Nothing, StepRange{Int, Int}} = _literalRange(eq.iterator.range)
-    range === nothing && ns("for range $(_str(eq.iterator.range))")
-    local values::Vector{Int} = collect(Int, range)
-    isempty(values) && return
-    local dom::Matrix{Int} = _crossDomain(idom, values)
+    local dom::Matrix{Int} = range === nothing ? _dependentDomain(g, eq.iterator.range, iters, idom) :
+                                                 _crossDomain(idom, collect(Int, range))
+    size(dom, 2) == 0 && return
     for b in eq.body
       _addEquation!(g, b, [iterNames; String(eq.iterator.name)], dom; initial = initial)
     end

@@ -3578,4 +3578,23 @@ package ArrayPath
     end L;
     L l[2](a = {1, 2});
   end EmptySumIndex;
+  model DependentRange "a for-range of an element's own parameter the backend does not fold, `for i in 1:s[$i1].n` (Buildings' SingleLayer in MultiLayer, `for i in 1:lay.nSta[$i2, $i1]`, Case600FF): s[k].u = {1, if n == 2 then 2 else 0}"
+    model S
+      parameter Integer m;
+      final parameter Integer n = max(m, 1);
+      Real T[2](each start = 1, each fixed = true);
+      Real u[2];
+    equation
+      for i in 1:n loop
+        u[i] = i;
+      end for;
+      for i in n + 1:2 loop
+        u[i] = 0;
+      end for;
+      for i in 1:2 loop
+        der(T[i]) = -u[i] * T[i];
+      end for;
+    end S;
+    S s[2](m = {1, 2});
+  end DependentRange;
 end ArrayPath;
