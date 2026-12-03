@@ -237,16 +237,25 @@ const BUILD_STACK_BYTES = 256 * 1024 * 1024
 """
     _onLargeStack(f)
 
-`f()` on a task with a stack of `BUILD_STACK_BYTES`; its exception rethrown as raised. Compiling a large model's build
-function overflowed the default stack in the compiler: a StackOverflowError without Julia frames (Buildings'
-Borefields.Examples.Borefields and DHC Series*Flow: a 14 MB model function, 4503 parameter statements; built on a
-1 GiB stack in 52 s).
+`f()` on a task with a stack of `BUILD_STACK_BYTES`; its exception rethrown as raised, with the backtrace where it was
+raised for `_fallback` (`rethrowFromTask`). Compiling a large model's build function overflowed the default stack in
+the compiler: a StackOverflowError without Julia frames (Buildings' Borefields.Examples.Borefields and DHC Series*Flow:
+a 14 MB model function, 4503 parameter statements; built on a 1 GiB stack in 52 s). The task shares the caller's
+task-local storage (the call memo of a build, kept across its retry with numeric partials); an interrupt of the waiting
+caller is passed to the task, so the build does not go on alone.
 """
 function _onLargeStack(f::Function)
+  task_local_storage()
   local t = Task(f, BUILD_STACK_BYTES)
+  t.storage = current_task().storage
   schedule(t)
-  wait(t; throw = false)
-  istaskfailed(t) && throw(t.exception)
+  try
+    wait(t; throw = false)
+  catch e
+    istaskdone(t) || try schedule(t, e; error = true) catch end
+    rethrow()
+  end
+  istaskfailed(t) && _OMBackend().rethrowFromTask(t)
   return fetch(t)
 end
 
@@ -438,7 +447,10 @@ _isSparsityPatternError(@nospecialize(e))::Bool =
 function _withKLU(@nospecialize(solver))
   (hasfield(typeof(solver), :linsolve) && solver.linsolve === nothing) || return nothing
   local klu = CodeGeneration.LinearSolve.KLUFactorization(; check_pattern = true)
-  return CodeGeneration.Setfield.set(solver, CodeGeneration.Setfield.PropertyLens{:linsolve}(), klu)
+  #= a solver Setfield cannot rebuild: no retry, the module simulate's fallback goes on =#
+  return _OMBackend()._tryOr(nothing, :imtkKLUSolver) do
+    CodeGeneration.Setfield.set(solver, CodeGeneration.Setfield.PropertyLens{:linsolve}(), klu)
+  end
 end
 
 """

@@ -82,6 +82,19 @@ end
   local deep = (f, n) -> n == 0 ? 0 : 1 + f(f, n - 1)
   @test OMBackend.IMTKGen._onLargeStack(() -> deep(deep, 1_000_000)) == 1_000_000
   @test_throws ArgumentError OMBackend.IMTKGen._onLargeStack(() -> throw(ArgumentError("raised as it was")))
+  #= an AssertionError of another package (MTK's in a build) falls back: classified where it was raised, not at the
+     rethrow in our source (a bug, rethrown) =#
+  local other = Module()
+  Core.eval(other, :(fails() = throw(AssertionError("raised in another package"))))
+  @test try
+    OMBackend.IMTKGen._onLargeStack(() -> Base.invokelatest(other.fails))
+    false
+  catch e
+    OMBackend._fallback(e, :buildStartTestsLargeStack)
+    true
+  end
+  #= the caller's task-local storage (a build's call memo) =#
+  @test task_local_storage(() -> OMBackend.IMTKGen._onLargeStack(() -> task_local_storage(:buildStartTests)), :buildStartTests, 7) == 7
   #= "snlu! requires the same sparsity pattern" after an event: solved again with KLU, once =#
   local klu = OMBackend.IMTKGen._withKLU(OMBackend.defaultSolver())
   @test klu.linsolve isa OMBackend.CodeGeneration.LinearSolve.KLUFactorization

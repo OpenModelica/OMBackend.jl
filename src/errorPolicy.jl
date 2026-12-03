@@ -155,7 +155,7 @@ logs the fallback once per site and returns.
 """
 function _fallback(@nospecialize(e), site::Symbol; expect::Type = Union{}, only::Type = Any, impact::Symbol = :perf)
   isFatal(e) && rethrow()
-  local bt = catch_backtrace()
+  local bt = _raisedBacktrace(e)
   local bug = !(e isa only) || (!(e isa expect) && isBug(e, bt))
   bug && !envSwitch("OMBACKEND_FALLBACK_ON_BUG") && rethrow()
   local first = @lock FALLBACKS_LOCK begin
@@ -168,6 +168,32 @@ function _fallback(@nospecialize(e), site::Symbol; expect::Type = Union{}, only:
     @logmsg level "[fallback] $(site)" impact exception = (e, bt)
   end
   return nothing
+end
+
+"""
+    rethrowFromTask(t)
+
+The exception of the failed task `t` thrown in the current task, its backtrace where it was raised kept for `_fallback`
+(`_raisedBacktrace`): a rethrow's backtrace starts at the rethrow, in our source, and an AssertionError of MTK in a
+build on a large stack (`IMTKGen._onLargeStack`) counted as our bug.
+"""
+function rethrowFromTask(t::Task)
+  local stack = Base.current_exceptions(t)
+  local e = isempty(stack) ? t.exception : last(stack).exception
+  isempty(stack) || (task_local_storage()[:ombackendRaisedBacktrace] = (e, last(stack).backtrace))
+  throw(e)
+end
+
+"""
+The backtrace where `e` was raised: another task's (`rethrowFromTask`), taken once (an immutable exception of the same
+contents raised later is `===` to it), else the current catch's.
+"""
+function _raisedBacktrace(@nospecialize(e))
+  local storage = task_local_storage()
+  local raised = get(storage, :ombackendRaisedBacktrace, nothing)
+  raised === nothing && return catch_backtrace()
+  delete!(storage, :ombackendRaisedBacktrace)
+  return first(raised) === e ? last(raised) : catch_backtrace()
 end
 
 """
