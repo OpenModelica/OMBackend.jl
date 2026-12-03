@@ -3534,4 +3534,24 @@ package ArrayPath
     end W;
     W w[2];
   end ElementLoopRange;
+  model LocalIndexInlined "a function inlined whose local is an index into its array input (Buildings' smoothInterpolation, y[k1 - 1] with k1 := integer(x)): c[1] rate y[1] + y[2] = 3, c[2] rate 5"
+    function pick
+      input Real y[:];
+      input Real x;
+      output Real v;
+    protected
+      Integer k;
+    algorithm
+      k := integer(x);
+      v := y[k] + y[k + 1];
+    end pick;
+    model C
+      parameter Real s = 1.5;
+      parameter Real tab[4] = {1, 2, 3, 4};
+      Real z(start = 1, fixed = true);
+    equation
+      der(z) = -pick(tab, s) * z;
+    end C;
+    C c[2](s = {1.5, 2.5});
+  end LocalIndexInlined;
 end ArrayPath;

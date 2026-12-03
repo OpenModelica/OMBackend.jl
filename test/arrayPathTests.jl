@@ -1645,6 +1645,12 @@ end DivideInLoop;
     local (sl, al, _) = _bothWays("ArrayPath.ElementLoopRange", ["w[2].lay[2].T[2]", "w[1].lay[3].T[2]", "w[2].lay[1].T[1]"])
     @test isapprox(al, [exp(-2), 1.0, exp(-1)]; atol = 1e-5)
     @test maximum(abs.(sl .- al)) < 1e-5
+    #= a function inlined whose local is an index into its input, `y[k]` with `k := integer(x)`: the subscripts were
+       not substituted, the value read the local in the model ("unknown variable k1": Buildings' smoothInterpolation
+       in ThermalZones.Detailed; `substituteSubscripts`) =#
+    local (sk, ak, _) = _bothWays("ArrayPath.LocalIndexInlined", ["c[1].z", "c[2].z"])
+    @test isapprox(ak, [exp(-3), exp(-5)]; atol = 1e-5)
+    @test maximum(abs.(sk .- ak)) < 1e-5
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin
