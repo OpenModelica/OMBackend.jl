@@ -95,9 +95,14 @@ mutable struct AlgebraicStepControl
                              # gets only the state); not the integrator, which holds the solution: kept in the
                              # model module's problem, every model's last solution stayed (MSL Magnetic
                              # ThreePhaseTransformerWithRectifier: 3.3 GB after its run)
+  shrinking::Int             # accepted steps in a row, each shorter than the one before (_followFold!)
+  previousDt::Float64        # the last accepted step
+  runDt::Float64             # the step before the run of shrinking steps, and the algebraic unknowns at its end
+  runStart::Vector{Float64}
 end
 
-AlgebraicStepControl(rows::Vector{Int}) = AlgebraicStepControl(rows, false, nothing, 0.0, 0.0, 0.0, 0.0, 0.0, nothing)
+AlgebraicStepControl(rows::Vector{Int}) = AlgebraicStepControl(rows, false, nothing, 0.0, 0.0, 0.0, 0.0, 0.0, nothing,
+                                                               0, 0.0, 0.0, zeros(length(rows)))
 
 #= A solve's work arrays, concretely typed: the work after a step runs behind
    one dynamic dispatch (_control!). The fields were `Any` (a dispatch per
@@ -262,6 +267,7 @@ function _startStepControl!(c::AlgebraicStepControl, integrator)
              integrator.opts.adaptive && _algebraicRows(f) == c.rows
   c.active || return nothing
   c.capDt = 0.0; c.capErr = 0.0; c.floorErr = 0.0; c.lastDt = 0.0; c.lastErr = 0.0
+  c.shrinking = 0; c.previousDt = 0.0; c.runDt = 0.0
   c.model = (integrator.f, integrator.p)
   local u = integrator.u
   local n = length(c.rows)
@@ -491,7 +497,131 @@ function _control!(c::AlgebraicStepControl, w::AlgebraicWork, integrator)
     (c.lastDt, c.lastErr) = capped ? (abs(dt), err) : (0.0, 0.0)
   end
   _projectStepEnd!(w, c.rows, F, integrator)
+  _followFold!(c, integrator, dt)
   return nothing
+end
+
+#= A fold of the algebraic equations: the branch the algebraic unknowns are on ends (two roots meet and vanish), and
+   the solution goes on on another branch. Buildings' flow-controlled pump at its speed's zero (Characteristics.pressure,
+   r_N its unknown): dp(r_N) has a local maximum 0 at r_N = 0 and a minimum some ten Pa below 0 at r_N ~ 0.03 (the
+   curve regularized below delta = 0.05). When the circuit's dp falls below that minimum, r_N has no root near its
+   value; omc's nonlinear solver, from its extrapolated start, finds r_N's other root (ETS HeatRecoveryHeatPump's pumEva
+   0.215 -> -0.204 between 26325 and 26330 s). A Rodas step solves the algebraic equations linearized, so it follows
+   the branch to its end: the steps shrank from 0.39 s to 3e-8 s and the run stopped there (Unstable).
+   So after a run of shrinking steps (`_FOLD_RUN_STEPS`, the step down to `_FOLD_RUN_SHRINK` of the one before the run)
+   the algebraic unknowns are continued past their end: their move over the run extrapolated (`_FOLD_EXTRAPOLATIONS`
+   times it: the other root can be far, y^3 - y = x's at its fold y = 0.577 is -1.155, 55 times the run's move), and
+   damped Newton from there (`_foldNewton!`). A root on the far side is kept: one unknown
+   at least `_FOLD_DISTANCE` tolerances from its value, in the direction of its move over the run and by a quarter of
+   that move at least. Not the whole move's norm: unknowns that do not jump can dominate it (ETS pumCon's fold: the
+   valves' dp moved 73 Pa over the run, 2e5 tolerances, r_N 0.03). Newton back to the root the run ends at is not
+   kept. Where
+   none is found, the run starts over. The shrinking steps of a fast transient have a root on one branch only: Newton
+   returns to it. =#
+const _FOLD_RUN_STEPS = 8
+const _FOLD_RUN_SHRINK = 1.0e-3
+const _FOLD_EXTRAPOLATIONS = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
+const _FOLD_DISTANCE = 100.0
+
+"""
+After the step `dt`: the run of shrinking steps counted, and at its end the algebraic unknowns continued past a fold
+(`_jumpFold!`).
+"""
+function _followFold!(c::AlgebraicStepControl, integrator, dt)::Nothing
+  local h = abs(dt)
+  local u = integrator.u
+  if c.previousDt > 0 && h < c.previousDt
+    c.shrinking += 1
+  else
+    c.shrinking = 0
+    c.runDt = h
+    for (i, k) in enumerate(c.rows)
+      c.runStart[i] = u[k]
+    end
+  end
+  c.previousDt = h
+  (c.shrinking >= _FOLD_RUN_STEPS && h <= _FOLD_RUN_SHRINK * c.runDt) || return nothing
+  c.work isa AlgebraicWork && _jumpFold!(c, c.work, integrator)
+  c.shrinking = 0
+  c.previousDt = 0.0
+  return nothing
+end
+
+"""
+The algebraic unknowns at the step end moved on along their move over the run of shrinking steps and solved again
+(`_foldNewton!`); whether a root on the far side was found (`integrator.u` holds it then, else it is as it was).
+"""
+function _jumpFold!(c::AlgebraicStepControl, w::AlgebraicWork, integrator)::Bool
+  local u = integrator.u
+  eltype(u) === Float64 || return false
+  local rows = c.rows
+  local y = u[rows]
+  local move = y .- c.runStart
+  local abstol = integrator.opts.abstol
+  local reltol = integrator.opts.reltol
+  local weight = [1 / ((abstol isa Number ? abstol : abstol[k]) + (reltol isa Number ? reltol : reltol[k]) * abs(y[i]))^2
+                  for (i, k) in enumerate(rows)]
+  local length2 = sum(i -> weight[i] * move[i]^2, eachindex(move))
+  (isfinite(length2) && length2 > 0) || return false
+  for m in _FOLD_EXTRAPOLATIONS
+    copyto!(w.u, u)
+    for (i, k) in enumerate(rows)
+      w.u[k] = y[i] + m * move[i]
+    end
+    _foldNewton!(w, rows, integrator) || continue
+    local beyond = findfirst(i -> (local d = w.u[rows[i]] - y[i]; d * move[i] > 0 && abs(d) >= abs(move[i]) / 4 &&
+                                   weight[i] * d^2 >= _FOLD_DISTANCE^2), eachindex(move))
+    if beyond !== nothing
+      for k in rows
+        u[k] = w.u[k]
+      end
+      @debug "[fold] algebraic unknowns continued past a fold" t = integrator.t m unknown = rows[beyond]
+      return true
+    end
+  end
+  return false
+end
+
+const _FOLD_NEWTON_ITERATIONS = 30
+
+"""
+Newton on the algebraic rows from w.u, differential unknowns kept, with the Jacobian at each iterate
+(`_algebraicJacobian!`: the problem's, or forward differences), each step halved (up to 10 times) until the largest
+residual falls: from an extrapolated start the full step overshoots. Whether its correction fell below
+`_PROJECTION_TOLERANCE` (w.u then holds the root).
+"""
+function _foldNewton!(w::AlgebraicWork, rows::Vector{Int}, integrator)::Bool
+  local t = integrator.t
+  try
+    local size = maximum(abs, _algebraicResidual!(w, rows, integrator, t))
+    for _ in 1:_FOLD_NEWTON_ITERATIONS
+      isfinite(size) || return false
+      local F = _algebraicJacobian!(w, rows, integrator, t)
+      F === nothing && return false
+      LinearAlgebra.ldiv!(w.correction, F, _algebraicResidual!(w, rows, integrator, t))
+      local fraction = 1.0
+      local next = Inf
+      for _ in 0:10
+        for (i, k) in enumerate(rows)
+          w.u[k] -= fraction * w.correction[i]
+        end
+        next = maximum(abs, _algebraicResidual!(w, rows, integrator, t))
+        isfinite(next) && next < size && break
+        for (i, k) in enumerate(rows)
+          w.u[k] += fraction * w.correction[i]
+        end
+        fraction /= 2
+        next = Inf
+      end
+      isfinite(next) || return false
+      size = next
+      fraction * _scaledNorm(rows, integrator, w.correction, w.u) < _PROJECTION_TOLERANCE && return true
+    end
+  catch err
+    #= The model's residual threw at an iterate. =#
+    OMBackend._fallback(err, :foldNewton)
+  end
+  return false
 end
 
 """

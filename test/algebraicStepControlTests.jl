@@ -77,6 +77,18 @@ the tolerance and projects the step ends onto the algebraic equations.
                            isoutofdomain = CG.AlgebraicDomainCheck(CG._stepControl(cbs5)))
   @test kinked.u[findfirst(t -> abs(t - 1.5) < 1e-9, kinked.t)][2] ≈ 0.5 atol = 1e-9
 
+  #= A fold (`_followFold!`): x' = -1, 0 = y^3 - y - x from y = 1.2. At x = -2/(3 sqrt(3)) (t = 0.9129) the branch
+     y > 1/sqrt(3) ends and y goes on at the other root, -1.1547; the steps shrank to 1e-9 there and the run stopped
+     Unstable (Buildings ETS HeatRecoveryHeatPump's pumps at zero speed, r_N). y(2) = -1.4257: y^3 - y = -1.472. =#
+  local fold!(du, u, p, t) = (du[1] = -1.0; du[2] = u[2]^3 - u[2] - u[1]; nothing)
+  local prob6 = ODE.ODEProblem(ODE.ODEFunction(fold!; mass_matrix = mm), [1.2^3 - 1.2, 1.2], (0.0, 2.0))
+  local cbs6 = CG.withAlgebraicStepControl(nothing, prob6)
+  local folded = ODE.solve(prob6, rodas; reltol = 1e-6, abstol = 1e-6, callback = cbs6,
+                           isoutofdomain = CG.AlgebraicDomainCheck(CG._stepControl(cbs6)))
+  @test folded.retcode == ReturnCode.Success
+  @test folded.u[end][2] ≈ -1.4257 atol = 1e-4
+  @test folded.t[findfirst(u -> u[2] < 0, folded.u)] ≈ 0.9129 atol = 1e-3
+
   #= An ODE has no algebraic rows: nothing is added. Other methods (a BDF
      controls the algebraic error itself, and its history would not match a
      changed state) and fixed steps do not use it. It is no event callback. =#
