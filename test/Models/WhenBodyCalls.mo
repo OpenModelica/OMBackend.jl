@@ -91,4 +91,34 @@ package WhenBodyCalls "A call a when body reads in several statements, evaluated
       note(n);
     end when;
   end SampleTriggerCall;
+
+  function shift "The cells of a moved one to the right, and a count (Buildings' shiftAggregationCells)"
+    input Real a[3];
+    output Integer c;
+    output Real s[3];
+  algorithm
+    s := {0, a[1], a[2]};
+    c := 2;
+  end shift;
+
+  model TupleAfterAssign "As Buildings' GroundTemperatureResponse: three whens on one sample(); a tuple call reads the q the first assigns, the third reads s and its own d"
+    discrete Real q[3](each start = 0, each fixed = true);
+    discrete Real s[3](each start = 0, each fixed = true);
+    discrete Integer c(start = 1, fixed = true);
+    discrete Real d(start = 0, fixed = true);
+    discrete Real e(start = 0, fixed = true);
+    Real x(start = 1, fixed = true);
+  equation
+    der(x) = -x;
+    when sample(0, 0.1) then
+      q = cat(1, {1}, pre(s[2:end]));
+    end when;
+    when sample(0, 0.1) then
+      (c, s) = shift(q);
+    end when;
+    when sample(0, 0.1) then
+      d = s[2] + s[3];
+      e = d + 1;
+    end when;
+  end TupleAfterAssign;
 end WhenBodyCalls;

@@ -1184,20 +1184,43 @@ function _continuousWhen(eq::SC.WHEN_EQUATION, cond::SC.Exp, simCode::SC.SIM_COD
 end
 
 """
-Whether a sample when's body can run again at its instant (relationRefresh.jl `_tickRan!`): assignments only, none
-reading what the body assigns outside pre() (an algorithm's `n := n + 1` would count twice), and no other
+Whether a sample when's body can run again at its instant (relationRefresh.jl `_tickRan!`): assignments only (to a
+variable, or a call's outputs to variables: Buildings GroundTemperatureResponse's `(curCel, QAggShi_flow) =
+shiftAggregationCells(..., QAgg_flow, ...)` read the QAgg_flow of the tick before), none reading what the body
+assigns outside pre() before the body assigns it (an algorithm's `n := n + 1` would count twice; its
+`derDelTBor0 := (delTBor0 - delTBor) / tLoaAgg` after `delTBor0 := ...` reads the new value again), and no other
 when-equation assigns its variables.
 """
 function _rerunnableTick(body::Vector{SC.Statement}, simCode::SC.SIM_CODE)::Bool
-  all(s -> s isa SC.ASSIGN && s.left isa SC.EXP_CREF, body) || return false
+  all(_rerunnableAssign, body) || return false
   local writes::OrderedSet{String} = _bodyWrites(body)
   isempty(writes) && return false
-  any(r -> r in writes, _whenReads(SC.Exp[], body)) && return false
+  local assigned = Set{String}()
+  for s::SC.Statement in body
+    any(r -> r in writes && !(r in assigned), _whenReads(SC.Exp[], SC.Statement[s])) && return false
+    union!(assigned, SC.allCrefNames((s::SC.ASSIGN).left))
+  end
   local count::Dict{String, Int} = Dict{String, Int}()
-  for w::SC.WHEN_EQUATION in simCode.whenEquations, n in SC.whenTargets!(OrderedSet{String}(), w.whenEquation)
+  for w::SC.WHEN_EQUATION in simCode.whenEquations, n in _whenWrites!(OrderedSet{String}(), w.whenEquation)
     count[n] = get(count, n, 0) + 1
   end
   return all(n -> get(count, n, 0) <= 1, writes)
+end
+
+"An assignment to a variable, or of a call's outputs to variables, arrays of them or `_`."
+_rerunnableAssign(s::SC.Statement)::Bool =
+  s isa SC.ASSIGN && (s.left isa SC.EXP_CREF || (s.left isa SC.TUPLE && all(_tupleTarget, s.left.elements)))
+_tupleTarget(@nospecialize(e::SC.Exp))::Bool =
+  e isa Union{SC.EXP_CREF, SC.WILD} || (e isa SC.ARRAY_EXP && all(x -> x isa SC.EXP_CREF, e.elements))
+
+"The variables a when assigns (`SC.whenTargets!`) and those of its tuple assignments."
+function _whenWrites!(names::OrderedSet{String}, w::SC.WHEN_STMTS)::OrderedSet{String}
+  SC.whenTargets!(names, w)
+  for s in w.body
+    s isa SC.ASSIGN && s.left isa SC.TUPLE && union!(names, SC.allCrefNames(s.left))
+  end
+  w.elsewhenPart === nothing || _whenWrites!(names, w.elsewhenPart)
+  return names
 end
 
 """
