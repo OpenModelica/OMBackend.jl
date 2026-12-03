@@ -3597,4 +3597,19 @@ package ArrayPath
     end S;
     S s[2](m = {1, 2});
   end DependentRange;
+  model ReductionStart "a start reading a parameter whose binding sums over elements by an iterator, `R = sum(lay[i].R for i in 1:2)` (Buildings' MultiLayer, Case600FF's conExt layers' starts): c[k].x = R*exp(-t), R = 1.5, 0.75"
+    model Lay
+      parameter Real k;
+      parameter Real R = 1 / k;
+    end Lay;
+    model C
+      parameter Real k;
+      Lay lay[2](k = {k, 2 * k});
+      parameter Real R = sum(lay[i].R for i in 1:2);
+      Real x(start = R, fixed = true);
+    equation
+      der(x) = -x;
+    end C;
+    C c[2](k = {1, 2});
+  end ReductionStart;
 end ArrayPath;

@@ -1661,6 +1661,11 @@ end DivideInLoop;
     local (sd, ad, _) = _bothWays("ArrayPath.DependentRange", ["s[1].T[1]", "s[1].T[2]", "s[2].T[2]"])
     @test isapprox(ad, [exp(-1), 1.0, exp(-2)]; atol = 1e-5)
     @test maximum(abs.(sd .- ad)) < 1e-5
+    #= Case600FF's further steps (Buildings' MultiLayer, windows, Declination in rolled component arrays): =#
+    #= a start reading a parameter bound to a sum over elements by an iterator (`Evaluation.evaluate` of a reduction) =#
+    local (srs, ars, _) = _bothWays("ArrayPath.ReductionStart", ["c[1].x", "c[2].x"])
+    @test isapprox(ars, [1.5, 0.75] .* exp(-1); atol = 1e-5)
+    @test maximum(abs.(srs .- ars)) < 1e-5
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin
