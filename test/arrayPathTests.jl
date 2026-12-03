@@ -1651,6 +1651,11 @@ end DivideInLoop;
     local (sk, ak, _) = _bothWays("ArrayPath.LocalIndexInlined", ["c[1].z", "c[2].z"])
     @test isapprox(ak, [exp(-3), exp(-5)]; atol = 1e-5)
     @test maximum(abs.(sk .- ak)) < 1e-5
+    #= a sum over an empty range in an index, the first layer's `T[sum(nSta[k] for k in 1:(i - 1)) + j]` (Buildings'
+       MultiLayer, Case600FF): the array code was declined ("a reduction over an empty range"; `_reductionIRx`) =#
+    local (se, ae, _) = _bothWays("ArrayPath.EmptySumIndex", ["l[1].T[1]", "l[1].T[3]", "l[2].T[3]"])
+    @test isapprox(ae, [exp(-1), exp(-2), exp(-4)]; atol = 1e-5)
+    @test maximum(abs.(se .- ae)) < 1e-5
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin

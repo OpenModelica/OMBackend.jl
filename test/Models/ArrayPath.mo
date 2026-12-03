@@ -3554,4 +3554,28 @@ package ArrayPath
     end C;
     C c[2](s = {1.5, 2.5});
   end LocalIndexInlined;
+  model EmptySumIndex "a sum over an empty range in an index (Buildings' MultiLayer, T[sum(layers.nSta[k] for k in 1:(i-1)) + j] = lay[i].T[j], its first layer): l[k].T = {lay[1].T[1], lay[2].T[1], lay[2].T[2]}, rates a, a, 2a"
+    model S
+      parameter Integer n;
+      parameter Real a;
+      Real T[n](each start = 1, each fixed = true);
+    equation
+      for j in 1:n loop
+        der(T[j]) = -a * j * T[j];
+      end for;
+    end S;
+    model L
+      parameter Integer nSta[2] = {1, 2};
+      parameter Real a = 1;
+      S lay[2](each n = 2, each a = a);
+      Real T[3];
+    equation
+      for i in 1:2 loop
+        for j in 1:nSta[i] loop
+          T[sum(nSta[k] for k in 1:(i - 1)) + j] = lay[i].T[j];
+        end for;
+      end for;
+    end L;
+    L l[2](a = {1, 2});
+  end EmptySumIndex;
 end ArrayPath;

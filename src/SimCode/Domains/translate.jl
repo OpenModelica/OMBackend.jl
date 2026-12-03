@@ -371,14 +371,21 @@ end
 """
 A reduction `sum(body for i in range)` (`product`, `min`, `max`) over iterators of known ranges: the body written out
 for each iterator value (the iterator replaced by it), the terms folded (MSL BooleanNetwork1's
-`sum(if {u[1], u[2]}[i] then 1 else 0 for i in 1:2)`). NotSupported for an array constructor (`:array`), an empty
-range, and more than `Passes.MAX_ELEMENT_TERMS` terms.
+`sum(if {u[1], u[2]}[i] then 1 else 0 for i in 1:2)`); over an empty range an Integer or Real sum 0, product 1
+(Buildings' MultiLayer, `T[sum(layers.nSta[k] for k in 1:(i-1)) + j]` of its first layer; Case600FF). NotSupported for
+an array constructor (`:array`), another reduction over an empty range (min, max; an array or record body), and more
+than `Passes.MAX_ELEMENT_TERMS` terms.
 """
 function _reductionIRx(g::Gen, e::SC.REDUCTION, ctx::Ctx)::IR
   local fold::Symbol = e.reducer === :sum ? :+ : e.reducer === :product ? :* :
     e.reducer in (:min, :max) ? e.reducer : ns("the reduction $(e.reducer): $(_str(e))")
   local terms::Vector{SC.Exp} = _reductionTerms!(SC.Exp[], g, e.body, e.iterators, ctx)
-  isempty(terms) && ns("a reduction over an empty range: $(_str(e))")
+  if isempty(terms)
+    (fold in (:+, :*) && e.ty isa Union{SC.TYPE_INTEGER, SC.TYPE_REAL}) ||
+      ns("a reduction over an empty range: $(_str(e))")
+    local integer::Bool = e.ty isa SC.TYPE_INTEGER
+    return fold === :+ ? (integer ? Lit(0) : Lit(0.0)) : (integer ? Lit(1) : Lit(1.0))
+  end
   return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, t, ctx) for t in terms])
 end
 
