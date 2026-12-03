@@ -21,4 +21,19 @@ package InitializationNames "The initialization's parameters and pins matched by
     der(x) = -x;
   end RelationAtStart;
 
+  model ConstantOnLeft "Initial equations with the constant on the left (the arrays-kept route's Buildings GroundTemperatureResponse `QAgg_flow = zeros(i)`)"
+    discrete Real d;
+    discrete Real e[2];
+    Real x(start = 1, fixed = true);
+  initial equation
+    0 = d;
+    {0, 0} = e;
+  equation
+    der(x) = -x + d + e[1] + e[2];
+    when time > 0.5 then
+      d = 1;
+      e = {2, 3};
+    end when;
+  end ConstantOnLeft;
+
 end InitializationNames;

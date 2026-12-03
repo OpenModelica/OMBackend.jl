@@ -243,13 +243,28 @@ function generateInitialEquations(initialEqs::Vector{SC.Equation}, simCode::SC.S
     ieq isa SC.ARRAY_EQUATION &&
       error("generateInitialEquations: unexpected unexpanded array equation in initial equations — this is a compiler bug upstream")
     isParametricOnlyEquation(ieq, simCode) && continue
-    local eq = _initialEquation(ieq)
+    local eq = _guessOrientation(_initialEquation(ieq), parameterAssignment)
+    eq === nothing && continue
     !(eq.rhs isa SC.EXP_CREF) && _readsUnknown(eq.rhs, simCode) && continue
     local lhs = expToJuliaExpMTK(eq.lhs, simCode)
     local rhs = _initialEquationRhs(eq.rhs, simCode)
     push!(initialEqsExps, parameterAssignment ? quote $lhs => $rhs end : quote $lhs = $rhs end)
   end
   return initialEqsExps
+end
+
+"""
+`eq` as a guess `lhs => rhs`: its sides swapped where only the right is a reference (`0 = x[k]`, as the arrays-kept
+route gives Buildings' GroundTemperatureResponse `QAgg_flow = zeros(i)`: the guess `0.0 => x[k]`, a number as key,
+and ModelingToolkit's System refused it, validate_given_atomic_array_key(::Float64)); nothing where the left is a
+literal still. Unchanged as an equation (`parameterAssignment = false`).
+"""
+function _guessOrientation(eq::SC.EQUATION, parameterAssignment::Bool)::Union{Nothing, SC.EQUATION}
+  parameterAssignment || return eq
+  local isRef = (e::SC.Exp) -> e isa SC.EXP_CREF || e isa SC.PRE || e isa SC.DER
+  local oriented = !isRef(eq.lhs) && eq.rhs isa SC.EXP_CREF ? SC.EQUATION(eq.rhs, eq.lhs, eq.source, eq.attr) : eq
+  oriented.lhs isa Union{SC.ICONST, SC.RCONST, SC.BCONST, SC.SCONST} && return nothing
+  return oriented
 end
 
 """

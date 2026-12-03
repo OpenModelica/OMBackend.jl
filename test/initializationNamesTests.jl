@@ -44,3 +44,20 @@ end
   @test guessOf(CG.mergeSoftGuesses(seeded, Pair{Any, Any}[:s => 2.0]; force = true), "s") == 2.0
 end
 
+
+#= `0 = d` gave the guess `0.0 => d`: a number as key, which ModelingToolkit's System refuses
+   (validate_given_atomic_array_key(::Float64); Buildings Obsolete ETS Validation.ChillerBorefield). =#
+@testset "Guesses of initial equations with the constant on the left" begin
+  local file::String = joinpath(@__DIR__, "Models", "InitializationNames.mo")
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("InitializationNames.ConstantOnLeft",
+                                                      OMFrontend.translateToSCode(OMFrontend.parseFile(file)); scalarize = true)
+  local functions = OMFrontend.cacheToFunctionList(cache)
+  local sc = OMBackend.mtkSimCode(OMBackend.omjlirModel(fm; functionList = functions))
+  local unwrap(x) = x isa Expr && x.head === :block && length(x.args) == 1 ? unwrap(x.args[1]) : x
+  local keys = [unwrap(unwrap(Base.remove_linenums!(p)).args[2]) for p in OMBackend.CodeGeneration.generateInitialEquations(sc.initialEquations, sc)]
+  @test length(keys) == 3 && all(k -> k isa Symbol, keys)
+  OMBackend.translate(fm; functionList = functions)
+  local sol = OMBackend.simulate(OMBackend.canonicalName("InitializationNames.ConstantOnLeft"); tspan = (0.0, 1.0))
+  #= d = e = 0 until 0.5, then 1, {2, 3}: x(1) = exp(-1) + 6 (1 - exp(-0.5)) =#
+  @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-1) + 6 * (1 - exp(-0.5)) rtol = 1e-5
+end
