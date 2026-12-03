@@ -212,7 +212,10 @@ function createStringParameterAssignments(simCode::SC.SIM_CODE)::Vector{Expr}
   #= at module level the model's functions are CodeGeneration's (Buildings' ShaGFunction:
      a String parameter bound to a function's SHA) =#
   local funcNames = OrderedSet{Symbol}(Symbol(f.name) for f in simCode.functions)
+  #= the parameters that cannot be computed at module level (_emitDataStructureParameter!) =#
+  local failed = Set{String}()
   for varName in keys(simCode.stringToSimVarHT)
+    varName in emitted && continue
     OMBackend.isTunableParameter(varName) && continue
     local simVar = last(simCode.stringToSimVarHT[varName])
     local k = simVar.varKind
@@ -237,6 +240,11 @@ function createStringParameterAssignments(simCode::SC.SIM_CODE)::Vector{Expr}
       local gone = [c for c in reads if c in eliminated]
       isempty(gone) || OMBackend.unsupported("a String variable that reads an eliminated variable",
                                              varName * ": " * join(gone, ", "))
+      #= the computed parameters it reads at module level first, each after what it reads (Buildings' SHAgfun, the
+         SHA of the borehole coordinates computeCoordinates gives: UndefVarError at module load before) =#
+      for r::String in reads
+        _emitDataStructureParameter!(exprs, r, simCode, emitted, Set{String}(), failed, funcNames)
+      end
     end
     #= Only emit literal bindings at module level. Computed defaults / cross-
        parameter refs cannot be safely lowered before MTK builds `pars`. The

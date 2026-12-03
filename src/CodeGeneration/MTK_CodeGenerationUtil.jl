@@ -706,12 +706,14 @@ function _literalSubscriptExpr(e::SC.ASUB, subs::Vector{Int}, simCode::SC.SIM_CO
      Xorshift128plus.initialState, Integer[4]): a term of its own for symbolic arguments (a
      parameter binding: MSL PlanarLoops_analytic's normalizeWithAssert(n)[2]: an array whose
      size follows the arguments is one opaque term). With literal arguments the indexing stays:
-     the result is numbers, evaluated once for all its elements (_parameterBindingExpr). =#
-  if length(subs) == 1 && _isModelFunctionCall(inner, simCode) &&
+     the result is numbers, evaluated once for all its elements (_parameterBindingExpr). A matrix's element by its
+     two subscripts (Buildings' borehole coordinates `computeCoordinates(nBor, dxy)[i, 1]`). =#
+  if length(subs) in (1, 2) && _isModelFunctionCall(inner, simCode) &&
      !(inner.ty isa SC.TYPE_ARRAY && all(_isLiteralExp, inner.args))
+    local index = length(subs) == 1 ? only(subs) : Tuple(subs)
     local callOnce::Union{Nothing, Symbol} = _whenBodyCall(inner)
-    callOnce === nothing || return :($callOnce()[$(only(subs))])
-    return :(OMBackend.CodeGeneration.tupleElementCall($(QuoteNode(inner.name)), $(only(subs)),
+    callOnce === nothing || return :(OMBackend.CodeGeneration.tupleArrayElementOf($callOnce(), $(Tuple(subs))))
+    return :(OMBackend.CodeGeneration.tupleElementCall($(QuoteNode(inner.name)), $index,
                                                       $(_modelicaFunctionCallArgs(inner.args, simCode)...)))
   end
   return quote $(expToJuliaExpMTK(inner, simCode))[$(subs...)] end

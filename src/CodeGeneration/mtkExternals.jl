@@ -1163,14 +1163,16 @@ When called with symbolic arguments, creates a Term{Real} wrapping an
 element-specific RTG function that extracts element `ix` at numeric evaluation time.
 When called with numeric arguments, calls the function impl directly and extracts element `ix`.
 
-All symbolic terms are created via `makeSymbolicTerm`.
+All symbolic terms are created via `makeSymbolicTerm`. `ix`: an index, or a matrix
+output's two (`tupleArrayElementOf`).
 """
-function tupleElementCall(funcName::Symbol, ix::Int, args...)
+function tupleElementCall(funcName::Symbol, ix::Union{Int, Tuple{Int, Int}}, args...)
+  local indices::Union{Tuple{Int}, Tuple{Int, Int}} = ix isa Int ? (ix,) : ix
   if hasSymbolicArgs(args...)
     local expander = get(EAGER_SYMBOLIC_EXPANSIONS, funcName, nothing)
     if expander !== nothing
       local expanded = expander(args...)
-      expanded === nothing || return expanded[ix]
+      expanded === nothing || return tupleArrayElementOf(expanded, indices)
     end
     #= Try eager evaluation: call impl with original (Num-wrapped) args.
        Produces elementary symbolic expressions Symbolics can differentiate.
@@ -1180,7 +1182,7 @@ function tupleElementCall(funcName::Symbol, ix::Int, args...)
         local impl = _symbolicImpl(MODELICA_FUNCTION_IMPLS[funcName])
         local preparedArgs = _prepareArgsForEagerEval(args)
         local result = Base.invokelatest(impl, preparedArgs...)
-        return result[ix]
+        return tupleArrayElementOf(result, indices)
       catch err
         #= Symbolic arguments: the opaque extractors below (_EAGER_SYMBOLIC_FAILURE). =#
         _eagerFailure!(funcName, args, err)
@@ -1193,17 +1195,17 @@ function tupleElementCall(funcName::Symbol, ix::Int, args...)
     if hasArrayArgs
       local flatArgs, shapes = _flattenSymArgs(uwArgs)
       local nFlat = length(flatArgs)
-      local elemFunc = _getOrCreateFlatElemFunc(funcName, (ix,), nFlat, shapes)
+      local elemFunc = _getOrCreateFlatElemFunc(funcName, indices, nFlat, shapes)
       return makeSymbolicTerm(elemFunc, flatArgs)
     else
       local nArgs = length(uwArgs)
-      local elemFunc = getOrCreateElemFunc(funcName, (ix,), nArgs)
+      local elemFunc = getOrCreateElemFunc(funcName, indices, nArgs)
       return makeSymbolicTerm(elemFunc, uwArgs)
     end
   else
     local impl = MODELICA_FUNCTION_IMPLS[funcName]
     local result = Base.invokelatest(impl, args...)
-    return result[ix]
+    return tupleArrayElementOf(result, indices)
   end
 end
 
