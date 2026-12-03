@@ -1722,6 +1722,28 @@ _readsName(@nospecialize(e::SC.Exp), name::String; integer::Bool = false)::Bool 
   SC.anyExp(x -> x isa SC.EXP_CREF && SC.crefName(x.cref) == name && (!integer || x.ty isa SC.TYPE_INTEGER), e)
 
 """
+The other side of an equation `lhs = rhs` where the reference `name` is alone on one side and the other does not read
+it; else nothing.
+"""
+function _aloneOnASide(lhs::SC.Exp, rhs::SC.Exp, name::String)::Union{Nothing, SC.Exp}
+  local isName = (e::SC.Exp) -> e isa SC.EXP_CREF && SC.crefName(e.cref) == name
+  local other::Union{Nothing, SC.Exp} = isName(lhs) ? rhs : isName(rhs) ? lhs : nothing
+  (other === nothing || _readsName(other, name)) && return nothing
+  return other
+end
+
+"""
+Whether `e` reads a free parameter (`fixed = false`, no binding: one the fixed point may solve later).
+"""
+function _readsFreeParameter(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE)::Bool
+  local ht = simCode.stringToSimVarHT
+  return any(SC.allCrefNames(e)) do n
+    local entry = get(ht, n, nothing)
+    entry !== nothing && SC.isScalarParameter(last(entry)) && !SC.hasBindingExp(last(entry))
+  end
+end
+
+"""
 `name` bound to `binding` in the table (a free parameter the build solved).
 """
 function _bindParameter!(simCode::SC.SIM_CODE, name::String, binding::SC.Exp)::Nothing
@@ -1796,8 +1818,20 @@ function solveParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
         (lhsEvalOk, rhsEvalOk) = (rhsEvalOk, lhsEvalOk)
       end
       local freeIsInteger = _readsName(ieqLhs, freeName; integer = true) || _readsName(ieqRhs, freeName; integer = true)
-      #= A reference substitution left unresolved: the fixed point tries again. =#
-      lhsEvalOk[] || continue
+      #= A reference substitution left unresolved: the fixed point tries again. One that does not resolve here (a String
+         parameter's SHA, an external C function: Buildings' borefield `timSer = temperatureResponseMatrix(..., SHAgfun,
+         ...)`) with the free parameter alone on a side: bound to the other side, computed with the parameters (it was
+         left to the initialization, whose first residuals read it as 0: `kappa = aggregationWeightingFactors(timSer)`
+         asserted "x must be strictly increasing"). =#
+      if !lhsEvalOk[]
+        local other = _aloneOnASide(ieqLhs, ieqRhs, freeName)
+        if other !== nothing && !_readsFreeParameter(other, simCode)
+          _bindParameter!(simCode, freeName, other)
+          push!(solvedNames, freeName)
+          solvedThisPass = true
+        end
+        continue
+      end
       #= Interpreted first: it calls the model's functions, which the generated code does not
          have yet (CDL's TimeTable: t0 = round(integer(time/timeRange)*timeRange, 6), read by
          its table's startTime at module level). =#
