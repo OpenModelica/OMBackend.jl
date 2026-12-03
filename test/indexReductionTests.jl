@@ -392,6 +392,16 @@ end
     #= c - (atan2(x, y) + max(x, y) + semiLinear(x, 2, 3) + x / y + x^y): y > x, x >= 0 =#
     @test partial(:c, :x) ≈ -(2 / 4.25 + 0 + 2 + 1 / 2 + 2 * 0.5)
     @test partial(:c, :y) ≈ -(-0.5 / 4.25 + 1 + 0 - 0.5 / 4 + 0.25 * log(0.5))
+    #= a - max({x, 2 x, y / 10}), as the array path's scalarized view gives it (the frontend folds a literal array;
+       Buildings' borefield ETS): the maximum's derivative, 2 x at x = 0.5, y = 2 =#
+    local ref = n -> _IRM.CREF(_IRM.ComponentRef(n), _IRM.T_REAL())
+    local arr = _IRM.ARRAY(_IRM.Expression[ref(:x), _IRM.BINARY(_IRM.REAL(2.0), _IRM.MUL, ref(:x), _IRM.T_REAL()),
+                                           _IRM.BINARY(ref(:y), _IRM.DIV, _IRM.REAL(10.0), _IRM.T_REAL())],
+                           _IRM.T_ARRAY(_IRM.T_REAL(), _IRM.Dimension[_IRM.DIM_SIZE(3)]))
+    local maxEq = _IRM.SCALAR_EQUATION(ref(:a), _IRM.CALL(:max, _IRM.Expression[arr], _IRM.T_REAL(), _IRM.BUILTIN_CALL),
+                                       _IRM.T_REAL(), _IRM.NO_SOURCE, _IRM.DEFAULT_ATTRIBUTES)
+    @test _Ev.evaluate(_IRd.partialDerivative(maxEq, :x, functions), values) ≈ -2
+    @test _Ev.evaluate(_IRd.partialDerivative(maxEq, :y, functions), values) ≈ 0
   end
 
   @testset "commit: OMJLIR's kinds and the state derivatives' link" begin
