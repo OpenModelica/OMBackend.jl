@@ -1307,6 +1307,20 @@ struct ArrayValue <: ElementValue
 end
 
 """
+    NestedValue(value, ty, kept)
+
+An array value of the variable's dimensions `kept`, the same over the others: the frontend keeps the value of an outer
+component array's field for the inner components of a nested one, without their dimensions (Buildings'
+ZonedBorefields, `borHol[2]`'s `intHex[6]` with `each borFieDat = borFieDat`: `kFil[2, 6] = {1.15, 1.15}`, `cooBor[2,
+6, 228, 2]` of a `[2, 228, 2]` value). Its element picked by the indices of those dimensions.
+"""
+struct NestedValue <: ElementValue
+  value::IR.Expression
+  ty::IR.T_ARRAY
+  kept::Vector{Int}
+end
+
+"""
     ComponentValue(value, cref, ty, lead)
 
 A value of a variable `cref` in a component array that reads fields of its own component (`p.L * cos(p.angle)` of
@@ -1328,7 +1342,8 @@ elementValue(::Nothing, ::IR.Variable, ::Elements)::Nothing = nothing
 
 The attribute or binding `a` of the array variable `v` for its elements: one reading fields of `v`'s own component
 (`isComponentField`) a `ComponentValue`; another array value, of `v`'s dimensions or of its trailing ones (a field
-array of a component array, the value of each component), an `ArrayValue`; another scalar one an `EachValue` (read
+array of a component array, the value of each component), an `ArrayValue`; one of its dimensions without a block of inner
+ones, a `NestedValue`; another scalar one an `EachValue` (read
 as written). A dimension of the value without a literal size (`fill(0.0, n)` typed `Real[n]`) is the variable's.
 NotHandled for an array value of other dimensions.
 """
@@ -1337,9 +1352,12 @@ function elementValue(@nospecialize(a::IR.Expression), v::IR.Variable, E::Elemen
   local ty = IR.typeOf(a)
   local dims::Vector{Int} = ty isa IR.T_ARRAY ? Int[something(IR.dimensionSize(d), -1) for d in IR.dimensions(ty)] : Int[]
   local lead::Int = length(sizes) - length(dims)
-  if ty isa IR.T_ARRAY
-    (lead >= 0 && all(k -> dims[k] == -1 || dims[k] == sizes[lead + k], eachindex(dims))) ||
+  if ty isa IR.T_ARRAY && !(lead >= 0 && all(k -> dims[k] == -1 || dims[k] == sizes[lead + k], eachindex(dims)))
+    #= of the variable's dimensions without a block of inner ones (`NestedValue`), where not of the last ones =#
+    local kept::Union{Nothing, Vector{Int}} = lead > 0 ? nestedDimensions(dims, sizes) : nothing
+    (kept !== nothing && !IR.anyExp(x -> isComponentField(x, v.cref, sizes, E), a)) ||
       throw(NotHandled("an attribute of $(v.name) of dimensions $(dims), the variable's $(sizes)"))
+    return NestedValue(scalarExpression(a, NO_ITERATORS, E), ty, kept)
   end
   IR.anyExp(x -> isComponentField(x, v.cref, sizes, E), a) && return ComponentValue(a, v.cref, ty, lead)
   local value::IR.Expression = scalarExpression(a, NO_ITERATORS, E)
@@ -1464,6 +1482,27 @@ function literalElement(@nospecialize(e::IR.Expression), index::Vector{Int}, lea
   return at isa LiteralValue ? at : nothing
 end
 valueAt(v::ComponentValue, index::Vector{Int}, E::Elements)::IR.Expression = checkedValue(componentElement(v, index, E), E)
+function valueAt(v::NestedValue, index::Vector{Int}, E::Elements)::IR.Expression
+  local at::Vector{Int} = index[v.kept]
+  local literal::Union{Nothing, IR.Expression} = literalElement(v.value, at, 0)
+  literal === nothing || return literal
+  return checkedValue(pickElement(v.value, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in at], IR.elementType(v.ty), E), E)
+end
+
+"""
+The dimensions of `sizes` that a value of dimensions `dims` (a literal size each) has, the others a block after the
+first one (`NestedValue`): `[1]` of `[2, 6]` for `[2]`, `[1, 3, 4]` of `[2, 6, 228, 2]` for `[2, 228, 2]`; the
+first such block. Nothing where there is none.
+"""
+function nestedDimensions(dims::Vector{Int}, sizes::Vector{Int})::Union{Nothing, Vector{Int}}
+  local skip::Int = length(sizes) - length(dims)
+  (skip > 0 && !isempty(dims)) || return nothing
+  for a::Int in 1:length(dims)
+    dims[1:a] == sizes[1:a] && dims[(a + 1):end] == sizes[(a + skip + 1):end] &&
+      return Int[1:a; (a + skip + 1):length(sizes)]
+  end
+  return nothing
+end
 
 "`value`, scalarized for an element; NotHandled where it is not (`valueAt`)."
 function checkedValue(@nospecialize(value::IR.Expression), E::Elements)::IR.Expression

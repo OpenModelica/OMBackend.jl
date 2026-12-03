@@ -1684,6 +1684,15 @@ end DivideInLoop;
     @test [OMBackend.variableValues(solid, v)[1] for v in ["d[1].k", "d[2].k", "d[1].tNext"]] == [2.0, 1.0, 4.0]
     @test aid == [3.0, 2.0, 6.0]
     @test sid == aid
+    #= an outer component array's field given to its inner components: the element view (the backend's scalarization)
+       takes the outer's value for each inner component (`NestedValue`; Buildings' ZonedBorefields kFil, cooBor:
+       "an attribute of dimensions [2], the variable's [2, 6]" before) =#
+    _ARRAY_PATH_SCODE[] === nothing && (_ARRAY_PATH_SCODE[] = OMFrontend.translateToSCode(OMFrontend.parseFile(ARRAY_PATH_FILE)))
+    local (fnv, cnv) = OMFrontend.instantiateSCodeToFM("ArrayPath.NestedFieldValue", _ARRAY_PATH_SCODE[]; scalarize = false)
+    local nested = OMBackend.Passes.IndexReduction.scalarizeArrays(OMBackend.Passes.runPassesKeepingArrays!(
+      OMBackend.lowerFlatModel(fnv; functions = OMFrontend.cacheToFunctionList(cnv)))).model
+    @test [OMBackend.OMJLIR.toString(v.binding) for v in nested.variables if occursin(r"^o\[\d\]\.i\[3\]\.r\.k$", string(v.name))] ==
+          ["1.0", "2.0"]
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin

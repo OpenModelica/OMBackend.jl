@@ -3667,4 +3667,20 @@ package ArrayPath
     end D;
     D d[2](len = {2, 4});
   end InitialDiscreteElements;
+  model NestedFieldValue "an outer component array's field given to its inner components (`each final r = r`): the frontend keeps the outer's value without the inner dimension, `final o.i.r.k[2, 3] = {1.0, 2.0}` (Buildings' ZonedBorefields kFil, cooBor): o[j].i[m].r.k = j"
+    record R
+      parameter Real k;
+    end R;
+    model In
+      parameter R r;
+      Real x(start = 1, fixed = true);
+    equation
+      der(x) = -r.k * x;
+    end In;
+    model Out
+      parameter R r;
+      In i[3](each final r = r);
+    end Out;
+    Out o[2](r = {R(1), R(2)});
+  end NestedFieldValue;
 end ArrayPath;
