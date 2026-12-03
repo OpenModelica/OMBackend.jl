@@ -1585,6 +1585,19 @@ function _initialPreStart(g::Gen, lhs::IR, rhs::IR)::Bool
   return all(r::Ref -> r.name != target.name && !(r.name in g.freeParams), accesses!(Ref[], rhs))
 end
 
+"""
+Whether the initial equation `lhs = rhs` of a for-equation's body gives a discrete variable's element its value
+(`d[i] = expr`): each subscript a literal or an iterator, `expr` reading neither `d` nor a parameter with fixed = false
+(as `_initialPreStart`).
+"""
+function _initialElementAssignment(g::Gen, lhs::IR, rhs::IR)::Bool
+  (lhs isa Ref && !lhs.der) || return false
+  local info::VarInfo = g.vars[lhs.name]
+  (info.kind == :discrete && length(lhs.subs) == length(info.dims)) || return false
+  all(x::IR -> x isa Union{Lit, Slot}, lhs.subs) || return false
+  return all(r::Ref -> r.name != lhs.name && !(r.name in g.freeParams), accesses!(Ref[], rhs))
+end
+
 "Whether `x` is a discrete variable or element, or pre() of one: what an initial assignment gives its value."
 _isDiscreteTarget(g::Gen, x::IR)::Bool =
   (x isa Ref && !x.der && g.vars[x.name].kind == :discrete) || (x isa Pre && g.vars[x.ref.name].kind == :discrete)
@@ -1874,6 +1887,14 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
       _heldWhenAssigned(g, preTarget.name) && push!(preBody, SAssign(preTarget, rhs))
       push!(preBody, SPreStart(preTarget, rhs))
       push!(g.initAlgs, AlgClass(preBody, nIter, idom, 0, 0, _eqText(eq)))
+      return
+    end
+    if initial && nIter > 0 && _initialElementAssignment(g, lhs, rhs)
+      #= `d[i] = value` of a discrete variable's element in an initial for-equation: its initial value assigned, as
+         the scalar one's (`_initialAssignment`; Buildings' Declination of a rolled component array, `k[$i1] =
+         integer(modTimAux[$i1] / lenWea[$i1]) + 1`). As an equation of the initialization's solve it was only
+         checked: "over-determined", k its start =#
+      push!(g.initAlgs, AlgClass(Stmt[SAssign(lhs::Ref, rhs)], nIter, idom, 0, 0, _eqText(eq)))
       return
     end
     push!(initial ? g.initClasses : g.classes, EqClass(lhs, rhs, nIter, idom, ctx.nrel[], _eqText(eq), ctx.nsam[]))

@@ -1678,6 +1678,12 @@ end DivideInLoop;
     local rcc = OMBackend.resimulate(OMBackend.canonicalName("ArrayPath.ComponentCall"); tspan = (0.0, 1.0),
                                      parameters = Dict{String, Any}("c[1].a[1]" => 3.0))
     @test isapprox(_values(rcc, ["c[1].x", "c[2].x"]), [exp(-6), exp(-5)]; atol = 1e-5)
+    #= an initial equation of a discrete element in a for-equation, an initial assignment (`_initialElementAssignment`):
+       2, 1, 4 at the start (omc), 3, 2, 6 after the when-equations at 0.5 =#
+    local (sid, aid, solid) = _bothWays("ArrayPath.InitialDiscreteElements", ["d[1].k", "d[2].k", "d[1].tNext"])
+    @test [OMBackend.variableValues(solid, v)[1] for v in ["d[1].k", "d[2].k", "d[1].tNext"]] == [2.0, 1.0, 4.0]
+    @test aid == [3.0, 2.0, 6.0]
+    @test sid == aid
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin

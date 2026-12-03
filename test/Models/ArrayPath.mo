@@ -3650,4 +3650,21 @@ package ArrayPath
     end C;
     C c[2](a = {{1, 0}, {2, 1}});
   end ComponentCall;
+  model InitialDiscreteElements "an initial equation of a discrete element of a component array reading a variable (Buildings' Declination, `k = integer(modTimAux / lenWea) + 1` of the rolled bouConExtWin): at the start d[1].k = 2, d[2].k = 1, d[1].tNext = 4; both when-equations at time 0.5, then 3, 2, 6"
+    model D
+      parameter Real len = 2;
+      Real t = time + 3.5;
+      Integer k;
+      discrete Real tNext;
+    initial equation
+      k = integer(t / len) + 1;
+      tNext = k * len;
+    equation
+      when t > pre(tNext) then
+        k = integer(t / len) + 1;
+        tNext = k * len;
+      end when;
+    end D;
+    D d[2](len = {2, 4});
+  end InitialDiscreteElements;
 end ArrayPath;
