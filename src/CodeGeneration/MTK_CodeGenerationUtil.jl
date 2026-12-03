@@ -1733,13 +1733,15 @@ function _aloneOnASide(lhs::SC.Exp, rhs::SC.Exp, name::String)::Union{Nothing, S
 end
 
 """
-Whether `e` reads a free parameter (`fixed = false`, no binding: one the fixed point may solve later).
+Whether every reference `subst` (an expression after `_substituteBoundParameters`) still reads is a String or data
+structure parameter: what the build cannot evaluate but the parameter assignments compute. Not a variable, a free
+parameter (scalar or array element), a name the table lacks or a cyclic binding.
 """
-function _readsFreeParameter(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE)::Bool
+function _onlyStringsUnresolved(@nospecialize(subst::SC.Exp), simCode::SC.SIM_CODE)::Bool
   local ht = simCode.stringToSimVarHT
-  return any(SC.allCrefNames(e)) do n
+  return all(SC.allCrefNames(subst)) do n
     local entry = get(ht, n, nothing)
-    entry !== nothing && SC.isScalarParameter(last(entry)) && !SC.hasBindingExp(last(entry))
+    entry !== nothing && (last(entry).varKind isa SC.STRING || last(entry).varKind isa SC.DATA_STRUCTURE)
   end
 end
 
@@ -1822,10 +1824,11 @@ function solveParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
          parameter's SHA, an external C function: Buildings' borefield `timSer = temperatureResponseMatrix(..., SHAgfun,
          ...)`) with the free parameter alone on a side: bound to the other side, computed with the parameters (it was
          left to the initialization, whose first residuals read it as 0: `kappa = aggregationWeightingFactors(timSer)`
-         asserted "x must be strictly increasing"). =#
+         asserted "x must be strictly increasing"). Only then: another unresolved reference (a free parameter, a
+         variable, a cyclic binding) stays with the initialization. `lhsSubst` is the other side after the swap. =#
       if !lhsEvalOk[]
         local other = _aloneOnASide(ieqLhs, ieqRhs, freeName)
-        if other !== nothing && !_readsFreeParameter(other, simCode)
+        if other !== nothing && _onlyStringsUnresolved(lhsSubst, simCode)
           _bindParameter!(simCode, freeName, other)
           push!(solvedNames, freeName)
           solvedThisPass = true
