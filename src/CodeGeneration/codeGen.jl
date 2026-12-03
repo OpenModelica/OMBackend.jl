@@ -1188,38 +1188,49 @@ Whether a sample when's body can run again at its instant (relationRefresh.jl `_
 variable, or a call's outputs to variables: Buildings GroundTemperatureResponse's `(curCel, QAggShi_flow) =
 shiftAggregationCells(..., QAgg_flow, ...)` read the QAgg_flow of the tick before), none reading what the body
 assigns outside pre() before the body assigns it (an algorithm's `n := n + 1` would count twice; its
-`derDelTBor0 := (delTBor0 - delTBor) / tLoaAgg` after `delTBor0 := ...` reads the new value again), and no other
-when-equation assigns its variables.
+`derDelTBor0 := (delTBor0 - delTBor) / tLoaAgg` after `delTBor0 := ...` reads the new value again), no impure
+call (a new value at each run), and no other when-equation assigns its variables. Names are compared by overlap
+(`_namesOverlap`): a whole array `buf` read and its elements `buf[1]`, ... written are the same variable.
 """
 function _rerunnableTick(body::Vector{SC.Statement}, simCode::SC.SIM_CODE)::Bool
   all(_rerunnableAssign, body) || return false
+  any(s -> SC.anyExp(_isImpureCall, (s::SC.ASSIGN).right), body) && return false
   local writes::OrderedSet{String} = _bodyWrites(body)
   isempty(writes) && return false
   local assigned = Set{String}()
   for s::SC.Statement in body
-    any(r -> r in writes && !(r in assigned), _whenReads(SC.Exp[], SC.Statement[s])) && return false
+    for r::String in _whenReads(SC.Exp[], SC.Statement[s])
+      #= a read of what the body writes, not all of it assigned before it =#
+      any(w -> _namesOverlap(r, w), writes) && !any(a -> r == a || _isPartOf(r, a), assigned) && return false
+    end
     union!(assigned, SC.allCrefNames((s::SC.ASSIGN).left))
   end
-  local count::Dict{String, Int} = Dict{String, Int}()
-  for w::SC.WHEN_EQUATION in simCode.whenEquations, n in _whenWrites!(OrderedSet{String}(), w.whenEquation)
-    count[n] = get(count, n, 0) + 1
-  end
-  return all(n -> get(count, n, 0) <= 1, writes)
+  local others::Vector{OrderedSet{String}} =
+    OrderedSet{String}[_whenAssigns!(OrderedSet{String}(), w.whenEquation) for w::SC.WHEN_EQUATION in simCode.whenEquations]
+  return all(w -> count(ns -> any(n -> _namesOverlap(n, w), ns), others) <= 1, writes)
 end
 
-"An assignment to a variable, or of a call's outputs to variables, arrays of them or `_`."
+"An assignment to a variable, or of a call's outputs to variables (not records: their fields are written), arrays of them or `_`."
 _rerunnableAssign(s::SC.Statement)::Bool =
   s isa SC.ASSIGN && (s.left isa SC.EXP_CREF || (s.left isa SC.TUPLE && all(_tupleTarget, s.left.elements)))
 _tupleTarget(@nospecialize(e::SC.Exp))::Bool =
-  e isa Union{SC.EXP_CREF, SC.WILD} || (e isa SC.ARRAY_EXP && all(x -> x isa SC.EXP_CREF, e.elements))
+  e isa SC.WILD || _plainCref(e) || (e isa SC.ARRAY_EXP && all(_plainCref, e.elements))
+_plainCref(@nospecialize(e::SC.Exp))::Bool = e isa SC.EXP_CREF && !(SC.scalarType(e.ty) isa SC.TYPE_COMPLEX)
+
+_isImpureCall(@nospecialize(e::SC.Exp))::Bool = e isa SC.CALL && e.kind === SC.CALL_IMPURE_FUNCTION
+
+"Whether `a` and `b` name the same variable or one a part of the other (an element `[`, a field `.`)."
+_namesOverlap(a::String, b::String)::Bool = a == b || _isPartOf(a, b) || _isPartOf(b, a)
+_isPartOf(part::String, whole::String)::Bool =
+  ncodeunits(part) > ncodeunits(whole) && startswith(part, whole) && codeunit(part, ncodeunits(whole) + 1) in (UInt8('['), UInt8('.'))
 
 "The variables a when assigns (`SC.whenTargets!`) and those of its tuple assignments."
-function _whenWrites!(names::OrderedSet{String}, w::SC.WHEN_STMTS)::OrderedSet{String}
+function _whenAssigns!(names::OrderedSet{String}, w::SC.WHEN_STMTS)::OrderedSet{String}
   SC.whenTargets!(names, w)
   for s in w.body
     s isa SC.ASSIGN && s.left isa SC.TUPLE && union!(names, SC.allCrefNames(s.left))
   end
-  w.elsewhenPart === nothing || _whenWrites!(names, w.elsewhenPart)
+  w.elsewhenPart === nothing || _whenAssigns!(names, w.elsewhenPart)
   return names
 end
 
