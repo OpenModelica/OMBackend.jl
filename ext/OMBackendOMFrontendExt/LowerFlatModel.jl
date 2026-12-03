@@ -884,15 +884,35 @@ function lowerFlatModel(fm::F.FLAT_MODEL; functions::FunctionList = MetaModelica
   end
 end
 
+"""
+    _parameterEquation(eq)
+
+Whether an equation of the equation section assigns a parameter: a record parameter's binding the frontend could not
+split, of a non-structural parameter (an external function's value), `pk = curvePeak(V, {1, 2})` with `V` from a
+table's object (Buildings' `peak_internal = Euler.getPeak(...)` over the ETS heat pump's tables). omc's flat model has
+it there too, the fields `fixed = false`; it is an initial equation (the system has no unknown in it: MTK's "equations
+of a system must involve the unknowns").
+"""
+function _parameterEquation(@nospecialize(eq::F.Equation))::Bool
+  isvariant(eq, F.EQUATION_EQUALITY) || return false
+  local lhs = eq.lhs
+  isvariant(lhs, F.CREF_EXPRESSION) || return false
+  return F.nodeVariability(lhs.cref) <= F.Variability.NON_STRUCTURAL_PARAMETER
+end
+
 "`lowerFlatModel`, the complex types lowered once per class (`COMPLEX_TYPES`)."
 function loweredFlatModel(fm::F.FLAT_MODEL, functions::FunctionList)::IR.Model
   local variables = lowerVariables(fm)
   local initialMode = nothing
   local transitions = IR.StructuralTransition[]
   local equations = F.Equation[]
+  local initialEquations = fm.initialEquations
   for eq in fm.equations
     local sc = structuralCall(eq)
-    if sc === nothing
+    if sc === nothing && _parameterEquation(eq)
+      initialEquations === fm.initialEquations && (initialEquations = copy(fm.initialEquations))
+      push!(initialEquations, eq)
+    elseif sc === nothing
       push!(equations, eq)
     elseif sc[1] === :initialStructuralState
       initialMode = F.toString(sc[2][1])
@@ -901,7 +921,7 @@ function loweredFlatModel(fm::F.FLAT_MODEL, functions::FunctionList)::IR.Model
       push!(transitions, IR.StructuralTransition(F.toString(from), F.toString(to), lowerExp(condition)))
     end
   end
-  local system = lowerSystem(equations, fm.initialEquations, fm.algorithms, fm.initialAlgorithms)
+  local system = lowerSystem(equations, initialEquations, fm.algorithms, fm.initialAlgorithms)
   local modes = IR.StructuralMode[]
   for sub in fm.structuralSubmodels
     push!(modes, IR.StructuralMode(sub.name, lowerVariables(sub),

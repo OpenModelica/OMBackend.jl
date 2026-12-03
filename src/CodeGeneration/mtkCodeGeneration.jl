@@ -1486,7 +1486,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
          freshly-eval'd Symbolics bindings. =#
       local _algResults = $(earlyInitialAlgorithm ? :(Base.invokelatest(__runInitialAlgorithmEarly!)) : :(Dict{Symbol, Float64}()))
       function _buildInitialConstraintEqs()
-        local _eqs = Symbolics.Equation[$([_substSyms(e, _ifEqRelay_aliases) for e in Base.ScopedValues.@with(HOMOTOPY_BLEND => usesHomotopy,
+        local _eqs = Symbolics.Equation[$([_substSyms(e, _ifEqRelay_aliases) for e in Base.ScopedValues.@with(HOMOTOPY_BLEND => usesHomotopy, MTK_CodeGenerationUtil.LAZY_CALL_BRANCHES => true,
                                              generateInitialEquationsAsConstraints(simCode.initialEquations, simCode))]...),
                                         $([_substSyms(e, _ifEqRelay_aliases) for e in getFixedStartConstraintsMTK(vcat(stateVariables, algebraicVariables, discreteVariables, _relayFixedStarts), simCode)]...)]
         $(emitInitAlgConstraintAppends(simCode)...)

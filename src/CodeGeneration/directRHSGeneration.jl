@@ -2481,6 +2481,14 @@ function _symbolicCallValue(expr, nameToNumeric::Dict{String, Float64})
     return v isa Union{Number, AbstractString} ? v : nothing
   end
   if SymbolicUtils.iscall(expr)
+    #= an ifelse by its condition: the branch it takes only (the other a call of values it fails for: Buildings'
+       FlowMachineInterface `powEu_internal = if curve == 1 then Euler.power(...) else ...`) =#
+    if SymbolicUtils.operation(expr) === ifelse
+      local (c, t, f) = SymbolicUtils.arguments(expr)
+      local cv = _symbolicCallValue(c, nameToNumeric)
+      cv isa Real || return nothing
+      return _symbolicCallValue(MTK_CodeGenerationUtil._noEventCondition(cv) ? t : f, nameToNumeric)
+    end
     local args = Any[]
     for a in SymbolicUtils.arguments(expr)
       local av = _symbolicCallValue(a, nameToNumeric)

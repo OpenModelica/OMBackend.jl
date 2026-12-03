@@ -2923,6 +2923,67 @@ package ArrayPath
     der(z) = tmax;
   end TableDrive;
 
+  model TableOfTable "a table whose constructor reads a parameter another table's object gives (Buildings' ETS heat pump: its power table scaled by the capacity its heat flow table gives at the nominal temperatures): s = the time span of tab1 = 2, tab2 linear from 0 to s over [0, 1], der(x) = 2 t: x = 1 at t = 1"
+    parameter TimeTable tab1 = TimeTable("NoName", "NoName", [0, 0; 2, 1], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    parameter Real s = timeTableTmax(tab1);
+    parameter TimeTable tab2 = TimeTable("NoName", "NoName", [0, 0; 1, s], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = timeTableValue(tab2, 1, time, 1e60, 1e60);
+  end TableOfTable;
+
+  record CurvePeak
+    Real V_flow;
+    Real dp;
+  end CurvePeak;
+
+  function curvePeak "Buildings' Euler.getPeak: a record of a curve's largest end point (an if of its inputs: with symbolic ones one term)"
+    input Real V[:];
+    input Real dp[:];
+    output CurvePeak p;
+  algorithm
+    if V[end] > V[1] then
+      p := CurvePeak(V_flow = V[end], dp = dp[end]);
+    else
+      p := CurvePeak(V_flow = V[1], dp = dp[1]);
+    end if;
+  end curvePeak;
+
+  function curveSlope "Buildings' splineDerivatives: an error unless x increases"
+    input Real x[2];
+    output Real d;
+  algorithm
+    if x[2] <= x[1] then
+      assert(false, "x must be strictly increasing");
+    end if;
+    d := 1 / (x[2] - x[1]);
+  end curveSlope;
+
+  model CurveOfTable "a pump's curve case from a table's object (Buildings' FlowMachineInterface over the heat pump's tables): s = 2, curve = 1; the branches of curve 2 call curveSlope of {0, 0}, an error; pk = curvePeak(V, ...) an equation of the equation section (V non-structural, omc too); pk2 a record if-equation of a call (Buildings' peak_internal), its fields the call's by position; v = peak V_flow = 2, w = slope 0.5, d1 = 0.5, pk2.V_flow = 2: x = 5 at t = 1"
+    parameter TimeTable tab = TimeTable("NoName", "NoName", [0, 0; 2, 1], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    parameter Real s = timeTableTmax(tab);
+    parameter Real V[2] = {0, s};
+    parameter Integer curve = if s > 1 then 1 else 2;
+    parameter Real V2[2] = if curve == 2 then V else {0, 0};
+    parameter CurvePeak pk = curvePeak(V, {1, 2});
+    parameter CurvePeak pk2 = if curve == 1 then curvePeak(V, {1, 2}) else CurvePeak(V_flow = 0, dp = 0);
+    parameter Real v = pk.V_flow;
+    parameter Real w = if curve == 1 then curveSlope(V) else curveSlope(V2);
+    parameter Real d1(fixed = false);
+    parameter Real d2(fixed = false);
+    Real x(start = 0, fixed = true);
+  initial equation
+    if curve == 1 then
+      d1 = curveSlope(V);
+      d2 = 0;
+    else
+      d1 = 0;
+      d2 = curveSlope(V2);
+    end if;
+  equation
+    der(x) = v + w + d1 + pk2.V_flow;
+  end CurveOfTable;
+
   model TableRounded "a table's constant segments (-1, then 1 from t = 0.5) rounded by integer(floor()) (Buildings CDL RealToInteger of a TimeTable), its time events from an initial when as MSL CombiTimeTable's: k = -1 from the start, x = integral of k = 0 at t = 1"
     parameter TimeTable tableID = TimeTable("NoName", "NoName", [0, -1; 0.5, 1; 1, 1], 0.0, {2}, 3, 2, 0.0, 3, false, ",", 0);
     discrete Real nextTimeEvent(start = 0, fixed = true);

@@ -313,6 +313,59 @@ const HOMOTOPY_LAMBDA = :_homotopyLambda
    λ there (an UndefVarError at the first event), and λ is 1 after the initialization. =#
 const HOMOTOPY_BLEND = Base.ScopedValues.ScopedValue(false)
 
+#= Whether an if-expression a branch of which calls a model function is lowered as `_blendOrBranch` (each branch a
+   thunk): in the initialization's constraints (generateInitialEquationsAsConstraints), where a branch's call with the
+   build's values may fail where the branch is not taken. =#
+const LAZY_CALL_BRANCHES = Base.ScopedValues.ScopedValue(false)
+
+#= Whether a scalar if-expression a branch of which calls a model function is an `ifelse`, not the blend: in a
+   parameter's binding (`_parameterBindingExpr`), whose value the build resolves with the parameters' values; the branch
+   not taken calls the function with values it fails for (NaN), and the blend's `0 * NaN` was NaN (Buildings'
+   FlowMachineInterface `powEu_internal = if curve == 1 then Euler.power(...) else ...`: "parameters that do not
+   resolve to finite numbers"). =#
+const IFELSE_CALL_BRANCHES = Base.ScopedValues.ScopedValue(false)
+#= Both are `_blendOrBranch`: a parameter's binding the build evaluates with values (`w = if curve == 1 then
+   curveSlope(V) else curveSlope(V2)`) calls only the branch taken where the other throws. =#
+
+"""
+    _blendOrBranch(c, a, b, useIfelse)
+
+An if-expression of the condition `c` and the branches' thunks `a`, `b` at the build: the blend `c * a + (1 - c) * b`
+where both branches evaluate (`ifelse` where `useIfelse`, as `expToJuliaExpMTK` of the if-expression); where one throws a Modelica error (`error`, an assertion of a function: Buildings'
+FlowMachineInterface, `if curve == 1 then preDer1 = splineDerivatives(pCur1...) elseif ...`, the curves of the other
+cases zeros, "x must be strictly increasing"), the branch `c` takes, or for a symbolic `c` an `ifelse` with NaN for
+that branch (the branch not taken: a Modelica error in the taken one fails the simulation anyway).
+"""
+function _blendOrBranch(c, a::F, b::G, useIfelse::Bool) where {F <: Function, G <: Function}
+  local va = _branchValue(a)
+  local vb = _branchValue(b)
+  if va !== nothing && vb !== nothing
+    return useIfelse ? ifelse(_noEventCondition(c), va, vb) : c * va + (1 - c) * vb
+  end
+  #= a value, not a symbolic `Num` (a Number too); the branch taken evaluated already where it did =#
+  if c isa Union{Bool, Integer, AbstractFloat}
+    return _noEventCondition(c) ? (va === nothing ? a() : va) : (vb === nothing ? b() : vb)
+  end
+  (va === nothing && vb === nothing) && return a()
+  local x = va === nothing ? _nanLike(vb) : va
+  local y = vb === nothing ? _nanLike(va) : vb
+  local cond = _noEventCondition(c)
+  return x isa AbstractArray ? map((p, q) -> ifelse(cond, p, q), x, y) : ifelse(cond, x, y)
+end
+
+"The value of a branch's thunk; `nothing` where it throws a Modelica error (`_blendOrBranch`)."
+function _branchValue(f::F) where {F <: Function}
+  try
+    return f()
+  catch err
+    err isa Union{ErrorException, OMBackend.CodeGeneration.ModelicaAssertionError} || rethrow()
+    return nothing
+  end
+end
+
+_nanLike(x::AbstractArray) = fill(NaN, size(x))
+_nanLike(::Any) = NaN
+
 #= Where `pre(v)` of a variable is read while a when body is lowered: false, from `v` itself;
    true (within `with(PRE_FROM_SNAPSHOT => true)`), from `PRE_SNAPSHOT`, so a body sees the
    pre() values even when an earlier body of the same sweep assigned the variable. =#
@@ -418,10 +471,20 @@ function expToJuliaExpMTK(e::SC.IFEXP, simCode::SC.SIM_CODE)::Expr
   local b = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.elseExp, simCode))
   (_ifexpBranchIsNonReal(e.thenExp) || _ifexpBranchIsNonReal(e.elseExp)) && return :(ifelse(Bool($(c)), $(a), $(b)))
   #= not of array branches: Symbolics' ifelse of a Num condition takes scalars =#
-  (!(SC.typeOf(e.thenExp) isa SC.TYPE_ARRAY) && (_dividesByVariable(e.thenExp) || _dividesByVariable(e.elseExp))) &&
-    return :(ifelse(OMBackend.CodeGeneration.MTK_CodeGenerationUtil._noEventCondition($(c)), $(a), $(b)))
+  local useIfelse::Bool = !(SC.typeOf(e.thenExp) isa SC.TYPE_ARRAY) && (_dividesByVariable(e.thenExp) || _dividesByVariable(e.elseExp))
+  local callsFunction::Bool = (LAZY_CALL_BRANCHES[] || IFELSE_CALL_BRANCHES[]) &&
+                              (_callsModelFunction(e.thenExp) || _callsModelFunction(e.elseExp))
+  #= a parameter's binding: the branch not taken, a call of the build's values that fails, NaN in the blend
+     (IFELSE_CALL_BRANCHES) =#
+  useIfelse = useIfelse || (callsFunction && IFELSE_CALL_BRANCHES[] && !(SC.typeOf(e.thenExp) isa SC.TYPE_ARRAY))
+  callsFunction &&
+    return :(OMBackend.CodeGeneration.MTK_CodeGenerationUtil._blendOrBranch($(c), () -> $(a), () -> $(b), $(useIfelse)))
+  useIfelse && return :(ifelse(OMBackend.CodeGeneration.MTK_CodeGenerationUtil._noEventCondition($(c)), $(a), $(b)))
   return :($(c) * $(a) + (1 - $(c)) * $(b))
 end
+
+"Whether `e` calls a model function (not a built-in)."
+_callsModelFunction(e::SC.Exp)::Bool = SC.anyExp((x::SC.Exp) -> x isa SC.CALL && x.kind !== SC.CALL_BUILTIN, e)
 
 """
     _dividesByVariable(e) -> Bool
@@ -517,12 +580,35 @@ NamedTuple, a Symbolics Num of a Complex term: Magnetic.FundamentalWave's
 outputs.
 """
 function expToJuliaExpMTK(e::SC.RSUB, simCode::SC.SIM_CODE)::Expr
+  local ix = AlgorithmicCodeGeneration._positionalFieldIndex(e.exp, e.index)
+  #= a field of a model function's record result by its position: as an output of the call (TSUB), whose symbolic
+     arguments make a term of the field; the call with them was one term, no record (Buildings' Movers
+     `Euler.getPeak(...).V_flow` of the pressure curve's parameters: FieldError on a Num) =#
+  if ix >= 1 && e.exp isa SC.CALL && e.exp.kind !== SC.CALL_BUILTIN && !(e.fieldName in ("re", "im"))
+    local fnName = String(e.exp.name)
+    local i = findfirst(f -> f.name == fnName, simCode.functions)
+    #= one output, the record (its fields' names share the head): with more, TSUB's index would pick an output =#
+    if i !== nothing && _oneOutput(simCode.functions[i])
+      return expToJuliaExpMTK(SC.TSUB(e.exp, ix, e.ty), simCode)
+    end
+  end
   local inner = expToJuliaExpMTK(e.exp, simCode)
   e.fieldName == "re" && return :(OMBackend.CodeGeneration._recordFieldRe($inner))
   e.fieldName == "im" && return :(OMBackend.CodeGeneration._recordFieldIm($inner))
-  local ix = AlgorithmicCodeGeneration._positionalFieldIndex(e.exp, e.index)
   return :(OMBackend.CodeGeneration._recordField($inner, $(QuoteNode(Symbol(e.fieldName))), $(ix)))
 end
+
+"""
+Whether a function has one output: its outputs (a record output as its fields', `peak_V_flow`, `peak_dp`) of one
+cref's head (`peak.V_flow`, `peak.dp`).
+"""
+function _oneOutput(f::SC.ModelicaFunction)::Bool
+  isempty(f.outputs) && return false
+  local head = _crefHead(f.outputs[1])
+  return all(o -> _crefHead(o) == head, f.outputs)
+end
+
+_crefHead(v::SC.FunctionVariable)::SubString{String} = first(split(String(v.cref.name), '.'))
 
 """
 A record value: Modelica's `Complex(re, im)` as Julia's; another as a NamedTuple of its
