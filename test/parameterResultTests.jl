@@ -17,4 +17,10 @@ import OMFrontend
   #= "myVar = 42" from 1: the identifier myVar, the index after it 6 =#
   @test sol(0.0; idxs = :c) == 6.0
   @test sol(1.0; idxs = :d) == 12.0
+  #= a String's binding reads b: b kept (dropped before, an UndefVarError at module load) =#
+  local (fs, cs) = OMFrontend.instantiateSCodeToFM("ParameterResults.StringReadsBoolean", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  local fns = OMFrontend.cacheToFunctionList(cs)
+  @test haskey(OMBackend.mtkSimCode(OMBackend.omjlirModel(fs; functionList = fns)).stringToSimVarHT, "b")
+  OMBackend.translate(fs; functionList = fns)
+  @test OMBackend.simulate(OMBackend.canonicalName("ParameterResults.StringReadsBoolean"); tspan = (0.0, 1.0)).retcode == OMBackend.DifferentialEquations.ReturnCode.Success
 end

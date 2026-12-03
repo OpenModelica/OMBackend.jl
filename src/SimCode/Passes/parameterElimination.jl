@@ -479,7 +479,9 @@ function eliminateDeadParameters(simCode::SIM_CODE)::SIM_CODE
   complexFieldNames!(read, simCode.initialEquations, simCode)
   for (_, (_, v)) in ht
     local b = bindingOf(v.varKind)
-    (v.varKind isa Union{PARAMETER, DATA_STRUCTURE} && b !== nothing) && crefNames!(read, b; dynamic)
+    #= a String's binding as well (Buildings' Plotters: `plotMode = "mode: '" + (if connectPoints then "lines+" else
+       "") + "markers',"`; its Boolean dropped, an UndefVarError at module load) =#
+    (v.varKind isa Union{PARAMETER, DATA_STRUCTURE, STRING} && b !== nothing) && crefNames!(read, b; dynamic)
   end
   dataStructureArrayElements!(read, simCode; dynamic)
   dynamicallyIndexedElements!(read, simCode, dynamic)

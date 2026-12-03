@@ -23,4 +23,12 @@ package ParameterResults "a model without continuous equations: its parameters a
     parameter Real c = identEnd(s);
     parameter Real d = 2 * c;
   end OnlyParameters;
+
+  model StringReadsBoolean "a String parameter's binding reads a Boolean that no equation reads (Buildings' Plotters' plotMode, connectPoints): the Boolean kept"
+    parameter Boolean b = true;
+    parameter String s = "mode: " + (if b then "lines" else "markers");
+    Real x(start = 1, fixed = true);
+  equation
+    der(x) = -x;
+  end StringReadsBoolean;
 end ParameterResults;
