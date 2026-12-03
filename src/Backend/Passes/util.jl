@@ -203,6 +203,16 @@ function substituteIterators(e::IR.Expression, values::Dict{Symbol, Int})::IR.Ex
   return IR.mapExp(replace, e)
 end
 
+"""
+    subscriptWithIterators(s, values) -> Subscript
+
+The subscript `s` with the iterators of `values` replaced (`substituteIterators`): an index's expression, a slice's
+(`x[i:5]` at `i = 2` is `x[2:5]`: a sum over a slice by a comprehension's iterator, Buildings' DHC FlowDistribution).
+"""
+subscriptWithIterators(s::IR.INDEX, values::Dict{Symbol, Int})::IR.Subscript = IR.INDEX(substituteIterators(s.exp, values))
+subscriptWithIterators(s::IR.SLICE, values::Dict{Symbol, Int})::IR.Subscript = IR.SLICE(substituteIterators(s.exp, values))
+subscriptWithIterators(s::IR.Subscript, ::Dict{Symbol, Int})::IR.Subscript = s
+
 "`cref` with its index subscripts folded to literals where they are integer constants."
 function foldSubscripts(cref::IR.ComponentRef)::IR.ComponentRef
   local fold = s -> begin

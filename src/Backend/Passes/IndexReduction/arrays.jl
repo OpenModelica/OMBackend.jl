@@ -1098,8 +1098,8 @@ function scalarWithIterators(e::IR.Expression, values::Dict{Symbol, Int}, E::Ele
     local direct::Union{Nothing, IR.CREF} = directElement(x, values, E)
     direct === nothing || return (direct, false)
     local parts::Vector{IR.CrefPart} =
-      IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
-                                                   for s in p.subscripts], p.ty) for p in x.cref.parts]
+      IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
+                  for p in x.cref.parts]
     return (IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), false)
   end
 end

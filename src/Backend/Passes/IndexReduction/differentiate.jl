@@ -375,8 +375,8 @@ function withIterators(e::IR.Expression, values::Dict{Symbol, Int})::IR.Expressi
     (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
       return (IR.INTEGER(values[x.cref.name]), false)
     IR.hasSubscripts(x.cref) || return (x, false)
-    local parts = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
-                                                               for s in p.subscripts], p.ty) for p in x.cref.parts]
+    local parts = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
+                              for p in x.cref.parts]
     return (IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), false)
   end
 end

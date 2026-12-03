@@ -607,6 +607,11 @@ end
     local range = _IRM.RANGE(_IRM.INTEGER(1), nothing, _IRM.INTEGER(3), _IRM.T_ARRAY(_IRM.T_INTEGER(), _IRM.Dimension[_IRM.DIM_SIZE(3)]))
     local nested = _IRM.ARRAY_CONSTRUCTOR(ref(:i), _IRM.Iterator[_IRM.Iterator(:i, range)], _IRM.T_ARRAY(_IRM.T_REAL(), _IRM.Dimension[_IRM.DIM_SIZE(3)]))
     @test _IRM.toString(_IRd.withIterator(nested, :i, 2)) == _IRM.toString(nested)
+    #= x[i:3] for i = 2: x[2:3], the slice's iterator replaced as well (`{sum(x[i:3]) for i in 1:3}`, Buildings' DHC
+       FlowDistribution: the element view left `i` free) =#
+    local slice = n -> _IRM.CREF(_IRM.ComponentRef(_IRM.CrefPart[_IRM.CrefPart(:x, _IRM.Subscript[_IRM.SLICE(_IRM.RANGE(n, nothing,
+      _IRM.INTEGER(3), _IRM.T_ARRAY(_IRM.T_INTEGER(), _IRM.Dimension[_IRM.DIM_UNKNOWN()])))], _IRM.T_REAL())]), _IRM.T_REAL())
+    @test _IRM.toString(_IRd.withIterator(slice(ref(:i)), :i, 2)) == _IRM.toString(slice(_IRM.INTEGER(2)))
   end
 
   @testset "dynamic state sets (OMBACKEND_DYNAMIC_STATE_SETS)" begin
