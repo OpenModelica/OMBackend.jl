@@ -436,8 +436,12 @@ end
    Array reductions
    ============================================================================ =#
 
+#= An empty array's sum is 0 and its product 1 (MLS 10.3.4). One built as `Any[]` has no zero of its element type:
+   `zero(::Type{Any})` (Buildings' ChillerBorefield on the reduced route). =#
 modelica_sum(a) = sum(a)
+modelica_sum(a::AbstractArray) = isempty(a) && !(eltype(a) <: Number) ? 0 : sum(a)
 modelica_product(a) = prod(a)
+modelica_product(a::AbstractArray) = isempty(a) && !(eltype(a) <: Number) ? 1 : prod(a)
 
 """
 min/max: Modelica overloads these for both scalars and arrays
