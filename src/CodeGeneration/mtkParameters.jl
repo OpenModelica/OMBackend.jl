@@ -257,12 +257,41 @@ function createStringParameterAssignments(simCode::SC.SIM_CODE)::Vector{Expr}
       OMBackend._fallback(_e, :stringParameterBinding; only = UnsupportedLowering, impact = :result)
       continue
     end
+    #= and the names its lowered form reads: a whole array is read by its elements, resolved through their aliases
+       (Buildings' ChillerBorefield: the borefield data's cooBor, the elements of the model's cooBor[i][j], an
+       UndefVarError at module load) =#
+    if simVar.varKind isa SC.STRING
+      for r::String in _tableNamesRead(rhs, simCode)
+        _emitDataStructureParameter!(exprs, r, simCode, emitted, Set{String}(), failed, funcNames)
+      end
+    end
     rhs isa Expr && !isempty(funcNames) && qualifyModelicaFunctions!(rhs, funcNames)
     push!(exprs, :( $(Symbol(simVar.name)) = $(rhs) ))
     push!(emitted, varName)
   end
   append!(exprs, _dataStructureParameterPrelude(simCode, emitted))
   return exprs
+end
+
+"""
+The names of the table's variables the lowered Julia expression `ex` reads, in their order.
+"""
+function _tableNamesRead(@nospecialize(ex), simCode::SC.SIM_CODE)::Vector{String}
+  local out = OrderedSet{String}()
+  _collectTableNames!(out, ex, simCode)
+  return collect(out)
+end
+
+function _collectTableNames!(out::OrderedSet{String}, @nospecialize(x), simCode::SC.SIM_CODE)::Nothing
+  if x isa Symbol
+    local s = String(x)
+    haskey(simCode.stringToSimVarHT, s) && push!(out, s)
+  elseif x isa Expr
+    for a in x.args
+      _collectTableNames!(out, a, simCode)
+    end
+  end
+  return nothing
 end
 
 """
