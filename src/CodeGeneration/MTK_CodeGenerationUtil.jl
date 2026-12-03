@@ -538,6 +538,8 @@ A reduction: `sum`, `product`, `min`, `max` of a generator; an array constructor
 (MLS 10.4.1.2; a Julia comprehension's first iterator is).
 """
 function expToJuliaExpMTK(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Expr
+  local unrolled = _unrolledReduction(e, simCode)
+  unrolled === nothing || return unrolled
   local body = expToJuliaExpMTK(e.body, simCode)
   local iterators = Expr[Expr(:(=), it.name, expToJuliaExpMTK(it.range, simCode)) for it in e.iterators]
   e.reducer === :array && return Expr(:comprehension, body, reverse(iterators)...)
@@ -547,6 +549,64 @@ function expToJuliaExpMTK(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Expr
 end
 
 const REDUCERS_MTK = Dict{Symbol, Symbol}(:sum => :sum, :product => :prod, :min => :minimum, :max => :maximum)
+
+"The most terms `_unrolledReduction` writes out."
+const MAX_UNROLLED_TERMS = 256
+
+"""
+The value of an Integer expression of literals (`2 - 1`, a for-equation's bound with its iterator's value in: Buildings'
+SingleLayer `sum(RNod[k] for k in 1:i - 1)`); else nothing.
+"""
+function _constantInteger(@nospecialize(e::SC.Exp))::Union{Nothing, Int}
+  e isa SC.ICONST && return e.value
+  if e isa SC.UNARY && e.op === SC.OP_UMINUS
+    local a = _constantInteger(e.exp)
+    return a === nothing ? nothing : -a
+  elseif e isa SC.BINARY && e.op in (SC.OP_ADD, SC.OP_SUB, SC.OP_MUL)
+    local (a, b) = (_constantInteger(e.exp1), _constantInteger(e.exp2))
+    (a === nothing || b === nothing) && return nothing
+    return e.op === SC.OP_ADD ? a + b : e.op === SC.OP_SUB ? a - b : a * b
+  end
+  return nothing
+end
+
+"""
+`sum`, `product`, `min` or `max` over one iterator of a constant range (_constantInteger) whose body subscripts an
+array by the iterator, written out term by term: each `r[k]` then the element `r[2]` the table names. The generator
+read the array whole, which the scalar code does not define (Buildings' Conduction.SingleLayer start values and
+initial for-equation `sum(RNod[k] for k in 1:i - 1)`: UndefVarError `con_RNod`). Nothing otherwise, or past
+MAX_UNROLLED_TERMS terms.
+"""
+function _unrolledReduction(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Union{Nothing, Expr}
+  (e.reducer in (:sum, :product, :min, :max) && length(e.iterators) == 1) || return nothing
+  local it::SC.Iterator = only(e.iterators)
+  local r = it.range
+  r isa SC.RANGE || return nothing
+  local (start, stop) = (_constantInteger(r.start), _constantInteger(r.stop))
+  local step = r.step === nothing ? 1 : _constantInteger(r.step)
+  (start === nothing || stop === nothing || step === nothing || step == 0) && return nothing
+  local values = start:step:stop
+  length(values) <= MAX_UNROLLED_TERMS || return nothing
+  local isIterator = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === it.name && isempty(x.cref.subs)
+  SC.anyExp(x -> x isa SC.ASUB && any(s -> SC.anyExp(isIterator, s), x.subs), e.body) || return nothing
+  local terms = Expr[]
+  for v in values
+    #= a nested reduction of an iterator of the same name keeps its own =#
+    local valued = first(SC.traverseExpTopDown(e.body, (x::SC.Exp, acc::Nothing) ->
+      isIterator(x) ? (SC.ICONST(v), false, acc) :
+      (x isa SC.REDUCTION && any(i::SC.Iterator -> i.name === it.name, x.iterators)) ? (x, false, acc) : (x, true, acc),
+      nothing))
+    push!(terms, expToJuliaExpMTK(valued, simCode))
+  end
+  if isempty(terms)
+    e.reducer === :sum && return :(0.0)
+    e.reducer === :product && return :(1.0)
+    return nothing
+  end
+  length(terms) == 1 && return only(terms)
+  local op = e.reducer === :sum ? :+ : e.reducer === :product ? :* : e.reducer
+  return Expr(:call, op, terms...)
+end
 
 function expToJuliaExpMTK(e::SC.RANGE, simCode::SC.SIM_CODE)::Expr
   local start = expToJuliaExpMTK(e.start, simCode)
@@ -810,7 +870,9 @@ function _dynamicSubscriptLookup(ref::SC.IR.ComponentRef, subs::Vector{SC.Exp}, 
       local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(simCode.stringToSimVarHT, SC.crefName(s.cref), nothing)
       entry === nothing && return nothing
       push!(index, Symbol(last(entry).name))
-    elseif SC.typeOf(s) isa SC.TYPE_INTEGER
+    elseif !(s isa Union{SC.RANGE, SC.ARRAY_EXP}) && SC.typeOf(s) isa Union{SC.TYPE_INTEGER, SC.TYPE_REAL}
+      #= Real too: the relay of an Integer an algorithm sets is (Buildings' CubicHermite `d[i + 1]` as
+         `d[ifEq_tmp0 + 1]`); the lookup rounds it =#
       push!(index, expToJuliaExpMTK(s, simCode))
     else
       #= a range, an array of indices, a whole dimension: not one element =#

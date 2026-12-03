@@ -149,7 +149,13 @@ function generateIMTKCode(simCode::SC.SIM_CODE)
   elseif !SC.hasStructuralTransitions(simCode) &&
          !SC.hasSubModels(simCode)
     TUNABLE_SETS[cname] = copy(_OMBackend().TUNABLE_PARAMETERS[])
-    _buildAndCache(modelName, modelCode)
+    try
+      _buildAndCache(modelName, modelCode)
+    catch
+      #= the code of a build that failed, too (OMBACKEND_CODE_DUMP_DIR): its error names a line of it =#
+      _OMBackend().dumpGeneratedCode(modelName, modelCode)
+      rethrow()
+    end
   else
     forgetBuild(cname)
     push!(BUILT_AT_SIMULATE, cname)
