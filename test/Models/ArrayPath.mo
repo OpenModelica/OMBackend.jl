@@ -3612,4 +3612,22 @@ package ArrayPath
     end C;
     C c[2](k = {1, 2});
   end ReductionStart;
+  model ReductionOverIterator "a reduction whose range reads the loop's iterator, the loop's range an element's own parameter (Buildings' SingleLayer, `for i in 2:nSta loop T[i] = ... sum(RNod[k] for k in 1:i - 1)`): s[k].T[i] = sum(r[1:i]) for i <= n, else 0"
+    model S
+      parameter Integer m;
+      final parameter Integer n = max(m, 1);
+      parameter Real r[3] = {1, 2, 3};
+      Real T[3];
+      Real z(start = 0, fixed = true);
+    equation
+      for i in 1:n loop
+        T[i] = sum(r[k] for k in 1:i);
+      end for;
+      for i in n + 1:3 loop
+        T[i] = 0;
+      end for;
+      der(z) = T[1];
+    end S;
+    S s[2](m = {2, 3});
+  end ReductionOverIterator;
 end ArrayPath;

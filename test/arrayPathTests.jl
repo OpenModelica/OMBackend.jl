@@ -1666,6 +1666,10 @@ end DivideInLoop;
     local (srs, ars, _) = _bothWays("ArrayPath.ReductionStart", ["c[1].x", "c[2].x"])
     @test isapprox(ars, [1.5, 0.75] .* exp(-1); atol = 1e-5)
     @test maximum(abs.(srs .- ars)) < 1e-5
+    #= a reduction whose range reads the loop's iterator, the loop over an element's own range (unrolled per group) =#
+    local (sro, aro, _) = _bothWays("ArrayPath.ReductionOverIterator", ["s[1].T[2]", "s[1].T[3]", "s[2].T[3]"])
+    @test isapprox(aro, [3.0, 0.0, 6.0]; atol = 1e-8)
+    @test maximum(abs.(sro .- aro)) < 1e-8
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin

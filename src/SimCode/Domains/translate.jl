@@ -1442,6 +1442,22 @@ MultiLayer, Case600FF). The code depends on the parameters read (`_evalStatic`).
 reading a parameter the initialization computes or a function call (`_isStatic`), a Boolean range, a step 0.
 """
 function _dependentDomain(g::Gen, range::SC.Exp, iters::Dict{String, Int}, idom::Matrix{Int})::Matrix{Int}
+  local values::Vector{StepRange{Int, Int}} = _columnRanges(g, range, iters, idom)
+  local out = Matrix{Int}(undef, size(idom, 1) + 1, sum(length, values; init = 0))
+  local c::Int = 0
+  for j in 1:size(idom, 2), v in values[j]
+    c += 1
+    out[1:(end - 1), c] = @view idom[:, j]
+    out[end, c] = v
+  end
+  return out
+end
+
+"""
+The values of a for-range of structural parameters and the outer iterators at each column of `idom`
+(`_dependentDomain`). NotSupported for another range.
+"""
+function _columnRanges(g::Gen, range::SC.Exp, iters::Dict{String, Int}, idom::Matrix{Int})::Vector{StepRange{Int, Int}}
   range isa SC.RANGE || ns("for range $(_str(range))")
   local ctx::Ctx = Ctx(iters, Int[])
   local bound = (e::SC.Exp) -> begin
@@ -1452,17 +1468,42 @@ function _dependentDomain(g::Gen, range::SC.Exp, iters::Dict{String, Int}, idom:
   local start::IR = bound(range.start)
   local stop::IR = bound(range.stop)
   local step::Union{Nothing, IR} = range.step === nothing ? nothing : bound(range.step)
-  local columns::Vector{Vector{Int}} = Vector{Int}[]
+  local out::Vector{StepRange{Int, Int}} = Vector{StepRange{Int, Int}}(undef, size(idom, 2))
   for j in 1:size(idom, 2)
     local values = (_evalStatic(g, start, idom, j), step === nothing ? 1 : _evalStatic(g, step, idom, j),
                     _evalStatic(g, stop, idom, j))
     (all(v -> v isa Integer && !(v isa Bool), values) && values[2] != 0) || ns("for range $(_str(range))")
-    for v in values[1]:values[2]:values[3]
-      push!(columns, [idom[:, j]; v])
-    end
+    out[j] = Int(values[1]):Int(values[2]):Int(values[3])
   end
-  isempty(columns) && return Matrix{Int}(undef, size(idom, 1) + 1, 0)
-  return reduce(hcat, columns)
+  return out
+end
+
+"""
+The columns of `idom` grouped by the values of a for-range at them (`_columnRanges`; a literal range one group of all),
+in the order of the first column of each: the iterator unrolled per group (`_addEquation!`, a reduction over it).
+"""
+function _rangeGroups(g::Gen, range::SC.Exp, iters::Dict{String, Int}, idom::Matrix{Int})::Vector{Tuple{StepRange{Int, Int}, Matrix{Int}}}
+  local literal::Union{Nothing, StepRange{Int, Int}} = _literalRange(range)
+  literal === nothing || return [(literal, idom)]
+  local values::Vector{StepRange{Int, Int}} = _columnRanges(g, range, iters, idom)
+  local order::Vector{StepRange{Int, Int}} = unique(values)
+  return Tuple{StepRange{Int, Int}, Matrix{Int}}[(r, idom[:, findall(==(r), values)]) for r in order]
+end
+
+"""
+Whether an equation of `body` (in nested for- and if-equations too) has a reduction whose range reads the iterator
+`name` (`sum(nSta[k] for k in 1:(i - 1))` in a loop over i).
+"""
+function _reductionOver(body::Vector{SC.Equation}, name::Symbol)::Bool
+  local readsIt::Function = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)
+  local overIt::Function = (x::SC.Exp) -> x isa SC.REDUCTION && any((it::SC.Iterator) -> SC.anyExp(readsIt, it.range), x.iterators)
+  return any(body) do eq::SC.Equation
+    eq isa SC.EQUATION && return SC.anyExp(overIt, eq.lhs) || SC.anyExp(overIt, eq.rhs)
+    eq isa SC.FOR_EQUATION && return SC.anyExp(overIt, eq.iterator.range) || _reductionOver(eq.body, name)
+    eq isa SC.INLINE_IF_EQUATION && return any((c::SC.Exp) -> SC.anyExp(overIt, c), eq.conditions) ||
+      any((b::Vector{SC.Equation}) -> _reductionOver(b, name), eq.branchesTrue) || _reductionOver(eq.branchElse, name)
+    return false
+  end
 end
 
 "An equation of the simulation code in a text (a class's): `lhs = rhs`, another as it prints."
@@ -1732,6 +1773,17 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
   local nIter::Int = length(iterNames)
   if eq isa SC.FOR_EQUATION
     local range::Union{Nothing, StepRange{Int, Int}} = _literalRange(eq.iterator.range)
+    #= a reduction whose range reads the iterator (Buildings' MultiLayer, `T[sum(nSta[k] for k in 1:(i - 1)) + j]`;
+       SingleLayer's initial `for i in 2:nSta loop T[i] = ... sum(RNod[k] for k in 1:i - 1)`): its terms are written
+       out once per class (`_reductionIRx`), so the loop unrolled, the iterator its value; over a range of the outer
+       iterators per group of the outer columns with the same values (`_rangeGroups`) =#
+    if _reductionOver(eq.body, eq.iterator.name)
+      for (values::StepRange{Int, Int}, sub::Matrix{Int}) in _rangeGroups(g, eq.iterator.range, iters, idom),
+          value in values, b in eq.body
+        _addEquation!(g, _withIteratorValue(b, eq.iterator.name, value), iterNames, sub; initial = initial)
+      end
+      return
+    end
     local dom::Matrix{Int} = range === nothing ? _dependentDomain(g, eq.iterator.range, iters, idom) :
                                                  _crossDomain(idom, collect(Int, range))
     size(dom, 2) == 0 && return

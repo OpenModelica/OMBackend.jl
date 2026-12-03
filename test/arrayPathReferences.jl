@@ -76,6 +76,7 @@ const SCALARIZED_REFERENCES = Dict{String, Vector{Float64}}(
   "ArrayPath.EmptySumIndex | l[1].T[1], l[1].T[3], l[2].T[3] | (0.0, 1.0) | " => [0.3678794412476872, 0.1353352860695253, 0.01831566796996139],
   "ArrayPath.DependentRange | s[1].T[1], s[1].T[2], s[2].T[2] | (0.0, 1.0) | " => [0.36787944177392895, 1.0, 0.13533530304981078],
   "ArrayPath.ReductionStart | c[1].x, c[2].x | (0.0, 1.0) | " => [0.5518191676675726, 0.2759095838337863],
+  "ArrayPath.ReductionOverIterator | s[1].T[2], s[1].T[3], s[2].T[3] | (0.0, 1.0) | " => [3.0, 0.0, 6.0],
   "ReversedInitialAssignment | y, last | (0.0, 0.4) | " => [3.0, 3.0],
   "ReversedInitialAssignment | y, last | (0.0, 0.9) | " => [3.6065306608304706, 3.6065306608304706],
   "InitialIfAssignment | y, mode | (0.0, 0.5) | " => [1.2130613216609443, 2.0],
