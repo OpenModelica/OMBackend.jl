@@ -599,9 +599,10 @@ function _unrolledReduction(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Union{Nothin
     push!(terms, expToJuliaExpMTK(valued, simCode))
   end
   if isempty(terms)
-    e.reducer === :sum && return :(0.0)
-    e.reducer === :product && return :(1.0)
-    return nothing
+    #= an Expr (a bare literal is not one); Integer for an Integer reduction; an array body's zero has its shape =#
+    (e.reducer in (:sum, :product) && !(e.ty isa SC.TYPE_ARRAY)) || return nothing
+    local unit = e.reducer === :sum ? 0 : 1
+    return Expr(:block, e.ty isa SC.TYPE_INTEGER ? unit : Float64(unit))
   end
   length(terms) == 1 && return only(terms)
   local op = e.reducer === :sum ? :+ : e.reducer === :product ? :* : e.reducer

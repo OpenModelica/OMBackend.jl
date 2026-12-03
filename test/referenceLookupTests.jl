@@ -114,6 +114,14 @@ import OMFrontend
     local (_, sol2) = simulate("SumsByIterator", 0.1)
     @test [value(sol2, "T[$k]", 1) for k in 1:3] ≈ [1.0, 3.0, 6.0]
     @test [value(sol2, "U[$k]", 1) for k in 1:3] ≈ [0.5, 1.0, 3.0]
+    #= over 1:0: the reduction's unit as an Expr of its type (a bare 0.0 was no Expr: a TypeError) =#
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("ReferenceLookups.SumsByIterator", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+    local sc = OMBackend.mtkSimCode(OMBackend.omjlirModel(fm; functionList = OMFrontend.cacheToFunctionList(cache)))
+    local k = SC.EXP_CREF(SC.SimCref(:k), SC.TYPE_INTEGER())
+    local body = SC.ASUB(SC.EXP_CREF(SC.SimCref(:r), SC.TYPE_REAL()), SC.Exp[k])
+    local overNone = (reducer::Symbol, ty::SC.SType) -> CG.MTK_CodeGenerationUtil._unrolledReduction(SC.REDUCTION(reducer, body,
+      [SC.Iterator(:k, SC.RANGE(SC.TYPE_INTEGER(), SC.ICONST(1), nothing, SC.ICONST(0)))], ty), sc)
+    @test eval(overNone(:sum, SC.TYPE_INTEGER())) === 0 && eval(overNone(:product, SC.TYPE_REAL())) === 1.0
   end
 
   @testset "a function over an array of records" begin

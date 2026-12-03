@@ -153,7 +153,8 @@ function generateIMTKCode(simCode::SC.SIM_CODE)
       _buildAndCache(modelName, modelCode)
     catch
       #= the code of a build that failed, too (OMBACKEND_CODE_DUMP_DIR): its error names a line of it =#
-      _OMBackend().dumpGeneratedCode(modelName, modelCode)
+      #= a dump that fails (disk, permissions) does not replace the build's error =#
+      try _OMBackend().dumpGeneratedCode(modelName, modelCode) catch end
       rethrow()
     end
   else
