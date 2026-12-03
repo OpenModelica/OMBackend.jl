@@ -1693,6 +1693,12 @@ end DivideInLoop;
       OMBackend.lowerFlatModel(fnv; functions = OMFrontend.cacheToFunctionList(cnv)))).model
     @test [OMBackend.OMJLIR.toString(v.binding) for v in nested.variables if occursin(r"^o\[\d\]\.i\[3\]\.r\.k$", string(v.name))] ==
           ["1.0", "2.0"]
+    #= a record equation of an if-expression of record-valued calls (Buildings' Movers `powEu_internal = if curve == 1
+       then Euler.power(...) else ...`): each field the record element of each call ("the field V of this record
+       expression (CALL)" before). The scalarizing path stops later (an array field in an if-equation's branch) =#
+    local rcf = _arrayPathTranslate("ArrayPath.RecordCallField"; scalarized = false)
+    @test _arrayPathTaken(rcf)
+    @test only(_values(OMBackend.simulate(rcf; tspan = (0.0, 1.0)), ["x"])) ≈ exp(-1.5) atol = 1e-6
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin

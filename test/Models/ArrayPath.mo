@@ -3683,4 +3683,22 @@ package ArrayPath
     end Out;
     Out o[2](r = {R(1), R(2)});
   end NestedFieldValue;
+  model RecordCallField "a record parameter bound to an if-expression of record-valued calls (Buildings' Movers `powEu_internal = if curve == 1 then Euler.power(per.peak, pCur1) else ...`): its fields the call's elements; der(x) = -2x until 0.5, then -x: x(1) = exp(-1.5)"
+    record P
+      Real V[2];
+      Real k;
+    end P;
+    function f
+      input Real a;
+      output P p;
+    algorithm
+      p := P(V = {a, 2 * a}, k = 3 * a);
+    end f;
+    parameter Real a = 1;
+    P p;
+    Real x(start = 1, fixed = true);
+  equation
+    p = if time > 0.5 then f(a) else f(2 * a);
+    der(x) = -(p.V[2] + p.k) / 5 * x;
+  end RecordCallField;
 end ArrayPath;
