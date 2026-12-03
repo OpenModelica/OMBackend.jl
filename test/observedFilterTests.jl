@@ -71,6 +71,19 @@ end
   @test sol(0.5; idxs = :k) == 2.3
 end
 
+#= An alias whose representative a later pass eliminated (a frozen state) is not observed through it, as without a filter:
+   the observation read an undefined name (Buildings ControlVolumeCondensation, ControlVolumeEvaporation,
+   BuildingWithETS: "heaFlo_port_a_T not defined"). =#
+@testset "An observed filter drops an alias of an eliminated representative" begin
+  local file::String = joinpath(@__DIR__, "Models", "ObservedFilter.mo")
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ObservedFilter.AliasOfFrozen",
+                                                      OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), observedFilter = ["^Ts\$"])
+  local sol = OMBackend.simulate(OMBackend.canonicalName("ObservedFilter.AliasOfFrozen"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(sol, "Ts")[end] == 300
+  @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-0.01) atol = 1e-6
+end
+
 #= An equation affect (ModelingToolkit's AffectSystem: `m ~ Pre(m) + w`) reads the observed w: the observed filter keeps
    it (eventReadVariables). =#
 @testset "The variables an equation affect reads" begin

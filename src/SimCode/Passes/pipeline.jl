@@ -151,11 +151,11 @@ end
 """
     filterAliasObservations(simCode)
 
-The alias observations the code generators emit as observed equations: those the observed
-filter's patterns match; without a filter, those of a user-visible eliminated variable (not a
-scalarized array's element, by its reference: MultiBody's hundreds of internals) whose
+The alias observations the code generators emit as observed equations, of those whose
 representative is still a variable (an eliminated one, a frozen state's, would leave the
-observation unbound).
+observation unbound): those the observed filter's patterns match; without a filter, those of a
+user-visible eliminated variable (not a scalarized array's element, by its reference:
+MultiBody's hundreds of internals).
 """
 function filterAliasObservations(simCode::SIM_CODE)::SIM_CODE
   isempty(simCode.aliasMap) && return simCode
@@ -165,7 +165,7 @@ function filterAliasObservations(simCode::SIM_CODE)::SIM_CODE
     e::AliasEntry -> !isElement(e.eliminatedName) && haskey(ht, e.representativeName)
   else
     local patterns = Regex[Regex(p) for p in simCode.observedFilter]
-    e::AliasEntry -> any(p -> occursin(p, codeName(simCode, e.eliminatedName)), patterns)
+    e::AliasEntry -> haskey(ht, e.representativeName) && any(p -> occursin(p, codeName(simCode, e.eliminatedName)), patterns)
   end
   return update(simCode; aliasMap = filter(keep, simCode.aliasMap))
 end
