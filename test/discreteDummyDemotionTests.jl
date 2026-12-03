@@ -39,4 +39,13 @@ const _CG = OMBackend.CodeGeneration
     @test "dDef" in defined
     @test !("dInput" in defined)
   end
+
+  @testset "a discrete set to a parameter is demoted" begin
+    #= Buildings' LimPID with reset = None: `0 ~ con1_k - trigger`, `k` a parameter (DHC FlowDistributionPumpControl:
+       its dummy over-determined the system by one per controller) =#
+    local scp = BackendTestMocks.mockSimCode([BackendTestMocks.simVar("k", OMBackend.SimCode.PARAMETER(nothing))])
+    #= counted balanced (one algebraic): the excess heuristic does not run, only the definitional match demotes =#
+    local p = _CG.planDemotions(scp, Expr[:(0 ~ k - trig)], _CG.IfEquationComponent[], ["trig"], 0, 1)
+    @test "trig" in p.toDemote
+  end
 end
