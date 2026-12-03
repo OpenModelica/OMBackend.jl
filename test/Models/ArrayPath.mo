@@ -3630,4 +3630,24 @@ package ArrayPath
     end S;
     S s[2](m = {2, 3});
   end ReductionOverIterator;
+  model ComponentCall "a function's array result per component, from its component's fields (Buildings' window `radDat.traRef = getGlassTR(N, NSta, HEM, layer)` of conExtWinRad[k], Case600FF): c[1].y = {1, 2}, c[2].y = {3, 5}; der(x) = -y[2]*x"
+    function f
+      input Integer n;
+      input Real a[2];
+      output Real y[n];
+    algorithm
+      for i in 1:n loop
+        y[i] := a[1] * i + a[2];
+      end for;
+    end f;
+    model C
+      parameter Integer n = 2;
+      parameter Real a[2];
+      final parameter Real y[n] = f(n, a);
+      Real x(start = 1, fixed = true);
+    equation
+      der(x) = -y[2] * x;
+    end C;
+    C c[2](a = {{1, 0}, {2, 1}});
+  end ComponentCall;
 end ArrayPath;

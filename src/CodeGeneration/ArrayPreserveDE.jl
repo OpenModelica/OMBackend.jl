@@ -4740,12 +4740,28 @@ function _bindingCode(g::Gen, b::ParameterBinding)
   b.kind == :none && return nothing
   local dims::Vector{Int} = g.vars[b.name].dims
   #= a String parameter it reads is its translated value: an override of it does not reach the binding (refused) =#
+  local ncomp::Int = b.kind == :components ? (b.values[2]::Lit).v : 0
+  local perComponent::Vector{String} = b.kind == :components ? (b.values[3]::Lit).v : String[]
+  b.kind == :components && (b = ParameterBinding(b.name, b.deps, b.kind, b.values[1:1]))
   b = ParameterBinding(b.name, b.deps, b.kind, IR[_stringValues!(g, x) for x in b.values])
   try
-    local locals::Vector{Expr} = Expr[:(local $(g.paramSyms[d])::$(typeof(_paramValue!(g, d))) = vals[$(QuoteNode(g.paramSyms[d]))])
+    #= a parameter read per component (`:components`) under its symbol with `_all`: the component's part its symbol =#
+    local whole = (d::String) -> d in perComponent ? Symbol(g.paramSyms[d], "_all") : g.paramSyms[d]
+    local locals::Vector{Expr} = Expr[:(local $(whole(d))::$(typeof(_paramValue!(g, d))) = vals[$(QuoteNode(g.paramSyms[d]))])
                                       for d in b.deps]
     local value::Any = if b.kind in (:scalar, :value)
       jl(g, b.values[1])
+    elseif b.kind == :components
+      local parts::Vector{Expr} = Expr[:($(g.paramSyms[d]) = OMBackend.CodeGeneration.ArrayPreserveDE._componentOf($(whole(d)), I))
+                                       for d in perComponent]
+      local rest::Vector{Any} = Any[:(:) for _ in (ncomp + 1):length(dims)]
+      :(begin
+          local out = zeros($(eltype(typeof(_paramValue!(g, b.name)))), $(dims...))
+          for I in CartesianIndices(($(dims[1:ncomp]...),))
+            $(Expr(:let, Expr(:block, parts...), :(out[Tuple(I)..., $(rest...)] = $(jl(g, b.values[1])))))
+          end
+          out
+        end)
     elseif b.kind == :each
       :(fill($(jl(g, b.values[1])), $(dims...)))
     else
@@ -4761,6 +4777,13 @@ function _bindingCode(g::Gen, b::ParameterBinding)
     return nothing
   end
 end
+
+"""
+The part of a component array's parameter `x` of the component `I` (its first dimensions): an element where those are
+all its dimensions, else the array of the rest (`:components` bindings).
+"""
+_componentOf(x::AbstractArray, I::CartesianIndex) =
+  ndims(x) == length(I) ? x[I] : x[Tuple(I)..., ntuple(_ -> Colon(), ndims(x) - length(I))...]
 
 include("arrayEvents.jl")
 include("arrayAsserts.jl")

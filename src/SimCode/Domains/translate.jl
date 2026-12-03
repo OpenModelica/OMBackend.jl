@@ -123,7 +123,9 @@ A parameter the array code holds (`parameterBindings`): its name, the parameters
 the domain level's expressions, where the array code computes it again when one of those changes or, a parameter the
 translation has no value of (`Gen.startComputed`), at each start (`kind`): `:scalar` one value, `:each` one value for
 every element, `:elements` an array's elements row-major (the lowering's array literal of them), `:value` an array's
-value whole (a function's array result); `:none` where it has none (no parameter read, or a binding the array code
+value whole (a function's array result), `:components` a function's result per component of a component array
+(`values`: the call, `Lit(ncomp)` the number of first dimensions that are the components', `Lit(fields)` the
+parameters read as that component's part); `:none` where it has none (no parameter read, or a binding the array code
 does not take).
 """
 struct ParameterBinding
@@ -169,6 +171,12 @@ function _parameterBinding(g::Gen, nm::String)::ParameterBinding
     local b::SC.Exp = SC.bindingOf(info.var.simVar.varKind)::SC.Exp
     local ctx::Ctx = Ctx(Dict{String, Int}(), Int[])
     isempty(info.dims) && return ParameterBinding(nm, deps, :scalar, IR[toIR(g, b, ctx)])
+    #= a function's result of each component of a component array, from its own component's fields: Buildings'
+       window `radDat.traRef = getGlassTR(N, NSta, HEM, layer)` of each `conExtWinRad[k]` (Case600FF), as `:value`
+       called with the arrays of all components ("no method matching zeros") =#
+    local perComponent::Union{Nothing, Tuple{Int, Vector{String}}} = _componentCall(g, b, info.dims)
+    perComponent === nothing ||
+      return ParameterBinding(nm, deps, :components, IR[_valueIRx(g, b, ctx), Lit(perComponent[1]), Lit(perComponent[2])])
     (_isFunctionCall(g, b) && _expType(b) isa SC.TYPE_ARRAY) && return ParameterBinding(nm, deps, :value, IR[_valueIRx(g, b, ctx)])
     #= a binding of each component of a component array, reading its own component's fields (references of fewer
        dimensions than their arrays, `IndexReduction.ComponentValue`): no code, its value the lowering's =#
@@ -188,6 +196,34 @@ function _parameterBinding(g::Gen, nm::String)::ParameterBinding
     err isa NotSupported || rethrow(err)
     return ParameterBinding(nm, deps, :none, IR[])
   end
+end
+
+"""
+A function call `b`, the binding of an array parameter of dimensions `dims`, that is one call per component of a
+component array: its result has fewer dimensions than the parameter (the first `ncomp` the components'), and the
+parameters it reads as a whole with fewer dimensions than their arrays (its own component's fields) all have those
+first dimensions. `(ncomp, fields)`; `nothing` for another binding.
+"""
+function _componentCall(g::Gen, b::SC.Exp, dims::Vector{Int})::Union{Nothing, Tuple{Int, Vector{String}}}
+  _isFunctionCall(g, b) || return nothing
+  local ty::SC.SType = _expType(b)
+  local ncomp::Int = length(dims) - (ty isa SC.TYPE_ARRAY ? length(ty.dims) : 0)
+  ncomp > 0 || return nothing
+  local fields::Vector{String} = String[]
+  local consistent::Base.RefValue{Bool} = Base.RefValue{Bool}(true)
+  SC.foreachExp(b) do x::SC.Exp
+    (x isa SC.EXP_CREF && isempty(x.cref.subs)) || return nothing
+    local name::String = String(x.cref.sym)
+    local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
+    (info !== nothing && info.kind == :param) || return nothing
+    local own::Int = length(info.dims) - (x.ty isa SC.TYPE_ARRAY ? length(x.ty.dims) : 0)
+    own == 0 && return nothing
+    (own == ncomp && info.dims[1:ncomp] == dims[1:ncomp]) || (consistent[] = false)
+    name in fields || push!(fields, name)
+    nothing
+  end
+  (consistent[] && !isempty(fields)) || return nothing
+  return (ncomp, fields)
 end
 
 """
