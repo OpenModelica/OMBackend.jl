@@ -163,6 +163,20 @@ function computeArrayOutputDims(f::SC.ModelicaFunction)::Tuple{Vararg{Int}}
 end
 
 """
+The size of `f`'s one array output as a function of its inputs (`inputs`, their names), where it is not literal
+(`output Real y[n, 2]`); `nothing` for a size it gets by assignment (`[:]`) or a function of several outputs.
+"""
+function _outputSizeFunction(f::SC.ModelicaFunction, inputs::Vector{Symbol})::Union{Nothing, Expr}
+  length(f.outputs) == 1 || return nothing
+  local o::SC.FunctionVariable = only(f.outputs)
+  (o.ty isa SC.TYPE_ARRAY && !isempty(o.dimensions)) || return nothing
+  local dims = Any[_daeDimToJulia(d) for d in o.dimensions]
+  any(d -> d isa Int && d <= 0, dims) && return nothing
+  return Expr(:->, Expr(:tuple, inputs...),
+              Expr(:block, generateIntegerInputConversions(f.inputs)..., Expr(:tuple, dims...)))
+end
+
+"""
 The size of a dimension of a function variable: a literal, or an expression of the inputs;
 `[:]` (0) starts empty and grows as it is assigned (ensureAlgArrayLength!).
 """
@@ -488,6 +502,8 @@ function generateFunctions(functions::Vector{SC.ModelicaFunction};
       #= Store the implementation in the dictionary =#
       OMBackend.CodeGeneration.MODELICA_FUNCTION_IMPLS[$(QuoteNode(Symbol(func.name)))] = $(impl)
       OMBackend.CodeGeneration.MODELICA_FUNCTION_OWNERS[$(QuoteNode(Symbol(func.name)))] = @__MODULE__
+      OMBackend.CodeGeneration._setOutputSize!($(QuoteNode(Symbol(func.name))),
+                                               $(isArrayFunc && isempty(outputDims) ? _outputSizeFunction(func, generateIOL(func.inputs)) : nothing))
       $(_functionDerivativeRuleExpr(func, functions))
     end
     push!(jFuncs, f)
