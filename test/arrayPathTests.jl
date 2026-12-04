@@ -1692,6 +1692,11 @@ end DivideInLoop;
     local solsolve = OMBackend.simulate(nsolve; tspan = (0.0, 1.0))
     @test solsolve.retcode == ReturnCode.Success
     @test [OMBackend.variableValues(solsolve, v)[1] for v in ["x", "d[1].k", "d[1].z"]] ≈ [2.0, 2.0, sqrt(1.5)]
+    #= a steady start (der(x) = 0) reading e[1].k: the solve again after the initial algorithms gave k; x(0) = 0 before =#
+    local nsteady = _arrayPathTranslate("ArrayPath.InitialDiscreteSteady"; scalarized = false)
+    @test _arrayPathTaken(nsteady)
+    local solsteady = OMBackend.simulate(nsteady; tspan = (0.0, 1.0))
+    @test [OMBackend.variableValues(solsteady, v)[1] for v in ["x", "e[1].k"]] ≈ [2.0, 2.0]
     @test aid == [3.0, 2.0, 6.0]
     @test sid == aid
     #= an outer component array's field given to its inner components: the element view (the backend's scalarization)

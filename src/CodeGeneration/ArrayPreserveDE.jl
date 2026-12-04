@@ -4136,7 +4136,20 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
             end)
         end
         isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
-        $(isempty(initAlgBody) ? nothing : :(initialAlgorithms!(u0, p, tspan[1])))
+        $(isempty(initAlgBody) ? nothing : quote
+            local dpreAlg0 = p.dpre[$clusterPre]; local dAlg0 = copy(p.d); local uAlg0 = copy(u0)
+            initialAlgorithms!(u0, p, tspan[1])
+            #= The solve read the discrete variables the initial algorithms assign at their starts: where the
+               algorithms changed one, the solve again with their values, then the algorithms from the same pre()
+               (Buildings SimpleRoomFourElementsTraceSubstance: the weather data's k at 0 in the solve, the walls'
+               der_T(fixed = true) then -1.85e-5 at the start, -97.5 W into a wall). =#
+            if length(INIT_ROWS) > 0 && !(isequal(p.d, dAlg0) && isequal(u0, uAlg0))
+              u0 = initialize(u0, p, tspan[1])
+              isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
+              p.dpre[$clusterPre] = dpreAlg0
+              initialAlgorithms!(u0, p, tspan[1])
+            end
+          end)
         $(isempty(clusterPre) ? nothing : :(u0 = initialClusters!(uStart, u0, p, tspan[1], preStart, used, guessStart)))
         p.initPhase[1] = false
         $(isempty(freeStartStmts) ? nothing : :(freeParameterStarts!(p)))

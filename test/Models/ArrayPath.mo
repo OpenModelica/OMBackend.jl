@@ -3784,6 +3784,28 @@ package ArrayPath
   equation
     der(x) = -x;
   end InitialDiscreteSolve;
+  model InitialDiscreteSteady "a steady start reading a discrete element the initial algorithms give (Buildings SimpleRoomFourElementsTraceSubstance: the weather data's k, the walls' der_T(fixed = true)): x = e[1].k = 2 at the start"
+    model E
+      parameter Real len = 2;
+      Real t = time + 3.5;
+      Integer k;
+      discrete Real tNext;
+    initial equation
+      k = integer(t / len) + 1;
+      tNext = k * len;
+    equation
+      when t > pre(tNext) then
+        k = integer(t / len) + 1;
+        tNext = k * len;
+      end when;
+    end E;
+    E e[2](len = {2, 4});
+    Real x(start = 0);
+  initial equation
+    der(x) = 0;
+  equation
+    der(x) = e[1].k - x;
+  end InitialDiscreteSteady;
   model NestedFieldValue "an outer component array's field given to its inner components (`each final r = r`): the frontend keeps the outer's value without the inner dimension, `final o.i.r.k[2, 3] = {1.0, 2.0}` (Buildings' ZonedBorefields kFil, cooBor): o[j].i[m].r.k = j"
     record R
       parameter Real k;
