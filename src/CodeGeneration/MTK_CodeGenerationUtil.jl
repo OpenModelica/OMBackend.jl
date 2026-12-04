@@ -270,6 +270,12 @@ end
 #= State of the lowering                                                                =#
 #= ==================================================================================== =#
 
+#= The spatialDistribution() calls of the model being generated (spatialDistributions.jl), as (key, arguments): its
+   arguments as scalar Julia expressions (in0, in1, x, positiveVelocity as 1.0 or 0.0, the initial points, the
+   initial values). A call's position is the index of its distribution; its two outputs share it. Reset with
+   DELAY_CALLS. =#
+const SPATIAL_CALLS = Tuple{String, Vector{Any}}[]
+
 #= The delay() calls of the model being generated (delays.jl), as (key, argument, delay time)
    with the argument and the delay time as Julia expressions; a call's position is the index
    of its history, and an equal call shares it. With DELAY_MODEL, the name the histories are
@@ -553,6 +559,7 @@ Symbolics); of another tuple the element.
 function expToJuliaExpMTK(e::SC.TSUB, simCode::SC.SIM_CODE)::Expr
   e.exp isa SC.CALL || return :($(expToJuliaExpMTK(e.exp, simCode))[$(e.index)])
   local call = e.exp
+  call.name === :spatialDistribution && return _spatialDistributionExpr(call, e.index, simCode)
   local once::Union{Nothing, Symbol} = _whenBodyCall(call)
   once === nothing || return :($once()[$(e.index)])
   local fn = QuoteNode(call.name)
@@ -1203,6 +1210,34 @@ function _derivativeExpr(arg::SC.Exp, simCode::SC.SIM_CODE)::Expr
   (arg isa SC.UNARY && arg.op === SC.OP_UMINUS) && return :(-($(_derivativeExpr(arg.exp, simCode))))
   arg isa SC.EXP_CREF && return expToJuliaExpMTK(SC.DER(arg.cref), simCode)
   return quote D($(expToJuliaExpMTK(arg, simCode))) end
+end
+
+"""
+Output `k` of `spatialDistribution(in0, in1, x, positiveVelocity, initialPoints, initialValues)`, from the model's
+distribution of the call (spatialDistributions.jl).
+"""
+function _spatialDistributionExpr(call::SC.CALL, k::Int, simCode::SC.SIM_CODE)::Expr
+  local lower = (@nospecialize(x::SC.Exp)) -> expToJuliaExpMTK(x, simCode)
+  local a::Vector{SC.Exp} = call.args
+  local points = _vectorElements(a[5])
+  local values = _vectorElements(a[6])
+  (length(a) == 6 && points !== nothing && values !== nothing && length(points) == length(values) >= 1) ||
+    OMBackend.unsupported("spatialDistribution of initial points of unknown size", call)
+  local args = Any[lower(a[1]), lower(a[2]), lower(a[3]), :(ifelse($(lower(a[4])), 1.0, 0.0)),
+                   map(lower, points)..., map(lower, values)...]
+  local key = string(call)
+  local i = findfirst(c -> first(c) == key, SPATIAL_CALLS)
+  i === nothing && (push!(SPATIAL_CALLS, (key, args)); i = length(SPATIAL_CALLS))
+  return :(OMBackend.CodeGeneration.spatialLookup($(QuoteNode(DELAY_MODEL[])), $i, $k, t, $(args...)))
+end
+
+"The elements of a vector: an array literal's, of a vector of known size its subscripts; `nothing` otherwise."
+function _vectorElements(e::SC.Exp)::Union{Nothing, Vector{SC.Exp}}
+  e isa SC.ARRAY_EXP && return e.elements
+  if e isa SC.EXP_CREF && e.ty isa SC.TYPE_ARRAY && length(e.ty.dims) == 1 && e.ty.dims[1] >= 0
+    return SC.Exp[SC.ASUB(e, SC.Exp[SC.ICONST(i)]) for i in 1:e.ty.dims[1]]
+  end
+  return nothing
 end
 
 """
