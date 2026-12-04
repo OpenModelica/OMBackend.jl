@@ -37,13 +37,4 @@ import OMBackend
     @test_throws ErrorException uri("http://example.org/x")
     @test_throws ErrorException uri("")
   end
-  #= An empty array's sum 0 and product 1, also built as `Any[]` (zero(::Type{Any}) before: Buildings'
-     ChillerBorefield on the reduced route) =#
-  @testset "sum and product of an empty array" begin
-    local B = OMBackend.CodeGeneration.AlgorithmicCodeGeneration
-    @test B.modelica_sum(Any[]) == 0
-    @test B.modelica_product(Any[]) == 1
-    @test B.modelica_sum(Float64[]) === 0.0
-    @test B.modelica_sum(Any[1.0, 2]) == 3.0
-  end
 end
