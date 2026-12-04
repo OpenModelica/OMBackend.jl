@@ -2185,18 +2185,59 @@ function _solveCoupledParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
     local entry = get(ht, key, nothing)
     entry !== nothing && SC.isScalarParameter(last(entry)) && !SC.hasBindingExp(last(entry))
   end
-  local sides = Tuple{SC.Exp, SC.Exp}[]
-  local free = OrderedSet{String}()
+  local equations = Tuple{SC.Exp, SC.Exp, OrderedSet{String}}[]
   for ieq in simCode.initialEquations
     isParametricOnlyEquation(ieq, simCode) || continue
     local (lhs, rhs) = map(_timeAtBuildStart, equationSides(ieq))
-    local names = OrderedSet{String}(n for side in (lhs, rhs) for n in _referenceNames(side) if isFreeParam(n))
-    length(names) >= 2 || continue
-    any(side -> _readsTunableParameter(side, simCode), (lhs, rhs)) && return nothing
-    push!(sides, (lhs, rhs)); union!(free, names)
+    #= the free parameters read through bound ones too (`UA = UASta` with UA bound to a free UA_nominal) =#
+    local names = OrderedSet{String}(n for side in (lhs, rhs)
+                                       for n in _referenceNames(_substituteBoundParameters(side, simCode; shouldEval = Ref(true)))
+                                       if isFreeParam(n))
+    isempty(names) || push!(equations, (lhs, rhs, names))
   end
-  (isempty(sides) || length(sides) != length(free)) && return nothing
-  local names = collect(free)
+  for group in _parameterEquationGroups(equations)
+    local free = OrderedSet{String}(n for k in group for n in equations[k][3])
+    if length(group) != length(free)
+      @debug "[SIMCODE: solveParametricInitialEquations] coupled group left: $(length(group)) equations, $(length(free)) free parameters" free
+      continue
+    end
+    any(k -> any(side -> _readsTunableParameter(side, simCode), equations[k][1:2]), group) && continue
+    _solveParameterGroup!(simCode, Tuple{SC.Exp, SC.Exp}[equations[k][1:2] for k in group], collect(free))
+  end
+  return nothing
+end
+
+"""
+The equations of `equations` (each with the free parameters it reads) grouped by shared free parameters: each group
+can be solved on its own.
+"""
+function _parameterEquationGroups(equations::Vector{Tuple{SC.Exp, SC.Exp, OrderedSet{String}}})::Vector{Vector{Int}}
+  local root = collect(1:length(equations))
+  local find = k -> (while root[k] != k; root[k] = root[root[k]]; k = root[k]; end; k)
+  local firstReader = Dict{String, Int}()
+  for (k, eq) in enumerate(equations), n in eq[3]
+    local j = get!(firstReader, n, k)
+    root[find(k)] = find(j)
+  end
+  local groups = Vector{Int}[]
+  local groupOf = Dict{Int, Int}()
+  for k in eachindex(equations)
+    local g = get!(groupOf, find(k)) do
+      push!(groups, Int[])
+      length(groups)
+    end
+    push!(groups[g], k)
+  end
+  return groups
+end
+
+"""
+The equations `sides` solved by Newton's method for the free parameters `names`, as many as the equations; the
+parameters bound to the solution where it converges, left unbound otherwise.
+"""
+function _solveParameterGroup!(simCode::SC.SIM_CODE, sides::Vector{Tuple{SC.Exp, SC.Exp}}, names::Vector{String})::Nothing
+  local ht = simCode.stringToSimVarHT
+  local free = OrderedSet{String}(names)
   local residuals = Any[]
   for (lhs, rhs) in sides
     local ok = Ref(true)
@@ -2230,7 +2271,13 @@ function _solveCoupledParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
         local xm = copy(x); xm[k] -= h
         J[:, k] = (f(xp) .- f(xm)) ./ (2h)
       end
-      local step = J \ fx
+      #= singular at the start (`Q = LMED * UASta` from LMED = 0): the least-squares step =#
+      local step = try
+        J \ fx
+      catch err
+        err isa LinearAlgebra.SingularException || rethrow()
+        LinearAlgebra.pinv(J) * fx
+      end
       all(isfinite, step) || break
       x .-= step
     end

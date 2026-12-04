@@ -108,6 +108,19 @@ package ParametricInitFunctions
       tNext = tt[k + 1];
     end when;
   end TablesAtInit;
+  model CoupledFree "L S = 20, L - S/5 = 3, UA = 2 S with UA bound to UA_nominal: L = 4, S = 5, UA_nominal = 10"
+    parameter Real L(fixed = false);
+    parameter Real S(fixed = false);
+    parameter Real UA_nominal(fixed = false);
+    parameter Real UA = UA_nominal;
+    Real x(start = 1, fixed = true);
+  initial equation
+    L * S = 20;
+    L - S / 5 = 3;
+    UA = 2 * S;
+  equation
+    der(x) = -UA_nominal / 10 * x;
+  end CoupledFree;
 end ParametricInitFunctions;
 """
 
@@ -153,4 +166,16 @@ end
   #= tab = {1, 4, 9, 16}, tt = {0.25, 0.5, 0.75, 1}; k = 1, 2, 3 from t = 0, 0.25, 0.5 =#
   @test [at("y", t) for t in (0.1, 0.3, 0.6, 0.9)] ≈ [5, 13, 25, 25]
   @test [at("tNext", t) for t in (0.3, 0.6)] ≈ [0.75, 1.0]
+end
+
+#= Coupled free parameters solved at the build: one read through a bound parameter, the Jacobian singular at the
+   start values. =#
+@testset "Coupled free parameters through a bound one" begin
+  local scode = OMFrontend.translateToSCode(PARAMETRIC_INIT_FUNCTIONS)
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ParametricInitFunctions.CoupledFree", scode; scalarize = true)
+  @test_logs (:debug, r"solved 3 coupled free parameters") min_level = Base.CoreLogging.Debug match_mode = :any begin
+    OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  end
+  local sol = OMBackend.simulate(OMBackend.canonicalName("ParametricInitFunctions.CoupledFree"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-1.0) rtol = 1e-5
 end
