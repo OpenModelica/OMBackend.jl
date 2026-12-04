@@ -172,8 +172,10 @@ function _outputSizeFunction(f::SC.ModelicaFunction, inputs::Vector{Symbol})::Un
   (o.ty isa SC.TYPE_ARRAY && !isempty(o.dimensions)) || return nothing
   local dims = Any[_daeDimToJulia(d) for d in o.dimensions]
   any(d -> d isa Int && d <= 0, dims) && return nothing
+  #= the inputs as the function's body has them (nested vectors as arrays: `size(A, 2)`) =#
   return Expr(:->, Expr(:tuple, inputs...),
-              Expr(:block, generateIntegerInputConversions(f.inputs)..., Expr(:tuple, dims...)))
+              Expr(:block, generateArrayConversions(f.inputs)..., generateIntegerInputConversions(f.inputs)...,
+                   Expr(:tuple, dims...)))
 end
 
 """

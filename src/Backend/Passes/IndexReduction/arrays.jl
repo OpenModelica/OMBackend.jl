@@ -1848,9 +1848,9 @@ range whose body reads a slice by its iterator (`x[i, :]`) one body per iteratio
 was not its elements (a whole array the elements replaced, unknown in the code).
 """
 function algorithmStatements!(out::Vector{IR.Statement}, body::Vector{IR.Statement}, values::Dict{Symbol, Int},
-                              E::Elements)::Nothing
+                              E::Elements; bodies::Int = 1)::Nothing
   for s in body
-    local range::Union{Nothing, StepRange{Int, Int}} = unrolledRange(s, values, E)
+    local range::Union{Nothing, StepRange{Int, Int}} = unrolledRange(s, values, E, bodies)
     if range === nothing
       local scalar::Vector{IR.Statement} = scalarStatements(IR.Statement[s], values, E)
       push!(out, wholeTargets(s, only(scalar), values))
@@ -1859,24 +1859,28 @@ function algorithmStatements!(out::Vector{IR.Statement}, body::Vector{IR.Stateme
       local inner::Dict{Symbol, Int} = copy(values)
       for k in range
         inner[loop.iterator.name] = k
-        algorithmStatements!(out, loop.body, inner, E)
+        algorithmStatements!(out, loop.body, inner, E; bodies = bodies * length(range))
       end
     end
   end
   return nothing
 end
 
-"The range a for-statement `s` is unrolled over (`algorithmStatements!`); `nothing` for one kept as a loop."
-function unrolledRange(s::IR.Statement, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, StepRange{Int, Int}}
+"""
+The range a for-statement `s` is unrolled over (`algorithmStatements!`); `nothing` for one kept as a loop. `bodies`:
+the copies the unrolled loops around it make; all of them at most MAX_UNROLLED_ITERATIONS.
+"""
+function unrolledRange(s::IR.Statement, values::Dict{Symbol, Int}, E::Elements,
+                       bodies::Int)::Union{Nothing, StepRange{Int, Int}}
   s isa IR.FOR_STATEMENT || return nothing
   local name::Symbol = s.iterator.name
   any(_hasJump, s.body) && return nothing
   any(b -> IR.anyExp(x -> x isa IR.CREF && sliceByIterator(x.cref, name), b), s.body) || return nothing
   local range::Union{Nothing, StepRange{Int, Int}} = iterationRange(s.iterator.range, values, E)
-  return range !== nothing && length(range) <= MAX_UNROLLED_ITERATIONS ? range : nothing
+  return range !== nothing && bodies * length(range) <= MAX_UNROLLED_ITERATIONS ? range : nothing
 end
 
-"How many iterations a for-statement is unrolled over at most (`unrolledRange`)."
+"How many bodies the unrolled for-statements of an algorithm make at most (`unrolledRange`)."
 const MAX_UNROLLED_ITERATIONS = 256
 
 "Whether a statement has a break or a return in it (`unrolledRange` keeps its loop)."
@@ -2032,9 +2036,11 @@ function rootsScalarized(body::Vector{IR.Statement}, values::Dict{Symbol, Int}, 
   local g::Function = (e::IR.Expression) -> withoutEmptyTargets(scalarExpression(e, values, E; bound))
   return IR.Statement[rootsScalarized(g, s, values, E, bound) for s in body]
 end
+#= the body without a value of an enclosing iterator of the same name (an unrolled loop's `i` around `for i`) =#
 rootsScalarized(g::Function, s::IR.FOR_STATEMENT, values::Dict{Symbol, Int}, E::Elements, bound::Set{Symbol})::IR.Statement =
   IR.FOR_STATEMENT(IR.Iterator(s.iterator.name, g(s.iterator.range)),
-                   rootsScalarized(s.body, values, E, union(bound, (s.iterator.name,))), s.source)
+                   rootsScalarized(s.body, haskey(values, s.iterator.name) ? delete!(copy(values), s.iterator.name) : values,
+                                   E, union(bound, (s.iterator.name,))), s.source)
 rootsScalarized(g::Function, s::IR.IF_STATEMENT, values::Dict{Symbol, Int}, E::Elements, bound::Set{Symbol})::IR.Statement =
   IR.IF_STATEMENT(IR.StatementBranch[IR.StatementBranch(g(b.condition), rootsScalarized(b.body, values, E, bound))
                                      for b in s.branches],

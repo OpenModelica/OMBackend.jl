@@ -668,10 +668,10 @@ that changes only at events (`integer`, `floor`, ...: a copy is evaluated withou
 """
 _notCopied(@nospecialize(e::SC.Exp))::Bool =
   SC.anyExp(x -> x isa SC.CALL && (x.kind === SC.CALL_IMPURE_FUNCTION ||
-                                   x.kind === SC.CALL_BUILTIN && String(x.name) in _EVENT_BUILTINS), e)
+                                   x.kind === SC.CALL_BUILTIN && Symbol(x.name) in _EVENT_BUILTINS), e)
 
-const _EVENT_BUILTINS = ("integer", "floor", "ceil", "div", "mod", "rem", "sign", "sample", "pre", "edge", "change",
-                         "initial", "terminal", "noEvent")
+const _EVENT_BUILTINS = (:integer, :floor, :ceil, :div, :mod, :rem, :sign, :sample, :edge, :change, :initial,
+                         :terminal, :previous, :hold)
 
 """
 `e` with the references to `defs` replaced by their definitions, themselves so replaced; not those in `seen` (a cycle).

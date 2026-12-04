@@ -2050,7 +2050,7 @@ end DivideInLoop;
          iteration (`c[i, 3, :]` with i unbound was the whole array, unknown in the code) =#
       local loop::String = _arrayPathTranslate("ArrayPath.SliceInAlgorithmLoop"; scalarized = false)
       @test loop in OMBackend.BACKEND_SCALARIZED_MODELS
-      @test only(_values(OMBackend.simulate(loop; tspan = (0.0, 1.0)), ["w"])) ≈ 14.5 atol = 1e-6
+      @test only(_values(OMBackend.simulate(loop; tspan = (0.0, 1.0)), ["w"])) ≈ 86.5 atol = 1e-6
     end
   end
 

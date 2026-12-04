@@ -65,7 +65,8 @@ function _outputSizeAt(funcName::Symbol, args::Vector{Any})::Tuple{Vararg{Int}}
   local d = try
     Base.invokelatest(f, Any[unwrapForSymbolic(a) for a in args]...)
   catch err
-    OMBackend._fallback(err, :outputSizeAt; expect = MethodError)
+    #= a size the symbolic arguments do not give (a condition on one: a TypeError) =#
+    OMBackend._fallback(err, :outputSizeAt; expect = Union{_EAGER_SYMBOLIC_FAILURE, TypeError, BoundsError, ArgumentError})
     return ()
   end
   return d isa Tuple && all(x -> x isa Integer && x > 0, d) ? Tuple(Int(x) for x in d) : ()
@@ -784,9 +785,15 @@ end
 An element of a function's whole result, as getOrCreateElemFunc's extractor reads it; `i` a linear index (column-major,
 also for a result of nested vectors).
 """
-_pickElement(result, i::Int) =
-  result isa AbstractVector && !isempty(result) && first(result) isa AbstractVector ?
-    foldl((x, k) -> x[k], Tuple(CartesianIndices(_nestedDims(result))[i]); init = result) : result[i]
+_pickElement(result, i::Int) = _linearNested(result, i)
+
+"The element at the column-major linear index `i` of nested vectors (the first index the fastest), or of an array."
+function _linearNested(r::AbstractVector, i::Int)
+  (isempty(r) || !(first(r) isa AbstractVector)) && return r[i]
+  local n::Int = length(r)
+  return _linearNested(r[(i - 1) % n + 1], (i - 1) ÷ n + 1)
+end
+_linearNested(r, i::Int) = r[i]
 function _pickElement(result, i::Int, j::Int)
   local row = result[i]
   return row isa AbstractVector ? row[j] : result[i, j]
