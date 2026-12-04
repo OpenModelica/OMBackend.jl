@@ -1682,6 +1682,9 @@ end DivideInLoop;
        2, 1, 4 at the start (omc), 3, 2, 6 after the when-equations at 0.5 =#
     local (sid, aid, solid) = _bothWays("ArrayPath.InitialDiscreteElements", ["d[1].k", "d[2].k", "d[1].tNext"])
     @test [OMBackend.variableValues(solid, v)[1] for v in ["d[1].k", "d[2].k", "d[1].tNext"]] == [2.0, 1.0, 4.0]
+    #= z = sqrt(k - 0.5): the equations evaluated before k's assignment, k at its start 0, raise a DomainError; the
+       initial algorithms run again with k assigned (Buildings ISO13790 FreeFloating's weather data) =#
+    @test OMBackend.variableValues(solid, "d[1].z")[1] ≈ sqrt(1.5)
     @test aid == [3.0, 2.0, 6.0]
     @test sid == aid
     #= an outer component array's field given to its inner components: the element view (the backend's scalarization)

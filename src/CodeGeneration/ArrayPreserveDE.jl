@@ -3401,11 +3401,23 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                 for nm in sort!(collect(paramAlgOuts))
                                 if nm in g.freeParams && haskey(layoutOf, nm) && !(g.params[nm] isa AbstractArray)]
   #= the initial algorithms in their order; before one that reads what the equations compute from an earlier one's
-     assignments (`_initAlgPlan`), the equations again, with the parameters assigned so far =#
+     assignments (`_initAlgPlan`), the equations again, with the parameters assigned so far. On the first pass an
+     error of the equations there (`_RHS_STEP_ERRORS`) is noted and the pass goes on: they are evaluated with the
+     discrete variables the algorithms assign still at their starts (Buildings' weather data, `k[$i1] =
+     integer(modTimAux[$i1] / lenWea[$i1]) + 1` and `tNext = k * lenWea` at 0: the calendar time a year past the
+     table, the dew point's log of a negative number; ISO13790 FreeFloating); the second pass, with them assigned,
+     lets an error through =#
   local initAlgCode = Any[]
   for (k::Int, body::Any) in enumerate(initAlgBody)
     initAlgRefresh[k] &&
-      push!(initAlgCode, Expr(:block, initAlgWriteBack..., :(equations!(du, a, u, p, t, $(NO_CROSSINGS), true))))
+      push!(initAlgCode, Expr(:block, initAlgWriteBack..., quote
+        try
+          equations!(du, a, u, p, t, $(NO_CROSSINGS), true)
+        catch err
+          (guarded && err isa OMBackend.CodeGeneration._RHS_STEP_ERRORS) || rethrow()
+          refreshFailed = true
+        end
+      end))
     push!(initAlgCode, body)
   end
   local paramLocals = Any[]
@@ -3811,9 +3823,16 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
        compute, from the equations at the initial state, evaluated before the first algorithm that reads one and
        again where an earlier algorithm's assignments reach them (`_initAlgPlan`). =#
     function initialAlgorithms!(u, p, t)
+      initialAlgorithmsPass!(u, p, t, true) && initialAlgorithmsPass!(u, p, t, false)
+      return nothing
+    end
+
+    #= One pass of the initial algorithms; whether an evaluation of the equations before one failed (`guarded`) =#
+    function initialAlgorithmsPass!(u, p, t, guarded::Bool)::Bool
       $(paramLocals...)
       local du = similar(u); local a = similar(u, $nAlg)
       local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
+      local refreshFailed::Bool = false
       p.checking[1] = true
       try
         @inbounds begin
@@ -3829,7 +3848,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       finally
         p.checking[1] = false
       end
-      return nothing
+      return refreshFailed
     end
 
     #= The starts of states and discrete variables that read a parameter, from the parameter values (an override
