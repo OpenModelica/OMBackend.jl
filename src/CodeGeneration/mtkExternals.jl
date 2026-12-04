@@ -2452,11 +2452,13 @@ end
 function resolveAliasInitialValue(diffState, idx::AliasEqIndex, ivMap::Dict)
   for i in get(idx.byVar, variableName(diffState), Int[])
     #= Rational{Int} arithmetic inside substitute/simplify can overflow the
-       denominator to 0 (DivideError) on pathological candidates; skip them. =#
+       denominator to 0 (DivideError) on pathological candidates; skip them. So is
+       one whose start values give a power of a negative number (`(a - b)^0.3`, a
+       DomainError where the substitution evaluates it). =#
     local resolved = try
       _resolveAliasFromExpr(diffState, idx.exprs[i], idx.varCounts[i], ivMap)
     catch e
-      e isa Union{DivideError, OverflowError, InexactError} || rethrow()
+      e isa Union{DivideError, OverflowError, InexactError, DomainError} || rethrow()
       nothing
     end
     resolved === nothing || return resolved
