@@ -1989,8 +1989,20 @@ function _onlyStringsUnresolved(@nospecialize(subst::SC.Exp), simCode::SC.SIM_CO
     local entry = get(ht, n, nothing)
     entry === nothing && return false
     local sv = last(entry)
-    local externalObject = sv.elementType isa SC.TYPE_COMPLEX && !sv.elementType.isRecord
-    sv.varKind isa SC.STRING || (sv.varKind isa SC.DATA_STRUCTURE && !externalObject)
+    sv.varKind isa SC.STRING || (sv.varKind isa SC.DATA_STRUCTURE && !_isExternalObject(sv))
+  end
+end
+
+"""Whether `sv` is an external object (a class that is not a record): it exists only when the model runs."""
+_isExternalObject(sv::SC.SIMVAR)::Bool = sv.elementType isa SC.TYPE_COMPLEX && !sv.elementType.isRecord
+
+"""Whether `e`, its bound parameters replaced, reads an external object."""
+function _readsExternalObject(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE)::Bool
+  local ht = simCode.stringToSimVarHT
+  local resolved = _substituteBoundParameters(e, simCode; keepTunable = true)
+  return any(SC.allCrefNames(resolved)) do n
+    local entry = get(ht, n, nothing)
+    entry !== nothing && _isExternalObject(last(entry))
   end
 end
 
@@ -2045,7 +2057,7 @@ function solveParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
       if any(side -> _readsTunableParameter(side, simCode), (ieqLhs, ieqRhs))
         local isFree = e::SC.Exp -> e isa SC.EXP_CREF && SC.crefName(e.cref) == freeName
         local other = isFree(ieqLhs) ? ieqRhs : isFree(ieqRhs) ? ieqLhs : nothing
-        if other !== nothing && !_readsName(other, freeName)
+        if other !== nothing && !_readsName(other, freeName) && !_readsExternalObject(other, simCode)
           _bindParameter!(simCode, freeName, other)
           push!(solvedNames, freeName)
           solvedThisPass = true

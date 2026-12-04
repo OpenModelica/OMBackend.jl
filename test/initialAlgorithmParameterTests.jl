@@ -41,6 +41,13 @@ end
   OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
   local sol = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableFreeParameters"); tspan = (0.0, 1.0))
   @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-200 / sqrt(6000)) rtol = 1e-5
+  #= The table read at a tunable parameter: computed in the run, for the run's value. =#
+  OMBackend.withTunableParameters(["tq"]) do
+    OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  end
+  local solT = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableFreeParameters"); tspan = (0.0, 1.0),
+                                  parameters = Dict("tq" => 0.25))
+  @test OMBackend.variableValues(solT, "x")[end] ≈ exp(-200 / sqrt(4 * 6000)) rtol = 1e-5
 end
 
 @testset "An external object in the early initial pass" begin
