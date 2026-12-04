@@ -1980,13 +1980,19 @@ end
 """
 Whether every reference `subst` (an expression after `_substituteBoundParameters`) still reads is a String or data
 structure parameter: what the build cannot evaluate but the parameter assignments compute. Not a variable, a free
-parameter (scalar or array element), a name the table lacks or a cyclic binding.
+parameter (scalar or array element), a name the table lacks or a cyclic binding. Not an external object: it is built
+when the model runs, and a call on it is computed by the initialization (Buildings' TableData2DLoadDep: `PInt_nominal
+= getTable2DValueNoDer2(tabP, ...)` bound to the call reached the DirectRHS build, which refused it as a parameter that
+does not resolve to a number).
 """
 function _onlyStringsUnresolved(@nospecialize(subst::SC.Exp), simCode::SC.SIM_CODE)::Bool
   local ht = simCode.stringToSimVarHT
   return all(SC.allCrefNames(subst)) do n
     local entry = get(ht, n, nothing)
-    entry !== nothing && (last(entry).varKind isa SC.STRING || last(entry).varKind isa SC.DATA_STRUCTURE)
+    entry === nothing && return false
+    local sv = last(entry)
+    local externalObject = sv.elementType isa SC.TYPE_COMPLEX && !sv.elementType.isRecord
+    sv.varKind isa SC.STRING || (sv.varKind isa SC.DATA_STRUCTURE && !externalObject)
   end
 end
 

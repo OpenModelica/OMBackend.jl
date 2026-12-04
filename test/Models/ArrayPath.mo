@@ -2923,6 +2923,20 @@ package ArrayPath
     der(z) = tmax;
   end TableDrive;
 
+  model TableFreeParameters "Buildings TableData2DLoadDep: free parameters from calls on an array of external tables (PInt_nominal = getTable2DValueNoDer2(tabP, ...)), bindings reading them; PInt = {4, 4}, k = 200 / sqrt(6000)"
+    parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
+    parameter Real tq = 0.5;
+    parameter Real PInt[2](each fixed = false);
+    parameter Real scaFac = 4 / PInt[1];
+    parameter Real dp_pos = abs(6000 * scaFac ^ 2);
+    parameter Real k = if dp_pos > 1e-10 then 200 / sqrt(dp_pos) else 0;
+    Real x(start = 1, fixed = true);
+  initial equation
+    PInt = timeTableValue(tab, 1, fill(tq, 2), fill(1.0, 2), fill(1.0, 2));
+  equation
+    der(x) = -k * x;
+  end TableFreeParameters;
+
   model TableOfTable "a table whose constructor reads a parameter another table's object gives (Buildings' ETS heat pump: its power table scaled by the capacity its heat flow table gives at the nominal temperatures): s = the time span of tab1 = 2, tab2 linear from 0 to s over [0, 1], der(x) = 2 t: x = 1 at t = 1"
     parameter TimeTable tab1 = TimeTable("NoName", "NoName", [0, 0; 2, 1], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
     parameter Real s = timeTableTmax(tab1);

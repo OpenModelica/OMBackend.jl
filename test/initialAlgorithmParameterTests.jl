@@ -33,6 +33,18 @@ end
   @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-200 / sqrt(6000)) rtol = 1e-6
 end
 
+@testset "Free parameters from calls on external objects" begin
+  #= PInt[i] (fixed = false) = a table's value at a parameter, an array of tables (Buildings TableData2DLoadDep's
+     PInt_nominal from tabP[nPLR]): computed by the initialization. Bound to the call at the build, the DirectRHS build
+     refused it ("parameters that do not resolve to finite numbers"). =#
+  local file = joinpath(@__DIR__, "Models", "ArrayPath.mo")
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableFreeParameters",
+                                                      OMFrontend.translateToSCode(OMFrontend.parseFile(file)); scalarize = true)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  local sol = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableFreeParameters"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-200 / sqrt(6000)) rtol = 1e-5
+end
+
 @testset "An external object in the early initial pass" begin
   #= The table's initial when (MSL CombiTimeTable's next time event) reads its tableID: read as its start 0.0, the C
      call threw and the pass gave no values, so the step of integer(floor(u + 0.5)) started at 0 for -1 (Buildings
