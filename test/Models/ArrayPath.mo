@@ -3762,6 +3762,14 @@ package ArrayPath
     end D;
     D d[2](len = {2, 4});
   end InitialDiscreteElements;
+  model InitialDiscreteSolve "InitialDiscreteElements with a state's initial equation: the initialization's solve evaluates the equations before the initial algorithms, d[i].z = sqrt(d[i].k - 0.5) with k at its start 0 (Buildings ISO13790 HeatingCooling's weather data): x = 2, d[1].z = sqrt(1.5) at the start"
+    extends InitialDiscreteElements;
+    Real x;
+  initial equation
+    x = 2;
+  equation
+    der(x) = -x;
+  end InitialDiscreteSolve;
   model NestedFieldValue "an outer component array's field given to its inner components (`each final r = r`): the frontend keeps the outer's value without the inner dimension, `final o.i.r.k[2, 3] = {1.0, 2.0}` (Buildings' ZonedBorefields kFil, cooBor): o[j].i[m].r.k = j"
     record R
       parameter Real k;

@@ -3823,14 +3823,19 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
        compute, from the equations at the initial state, evaluated before the first algorithm that reads one and
        again where an earlier algorithm's assignments reach them (`_initAlgPlan`). =#
     function initialAlgorithms!(u, p, t)
-      initialAlgorithmsPass!(u, p, t, true) && initialAlgorithmsPass!(u, p, t, false)
+      local dpre0 = p.dpre[$clusterPre]
+      initialAlgorithmsPass!(u, p, t, true) || return nothing
+      #= the second pass from the same pre() as the first (its clusters' pre() set at its end) =#
+      p.dpre[$clusterPre] = dpre0
+      initialAlgorithmsPass!(u, p, t, false)
       return nothing
     end
 
     #= One pass of the initial algorithms; whether an evaluation of the equations before one failed (`guarded`) =#
     function initialAlgorithmsPass!(u, p, t, guarded::Bool)::Bool
       $(paramLocals...)
-      local du = similar(u); local a = similar(u, $nAlg)
+      #= `a` zeros: the algebraic variables an evaluation of the equations that failed did not reach =#
+      local du = similar(u); local a = zeros(eltype(u), $nAlg)
       local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
       local refreshFailed::Bool = false
       p.checking[1] = true
@@ -4109,7 +4114,27 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
            (Buildings DisableDedicated's `clr = if initial() then false else edge(u)` read by a latch's initial
            equation: read false, clr was the edge, true, and the latch started false; omc true) =#
         USES_INITIAL && (p.initPhase[1] = true)
-        length(INIT_ROWS) > 0 && (u0 = initialize(u0, p, tspan[1]))
+        #= An error of the equations in the initialization's solve (`_RHS_STEP_ERRORS`) where initial algorithms give
+           discrete variables the equations read: they run once first (guarded, from the start values), then the solve
+           again. Buildings ISO13790 HeatingCooling: its weather data's `k = integer(modTimAux / lenWea) + 1` at its
+           start 0, the dew point's log of a negative number in the solve's first evaluation. =#
+        if length(INIT_ROWS) > 0
+          $(isempty(initAlgBody) ? :(u0 = initialize(u0, p, tspan[1])) : quote
+              u0 = try
+                initialize(u0, p, tspan[1])
+              catch err
+                err isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+                local dpre0 = p.dpre[$clusterPre]
+                try
+                  initialAlgorithmsPass!(u0, p, tspan[1], true)
+                catch err2
+                  err2 isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+                end
+                p.dpre[$clusterPre] = dpre0
+                initialize(u0, p, tspan[1])
+              end
+            end)
+        end
         isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
         $(isempty(initAlgBody) ? nothing : :(initialAlgorithms!(u0, p, tspan[1])))
         $(isempty(clusterPre) ? nothing : :(u0 = initialClusters!(uStart, u0, p, tspan[1], preStart, used, guessStart)))

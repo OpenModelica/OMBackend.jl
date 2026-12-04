@@ -1685,6 +1685,13 @@ end DivideInLoop;
     #= z = sqrt(k - 0.5): the equations evaluated before k's assignment, k at its start 0, raise a DomainError; the
        initial algorithms run again with k assigned (Buildings ISO13790 FreeFloating's weather data) =#
     @test OMBackend.variableValues(solid, "d[1].z")[1] ≈ sqrt(1.5)
+    #= with a state's initial equation: the initialization's solve raises it first; the initial algorithms run, then
+       the solve again (Buildings ISO13790 HeatingCooling) =#
+    local nsolve = _arrayPathTranslate("ArrayPath.InitialDiscreteSolve"; scalarized = false)
+    @test _arrayPathTaken(nsolve)
+    local solsolve = OMBackend.simulate(nsolve; tspan = (0.0, 1.0))
+    @test solsolve.retcode == ReturnCode.Success
+    @test [OMBackend.variableValues(solsolve, v)[1] for v in ["x", "d[1].k", "d[1].z"]] ≈ [2.0, 2.0, sqrt(1.5)]
     @test aid == [3.0, 2.0, 6.0]
     @test sid == aid
     #= an outer component array's field given to its inner components: the element view (the backend's scalarization)

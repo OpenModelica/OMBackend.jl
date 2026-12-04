@@ -491,7 +491,8 @@ function _centralPartial(impl, args::Tuple, idx::Tuple, rel::Float64, relIn::Int
   end
   local i = last(idx)
   local x = Float64(args[i])
-  local h = i == relIn && x != 0.0 ? rel * abs(x) : rel * max(1.0, abs(x))
+  #= relative to the input, at least rel * 1e-12 (a step near 0 would be rounding noise, below floatmin 0) =#
+  local h = i == relIn && x != 0.0 ? rel * max(abs(x), 1.0e-12) : rel * max(1.0, abs(x))
   local up = _sidePartial(impl, Base.setindex(args, x + h, i), Base.front(idx), rel, relIn)
   local dn = _sidePartial(impl, Base.setindex(args, x - h, i), Base.front(idx), rel, relIn)
   (up isa Float64 && dn isa Float64) && return (up - dn) / (2h)
