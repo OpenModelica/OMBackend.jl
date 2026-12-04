@@ -2923,7 +2923,7 @@ package ArrayPath
     der(z) = tmax;
   end TableDrive;
 
-  model TableFreeParameters "Buildings TableData2DLoadDep: free parameters from calls on an array of external tables (PInt_nominal = getTable2DValueNoDer2(tabP, ...)), bindings reading them; PInt = {4, 4}, k = 200 / sqrt(6000)"
+  model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;
     parameter Real PInt[2](each fixed = false);
@@ -3764,7 +3764,7 @@ package ArrayPath
       Real t = time + 3.5;
       Integer k;
       discrete Real tNext;
-      Real z = sqrt(k - 0.5) "outside its domain at k's start, 0 (Buildings' weather data: the dew point's log)";
+      Real z = sqrt(k - 0.5) "outside its domain at k's start, 0";
     initial equation
       k = integer(t / len) + 1;
       tNext = k * len;
@@ -3776,7 +3776,7 @@ package ArrayPath
     end D;
     D d[2](len = {2, 4});
   end InitialDiscreteElements;
-  model InitialDiscreteSolve "InitialDiscreteElements with a state's initial equation: the initialization's solve evaluates the equations before the initial algorithms, d[i].z = sqrt(d[i].k - 0.5) with k at its start 0 (Buildings ISO13790 HeatingCooling's weather data): x = 2, d[1].z = sqrt(1.5) at the start"
+  model InitialDiscreteSolve "InitialDiscreteElements with a state's initial equation, whose solve fails before the initial algorithms run: x = 2, d[1].z = sqrt(1.5) at the start"
     extends InitialDiscreteElements;
     Real x;
   initial equation
@@ -3784,7 +3784,7 @@ package ArrayPath
   equation
     der(x) = -x;
   end InitialDiscreteSolve;
-  model InitialDiscreteSteady "a steady start reading a discrete element the initial algorithms give (Buildings SimpleRoomFourElementsTraceSubstance: the weather data's k, the walls' der_T(fixed = true)): x = e[1].k = 2 at the start"
+  model InitialDiscreteSteady "a steady start reading a discrete variable the initial algorithms assign: x = e[1].k = 2 at the start"
     model E
       parameter Real len = 2;
       Real t = time + 3.5;
@@ -3806,7 +3806,7 @@ package ArrayPath
   equation
     der(x) = e[1].k - x;
   end InitialDiscreteSteady;
-  model InitialParameterSteady "a steady start reading a free parameter an initial algorithm assigns (it reads a state: no algorithm of parameters, which runs before the solve): x = q = 2 at the start"
+  model InitialParameterSteady "a steady start reading a free parameter an initial algorithm assigns: x = q = 2 at the start"
     parameter Real a[2] = {1, 1};
     parameter Real q(fixed = false);
     Real y[2](each start = 0, each fixed = true);

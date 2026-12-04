@@ -3401,12 +3401,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                 for nm in sort!(collect(paramAlgOuts))
                                 if nm in g.freeParams && haskey(layoutOf, nm) && !(g.params[nm] isa AbstractArray)]
   #= the initial algorithms in their order; before one that reads what the equations compute from an earlier one's
-     assignments (`_initAlgPlan`), the equations again, with the parameters assigned so far. On the first pass an
-     error of the equations there (`_RHS_STEP_ERRORS`) is noted and the pass goes on: they are evaluated with the
-     discrete variables the algorithms assign still at their starts (Buildings' weather data, `k[$i1] =
-     integer(modTimAux[$i1] / lenWea[$i1]) + 1` and `tNext = k * lenWea` at 0: the calendar time a year past the
-     table, the dew point's log of a negative number; ISO13790 FreeFloating); the second pass, with them assigned,
-     lets an error through =#
+     assignments (`_initAlgPlan`), the equations again, with the parameters assigned so far. The first pass notes an
+     error there and goes on (what the algorithms assign is still at its start); the second pass rethrows it. =#
   local initAlgCode = Any[]
   for (k::Int, body::Any) in enumerate(initAlgBody)
     initAlgRefresh[k] &&
@@ -4114,10 +4110,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
            (Buildings DisableDedicated's `clr = if initial() then false else edge(u)` read by a latch's initial
            equation: read false, clr was the edge, true, and the latch started false; omc true) =#
         USES_INITIAL && (p.initPhase[1] = true)
-        #= An error of the equations in the initialization's solve (`_RHS_STEP_ERRORS`) where initial algorithms give
-           discrete variables the equations read: they run once first (guarded, from the start values), then the solve
-           again. Buildings ISO13790 HeatingCooling: its weather data's `k = integer(modTimAux / lenWea) + 1` at its
-           start 0, the dew point's log of a negative number in the solve's first evaluation. =#
+        #= The solve fails before the initial algorithms have run: run them once, then solve again. =#
         if length(INIT_ROWS) > 0
           $(isempty(initAlgBody) ? :(u0 = initialize(u0, p, tspan[1])) : quote
               u0 = try
@@ -4140,11 +4133,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
             local dpreAlg0 = p.dpre[$clusterPre]
             local (dAlg0, vAlg0, uAlg0) = (copy(p.d), copy(p.values), copy(u0))
             initialAlgorithms!(u0, p, tspan[1])
-            #= The solve read the discrete variables and free parameters the initial algorithms assign at their
-               starts: where the algorithms changed one (or a state), the solve again with their values, from the
-               same pre() as the first, then the algorithms again (Buildings SimpleRoomFourElementsTraceSubstance:
-               the weather data's k at 0 in the solve, the walls' der_T(fixed = true) then -1.85e-5 at the start,
-               -97.5 W into a wall). A second solve that fails leaves the first solution and its algorithms' values. =#
+            #= The initial algorithms changed a value the solve read: solve again with their values and run them
+               again. If that fails, keep the first solution. =#
             if length(INIT_ROWS) > 0 && !(isequal(p.d, dAlg0) && isequal(p.values, vAlg0) && isequal(u0, uAlg0))
               local (uFirst, dFirst, vFirst, preFirst) = (copy(u0), copy(p.d), copy(p.values), p.dpre[$clusterPre])
               try

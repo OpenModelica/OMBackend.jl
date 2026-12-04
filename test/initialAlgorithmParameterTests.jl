@@ -34,9 +34,7 @@ end
 end
 
 @testset "Free parameters from calls on external objects" begin
-  #= PInt[i] (fixed = false) = a table's value at a parameter, an array of tables (Buildings TableData2DLoadDep's
-     PInt_nominal from tabP[nPLR]): computed by the initialization. Bound to the call at the build, the DirectRHS build
-     refused it ("parameters that do not resolve to finite numbers"). =#
+  #= PInt[i] (fixed = false) is a table's value: the initialization computes it, not the build =#
   local file = joinpath(@__DIR__, "Models", "ArrayPath.mo")
   local (fm, cache) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableFreeParameters",
                                                       OMFrontend.translateToSCode(OMFrontend.parseFile(file)); scalarize = true)

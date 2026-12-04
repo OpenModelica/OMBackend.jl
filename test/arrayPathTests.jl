@@ -1682,17 +1682,15 @@ end DivideInLoop;
        2, 1, 4 at the start (omc), 3, 2, 6 after the when-equations at 0.5 =#
     local (sid, aid, solid) = _bothWays("ArrayPath.InitialDiscreteElements", ["d[1].k", "d[2].k", "d[1].tNext"])
     @test [OMBackend.variableValues(solid, v)[1] for v in ["d[1].k", "d[2].k", "d[1].tNext"]] == [2.0, 1.0, 4.0]
-    #= z = sqrt(k - 0.5): the equations evaluated before k's assignment, k at its start 0, raise a DomainError; the
-       initial algorithms run again with k assigned (Buildings ISO13790 FreeFloating's weather data) =#
+    #= z = sqrt(k - 0.5) fails while k is at its start 0; the initial algorithms run again with k assigned =#
     @test OMBackend.variableValues(solid, "d[1].z")[1] ≈ sqrt(1.5)
-    #= with a state's initial equation: the initialization's solve raises it first; the initial algorithms run, then
-       the solve again (Buildings ISO13790 HeatingCooling) =#
+    #= with a state's initial equation: the solve fails first; the initial algorithms run, then the solve again =#
     local nsolve = _arrayPathTranslate("ArrayPath.InitialDiscreteSolve"; scalarized = false)
     @test _arrayPathTaken(nsolve)
     local solsolve = OMBackend.simulate(nsolve; tspan = (0.0, 1.0))
     @test solsolve.retcode == ReturnCode.Success
     @test [OMBackend.variableValues(solsolve, v)[1] for v in ["x", "d[1].k", "d[1].z"]] ≈ [2.0, 2.0, sqrt(1.5)]
-    #= a steady start (der(x) = 0) reading e[1].k: the solve again after the initial algorithms gave k; x(0) = 0 before =#
+    #= a steady start (der(x) = 0) reading e[1].k, which the initial algorithms assign =#
     local nsteady = _arrayPathTranslate("ArrayPath.InitialDiscreteSteady"; scalarized = false)
     @test _arrayPathTaken(nsteady)
     local solsteady = OMBackend.simulate(nsteady; tspan = (0.0, 1.0))

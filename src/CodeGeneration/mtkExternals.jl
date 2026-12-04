@@ -465,9 +465,8 @@ end
    annotation (an if-statement on an input: Buildings' smoothExponential, Media property
    functions; the derivative function of an annotation, for second derivatives): the
    function's implementation by central differences at run time (external C functions too),
-   by the inputs `idx` in turn. Its own partials nest. The step by input `relIn` is relative to its value: a
-   zeroDerivative input, a coefficient as a valve's k, 1e-6 near closing, where the step for the others, 6e-6 below
-   1, passes 0 (Buildings ORCHotWater's three-way valve: 1/7 signals, 252 s; 7/7, 2.4 s with a relative step). =#
+   by the inputs `idx` in turn. Its own partials nest. The step for input `relIn` (a zeroDerivative input) is
+   relative to its value, so a small input is not stepped past 0. =#
 struct ModelicaFunctionPartial{N, K} <: Function
   name::Symbol
   idx::NTuple{K, Int}
@@ -491,7 +490,7 @@ function _centralPartial(impl, args::Tuple, idx::Tuple, rel::Float64, relIn::Int
   end
   local i = last(idx)
   local x = Float64(args[i])
-  #= relative to the input, at least rel * 1e-12 (a step near 0 would be rounding noise, below floatmin 0) =#
+  #= relative to the input, with a floor near 0 =#
   local h = i == relIn && x != 0.0 ? rel * max(abs(x), 1.0e-12) : rel * max(1.0, abs(x))
   local up = _sidePartial(impl, Base.setindex(args, x + h, i), Base.front(idx), rel, relIn)
   local dn = _sidePartial(impl, Base.setindex(args, x - h, i), Base.front(idx), rel, relIn)

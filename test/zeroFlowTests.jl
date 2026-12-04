@@ -93,7 +93,7 @@ _zfResiduals(sc) = [sprint(show, r.exp) for r in sc.residualEquations]
     #= x = valveDp(m, 1 + m^2), derivative(zeroDerivative = k): the Jacobian's partial by k numeric, not 0
        (CodeGeneration.FUNCTION_ZERO_DERIVATIVE_INPUTS); with 0 the entry by m was 0.561 for 0.435 and the solve took
        334717 steps (Buildings FlowDistributionPumpControl: Unstable at 207 s). ValveNearlyClosed, k near 1e-6: the
-       step by k relative to k (an absolute 6e-6 passed 0; Buildings ORCHotWater's three-way valve) =#
+       step by k relative to k =#
     for name in ("ValveOpening", "ValveNearlyClosed")
       local (fm, functions) = _zfFlat(name)
       OMBackend.translate(fm; functionList = functions)
