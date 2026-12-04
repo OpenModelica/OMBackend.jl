@@ -634,7 +634,8 @@ function _branchDefinitionsInCalls(branch::SC.BRANCH)::SC.BRANCH
   local defs = Dict{String, SC.Exp}()
   for r in branch.residualEquations
     local e = r.exp
-    (e isa SC.BINARY && e.op == SC.OP_SUB && e.exp1 isa SC.EXP_CREF) && (defs[SC.crefName(e.exp1.cref)] = e.exp2)
+    (e isa SC.BINARY && e.op == SC.OP_SUB && e.exp1 isa SC.EXP_CREF && !_notCopied(e.exp2)) &&
+      (defs[SC.crefName(e.exp1.cref)] = e.exp2)
   end
   isempty(defs) && return branch
   local changed::Bool = false
@@ -642,8 +643,9 @@ function _branchDefinitionsInCalls(branch::SC.BRANCH)::SC.BRANCH
   for r in branch.residualEquations
     local e = r.exp
     if e isa SC.BINARY && e.op == SC.OP_SUB && e.exp1 isa SC.EXP_CREF && _callsFunction(e.exp2)
-      local rhs = _substituteDefinitions(e.exp2, defs, Set{String}([SC.crefName(e.exp1.cref)]))
-      if rhs !== e.exp2
+      local budget = Ref(_SUBSTITUTION_BUDGET)
+      local rhs = _substituteDefinitions(e.exp2, defs, Set{String}([SC.crefName(e.exp1.cref)]), budget)
+      if rhs !== e.exp2 && budget[] >= 0
         r = SC.RESIDUAL_EQUATION(SC.BINARY(e.exp1, e.op, rhs), r.source, r.attr)
         changed = true
       end
@@ -657,16 +659,35 @@ end
 _callsFunction(@nospecialize(e::SC.Exp))::Bool =
   SC.anyExp(x -> x isa SC.CALL && x.kind in (SC.CALL_FUNCTION, SC.CALL_IMPURE_FUNCTION), e)
 
-"`e` with the references to `defs` replaced by their definitions, themselves so replaced; not those in `seen` (a cycle)."
-function _substituteDefinitions(@nospecialize(e::SC.Exp), defs::Dict{String, SC.Exp}, seen::Set{String})::SC.Exp
+"How many definitions one right-hand side takes in; past it the right-hand side is kept as it is."
+const _SUBSTITUTION_BUDGET = 64
+
+"""
+Whether a definition is not copied into another right-hand side: an impure call (called once per copy), or a built-in
+that changes only at events (`integer`, `floor`, ...: a copy is evaluated without the event's value).
+"""
+_notCopied(@nospecialize(e::SC.Exp))::Bool =
+  SC.anyExp(x -> x isa SC.CALL && (x.kind === SC.CALL_IMPURE_FUNCTION ||
+                                   x.kind === SC.CALL_BUILTIN && String(x.name) in _EVENT_BUILTINS), e)
+
+const _EVENT_BUILTINS = ("integer", "floor", "ceil", "div", "mod", "rem", "sign", "sample", "pre", "edge", "change",
+                         "initial", "terminal", "noEvent")
+
+"""
+`e` with the references to `defs` replaced by their definitions, themselves so replaced; not those in `seen` (a cycle).
+Each replacement takes one from `budget`; below zero the caller keeps `e`.
+"""
+function _substituteDefinitions(@nospecialize(e::SC.Exp), defs::Dict{String, SC.Exp}, seen::Set{String},
+                                budget::Base.RefValue{Int})::SC.Exp
   local found = Ref(false)
   local out = SC.mapExp(e) do x
-    x isa SC.EXP_CREF || return x
+    (x isa SC.EXP_CREF && budget[] >= 0) || return x
     local k = SC.crefName(x.cref)
     local d = get(defs, k, nothing)
     (d === nothing || k in seen) && return x
     found[] = true
-    return _substituteDefinitions(d, defs, union(seen, (k,)))
+    budget[] -= 1
+    return _substituteDefinitions(d, defs, union(seen, (k,)), budget)
   end
   return found[] ? out : e
 end
