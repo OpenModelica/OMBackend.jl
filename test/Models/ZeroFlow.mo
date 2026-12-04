@@ -143,4 +143,14 @@ package ZeroFlow "Zero flow and zero speed: MSL FluidHeatFlow WaterPump's compon
     k = 1 + m ^ 2;
     x = valveDp(m, k);
   end ValveOpening;
+
+  model ValveNearlyClosed "ValveOpening with k near 1e-6 (a valve near closing): the numeric partial's step by k below k"
+    Real x(start = 0.1, fixed = true);
+    Real m(start = 0.3);
+    Real k;
+  equation
+    der(x) = -m;
+    k = 1e-6 * (1 + m ^ 2);
+    x = 1e-12 * valveDp(m, k);
+  end ValveNearlyClosed;
 end ZeroFlow;
