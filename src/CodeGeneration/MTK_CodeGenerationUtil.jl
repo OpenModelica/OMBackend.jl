@@ -2189,7 +2189,7 @@ function _solveCoupledParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
   for ieq in simCode.initialEquations
     isParametricOnlyEquation(ieq, simCode) || continue
     local (lhs, rhs) = map(_timeAtBuildStart, equationSides(ieq))
-    #= the free parameters read through bound ones too (`UA = UASta` with UA bound to a free UA_nominal) =#
+    #= the free parameters read through bound ones too =#
     local names = OrderedSet{String}(n for side in (lhs, rhs)
                                        for n in _referenceNames(_substituteBoundParameters(side, simCode; shouldEval = Ref(true)))
                                        if isFreeParam(n))
@@ -2281,7 +2281,7 @@ function _solveParameterGroup!(simCode::SC.SIM_CODE, sides::Vector{Tuple{SC.Exp,
         break
       end
       local J = jacobian(x)
-      #= singular at the start (`Q = LMED * UASta` from LMED = 0): the least-squares step =#
+      #= singular at the start values: the least-squares step =#
       local step = try
         J \ fx
       catch err
