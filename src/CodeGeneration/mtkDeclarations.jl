@@ -171,8 +171,12 @@ end
   parameter names and returns the resulting vector. Results are concatenated.
 
   After chunking, parameter symbols are eval'd into module scope so that
-  pars Dict closures and the array parameters' code can reference them by name.
-  `unassigned` (unassignedParameters) are also bound as locals.
+  pars Dict closures and the array parameters' code can reference them by name,
+  and bound as locals of the model function from the chunks' results. An inner
+  function's names are its own locals: assigned there, the model function's
+  locals of the same names (the parameter assignments) were captured and boxed,
+  and its lowering took minutes (Buildings' MixedAirFreeResponse: 6750
+  parameters, 119 s; 27 s without the capture).
 """
 function decomposeParametersDeclaration(parVariablesSym; unassigned::Set{Symbol}, chunkSize = CHUNK_SIZE[])
   if length(parVariablesSym) <= chunkSize
@@ -190,6 +194,7 @@ function decomposeParametersDeclaration(parVariablesSym; unassigned::Set{Symbol}
     local chunkSyms = collect(chunk)
     push!(exprs, quote
       function $(fName)()
+        local $(chunkSyms...)
         ModelingToolkit.@parameters begin
           ($(chunkSyms...))
         end
@@ -198,14 +203,12 @@ function decomposeParametersDeclaration(parVariablesSym; unassigned::Set{Symbol}
     push!(constructorNames, fName)
   end
   local paramNameQuotes = [QuoteNode(s) for s in parVariablesSym]
-  #= A parameter the model function assigns no value (createParameterAssignmentsMTK
-     skips it: a tunable one, or one without a binding such as a free parameter the
-     initialization computes) is referred to by name as the symbolic parameter, by
-     the equations and by other parameters' bindings. Bind it as a local from
-     `parameters`: the global made by the `eval` below is too new for this
-     function's world (UndefVarError: the MSL InitSpringConstant's
-     `spring_spring_c = spring_c`). =#
-  local localBinds = Expr[:($(s) = parameters[$(i)]) for (i, s) in enumerate(parVariablesSym) if s in unassigned]
+  #= Each parameter bound as a local from `parameters`: the symbolic parameter until the parameter assignments give
+     it its value. One the model function assigns no value (createParameterAssignmentsMTK skips it: a tunable one, or
+     one without a binding such as a free parameter the initialization computes) is referred to by name as the
+     symbolic parameter, by the equations and by other parameters' bindings; the global made by the `eval` below is
+     too new for this function's world (UndefVarError: the MSL InitSpringConstant's `spring_spring_c = spring_c`). =#
+  local localBinds = Expr[:($(s) = parameters[$(i)]) for (i, s) in enumerate(parVariablesSym)]
   return quote
     $(exprs...)
     local _allParamChunks = Any[]

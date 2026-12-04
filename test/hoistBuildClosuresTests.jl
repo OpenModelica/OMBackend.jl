@@ -4,6 +4,7 @@
    build function binds in each form found (_buildLocals): a local missed would be read as the module's global. =#
 using Test
 import OMBackend
+import OMFrontend
 
 @testset "Build closures hoisted" begin
   local CG = OMBackend.CodeGeneration
@@ -90,4 +91,43 @@ end
   @test parameterValues == Dict{Any, Any}(Symbol("p", i) => 2.0 + i for i in 1:5)
   @test scale == 4.0
   @test [string(e) for e in equations] == [string(CG.Symbolics.variable(Symbol("x", i)) ~ 2.0 * i) for i in 1:5]
+end
+
+@testset "Parameter chunks: their names their own" begin
+  #= the parameters declared in chunks (functions of the build function, `decomposeParametersDeclaration`): a name a
+     chunk assigned was the build function's local of the same name (the parameter assignments), captured and boxed;
+     Buildings' MixedAirFreeResponse (6750 parameters) took 119 s to lower, 27 s without =#
+  local CG = OMBackend.CodeGeneration
+  local chunkSize::Int = CG.CHUNK_SIZE[]
+  CG.CHUNK_SIZE[] = 2
+  local name::String = OMBackend.canonicalName("ChunkedParameters.M")
+  try
+    local program = OMFrontend.OpenModelicaParser.Modelica"""
+      package ChunkedParameters
+        model M
+          parameter Real a = 2;
+          parameter Real k[4](each fixed = false);
+          parameter Real b(fixed = false);
+          parameter Real c = b + 1;
+          Real w(start = 0, fixed = true);
+        initial equation
+          k = {a, 2 * a, 3 * a, 4 * a};
+          b = sum(k);
+        equation
+          der(w) = c + k[2];
+        end M;
+      end ChunkedParameters;"""
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("ChunkedParameters.M", OMFrontend.translateToSCode(program))
+    OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+    local build::Function = Base.invokelatest(getglobal, Base.invokelatest(getglobal, OMBackend, Symbol(name)),
+                                              Symbol(name, "Model"))
+    local lowered::String = string(only(code_lowered(build, (Tuple{Float64, Float64},))))
+    @test occursin("_createParams_", lowered)
+    @test !occursin("Core.Box", lowered)
+    local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test isapprox(OMBackend.variableValues(sol, "w")[end], 25.0; rtol = 1e-9)
+  finally
+    CG.CHUNK_SIZE[] = chunkSize
+    OMBackend.forgetModel(name)
+  end
 end
