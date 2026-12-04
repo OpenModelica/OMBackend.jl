@@ -772,7 +772,8 @@ end
 
 """
 Phases 1 and 2 of a sweep (see the top of the file); the first of an
-instant reads pre() from the state before it (instantPre). Whether
+instant reads pre() from the state before it (instantPre), or from `pre0`
+(the state an earlier iteration of the instant settled at). Whether
 anything changed.
 """
 function _sweep!(e::EventIteration, integrator, firstSweep::Bool; pre0::Union{Nothing, Vector{Float64}} = nothing)
@@ -1212,6 +1213,7 @@ function _initialize!(e::EventIteration, integrator)
   #= A new solve (a re-simulation reuses the callbacks): no instant repeated yet, no degenerate restart. =#
   e.instant[] = (NaN, 0)
   e.stall[] = (NaN, 0)
+  ismutable(integrator) && delete!(_SETTLED_OPEN, integrator)
   local atInit = copy(integrator.u)
   _initializeRelations!(e, integrator)
   #= A cluster's start run with initial() false (a lifted cluster's: `pre(member)` the values in u) is the first pass
