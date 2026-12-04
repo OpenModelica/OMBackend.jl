@@ -778,6 +778,11 @@ anything changed.
 """
 function _sweep!(e::EventIteration, integrator, firstSweep::Bool; pre0::Union{Nothing, Vector{Float64}} = nothing)
   local pre = pre0 !== nothing ? copy(pre0) : firstSweep ? instantPre(integrator) : copy(integrator.u)
+  #= The discrete whens' bodies in an iteration that goes on from an earlier one of the instant: pre() from the state
+     before the instant, as in that iteration. A when that fired there and fires again on another element of its
+     condition (`when {occ, sampleTrigger}`, the tick's discrete callback between the two) computes the same values
+     again; from the settled state it counted twice (`nTick = pre(nTick) + 1`). =#
+  local bodyPre = pre0 !== nothing ? copy(instantPre(integrator)) : pre
   local relPre = [copy(c.rel) for c in e.clusters]
   #= The first sweep hides every reinit() of the instant, a later one those of its own bodies. =#
   local since = firstSweep ? 0 : _reinitializedCount(integrator)
@@ -862,13 +867,13 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool; pre0::Union{No
           single === nothing && (single = _singleWriters(e.discreteWhens))
           single[-item] || continue
           local stale0::AbstractVector = copy(integrator.u)
-          d.affect!(integrator, pre)
+          d.affect!(integrator, bodyPre)
           ranOn[-item] = copy(integrator.u)
           isequal(integrator.u, stale0) || (fired = whenStale = true; moves += 1)
           continue
         end
         local before::AbstractVector = copy(integrator.u)
-        d.affect!(integrator, pre)
+        d.affect!(integrator, bodyPre)
         changed = true
         ranOn[-item] = copy(integrator.u)
         isequal(integrator.u, before) || (fired = whenStale = true; moves += 1)

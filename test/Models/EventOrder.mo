@@ -133,4 +133,27 @@ package EventOrder
       c = time >= 0.5;
     end when;
   end TimedTransition;
+  model EdgeAtTick
+    "A when on a Boolean's edge or a sample, the body reading the sample (Buildings' occupant lighting: when {occ,
+     sampleTrigger} then ... if sampleTrigger then ...). Ticks at 0, 0.25, ...; occ rises at 0.4 and, with a tick, at
+     1.0: there the body runs once, as a tick. The time event at 1.0 is iterated before and after the tick's callback;
+     the second fired the when again on the tick, with pre() of the first's state: nTick counted the tick twice."
+    parameter Real t0(fixed = false);
+    discrete Real tOcc(start = 0, fixed = true);
+    Boolean occ = time >= 0.4 and time < 0.6 or time >= tOcc + 0.2 and time < tOcc + 0.3;
+    Boolean sampleTrigger;
+    Integer nTick(start = 0, fixed = true);
+    Integer nOccAtTick(start = 0, fixed = true);
+  initial equation
+    t0 = time;
+  equation
+    when sample(0.3, 0.5) then
+      tOcc = time;
+    end when;
+    sampleTrigger = sample(t0, 0.25);
+    when {occ, sampleTrigger} then
+      nTick = if sampleTrigger then pre(nTick) + 1 else pre(nTick);
+      nOccAtTick = if sampleTrigger and occ then pre(nOccAtTick) + 1 else pre(nOccAtTick);
+    end when;
+  end EdgeAtTick;
 end EventOrder;
