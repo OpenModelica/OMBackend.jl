@@ -544,6 +544,7 @@ function createIfEquation(::Vector,
     end
   end
   #= Create the equations themselves =#
+  ifEq = SC.IF_EQUATION(SC.BRANCH[_branchDefinitionsInCalls(b) for b in ifEq.branches])
   local target = 1
   local resEqs = ifEq.branches[target].residualEquations
   local ifExpressions = Expr[]
@@ -621,6 +622,53 @@ function createIfEquation(::Vector,
   return IfEquationComponent(conditions, ifExpressions,
                              conditionVariables, conditionVariableNames, pureTimeEvents,
                              relayGuesses, relations, initLiterals)
+end
+
+"""
+`branch` with its own definitions (`x = e` of its equations) put into its right-hand sides that call a Modelica
+function, recursively: the call reads the branch's values, as when the branch's equations are solved in order, not
+the iterates of the unknowns it defines (the initialization's guesses, the values before an event's re-solve), where
+the call can fail (MSL `Vectors.interpolate` of a zero abscissa vector).
+"""
+function _branchDefinitionsInCalls(branch::SC.BRANCH)::SC.BRANCH
+  local defs = Dict{String, SC.Exp}()
+  for r in branch.residualEquations
+    local e = r.exp
+    (e isa SC.BINARY && e.op == SC.OP_SUB && e.exp1 isa SC.EXP_CREF) && (defs[SC.crefName(e.exp1.cref)] = e.exp2)
+  end
+  isempty(defs) && return branch
+  local changed::Bool = false
+  local eqs = SC.RESIDUAL_EQUATION[]
+  for r in branch.residualEquations
+    local e = r.exp
+    if e isa SC.BINARY && e.op == SC.OP_SUB && e.exp1 isa SC.EXP_CREF && _callsFunction(e.exp2)
+      local rhs = _substituteDefinitions(e.exp2, defs, Set{String}([SC.crefName(e.exp1.cref)]))
+      if rhs !== e.exp2
+        r = SC.RESIDUAL_EQUATION(SC.BINARY(e.exp1, e.op, rhs), r.source, r.attr)
+        changed = true
+      end
+    end
+    push!(eqs, r)
+  end
+  return changed ? SC.BRANCH(branch.condition, eqs, branch.identifier, branch.targets) : branch
+end
+
+"Whether `e` calls a Modelica function."
+_callsFunction(@nospecialize(e::SC.Exp))::Bool =
+  SC.anyExp(x -> x isa SC.CALL && x.kind in (SC.CALL_FUNCTION, SC.CALL_IMPURE_FUNCTION), e)
+
+"`e` with the references to `defs` replaced by their definitions, themselves so replaced; not those in `seen` (a cycle)."
+function _substituteDefinitions(@nospecialize(e::SC.Exp), defs::Dict{String, SC.Exp}, seen::Set{String})::SC.Exp
+  local found = Ref(false)
+  local out = SC.mapExp(e) do x
+    x isa SC.EXP_CREF || return x
+    local k = SC.crefName(x.cref)
+    local d = get(defs, k, nothing)
+    (d === nothing || k in seen) && return x
+    found[] = true
+    return _substituteDefinitions(d, defs, union(seen, (k,)))
+  end
+  return found[] ? out : e
 end
 
 """

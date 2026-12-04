@@ -32,4 +32,20 @@ package LazyBranches "an if-expression evaluates only the branch its condition c
       y = 0;
     end if;
   end ConstantCondition;
+
+  model TimeCondition "an if-equation switched at t = 0.5: y's call reads q of its own branch, not the unknown q's value before the event (0; positiveLog(0) fails). y(1) = log(2), w(1) = 0.278096698957644"
+    Boolean on = time > 0.5;
+    Real q;
+    Real y;
+    Real w(start = 0, fixed = true);
+  equation
+    if on then
+      q = 1 + time;
+      y = positiveLog(q);
+    else
+      q = 0;
+      y = 0;
+    end if;
+    der(w) = y;
+  end TimeCondition;
 end LazyBranches;
