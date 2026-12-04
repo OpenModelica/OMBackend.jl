@@ -4137,17 +4137,26 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         end
         isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
         $(isempty(initAlgBody) ? nothing : quote
-            local dpreAlg0 = p.dpre[$clusterPre]; local dAlg0 = copy(p.d); local uAlg0 = copy(u0)
+            local dpreAlg0 = p.dpre[$clusterPre]
+            local (dAlg0, vAlg0, uAlg0) = (copy(p.d), copy(p.values), copy(u0))
             initialAlgorithms!(u0, p, tspan[1])
-            #= The solve read the discrete variables the initial algorithms assign at their starts: where the
-               algorithms changed one, the solve again with their values, then the algorithms from the same pre()
-               (Buildings SimpleRoomFourElementsTraceSubstance: the weather data's k at 0 in the solve, the walls'
-               der_T(fixed = true) then -1.85e-5 at the start, -97.5 W into a wall). =#
-            if length(INIT_ROWS) > 0 && !(isequal(p.d, dAlg0) && isequal(u0, uAlg0))
-              u0 = initialize(u0, p, tspan[1])
-              isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
-              p.dpre[$clusterPre] = dpreAlg0
-              initialAlgorithms!(u0, p, tspan[1])
+            #= The solve read the discrete variables and free parameters the initial algorithms assign at their
+               starts: where the algorithms changed one (or a state), the solve again with their values, from the
+               same pre() as the first, then the algorithms again (Buildings SimpleRoomFourElementsTraceSubstance:
+               the weather data's k at 0 in the solve, the walls' der_T(fixed = true) then -1.85e-5 at the start,
+               -97.5 W into a wall). A second solve that fails leaves the first solution and its algorithms' values. =#
+            if length(INIT_ROWS) > 0 && !(isequal(p.d, dAlg0) && isequal(p.values, vAlg0) && isequal(u0, uAlg0))
+              local (uFirst, dFirst, vFirst, preFirst) = (copy(u0), copy(p.d), copy(p.values), p.dpre[$clusterPre])
+              try
+                p.dpre[$clusterPre] = dpreAlg0
+                u0 = initialize(u0, p, tspan[1])
+                isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
+                p.dpre[$clusterPre] = dpreAlg0
+                initialAlgorithms!(u0, p, tspan[1])
+              catch err
+                (err isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || err isa OMBackend.UnsupportedLowering) || rethrow()
+                u0 = uFirst; p.d .= dFirst; p.values .= vFirst; p.dpre[$clusterPre] = preFirst
+              end
             end
           end)
         $(isempty(clusterPre) ? nothing : :(u0 = initialClusters!(uStart, u0, p, tspan[1], preStart, used, guessStart)))

@@ -1697,6 +1697,11 @@ end DivideInLoop;
     @test _arrayPathTaken(nsteady)
     local solsteady = OMBackend.simulate(nsteady; tspan = (0.0, 1.0))
     @test [OMBackend.variableValues(solsteady, v)[1] for v in ["x", "e[1].k"]] ≈ [2.0, 2.0]
+    #= the same for a free parameter an initial algorithm assigns (q := a[1] + a[2] + y[1]) =#
+    local nparam = _arrayPathTranslate("ArrayPath.InitialParameterSteady"; scalarized = false)
+    @test _arrayPathTaken(nparam)
+    local solparam = OMBackend.simulate(nparam; tspan = (0.0, 1.0))
+    @test [OMBackend.variableValues(solparam, v)[1] for v in ["x", "q"]] ≈ [2.0, 2.0]
     @test aid == [3.0, 2.0, 6.0]
     @test sid == aid
     #= an outer component array's field given to its inner components: the element view (the backend's scalarization)

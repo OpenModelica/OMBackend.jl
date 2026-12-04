@@ -3806,6 +3806,19 @@ package ArrayPath
   equation
     der(x) = e[1].k - x;
   end InitialDiscreteSteady;
+  model InitialParameterSteady "a steady start reading a free parameter an initial algorithm assigns (it reads a state: no algorithm of parameters, which runs before the solve): x = q = 2 at the start"
+    parameter Real a[2] = {1, 1};
+    parameter Real q(fixed = false);
+    Real y[2](each start = 0, each fixed = true);
+    Real x(start = 0);
+  initial equation
+    der(x) = 0;
+  initial algorithm
+    q := a[1] + a[2] + y[1];
+  equation
+    der(x) = q - x;
+    der(y) = -a .* y;
+  end InitialParameterSteady;
   model NestedFieldValue "an outer component array's field given to its inner components (`each final r = r`): the frontend keeps the outer's value without the inner dimension, `final o.i.r.k[2, 3] = {1.0, 2.0}` (Buildings' ZonedBorefields kFil, cooBor): o[j].i[m].r.k = j"
     record R
       parameter Real k;
