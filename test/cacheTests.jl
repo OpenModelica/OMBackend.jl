@@ -51,6 +51,10 @@ import OMFrontend
     @test C.sizeOf((1, OMBackend)) < 1000
     #= nor the compiled code a GlobalRef's binding leads to (a RuntimeGeneratedFunction's body: 1.7 GiB in 150 s) =#
     @test C.sizeOf(Expr(:call, GlobalRef(Base, :sin), 1.0)) < 10_000
+    #= nor the task a weak reference names (an MTK System's task-local IR structure: the whole session) =#
+    local big = zeros(10^6)
+    local task = Task(() -> big)
+    @test C.sizeOf((WeakRef(task),)) < 1000 && C.sizeOf((task,)) < 1000
     #= end to end: two models translated under a limit of one byte, the first forgotten =#
     local translateFile(name, file) = begin
       local (fm, cache) = OMFrontend.instantiateSCodeToFM(name, OMFrontend.translateToSCode(OMFrontend.parseFile(file)))

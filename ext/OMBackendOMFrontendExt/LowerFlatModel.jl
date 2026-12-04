@@ -543,8 +543,18 @@ function whenStatements(eqs::Vector{F.Equation})::Vector{IR.Statement}
         end
       end
       push!(out, IR.IF_STATEMENT(branches, elseBody, source))
+    elseif isvariant(eq, F.EQUATION_FOR) && MetaModelica.isSome(eq.range)
+      #= a for-equation of a range that evaluates (`for i in 1:n loop k[i] = ...; end for` of Buildings' ZonedBorefields
+         and CDL): unrolled, its iterator replaced by each value, as the frontend unrolls one in an equation section
+         (Flatten.unrollForLoop) =#
+      local rangeIt = F.RangeIterator_fromExp(F.evalExp(eq.range.value, F.EVALTARGET_RANGE(F.Equation_info(eq))))
+      while F.hasNext(rangeIt)
+        local value
+        (rangeIt, value) = F.next(rangeIt)
+        append!(out, whenStatements(F.replaceIteratorList(collect(eq.body), eq.iterator, value)))
+      end
     else
-      #= An array, record or for-equation in a when-equation =#
+      #= An array or record equation in a when-equation =#
       error("OMJLIR lowering: $(F.toString(eq)) in a when-equation is not supported")
     end
   end
@@ -766,8 +776,8 @@ lowerFunctions(functions::FunctionList)::Vector{IR.ModelicaFunction} =
     lowerFunction(fn)
 
 A function in OMJLIR: its variables, its algorithm or its external clause, its derivative
-annotations of order 1 (the inputs zeroDerivative or noDerivative exclude by position), its
-prefixes.
+annotations of order 1 (the inputs zeroDerivative or noDerivative exclude by position, and the zeroDerivative ones
+apart), its prefixes.
 """
 function lowerFunction(fn::F.MODELICA_FUNCTION)::IR.ModelicaFunction
   local external = F.isExternal(fn) ? lowerExternal(fn) : nothing
@@ -777,7 +787,8 @@ function lowerFunction(fn::F.MODELICA_FUNCTION)::IR.ModelicaFunction
     (isvariant(d.order, F.INTEGER_EXPRESSION) && d.order.value == 1) || continue
     local fns = F.getCachedFuncs(d.derivativeFn)
     isempty(fns) && continue
-    push!(derivatives, IR.FunctionDerivative(pathName(F.name(first(fns))), 1, Int[c[1] for c in d.conditions]))
+    push!(derivatives, IR.FunctionDerivative(pathName(F.name(first(fns))), 1, Int[c[1] for c in d.conditions],
+                                             Int[c[1] for c in d.conditions if c[3] == F.DERIVATIVE_CONDITION_ZERO_DERIVATIVE]))
   end
   local inline::Bool = fn.attributes.inline in (F.EARLY_INLINE, F.NORM_INLINE)
   return IR.ModelicaFunction(pathName(fn.path), functionVariables(fn.inputs), functionVariables(fn.outputs),
@@ -874,15 +885,38 @@ function lowerFlatModel(fm::F.FLAT_MODEL; functions::FunctionList = MetaModelica
   end
 end
 
+"""
+    _parameterEquation(eq)
+
+Whether an equation of the equation section assigns a parameter from parameters only: a record parameter's binding
+the frontend could not split, of a non-structural parameter (an external function's value), `pk = curvePeak(V, {1, 2})` with `V` from a
+table's object (Buildings' `peak_internal = Euler.getPeak(...)` over the ETS heat pump's tables). omc's flat model has
+it there too, the fields `fixed = false`; it is an initial equation (the system has no unknown in it: MTK's "equations
+of a system must involve the unknowns").
+"""
+function _parameterEquation(@nospecialize(eq::F.Equation))::Bool
+  isvariant(eq, F.EQUATION_EQUALITY) || return false
+  local lhs = eq.lhs
+  isvariant(lhs, F.CREF_EXPRESSION) || return false
+  F.nodeVariability(lhs.cref) <= F.Variability.NON_STRUCTURAL_PARAMETER || return false
+  #= and no unknown on the right: a parameter's given value in an ordinary equation stays (MSL FluxTubes'
+     `mmf_PM.V_m = port_p.V_m - port_n.V_m`, DrumBoiler's `evaporator.V_t = V_l + V_v`) =#
+  return F.variability(eq.rhs) <= F.Variability.NON_STRUCTURAL_PARAMETER
+end
+
 "`lowerFlatModel`, the complex types lowered once per class (`COMPLEX_TYPES`)."
 function loweredFlatModel(fm::F.FLAT_MODEL, functions::FunctionList)::IR.Model
   local variables = lowerVariables(fm)
   local initialMode = nothing
   local transitions = IR.StructuralTransition[]
   local equations = F.Equation[]
+  local initialEquations = fm.initialEquations
   for eq in fm.equations
     local sc = structuralCall(eq)
-    if sc === nothing
+    if sc === nothing && _parameterEquation(eq)
+      initialEquations === fm.initialEquations && (initialEquations = copy(fm.initialEquations))
+      push!(initialEquations, eq)
+    elseif sc === nothing
       push!(equations, eq)
     elseif sc[1] === :initialStructuralState
       initialMode = F.toString(sc[2][1])
@@ -891,7 +925,7 @@ function loweredFlatModel(fm::F.FLAT_MODEL, functions::FunctionList)::IR.Model
       push!(transitions, IR.StructuralTransition(F.toString(from), F.toString(to), lowerExp(condition)))
     end
   end
-  local system = lowerSystem(equations, fm.initialEquations, fm.algorithms, fm.initialAlgorithms)
+  local system = lowerSystem(equations, initialEquations, fm.algorithms, fm.initialAlgorithms)
   local modes = IR.StructuralMode[]
   for sub in fm.structuralSubmodels
     push!(modes, IR.StructuralMode(sub.name, lowerVariables(sub),

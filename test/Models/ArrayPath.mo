@@ -149,6 +149,98 @@ package ArrayPath
       checkBelow(x, lim);
     end if;
   end CallInIfBranch;
+  impure function warnIf "an output that says whether x is in bounds (Buildings' warnIfPerformanceOutOfBounds): 0 here"
+    input Real x;
+    output Integer retVal;
+  algorithm
+    retVal := if x > 1.1 then 1 elseif x < 0.9 then -1 else 0;
+  end warnIf;
+  model CallWithOutput "a call equation of a function with an output: made for its effects, its output dropped"
+    parameter Real p = 1;
+    Real x(start = 1, fixed = true);
+  initial equation
+    warnIf(p);
+  equation
+    der(x) = -x;
+  end CallWithOutput;
+  model IndexByMod "a parameter array read at mod() of a discrete Integer (CDL CalendarTime's days[mod(i, n) + 1])"
+    parameter Real days[3] = {10, 20, 30};
+    discrete Integer iDay(start = 1, fixed = true);
+    Real y;
+  equation
+    when sample(0, 1) then
+      iDay = mod(pre(iDay), size(days, 1)) + 1;
+    end when;
+    y = days[mod(iDay - 1, size(days, 1)) + 1];
+  end IndexByMod;
+  model ForInWhen "a for-equation in a when-equation: a one-hot vector of a sampled index"
+    discrete Integer idx(start = 1, fixed = true);
+    discrete Integer k[3](each start = 0, each fixed = true);
+  equation
+    when sample(0, 1) then
+      idx = mod(pre(idx), 3) + 1;
+      for i in 0:2 loop
+        k[i + 1] = if idx == i + 1 then 1 else 0;
+      end for;
+    end when;
+  end ForInWhen;
+  model AlgSiblingRead "an array of components, its algorithm assigning one array and reading another by a slice"
+    model C
+      parameter Real q[2, 3] = {{1, 2, 3}, {4, 5, 6}};
+      Real y[2, 3];
+    algorithm
+      for i in 1:2 loop
+        y[i, 1:3] := time * q[i, 1:3];
+      end for;
+    end C;
+    C c[2];
+  end AlgSiblingRead;
+  model InitAtTableBound "a table's input at its upper bound at the start (SystemDynamics World2: NRFR = NR / NRI)"
+    function lim
+      input Real u;
+      output Real y;
+    algorithm
+      assert(u >= 0 and u <= 1, "Out of range");
+      y := u;
+    end lim;
+    block Integ "as MSL's Integrator: its start an initial equation"
+      parameter Real y_start = 1;
+      input Real u;
+      output Real y(start = y_start);
+    initial equation
+      y = y_start;
+    equation
+      der(y) = u;
+    end Integ;
+    Integ a(y_start = 2);
+    Integ b(y_start = 4);
+  equation
+    a.u = -0.1 * lim(a.y / 2);
+    b.u = -0.1 * lim(b.y / 4);
+  end InitAtTableBound;
+  model CrossingAtTableBound "a relation reading a table whose input is a state at its lower bound (SystemDynamics World3: a smoothing state 0, its dense output -1e-12 at an event location's trial point)"
+    function lim
+      input Real u;
+      output Real y;
+    algorithm
+      assert(u >= 0 and u <= 1, "Out of range");
+      y := u;
+    end lim;
+    Real x(start = 0, fixed = true);
+    Real y;
+  equation
+    der(x) = 0.1;
+    y = if lim(x) > 0.05 then 1 else 0;
+  end CrossingAtTableBound;
+  model HoverHysteresis "a hysteresis whose output moves its input from above its upper limit to below its lower one (Buildings VDI6007 TestCase11's heating/cooling switch): no combination of its relations settles"
+    Real x(start = 0, fixed = true);
+    Boolean y(start = false, fixed = true);
+    Real u;
+  equation
+    der(x) = 1;
+    u = x - 0.5 - (if y then 3.2e-7 else 0.0);
+    y = not pre(y) and u > 1e-7 or pre(y) and u >= -1e-7;
+  end HoverHysteresis;
   model ParamDep
     parameter Real a = 2;
     parameter Real b = 3 * a;
@@ -2475,6 +2567,29 @@ package ArrayPath
     end when;
   end WhenArrayTarget;
 
+  model SliceSumByIterator "a for-equation summing a slice by its iterator (Buildings' DHC FlowDistribution); x = 3, 2.5, 1.5 at 1"
+    Real u[3] = {time, 2 * time, 3 * time};
+    Real x[3](each start = 0, each fixed = true);
+  equation
+    for i in 1:3 loop
+      der(x[i]) = sum(u[i:3]);
+    end for;
+  end SliceSumByIterator;
+
+  model SliceSumParameter "a parameter summing a slice of an array parameter by a parameter (FlowDistribution's mDis_flow_nominal)"
+    final parameter Integer n = 1;
+    parameter Real mTot = 4;
+    parameter Real mUni[:] = fill(mTot / n, n);
+    final parameter Real mDis[n] = {sum(mUni[i:n]) for i in 1:n};
+    Real x[n](each start = 0, each fixed = true);
+  equation
+    der(x) = mDis - x;
+  end SliceSumParameter;
+
+  model SliceSumParameters "SliceSumParameter vectorized: the slice mUni[1:n] reaches the backend; x = 6, 4 times 1 - e^-1 at 1"
+    SliceSumParameter dis[2](mTot = {6, 4});
+  end SliceSumParameters;
+
   model WhenIfArrayTarget "WhenArrayTarget, the array assigned in the branches of an if: d + 1 at 0.25, doubled at 0.75"
     discrete Real d[2](start = {3, 4}, each fixed = true);
     Real x(start = 0, fixed = true);
@@ -2807,6 +2922,91 @@ package ArrayPath
     end for;
     der(z) = tmax;
   end TableDrive;
+
+  model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
+    parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
+    parameter Real tq = 0.5;
+    parameter Real PInt[2](each fixed = false);
+    parameter Real scaFac = 4 / PInt[1];
+    parameter Real dp_pos = abs(6000 * scaFac ^ 2);
+    parameter Real k = if dp_pos > 1e-10 then 200 / sqrt(dp_pos) else 0;
+    Real x(start = 1, fixed = true);
+  initial equation
+    PInt = timeTableValue(tab, 1, fill(tq, 2), fill(1.0, 2), fill(1.0, 2));
+  equation
+    der(x) = -k * x;
+  end TableFreeParameters;
+
+  model TableOfTable "a table whose constructor reads a parameter another table's object gives (Buildings' ETS heat pump: its power table scaled by the capacity its heat flow table gives at the nominal temperatures): s = the time span of tab1 = 2, tab2 linear from 0 to s over [0, 1], der(x) = 2 t: x = 1 at t = 1"
+    parameter TimeTable tab1 = TimeTable("NoName", "NoName", [0, 0; 2, 1], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    parameter Real s = timeTableTmax(tab1);
+    parameter TimeTable tab2 = TimeTable("NoName", "NoName", [0, 0; 1, s], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = timeTableValue(tab2, 1, time, 1e60, 1e60);
+  end TableOfTable;
+
+  record CurvePeak
+    Real V_flow;
+    Real dp;
+  end CurvePeak;
+
+  function curvePeak "Buildings' Euler.getPeak: a record of a curve's largest end point (an if of its inputs: with symbolic ones one term)"
+    input Real V[:];
+    input Real dp[:];
+    output CurvePeak p;
+  algorithm
+    if V[end] > V[1] then
+      p := CurvePeak(V_flow = V[end], dp = dp[end]);
+    else
+      p := CurvePeak(V_flow = V[1], dp = dp[1]);
+    end if;
+  end curvePeak;
+
+  function curveSlope "Buildings' splineDerivatives: an error unless x increases"
+    input Real x[2];
+    output Real d;
+  algorithm
+    if x[2] <= x[1] then
+      assert(false, "x must be strictly increasing");
+    end if;
+    d := 1 / (x[2] - x[1]);
+  end curveSlope;
+
+  model ParameterLeft "a parameter on the left of an ordinary equation (MSL FluxTubes' mmf_PM.V_m = port_p.V_m - port_n.V_m): an equation of the system, not of the initialization; a = V + x = 1 + t, x(1) = 0.5 + 1 = 1.5 for y = integral of a"
+    parameter Real V = 1;
+    Real a;
+    Real x(start = 0, fixed = true);
+    Real y(start = 0, fixed = true);
+  equation
+    V = a - x;
+    der(x) = 1;
+    der(y) = a;
+  end ParameterLeft;
+  model CurveOfTable "a pump's curve case from a table's object (Buildings' FlowMachineInterface over the heat pump's tables): s = 2, curve = 1; the branches of curve 2 call curveSlope of {0, 0}, an error; pk = curvePeak(V, ...) an equation of the equation section (V non-structural, omc too); pk2 a record if-equation of a call (Buildings' peak_internal), its fields the call's by position; v = peak V_flow = 2, w = slope 0.5, d1 = 0.5, pk2.V_flow = 2: x = 5 at t = 1"
+    parameter TimeTable tab = TimeTable("NoName", "NoName", [0, 0; 2, 1], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    parameter Real s = timeTableTmax(tab);
+    parameter Real V[2] = {0, s};
+    parameter Integer curve = if s > 1 then 1 else 2;
+    parameter Real V2[2] = if curve == 2 then V else {0, 0};
+    parameter CurvePeak pk = curvePeak(V, {1, 2});
+    parameter CurvePeak pk2 = if curve == 1 then curvePeak(V, {1, 2}) else CurvePeak(V_flow = 0, dp = 0);
+    parameter Real v = pk.V_flow;
+    parameter Real w = if curve == 1 then curveSlope(V) else curveSlope(V2);
+    parameter Real d1(fixed = false);
+    parameter Real d2(fixed = false);
+    Real x(start = 0, fixed = true);
+  initial equation
+    if curve == 1 then
+      d1 = curveSlope(V);
+      d2 = 0;
+    else
+      d1 = 0;
+      d2 = curveSlope(V2);
+    end if;
+  equation
+    der(x) = v + w + d1 + pk2.V_flow;
+  end CurveOfTable;
 
   model TableRounded "a table's constant segments (-1, then 1 from t = 0.5) rounded by integer(floor()) (Buildings CDL RealToInteger of a TimeTable), its time events from an initial when as MSL CombiTimeTable's: k = -1 from the start, x = integral of k = 0 at t = 1"
     parameter TimeTable tableID = TimeTable("NoName", "NoName", [0, -1; 0.5, 1; 1, 1], 0.0, {2}, 3, 2, 0.0, 3, false, ",", 0);
@@ -3423,4 +3623,234 @@ package ArrayPath
     k = if tHigh[1] > 0 then (if b then 2 else 1) else 0;
     y = gain[Logic3.High] * x + k;
   end EnumSubscriptCluster;
+  model ElementLoopRange "a loop over a structural parameter of each element of nested component arrays (Buildings' SingleLayer nSta, here not a dimension, so the elements differ): w.lay.k = {1, 2, 1} for each w; der(T[i]) = -i T[i] for i <= k, else 0"
+    model L
+      parameter Integer k2 = 1;
+      parameter Boolean atSurface = false;
+      final parameter Integer k = max(k2, if atSurface then 2 else 1);
+      Real T[2](each start = 1, each fixed = true);
+    equation
+      for i in 1:k loop
+        der(T[i]) = -i * T[i];
+      end for;
+      for i in k + 1:2 loop
+        der(T[i]) = 0;
+      end for;
+    end L;
+    model W
+      L lay[3](k2 = {1, 1, 1}, atSurface = {false, true, false});
+    end W;
+    W w[2];
+  end ElementLoopRange;
+  model LocalIndexInlined "a function inlined whose local is an index into its array input (Buildings' smoothInterpolation, y[k1 - 1] with k1 := integer(x)): c[1] rate y[1] + y[2] = 3, c[2] rate 5"
+    function pick
+      input Real y[:];
+      input Real x;
+      output Real v;
+    protected
+      Integer k;
+    algorithm
+      k := integer(x);
+      v := y[k] + y[k + 1];
+    end pick;
+    model C
+      parameter Real s = 1.5;
+      parameter Real tab[4] = {1, 2, 3, 4};
+      Real z(start = 1, fixed = true);
+    equation
+      der(z) = -pick(tab, s) * z;
+    end C;
+    C c[2](s = {1.5, 2.5});
+  end LocalIndexInlined;
+  model EmptySumIndex "a sum over an empty range in an index (Buildings' MultiLayer, T[sum(layers.nSta[k] for k in 1:(i-1)) + j] = lay[i].T[j], its first layer): l[k].T = {lay[1].T[1], lay[2].T[1], lay[2].T[2]}, rates a, a, 2a"
+    model S
+      parameter Integer n;
+      parameter Real a;
+      Real T[n](each start = 1, each fixed = true);
+    equation
+      for j in 1:n loop
+        der(T[j]) = -a * j * T[j];
+      end for;
+    end S;
+    model L
+      parameter Integer nSta[2] = {1, 2};
+      parameter Real a = 1;
+      S lay[2](each n = 2, each a = a);
+      Real T[3];
+    equation
+      for i in 1:2 loop
+        for j in 1:nSta[i] loop
+          T[sum(nSta[k] for k in 1:(i - 1)) + j] = lay[i].T[j];
+        end for;
+      end for;
+    end L;
+    L l[2](a = {1, 2});
+  end EmptySumIndex;
+  model DependentRange "a for-range of an element's own parameter the backend does not fold, `for i in 1:s[$i1].n` (Buildings' SingleLayer in MultiLayer, `for i in 1:lay.nSta[$i2, $i1]`, Case600FF): s[k].u = {1, if n == 2 then 2 else 0}"
+    model S
+      parameter Integer m;
+      final parameter Integer n = max(m, 1);
+      Real T[2](each start = 1, each fixed = true);
+      Real u[2];
+    equation
+      for i in 1:n loop
+        u[i] = i;
+      end for;
+      for i in n + 1:2 loop
+        u[i] = 0;
+      end for;
+      for i in 1:2 loop
+        der(T[i]) = -u[i] * T[i];
+      end for;
+    end S;
+    S s[2](m = {1, 2});
+  end DependentRange;
+  model ReductionStart "a start reading a parameter whose binding sums over elements by an iterator, `R = sum(lay[i].R for i in 1:2)` (Buildings' MultiLayer, Case600FF's conExt layers' starts): c[k].x = R*exp(-t), R = 1.5, 0.75"
+    model Lay
+      parameter Real k;
+      parameter Real R = 1 / k;
+    end Lay;
+    model C
+      parameter Real k;
+      Lay lay[2](k = {k, 2 * k});
+      parameter Real R = sum(lay[i].R for i in 1:2);
+      Real x(start = R, fixed = true);
+    equation
+      der(x) = -x;
+    end C;
+    C c[2](k = {1, 2});
+  end ReductionStart;
+  model ReductionOverIterator "a reduction whose range reads the loop's iterator, the loop's range an element's own parameter (Buildings' SingleLayer, `for i in 2:nSta loop T[i] = ... sum(RNod[k] for k in 1:i - 1)`): s[k].T[i] = sum(r[1:i]) for i <= n, else 0"
+    model S
+      parameter Integer m;
+      final parameter Integer n = max(m, 1);
+      parameter Real r[3] = {1, 2, 3};
+      Real T[3];
+      Real z(start = 0, fixed = true);
+    equation
+      for i in 1:n loop
+        T[i] = sum(r[k] for k in 1:i);
+      end for;
+      for i in n + 1:3 loop
+        T[i] = 0;
+      end for;
+      der(z) = T[1];
+    end S;
+    S s[2](m = {2, 3});
+  end ReductionOverIterator;
+  model ComponentCall "a function's array result per component, from its component's fields (Buildings' window `radDat.traRef = getGlassTR(N, NSta, HEM, layer)` of conExtWinRad[k], Case600FF): c[1].y = {1, 2}, c[2].y = {3, 5}; der(x) = -y[2]*x"
+    function f
+      input Integer n;
+      input Real a[2];
+      output Real y[n];
+    algorithm
+      for i in 1:n loop
+        y[i] := a[1] * i + a[2];
+      end for;
+    end f;
+    model C
+      parameter Integer n = 2;
+      parameter Real a[2];
+      final parameter Real y[n] = f(n, a);
+      Real x(start = 1, fixed = true);
+    equation
+      der(x) = -y[2] * x;
+    end C;
+    C c[2](a = {{1, 0}, {2, 1}});
+  end ComponentCall;
+  model InitialDiscreteElements "an initial equation of a discrete element of a component array reading a variable (Buildings' Declination, `k = integer(modTimAux / lenWea) + 1` of the rolled bouConExtWin): at the start d[1].k = 2, d[2].k = 1, d[1].tNext = 4; both when-equations at time 0.5, then 3, 2, 6; d[1].z = sqrt(1.5) at the start"
+    model D
+      parameter Real len = 2;
+      Real t = time + 3.5;
+      Integer k;
+      discrete Real tNext;
+      Real z = sqrt(k - 0.5) "outside its domain at k's start, 0";
+    initial equation
+      k = integer(t / len) + 1;
+      tNext = k * len;
+    equation
+      when t > pre(tNext) then
+        k = integer(t / len) + 1;
+        tNext = k * len;
+      end when;
+    end D;
+    D d[2](len = {2, 4});
+  end InitialDiscreteElements;
+  model InitialDiscreteSolve "InitialDiscreteElements with a state's initial equation, whose solve fails before the initial algorithms run: x = 2, d[1].z = sqrt(1.5) at the start"
+    extends InitialDiscreteElements;
+    Real x;
+  initial equation
+    x = 2;
+  equation
+    der(x) = -x;
+  end InitialDiscreteSolve;
+  model InitialDiscreteSteady "a steady start reading a discrete variable the initial algorithms assign: x = e[1].k = 2 at the start"
+    model E
+      parameter Real len = 2;
+      Real t = time + 3.5;
+      Integer k;
+      discrete Real tNext;
+    initial equation
+      k = integer(t / len) + 1;
+      tNext = k * len;
+    equation
+      when t > pre(tNext) then
+        k = integer(t / len) + 1;
+        tNext = k * len;
+      end when;
+    end E;
+    E e[2](len = {2, 4});
+    Real x(start = 0);
+  initial equation
+    der(x) = 0;
+  equation
+    der(x) = e[1].k - x;
+  end InitialDiscreteSteady;
+  model InitialParameterSteady "a steady start reading a free parameter an initial algorithm assigns: x = q = 2 at the start"
+    parameter Real a[2] = {1, 1};
+    parameter Real q(fixed = false);
+    Real y[2](each start = 0, each fixed = true);
+    Real x(start = 0);
+  initial equation
+    der(x) = 0;
+  initial algorithm
+    q := a[1] + a[2] + y[1];
+  equation
+    der(x) = q - x;
+    der(y) = -a .* y;
+  end InitialParameterSteady;
+  model NestedFieldValue "an outer component array's field given to its inner components (`each final r = r`): the frontend keeps the outer's value without the inner dimension, `final o.i.r.k[2, 3] = {1.0, 2.0}` (Buildings' ZonedBorefields kFil, cooBor): o[j].i[m].r.k = j"
+    record R
+      parameter Real k;
+    end R;
+    model In
+      parameter R r;
+      Real x(start = 1, fixed = true);
+    equation
+      der(x) = -r.k * x;
+    end In;
+    model Out
+      parameter R r;
+      In i[3](each final r = r);
+    end Out;
+    Out o[2](r = {R(1), R(2)});
+  end NestedFieldValue;
+  model RecordCallField "a record parameter bound to an if-expression of record-valued calls (Buildings' Movers `powEu_internal = if curve == 1 then Euler.power(per.peak, pCur1) else ...`): its fields the call's elements; der(x) = -2x until 0.5, then -x: x(1) = exp(-1.5)"
+    record P
+      Real V[2];
+      Real k;
+    end P;
+    function f
+      input Real a;
+      output P p;
+    algorithm
+      p := P(V = {a, 2 * a}, k = 3 * a);
+    end f;
+    parameter Real a = 1;
+    P p;
+    Real x(start = 1, fixed = true);
+  equation
+    p = if time > 0.5 then f(a) else f(2 * a);
+    der(x) = -(p.V[2] + p.k) / 5 * x;
+  end RecordCallField;
 end ArrayPath;

@@ -87,7 +87,9 @@ function withIteratorExpressions(e::IR.Expression, values::Dict{Symbol, IR.Expre
     x isa IR.CREF || return (x, true)
     (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) && return (values[x.cref.name], false)
     IR.hasSubscripts(x.cref) || return (x, false)
-    local parts::Vector{IR.CrefPart} = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(withIteratorExpressions(s.exp, values)) : s
+    #= an index's and a slice's (`y[i:n]`) =#
+    local parts::Vector{IR.CrefPart} = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(withIteratorExpressions(s.exp, values)) :
+                                                                                  s isa IR.SLICE ? IR.SLICE(withIteratorExpressions(s.exp, values)) : s
                                                                for s in p.subscripts], p.ty) for p in x.cref.parts]
     return (IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), false)
   end

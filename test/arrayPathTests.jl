@@ -142,6 +142,85 @@ end
     @test _arrayPathTaken(cb)
     @test OMBackend.variableValues(OMBackend.resimulate(cb; tspan = (0.0, 1.0), parameters = Dict{String, Any}("lim" => 2.0)), "x")[end] ≈ 1.0 rtol = 1e-6
     @test_throws Exception OMBackend.resimulate(cb; tspan = (0.0, 1.0))
+    #= a call equation of a function with an output (0): made for its effects (its output was the condition: a TypeError
+       here, "assertion violated" on the scalarized path) =#
+    local co = _arrayPathTranslate("ArrayPath.CallWithOutput"; scalarized = false)
+    @test OMBackend.variableValues(OMBackend.simulate(co; tspan = (0.0, 1.0)), "x")[end] ≈ exp(-1) rtol = 1e-5
+    #= a subscript of mod() of Integers: an Int (it was a Float64: MethodError of _checkedIndex; CDL CalendarTime) =#
+    local ib = OMBackend.simulate(_arrayPathTranslate("ArrayPath.IndexByMod"; scalarized = false); tspan = (0.0, 2.5))
+    @test [ib(t; idxs = :y) for t in (0.5, 1.5, 2.5)] == [20.0, 30.0, 10.0]
+    #= a Boolean parameter of Strings calls on a String parameter (MSL tables' isCsvExt), used structurally: its value at
+       the build (it was computed at the start: the array path declined; Buildings' weather and table models). length:
+       the runtime's; findLast: written in MSL (its body here a stand-in, not called). fileName is structural then: an
+       override is refused (n read the new name while isCsv kept the old one's value). =#
+    local strings = Modelica"""
+    package Modelica package Utilities package Strings
+      function length
+        input String string; output Integer result;
+        external "C" result = ModelicaStrings_length(string);
+      end length;
+      function findLast
+        input String string; input String searchString; input Integer startIndex = 0; input Boolean caseSensitive = true;
+        output Integer index;
+      algorithm
+        index := 0;
+      end findLast;
+    end Strings; end Utilities; end Modelica;
+    model StringFold
+      parameter String fileName = "weather.csv";
+      parameter Boolean isCsv = Modelica.Utilities.Strings.findLast(fileName, ".CSV", caseSensitive = false) + 3 ==
+        Modelica.Utilities.Strings.length(fileName);
+      Real x(start = 1, fixed = true);
+      Real n;
+    equation
+      if isCsv then der(x) = -x; else der(x) = x; end if;
+      n = Modelica.Utilities.Strings.length(fileName);
+    end StringFold;
+    """
+    local sf = _translateProgram(strings, "StringFold"; scalarized = false)
+    @test _arrayPathTaken(sf)
+    @test OMBackend.variableValues(OMBackend.simulate(sf; tspan = (0.0, 1.0)), "x")[end] ≈ exp(-1) rtol = 1e-5
+    @test_throws ErrorException OMBackend.resimulate(sf; tspan = (0.0, 1.0), parameters = Dict{String, Any}("fileName" => "w.mos"))
+    #= a for-equation in a when-equation: unrolled (it was refused when lowered; Buildings' ZonedBorefields, CDL) =#
+    local fw = OMBackend.simulate(_arrayPathTranslate("ArrayPath.ForInWhen"; scalarized = false); tspan = (0.0, 2.5))
+    @test [fw(t; idxs = Symbol("k[$i]")) for t in (0.5, 2.5) for i in 1:3] == [0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+    #= an initial system solved at its start: no unknown moved (a table's input at its bound asserted; SystemDynamics) =#
+    local tb = OMBackend.simulate(_arrayPathTranslate("ArrayPath.InitAtTableBound"; scalarized = false); tspan = (0.0, 1.0))
+    @test sort(tb.u[end]) ≈ [2 * exp(-0.05), 4 * exp(-0.025)] rtol = 1e-5
+    #= a residual small unscaled but not zero is solved still: its row's Jacobian is as small (MSL SMEE_LoadDump) =#
+    local small = OMBackend.CodeGeneration.ArrayPreserveDE.scaledTrustRegionSolve((r, z) -> (r[1] = 1e-12 * (z[1] - 1); nothing), [0.0], [1.0])
+    @test small[1] && small[2][1] ≈ 1.0
+    #= a singular block's iterate: a row without a derivative at round-off (1.4e-14 against a row of scale 33:
+       Buildings Test4NodesFeeder BalancedStepUp.DD, NaN before) is consistent, one at 1e-6 is not =#
+    local apd::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local zj = apd._SPARSE.sparse([1], [1], [33.0], 2, 1)
+    @test apd._consistentResiduals([0.0, 1.4e-14], zj, [1.0], [1.0])
+    @test !apd._consistentResiduals([0.0, 1.0e-6], zj, [1.0], [1.0])
+    #= a relation's crossing at an event location's trial point the dense output put past the step's ends (a state 0
+       and 0.01 at them, -1e-12 between, a table's input asserted in [0, 1]; SystemDynamics World3): the state held
+       in the box of the ends =#
+    local cname = _arrayPathTranslate("ArrayPath.CrossingAtTableBound"; scalarized = false)
+    local csol = OMBackend.simulate(cname; tspan = (0.0, 1.0))
+    @test csol(0.3; idxs = :y) == 0 && csol(0.7; idxs = :y) == 1
+    local events::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local cinteg = events.DiffEqBase.init(csol.prob, OMBackend.Rodas5P(); dt = 0.1, adaptive = false)
+    events.DiffEqBase.step!(cinteg)
+    local cout = zeros(1)
+    events.conditions!(cout, [-1e-12], 0.05, cinteg)
+    @test cout[1] ≈ 0.05 atol = 1e-6
+    #= a hysteresis that switches back and forth at its crossing (no combination settles): its relations hover, it
+       switches at its upper limit and holds (reltol 1e-6: H 1e-10; stopped there before) =#
+    local hname = _arrayPathTranslate("ArrayPath.HoverHysteresis"; scalarized = false)
+    local hsol = OMBackend.simulate(hname; tspan = (0.0, 1.0), reltol = 1e-6, abstol = 1e-8)
+    @test OMBackend.SciMLBase.successful_retcode(hsol.retcode) && hsol.t[end] == 1.0
+    @test hsol(0.4; idxs = :y) == 0 && hsol(0.6; idxs = :y) == 1
+    #= an array of components whose algorithm assigns one array and reads another by a slice (Buildings
+       ThermalZones.Detailed's `roo.conExtWinRad[1].abs.coeAbsEx[1, 1, 1, :]`: "this read of an array an algorithm
+       section assigns", the array path declined) =#
+    local sname = _arrayPathTranslate("ArrayPath.AlgSiblingRead"; scalarized = false)
+    local ssol = OMBackend.simulate(sname; tspan = (0.0, 1.0))
+    @test ssol.prob.p isa OMBackend.CodeGeneration.ArrayPreserveDE.ArrayModelParameters
+    @test ssol(1.0; idxs = Symbol("c[2].y[2,3]")) ≈ 6.0 && ssol(0.5; idxs = Symbol("c[1].y[1,2]")) ≈ 1.0
     #= a sample interval that is not finite is refused (its ticks did not end) =#
     local se = _arrayPathTranslate("ArrayPath.SampleEquation"; scalarized = false)
     @test_throws ErrorException OMBackend.resimulate(se; tspan = (0.0, 1.0), parameters = Dict{String, Any}("samplePeriod" => Inf))
@@ -1228,6 +1307,14 @@ end DivideInLoop;
     generation.blockSolve!(varied, even!, zeros(1), zeros(2), zeros(1), nothing, 0.0, generation.NO_CROSSINGS, false, false)
     @test varied.failures == 0
     @test isapprox(varied.x, [5.0, 0.0]; atol = 1e-8)
+    #= a last solution from which no Newton converges (sqrt(y) - 1 at y = -4: its residual throws): from the start
+       values, as OpenModelica retries (Buildings HeatPumpDHWTank's valve loop: every step rejected, the run stopped) =#
+    local rooted! = (res, y, du, a, u, p, t, z, mode, fire) -> (res[1] = sqrt(y[1]) - 1.0; a[1] = y[1]; nothing)
+    local kept = generation.BlockSolver(generation._SPARSE.sparse(ones(1, 1)), [1], [0.5])
+    kept.y .= -4.0; kept.solved = true
+    generation.blockSolve!(kept, rooted!, zeros(1), zeros(1), zeros(1), nothing, 0.0, generation.NO_CROSSINGS, false, false)
+    @test kept.failures == 0
+    @test isapprox(kept.x[1], 1.0; atol = 1e-8)
   end
 
   @testset "A small loop stationary at its start values: varied as OpenModelica, no least-squares non-solution" begin
@@ -1552,6 +1639,84 @@ end DivideInLoop;
     local (se, ae, _) = _bothWays("ArrayPath.EnumSubscriptCluster", ["y", "k", "x"])
     @test isapprox(ae, [2 * exp(-1) + 2, 2.0, exp(-1)]; atol = 1e-5)
     @test maximum(abs.(se .- ae)) < 1e-5
+    #= `for i in 1:w[$i2].lay[$i1].k`: the range is constant at each element, the binding `w.lay.k = {1, 2, 1}`
+       shared by the elements of w (`addStructuralElements!`; was "a for-equation over a range that is not constant":
+       Buildings ThermalZones.Detailed's `1:lay.nSta`) =#
+    local (sl, al, _) = _bothWays("ArrayPath.ElementLoopRange", ["w[2].lay[2].T[2]", "w[1].lay[3].T[2]", "w[2].lay[1].T[1]"])
+    @test isapprox(al, [exp(-2), 1.0, exp(-1)]; atol = 1e-5)
+    @test maximum(abs.(sl .- al)) < 1e-5
+    #= a function inlined whose local is an index into its input, `y[k]` with `k := integer(x)`: the subscripts were
+       not substituted, the value read the local in the model ("unknown variable k1": Buildings' smoothInterpolation
+       in ThermalZones.Detailed; `substituteSubscripts`) =#
+    local (sk, ak, _) = _bothWays("ArrayPath.LocalIndexInlined", ["c[1].z", "c[2].z"])
+    @test isapprox(ak, [exp(-3), exp(-5)]; atol = 1e-5)
+    @test maximum(abs.(sk .- ak)) < 1e-5
+    #= a sum over an empty range in an index, the first layer's `T[sum(nSta[k] for k in 1:(i - 1)) + j]` (Buildings'
+       MultiLayer, Case600FF): the array code was declined ("a reduction over an empty range"; `_reductionIRx`) =#
+    local (se, ae, _) = _bothWays("ArrayPath.EmptySumIndex", ["l[1].T[1]", "l[1].T[3]", "l[2].T[3]"])
+    @test isapprox(ae, [exp(-1), exp(-2), exp(-4)]; atol = 1e-5)
+    @test maximum(abs.(se .- ae)) < 1e-5
+    #= a for-range of an element's own parameter, `for i in s[\$i1].n + 1:2` (Buildings' SingleLayer in MultiLayer,
+       `1:lay.nSta[\$i2, \$i1]`, Case600FF): the array code was declined ("for range"; `_dependentDomain`) =#
+    local (sd, ad, _) = _bothWays("ArrayPath.DependentRange", ["s[1].T[1]", "s[1].T[2]", "s[2].T[2]"])
+    @test isapprox(ad, [exp(-1), 1.0, exp(-2)]; atol = 1e-5)
+    @test maximum(abs.(sd .- ad)) < 1e-5
+    #= Case600FF's further steps (Buildings' MultiLayer, windows, Declination in rolled component arrays): =#
+    #= a start reading a parameter bound to a sum over elements by an iterator (`Evaluation.evaluate` of a reduction) =#
+    local (srs, ars, _) = _bothWays("ArrayPath.ReductionStart", ["c[1].x", "c[2].x"])
+    @test isapprox(ars, [1.5, 0.75] .* exp(-1); atol = 1e-5)
+    @test maximum(abs.(srs .- ars)) < 1e-5
+    #= a reduction whose range reads the loop's iterator, the loop over an element's own range (unrolled per group) =#
+    local (sro, aro, _) = _bothWays("ArrayPath.ReductionOverIterator", ["s[1].T[2]", "s[1].T[3]", "s[2].T[3]"])
+    @test isapprox(aro, [3.0, 0.0, 6.0]; atol = 1e-8)
+    @test maximum(abs.(sro .- aro)) < 1e-8
+    #= a function's array result per component from its component's fields (`:components`); its binding's code runs
+       when a field changes: the call with all components' arrays ("no method matching zeros") =#
+    local (scc, acc, _) = _bothWays("ArrayPath.ComponentCall", ["c[1].x", "c[2].x"])
+    @test isapprox(acc, [exp(-2), exp(-5)]; atol = 1e-5)
+    @test maximum(abs.(scc .- acc)) < 1e-5
+    local rcc = OMBackend.resimulate(OMBackend.canonicalName("ArrayPath.ComponentCall"); tspan = (0.0, 1.0),
+                                     parameters = Dict{String, Any}("c[1].a[1]" => 3.0))
+    @test isapprox(_values(rcc, ["c[1].x", "c[2].x"]), [exp(-6), exp(-5)]; atol = 1e-5)
+    #= an initial equation of a discrete element in a for-equation, an initial assignment (`_initialElementAssignment`):
+       2, 1, 4 at the start (omc), 3, 2, 6 after the when-equations at 0.5 =#
+    local (sid, aid, solid) = _bothWays("ArrayPath.InitialDiscreteElements", ["d[1].k", "d[2].k", "d[1].tNext"])
+    @test [OMBackend.variableValues(solid, v)[1] for v in ["d[1].k", "d[2].k", "d[1].tNext"]] == [2.0, 1.0, 4.0]
+    #= z = sqrt(k - 0.5) fails while k is at its start 0; the initial algorithms run again with k assigned =#
+    @test OMBackend.variableValues(solid, "d[1].z")[1] ≈ sqrt(1.5)
+    #= with a state's initial equation: the solve fails first; the initial algorithms run, then the solve again =#
+    local nsolve = _arrayPathTranslate("ArrayPath.InitialDiscreteSolve"; scalarized = false)
+    @test _arrayPathTaken(nsolve)
+    local solsolve = OMBackend.simulate(nsolve; tspan = (0.0, 1.0))
+    @test solsolve.retcode == ReturnCode.Success
+    @test [OMBackend.variableValues(solsolve, v)[1] for v in ["x", "d[1].k", "d[1].z"]] ≈ [2.0, 2.0, sqrt(1.5)]
+    #= a steady start (der(x) = 0) reading e[1].k, which the initial algorithms assign =#
+    local nsteady = _arrayPathTranslate("ArrayPath.InitialDiscreteSteady"; scalarized = false)
+    @test _arrayPathTaken(nsteady)
+    local solsteady = OMBackend.simulate(nsteady; tspan = (0.0, 1.0))
+    @test [OMBackend.variableValues(solsteady, v)[1] for v in ["x", "e[1].k"]] ≈ [2.0, 2.0]
+    #= the same for a free parameter an initial algorithm assigns (q := a[1] + a[2] + y[1]) =#
+    local nparam = _arrayPathTranslate("ArrayPath.InitialParameterSteady"; scalarized = false)
+    @test _arrayPathTaken(nparam)
+    local solparam = OMBackend.simulate(nparam; tspan = (0.0, 1.0))
+    @test [OMBackend.variableValues(solparam, v)[1] for v in ["x", "q"]] ≈ [2.0, 2.0]
+    @test aid == [3.0, 2.0, 6.0]
+    @test sid == aid
+    #= an outer component array's field given to its inner components: the element view (the backend's scalarization)
+       takes the outer's value for each inner component (`NestedValue`; Buildings' ZonedBorefields kFil, cooBor:
+       "an attribute of dimensions [2], the variable's [2, 6]" before) =#
+    _ARRAY_PATH_SCODE[] === nothing && (_ARRAY_PATH_SCODE[] = OMFrontend.translateToSCode(OMFrontend.parseFile(ARRAY_PATH_FILE)))
+    local (fnv, cnv) = OMFrontend.instantiateSCodeToFM("ArrayPath.NestedFieldValue", _ARRAY_PATH_SCODE[]; scalarize = false)
+    local nested = OMBackend.Passes.IndexReduction.scalarizeArrays(OMBackend.Passes.runPassesKeepingArrays!(
+      OMBackend.lowerFlatModel(fnv; functions = OMFrontend.cacheToFunctionList(cnv)))).model
+    @test [OMBackend.OMJLIR.toString(v.binding) for v in nested.variables if occursin(r"^o\[\d\]\.i\[3\]\.r\.k$", string(v.name))] ==
+          ["1.0", "2.0"]
+    #= a record equation of an if-expression of record-valued calls (Buildings' Movers `powEu_internal = if curve == 1
+       then Euler.power(...) else ...`): each field the record element of each call ("the field V of this record
+       expression (CALL)" before). The scalarizing path stops later (an array field in an if-equation's branch) =#
+    local rcf = _arrayPathTranslate("ArrayPath.RecordCallField"; scalarized = false)
+    @test _arrayPathTaken(rcf)
+    @test only(_values(OMBackend.simulate(rcf; tspan = (0.0, 1.0)), ["x"])) ≈ exp(-1.5) atol = 1e-6
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin
@@ -1867,6 +2032,20 @@ end DivideInLoop;
         OMBackend.simulate(name; tspan = (0.0, T))
       @test sol.retcode == ReturnCode.Success
       @test _values(sol, names) ≈ expected atol = 1e-9
+    end
+  end
+
+  @testset "Scalarized by the backend: a slice by a for-equation's iterator" begin
+    #= `sum(u[i:3])` in a for-equation, the array form off: the element view replaced the iterator in index
+       subscripts only, `u[i:3]` kept `i` free (3 reference violations) =#
+    withenv("OMBACKEND_ARRAY_INDEX_REDUCTION" => "false") do
+      local name::String = _arrayPathTranslate("ArrayPath.SliceSumByIterator"; scalarized = false)
+      @test name in OMBackend.BACKEND_SCALARIZED_MODELS
+      @test _values(OMBackend.simulate(name; tspan = (0.0, 1.0)), ["x[1]", "x[2]", "x[3]"]) ≈ [3.0, 2.5, 1.5] atol = 1e-6
+      #= a parameter's `sum(mUni[1:n])`: the constant parameters folded the elements of mUni, not the slice, which
+         read the dropped element (UndefVarError `dis[1]_mUni[1]`; Buildings' SeriesConstantFlow) =#
+      local sums::String = _arrayPathTranslate("ArrayPath.SliceSumParameters"; scalarized = false)
+      @test _values(OMBackend.simulate(sums; tspan = (0.0, 1.0)), ["dis[1].x[1]", "dis[2].x[1]"]) ≈ [6.0, 4.0] .* (1 - exp(-1)) atol = 1e-6
     end
   end
 
@@ -4684,6 +4863,49 @@ end DivideInLoop;
       OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
     @test [OMBackend.OMJLIR.toString(scalar.variables[Symbol("r.v[", k, "].b.rho")].binding) for k in 1:2] ==
           ["RecordParameter.dens(r.v[1].b.state)", "RecordParameter.dens(r.v[2].b.state)"]
+  end
+
+  #= The same in a 2-D component array inside a component array (Buildings' discretized coils, `hexReg[2].ele[1, 3]`:
+     `rho1_nominal = Medium1.density(sta1_nominal)`): the binding's `reg.ele.sta` has its part `reg` typed unknown,
+     so its parts gave [1, 3] of the [2, 1, 3] its fields have; `reg[i].ele.sta` read every `ele`'s record
+     (UndefVarError `hex_hexReg[1]_ele[1][1]_sta1_nominal`). =#
+  @testset "A 2-D component array's parameter of a call of its record parameter" begin
+    local gridRecord = Modelica"""
+      package GridRecord
+        record State
+          Real p;
+          Real T;
+        end State;
+        function density
+          input State s;
+          output Real d;
+        algorithm
+          d := s.p / (287 * s.T);
+        end density;
+        model Elem
+          parameter Real T0 = 300;
+          parameter State sta = State(p = 1e5, T = T0);
+          parameter Real rho = density(sta);
+          Real x(start = 1, fixed = true);
+        equation
+          der(x) = -rho * x;
+        end Elem;
+        model Reg
+          parameter Real T0 = 300;
+          Elem ele[1, 3](each T0 = T0);
+        end Reg;
+        model Coil
+          Reg reg[2](T0 = {300, 330});
+        end Coil;
+      end GridRecord;
+    """
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("GridRecord.Coil", OMFrontend.translateToSCode(gridRecord);
+                                                        scalarize = false)
+    local scalar = OMBackend.Passes.IndexReduction.scalarizeModel(
+      OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache)))
+    @test [OMBackend.OMJLIR.toString(scalar.variables[Symbol("reg[", i, "].ele[1,", j, "].rho")].binding)
+           for i in 1:2 for j in 1:3] ==
+          ["GridRecord.density(reg[$i].ele[1,$j].sta)" for i in 1:2 for j in 1:3]
   end
 
   #= Two initial assignments in a cycle of what they reach (`_initAlgPlan`): `tNext = k * len` reaches m through

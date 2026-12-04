@@ -375,8 +375,8 @@ function withIterators(e::IR.Expression, values::Dict{Symbol, Int})::IR.Expressi
     (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
       return (IR.INTEGER(values[x.cref.name]), false)
     IR.hasSubscripts(x.cref) || return (x, false)
-    local parts = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
-                                                               for s in p.subscripts], p.ty) for p in x.cref.parts]
+    local parts = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
+                              for p in x.cref.parts]
     return (IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), false)
   end
 end
@@ -444,6 +444,13 @@ function derivativeOf(e::IR.CALL, seeds::Seeds)::IR.Expression
   n === :noEvent && return builtin(:noEvent, da())
   n === :smooth && return differentiate(args[2], seeds)
   n === :homotopy && return da()
+  if n in (:min, :max) && length(args) == 1
+    #= of an array, max({a, b, c}), as max(max(a, b), c) (Buildings' borefield; its args[2] was a BoundsError and the
+       model left its arrays) =#
+    a isa IR.ARRAY && !isempty(a.elements) && !any(x -> x isa IR.ARRAY, a.elements) ||
+      throw(NotHandled("the derivative of $(n) of a $(nameof(typeof(a)))"))
+    return differentiate(foldl((x, y) -> builtin(n, x, y), a.elements), seeds)
+  end
   if n in (:min, :max)
     #= the branch by noEvent: no new zero crossing, the derivative jumps where the operands cross =#
     local (b, db) = (args[2], differentiate(args[2], seeds))

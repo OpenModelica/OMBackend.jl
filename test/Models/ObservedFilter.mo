@@ -54,4 +54,23 @@ package ObservedFilter "Observed equations kept for an observed filter (performS
     der(x) = if up then 2 else 1;
     y = 2 * x;
   end ClusterOfConstantObserved;
+  model UnreadParameterArray "a parameter no equation reads, named by the filter, on the array path (Buildings HeatPumpDHWTank's heaPum.COP_nominal: its value taken into the binding that read it)"
+    parameter Real k = 2.3;
+    parameter Real a = 1;
+    Real x[2](each start = 1, each fixed = true);
+  equation
+    der(x) = -a * x;
+  end UnreadParameterArray;
+  model AliasOfFrozen "Tp pinned to 300 once k = 0 is folded, after the alias elimination made Tp and Ts aliases of Tv: the frozen-state pass eliminates Tv (Buildings ControlVolumeCondensation's volDyn.T, an alias of heaFlo.port_a.T = tsat(p)); read with an observed filter that names Ts only"
+    parameter Real k = 0;
+    Real x(start = 1, fixed = true);
+    Real Tp;
+    Real Ts;
+    Real Tv;
+  equation
+    Tp = 300 + k * x;
+    Ts = Tp;
+    Tv = Ts;
+    der(x) = -0.01 * (Tv - 299) * x;
+  end AliasOfFrozen;
 end ObservedFilter;

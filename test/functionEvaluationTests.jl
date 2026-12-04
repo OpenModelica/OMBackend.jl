@@ -56,3 +56,15 @@ import OMBackend
                                               SC.ASSIGN(var(:y), m12, src)], nothing)
   @test values(q, Any[SC.UNKNOWN])[1] === SC.UNKNOWN
 end
+
+@testset "A function's declarations after the ones they read" begin
+  #= `output Real[nPoi] eta = zeros(nPoi); protected constant Integer nPoi = 9`: the output declared after nPoi, the
+     other variables as declared (Buildings' motorEfficiencyCurve: UndefVarError `nPoi`) =#
+  local SC = OMBackend.SimCode
+  local IR = OMBackend.OMJLIR
+  local fv = (n::Symbol, default) -> SC.FunctionVariable(String(n), SC.TYPE_REAL(), SC.Exp[], default, Pair{String, SC.Exp}[], IR.ComponentRef(n))
+  local nPoi = SC.EXP_CREF(SC.SimCref(:nPoi, Int[], IR.ComponentRef(:nPoi)), SC.TYPE_INTEGER())
+  local order = (outs, locs) -> [v.name for (v, _) in OMBackend.CodeGeneration.AlgorithmicCodeGeneration._declarationOrder(outs, locs)]
+  @test order([fv(:eta, nPoi), fv(:y, nothing)], [fv(:nPoi, SC.ICONST(9)), fv(:w, nothing)]) == ["nPoi", "eta", "y", "w"]
+  @test order([fv(:y, nothing)], [fv(:nPoi, SC.ICONST(9)), fv(:w, nPoi)]) == ["y", "nPoi", "w"]
+end

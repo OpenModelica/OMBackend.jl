@@ -96,11 +96,15 @@ const ASSERTION_ERROR = IR.ENUM_LITERAL(IR.T_ENUMERATION(:AssertionLevel, [:erro
 A call of a Modelica function for its effects in an equation section (MSL Fluid's
 checkBoundary, a print): an assert whose condition is the call, run where the asserts are
 checked (after the initialization and after each step), its message the function's name (as
-the previous backend had it). A built-in's call is not supported.
+the previous backend had it). A built-in's call is not supported. The call is typed as one
+without a result (`T_NORETCALL`), also for a function with outputs (Buildings'
+`warnIfPerformanceOutOfBounds` returns an Integer): the outputs are dropped, the call is not a
+condition.
 """
 function callEquation(call::IR.Expression, source::IR.Source)::IR.Equation
   (call isa IR.CALL && !call.attributes.builtin) || unsupported("this builtin call as an equation", IR.toString(call))
-  return IR.ASSERT_EQUATION(call, IR.STRING(replace(String(call.name), "." => "_")), ASSERTION_ERROR, source)
+  local effect = call.ty isa IR.T_NORETCALL ? call : IR.CALL(call.name, call.arguments, IR.T_NORETCALL(), call.attributes)
+  return IR.ASSERT_EQUATION(effect, IR.STRING(replace(String(call.name), "." => "_")), ASSERTION_ERROR, source)
 end
 
 "The number of equations of a record equation: one per field (`expandEquations` indexes them so), per element of an array of records."

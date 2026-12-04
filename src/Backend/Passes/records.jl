@@ -402,5 +402,12 @@ function fieldExpression(e::IR.Expression, name::Symbol, ty::IR.ModelicaType)::I
     local parts::Union{Nothing, NTuple{2, IR.Expression}} = complexParts(e)
     parts === nothing || return name === :re ? parts[1] : parts[2]
   end
+  #= of a call of a record-valued function (Buildings' Movers: `powEu = Euler.power(per.peak, pCur1)`, its V_flow):
+     the record element of the call =#
+  if e isa IR.CALL
+    local rty::IR.ModelicaType = IR.typeOf(e)
+    local k::Union{Nothing, Int} = rty isa IR.T_RECORD ? findfirst(f -> f.name === name, rty.fields) : nothing
+    k === nothing || return IR.RECORD_ELEMENT(e, k, name, ty)
+  end
   unsupported("the field $(name) of this record expression ($(nameof(typeof(e))))", IR.toString(e))
 end

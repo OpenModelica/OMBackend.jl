@@ -94,6 +94,8 @@ first) and counters (residual evaluations, Jacobians, failed solves).
 `held`: of a linear loop, the discrete state at its last Jacobian (`_holdDiscretes!`), which its kept factors are for.
 `nominal`: the iteration variables' nominal values (1 without the attribute), the scale of the differences, the steps
 and the varied starts below 1 in size: as in OpenModelica's solvers, max(nominal, |x|) where the scale was max(1, |x|).
+`start`: the start values (the guess the solver was made with), the last guess where none from the last solution
+converges.
 """
 mutable struct BlockSolver
   const groups::Vector{Vector{Int}}
@@ -114,6 +116,7 @@ mutable struct BlockSolver
   const h::Vector{Float64}
   const held::Vector{Float64}
   const nominal::Vector{Float64}
+  const start::Vector{Float64}
   solved::Bool
   rsolved::Float64
   residuals::Int
@@ -130,7 +133,7 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
   local c::BlockSolver = BlockSolver(Vector{Int}[copy(g) for g in s.groups], copy(s.J), s.dense, s.linear, copy(s.factors), copy(s.pivots),
                                      nothing, s.dense && s.factored, s.rankDeficient, copy(s.y), copy(s.x), copy(s.r),
                                      copy(s.rp), copy(s.xp),
-                                     copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), s.solved, s.rsolved,
+                                     copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), copy(s.start), s.solved, s.rsolved,
                                      s.residuals, s.jacobians,
                                      s.failures)
   dict[s] = c
@@ -146,7 +149,7 @@ function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vec
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),
-                     Float64[], copy(nominal), false, -1.0, 0, 0, 0)
+                     Float64[], copy(nominal), copy(guess), false, -1.0, 0, 0, 0)
 end
 
 "A solve without parameters (the solver's own tests): its residuals read no discrete state (`_holdDiscretes!`)."
@@ -225,6 +228,16 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     s.x .= s.y
     ok = _blockAttempt!(s, residual!, args, :damped)
   end
+  if !(ok && !s.rankDeficient) && s.solved
+    #= the last solution a guess from which no Newton converges (Buildings HeatPumpDHWTank: the tank's valve loop,
+       its pressures 303359 from the last solution, 300132 from the start values; the run stopped, every step
+       rejected): from the start values, as OpenModelica's solvers retry =#
+    for kind in (:full, :damped)
+      s.x .= s.start
+      ok = _blockAttempt!(s, residual!, args, kind)
+      (ok && !s.rankDeficient) && break
+    end
+  end
   if !(ok && !s.rankDeficient) && !s.solved
     #= start values at which the residuals are stationary in an unknown (a MOSFET's current at a drain-source
        voltage of zero is even in it: the Jacobian's column is zero and no step leaves the point; MSL Spice3 Nand,
@@ -283,8 +296,10 @@ _consistentIterate(s::BlockSolver)::Bool = _consistentResiduals(s.r, s.J, s.x, s
 
 Whether the residuals `r` at the iterate `x` are zero to round-off: each within 1e-8 of what the row's terms move by
 over the unknowns' size (its Jacobian row's entries times the unknowns, at least their nominal values); a row without
-a derivative has to be zero. The test of an iterate of least-norm steps (a singular Jacobian), whose step goes to zero
-where the residuals are only stationary: `blockSolve!`'s (`_consistentIterate`) and `loopFamilySolve!`'s.
+a derivative within `ZERO_ROW_ROUNDOFF` of the largest row's (Buildings Test4NodesFeeder BalancedStepUp.DD: a
+delta-delta transformer's current balance, its row without a derivative at 1.4e-14 against rows of 33, was NaN at
+every step). The test of an iterate of least-norm steps (a singular Jacobian), whose step goes to zero where the
+residuals are only stationary: `blockSolve!`'s (`_consistentIterate`) and `loopFamilySolve!`'s.
 """
 function _consistentResiduals(r::Vector{Float64}, J::_SPARSE.SparseMatrixCSC{Float64, Int}, x::Vector{Float64},
                               nominal::AbstractVector{Float64})::Bool
@@ -292,20 +307,26 @@ function _consistentResiduals(r::Vector{Float64}, J::_SPARSE.SparseMatrixCSC{Flo
   for j in axes(J, 2), k in _SPARSE.nzrange(J, j)
     scale[J.rowval[k]] += abs(J.nzval[k]) * max(nominal[j], abs(x[j]))
   end
-  return all(i::Int -> isfinite(r[i]) && abs(r[i]) <= 1.0e-8 * scale[i], eachindex(r))
+  return _withinRoundoff(r, scale)
 end
 
 "`_consistentResiduals` of a dense Jacobian (a loop family's, `loopFamilySolve!`)."
 function _consistentResiduals(r::Vector{Float64}, J::Matrix{Float64}, x::Vector{Float64},
                               nominal::AbstractVector{Float64})::Bool
-  for i in eachindex(r)
-    local scale::Float64 = 0.0
-    for j in axes(J, 2)
-      scale += abs(J[i, j]) * max(nominal[j], abs(x[j]))
-    end
-    (isfinite(r[i]) && abs(r[i]) <= 1.0e-8 * scale) || return false
+  local scale::Vector{Float64} = zeros(length(r))
+  for j in axes(J, 2), i in eachindex(r)
+    scale[i] += abs(J[i, j]) * max(nominal[j], abs(x[j]))
   end
-  return true
+  return _withinRoundoff(r, scale)
+end
+
+"A row without a derivative's residual, relative to the largest row's scale, that is round-off (`_consistentResiduals`)."
+const ZERO_ROW_ROUNDOFF = 1.0e-12
+
+"Whether each residual `r[i]` is within 1e-8 of its row's `scale[i]`, a row of scale 0 within `ZERO_ROW_ROUNDOFF` of the largest."
+function _withinRoundoff(r::Vector{Float64}, scale::Vector{Float64})::Bool
+  local floor::Float64 = ZERO_ROW_ROUNDOFF * maximum(scale; init = 0.0)
+  return all(i::Int -> isfinite(r[i]) && abs(r[i]) <= max(1.0e-8 * scale[i], floor), eachindex(r))
 end
 
 """

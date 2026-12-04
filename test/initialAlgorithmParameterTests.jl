@@ -33,6 +33,16 @@ end
   @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-200 / sqrt(6000)) rtol = 1e-6
 end
 
+@testset "Free parameters from calls on external objects" begin
+  #= PInt[i] (fixed = false) is a table's value: the initialization computes it, not the build =#
+  local file = joinpath(@__DIR__, "Models", "ArrayPath.mo")
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableFreeParameters",
+                                                      OMFrontend.translateToSCode(OMFrontend.parseFile(file)); scalarize = true)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  local sol = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableFreeParameters"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-200 / sqrt(6000)) rtol = 1e-5
+end
+
 @testset "An external object in the early initial pass" begin
   #= The table's initial when (MSL CombiTimeTable's next time event) reads its tableID: read as its start 0.0, the C
      call threw and the pass gave no values, so the step of integer(floor(u + 0.5)) started at 0 for -1 (Buildings
@@ -68,4 +78,26 @@ end
   OMBackend.translate(fmP; functionList = OMFrontend.cacheToFunctionList(cacheP))
   local solP = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TablePeriodic"); tspan = (0.0, 1.0), saveat = 0.125)
   @test OMBackend.variableValues(solP, "u") ≈ [t <= 0.5 ? 2t : 2 - 2t for t in solP.t] atol = 1e-12
+  #= A table's constructor reads a parameter another table's object gives: that object, then the parameter, then the
+     table (Buildings' ETS heat pump: UndefVarError at module load). x(1) = 1. =#
+  local (fmT, cacheT) = OMFrontend.instantiateSCodeToFM("ArrayPath.TableOfTable",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmT; functionList = OMFrontend.cacheToFunctionList(cacheT))
+  local solT = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.TableOfTable"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(solT, "x")[end] ≈ 1.0 rtol = 1e-4
+  #= A pump's curve case from a table's object (Buildings' FlowMachineInterface over the ETS heat pump's tables): the
+     record parameter's equation in the equation section an initial equation; the branches not taken (curveSlope of
+     {0, 0}, an error) not called in a binding or an initial if-equation; a record if-equation of a call (Buildings'
+     peak_internal = if ... then Euler.getPeak(...) else ...) its fields the call's outputs by position. x(1) = 5. =#
+  local (fmC, cacheC) = OMFrontend.instantiateSCodeToFM("ArrayPath.CurveOfTable",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmC; functionList = OMFrontend.cacheToFunctionList(cacheC))
+  local solC = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.CurveOfTable"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(solC, "x")[end] ≈ 5.0 rtol = 1e-4
+  #= A parameter on the left of an ordinary equation stays in the system (MSL FluxTubes, DrumBoiler). y(1) = 1.5. =#
+  local (fmL, cacheL) = OMFrontend.instantiateSCodeToFM("ArrayPath.ParameterLeft",
+                                                        OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fmL; functionList = OMFrontend.cacheToFunctionList(cacheL))
+  local solL = OMBackend.simulate(OMBackend.canonicalName("ArrayPath.ParameterLeft"); tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(solL, "y")[end] ≈ 1.5 rtol = 1e-4
 end

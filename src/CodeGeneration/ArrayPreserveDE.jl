@@ -495,7 +495,7 @@ mutable struct ArrayModelParameters{C <: ArrayModelCode}
   const wnew::Vector{Bool}           #= when-conditions of the current pass, before the bodies run =#
   const dlog::Vector{Tuple{Float64, Vector{Float64}}}   #= from each event on: discrete values, then relations and event-function values =#
   const evv::Vector{Float64}         #= values of the event-generating functions (_evfn), by relation number =#
-  const hyst::Vector{Float64}        #= [H]: the relations' hysteresis (_rel); 0 (literal relations) while initializing =#
+  const hyst::Vector{Float64}        #= [H, band of relation 1, ...]: the relations' hysteresis (_rel); H 0 (literal relations) while initializing; a band 1 (H), `_HOVER_BAND` where the relation hovers (`_hover!`) =#
   const tend::Vector{Float64}        #= [stop time]: a solution read there gives the final values (_dlogIndex) =#
   const homotopy::Vector{Float64}    #= [λ] of homotopy(): 1 (actual) but in the continuation (homotopyStart!) =#
   const abuf::Vector{Float64}        #= the algebraic variables of a right-hand side evaluated on Float64 (RHS!): no buffer per call =#
@@ -1402,8 +1402,50 @@ literal value at an exact zero the same way, `_update!`; a true relation is not 
 would chatter). With H = 0 (initialization) it is evaluated literally.
 """
 _finiteAbs(x) = (local v = abs(float(x)); v < 1.0e300 ? v : 0.0)   #= as Float64: abs(typemin(Int)) stays negative =#
-@inline _rel(z, p, mode::Bool, k::Int, x, y, op) =
-  _relationAt(z, p, mode, k, x, y, op, p.hyst[1] == 0, p.hyst[1] * (1 + max(_finiteAbs(x), _finiteAbs(y))))
+@inline function _rel(z, p, mode::Bool, k::Int, x, y, op)
+  local hyst::Vector{Float64} = p.hyst
+  local scale::Float64 = 1 + max(_finiteAbs(x), _finiteAbs(y))
+  local band::Float64 = length(hyst) > k ? @inbounds(hyst[k + 1]) : 1.0
+  band == 1.0 || (band = _leaveHover!(p, k, x, y, op, hyst[1] * scale))
+  return _relationAt(z, p, mode, k, x, y, op, hyst[1] == 0, hyst[1] * band * scale)
+end
+
+"""
+The band of a relation's hysteresis, relative to H, where it hovers on its boundary: an event iteration in which it
+switched back and forth and no combination of the relations gave itself back (`_hover!`).
+"""
+const _HOVER_BAND = 1.0e4
+
+"""
+    _hover!(p, slots) -> Bool
+
+The relations `slots` hover: their hysteresis band `_HOVER_BAND` times H, so that each keeps its value until its
+crossing function leaves the band (`_leaveHover!`). The array path's form of the scalarized path's `_hover!`
+(discreteClusters.jl). Buildings VDI6007 TestCase11: MSL Hysteresis `u > uHigh` (uHigh = 1e-7) on a PI output that a
+switch of the hysteresis' own output moves from 2.2e-7 (heating) to -1.19e-7 (cooling, below uLow = -1e-7): no
+combination settles. Whether any band changed (none where H is 0 or they hover already).
+"""
+function _hover!(p, slots::Vector{Int})::Bool
+  local hyst::Vector{Float64} = p.hyst
+  local changed::Bool = false
+  for k::Int in slots
+    (hyst[1] > 0 && length(hyst) > k && hyst[k + 1] == 1.0) || continue
+    hyst[k + 1] = _HOVER_BAND
+    changed = true
+  end
+  return changed
+end
+
+"""
+The band of hovering relation `k` (`_hover!`): H again (1) where its crossing function is past the whole band on its
+own side (`Hs`: H scaled by its operands), as the scalarized path's `_shiftCrossings!`.
+"""
+@noinline function _leaveHover!(p, k::Int, x, y, op, Hs::Float64)::Float64
+  local zc = (op === (>) || op === (>=)) ? float(y) - float(x) : float(x) - float(y)
+  (p.rel[k] ? -zc : zc) > _HOVER_BAND * Hs || return p.hyst[k + 1]
+  p.hyst[k + 1] = 1.0
+  return 1.0
+end
 
 """
 A relation of `time` and an expression that changes only at events (`time > 0.6`, `time < T0 + Trising` with T0
@@ -1534,6 +1576,18 @@ end
   (1 <= i <= length(t)) || _subscriptError(Int(i), length(t), "the literals of an enumeration")
   return @inbounds t[i]
 end
+
+"""
+A subscript computed as a Real (`mod`, `div` and `integer()` are lowered by floor/trunc, a Float64; Buildings' CDL
+CalendarTime and the occupancy predictors read `days[mod(i, n) + 1]`): its Int. A value that is no integer (NaN, a
+fraction) is an error.
+"""
+@inline _intSubscript(x::Real)::Int = isinteger(x) ? Int(x) : _nonIntegerSubscript(x)
+@noinline _nonIntegerSubscript(x::Real) = throw(ArgumentError("a subscript of value $(x), not an integer"))
+@inline _checkedSubscript(i::Real, n::Int, name::String)::Int = _checkedSubscript(_intSubscript(i), n, name)
+@inline _checkedIndex(a::AbstractArray, i::Vararg{Real, N}) where {N} = _checkedIndex(a, map(_intSubscript, i)...)
+@inline _checkedIndex(t::Tuple, i::Real) = _checkedIndex(t, _intSubscript(i))
+@inline _checkedAssign!(a::AbstractArray, v, i::Vararg{Real, N}) where {N} = _checkedAssign!(a, v, map(_intSubscript, i)...)
 
 "`a[i...] = v` with subscripts computed from variable values, checked."
 @inline function _checkedAssign!(a::AbstractArray, v, i::Vararg{Integer, N}) where {N}
@@ -3347,11 +3401,19 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                 for nm in sort!(collect(paramAlgOuts))
                                 if nm in g.freeParams && haskey(layoutOf, nm) && !(g.params[nm] isa AbstractArray)]
   #= the initial algorithms in their order; before one that reads what the equations compute from an earlier one's
-     assignments (`_initAlgPlan`), the equations again, with the parameters assigned so far =#
+     assignments (`_initAlgPlan`), the equations again, with the parameters assigned so far. The first pass notes an
+     error there and goes on (what the algorithms assign is still at its start); the second pass rethrows it. =#
   local initAlgCode = Any[]
   for (k::Int, body::Any) in enumerate(initAlgBody)
     initAlgRefresh[k] &&
-      push!(initAlgCode, Expr(:block, initAlgWriteBack..., :(equations!(du, a, u, p, t, $(NO_CROSSINGS), true))))
+      push!(initAlgCode, Expr(:block, initAlgWriteBack..., quote
+        try
+          equations!(du, a, u, p, t, $(NO_CROSSINGS), true)
+        catch err
+          (guarded && err isa OMBackend.CodeGeneration._RHS_STEP_ERRORS) || rethrow()
+          refreshFailed = true
+        end
+      end))
     push!(initAlgCode, body)
   end
   local paramLocals = Any[]
@@ -3504,7 +3566,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= the ones the translation knew nothing of (a scalar, or a whole call's result): a parameter with a value computed
        without them (an if-branch not taken) =#
     const START_OPAQUE = Set{Symbol}($(Symbol[g.paramSyms[nm] for nm in g.startComputed
-                                              if haskey(g.paramSyms, nm) && get(bindingKinds, nm, :none) in (:scalar, :each, :value)]))
+                                              if haskey(g.paramSyms, nm) && get(bindingKinds, nm, :none) in (:scalar, :each, :value, :components)]))
     const U0 = $(u0)
     #= the large algebraic loops (blockSolve!), in schedule order: their residuals' sparsity in their unknowns, its
        column colors, the unknowns' start values =#
@@ -3757,9 +3819,21 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
        compute, from the equations at the initial state, evaluated before the first algorithm that reads one and
        again where an earlier algorithm's assignments reach them (`_initAlgPlan`). =#
     function initialAlgorithms!(u, p, t)
+      local dpre0 = p.dpre[$clusterPre]
+      initialAlgorithmsPass!(u, p, t, true) || return nothing
+      #= the second pass from the same pre() as the first (its clusters' pre() set at its end) =#
+      p.dpre[$clusterPre] = dpre0
+      initialAlgorithmsPass!(u, p, t, false)
+      return nothing
+    end
+
+    #= One pass of the initial algorithms; whether an evaluation of the equations before one failed (`guarded`) =#
+    function initialAlgorithmsPass!(u, p, t, guarded::Bool)::Bool
       $(paramLocals...)
-      local du = similar(u); local a = similar(u, $nAlg)
+      #= `a` zeros: the algebraic variables an evaluation of the equations that failed did not reach =#
+      local du = similar(u); local a = zeros(eltype(u), $nAlg)
       local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
+      local refreshFailed::Bool = false
       p.checking[1] = true
       try
         @inbounds begin
@@ -3775,7 +3849,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       finally
         p.checking[1] = false
       end
-      return nothing
+      return refreshFailed
     end
 
     #= The starts of states and discrete variables that read a parameter, from the parameter values (an override
@@ -4036,9 +4110,45 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
            (Buildings DisableDedicated's `clr = if initial() then false else edge(u)` read by a latch's initial
            equation: read false, clr was the edge, true, and the latch started false; omc true) =#
         USES_INITIAL && (p.initPhase[1] = true)
-        length(INIT_ROWS) > 0 && (u0 = initialize(u0, p, tspan[1]))
+        #= The solve fails before the initial algorithms have run: run them once, then solve again. =#
+        if length(INIT_ROWS) > 0
+          $(isempty(initAlgBody) ? :(u0 = initialize(u0, p, tspan[1])) : quote
+              u0 = try
+                initialize(u0, p, tspan[1])
+              catch err
+                err isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+                local dpre0 = p.dpre[$clusterPre]
+                try
+                  initialAlgorithmsPass!(u0, p, tspan[1], true)
+                catch err2
+                  err2 isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+                end
+                p.dpre[$clusterPre] = dpre0
+                initialize(u0, p, tspan[1])
+              end
+            end)
+        end
         isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
-        $(isempty(initAlgBody) ? nothing : :(initialAlgorithms!(u0, p, tspan[1])))
+        $(isempty(initAlgBody) ? nothing : quote
+            local dpreAlg0 = p.dpre[$clusterPre]
+            local (dAlg0, vAlg0, uAlg0) = (copy(p.d), copy(p.values), copy(u0))
+            initialAlgorithms!(u0, p, tspan[1])
+            #= The initial algorithms changed a value the solve read: solve again with their values and run them
+               again. If that fails, keep the first solution. =#
+            if length(INIT_ROWS) > 0 && !(isequal(p.d, dAlg0) && isequal(p.values, vAlg0) && isequal(u0, uAlg0))
+              local (uFirst, dFirst, vFirst, preFirst) = (copy(u0), copy(p.d), copy(p.values), p.dpre[$clusterPre])
+              try
+                p.dpre[$clusterPre] = dpreAlg0
+                u0 = initialize(u0, p, tspan[1])
+                isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
+                p.dpre[$clusterPre] = dpreAlg0
+                initialAlgorithms!(u0, p, tspan[1])
+              catch err
+                (err isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || err isa OMBackend.UnsupportedLowering) || rethrow()
+                u0 = uFirst; p.d .= dFirst; p.values .= vFirst; p.dpre[$clusterPre] = preFirst
+              end
+            end
+          end)
         $(isempty(clusterPre) ? nothing : :(u0 = initialClusters!(uStart, u0, p, tspan[1], preStart, used, guessStart)))
         p.initPhase[1] = false
         $(isempty(freeStartStmts) ? nothing : :(freeParameterStarts!(p)))
@@ -4686,12 +4796,29 @@ function _bindingCode(g::Gen, b::ParameterBinding)
   b.kind == :none && return nothing
   local dims::Vector{Int} = g.vars[b.name].dims
   #= a String parameter it reads is its translated value: an override of it does not reach the binding (refused) =#
+  local ncomp::Int = b.kind == :components ? (b.values[2]::Lit).v : 0
+  local perComponent::Vector{String} = b.kind == :components ? (b.values[3]::Lit).v : String[]
+  b.kind == :components && (b = ParameterBinding(b.name, b.deps, b.kind, b.values[1:1]))
   b = ParameterBinding(b.name, b.deps, b.kind, IR[_stringValues!(g, x) for x in b.values])
   try
-    local locals::Vector{Expr} = Expr[:(local $(g.paramSyms[d])::$(typeof(_paramValue!(g, d))) = vals[$(QuoteNode(g.paramSyms[d]))])
+    #= a parameter read per component (`:components`) under its symbol with `_all`: the component's part its symbol =#
+    #= `#` keeps it apart from another parameter's symbol (`c.a_all`) =#
+    local whole = (d::String) -> d in perComponent ? Symbol(g.paramSyms[d], "#all") : g.paramSyms[d]
+    local locals::Vector{Expr} = Expr[:(local $(whole(d))::$(typeof(_paramValue!(g, d))) = vals[$(QuoteNode(g.paramSyms[d]))])
                                       for d in b.deps]
     local value::Any = if b.kind in (:scalar, :value)
       jl(g, b.values[1])
+    elseif b.kind == :components
+      local parts::Vector{Expr} = Expr[:($(g.paramSyms[d]) = OMBackend.CodeGeneration.ArrayPreserveDE._componentOf($(whole(d)), I))
+                                       for d in perComponent]
+      local rest::Vector{Any} = Any[:(:) for _ in (ncomp + 1):length(dims)]
+      :(begin
+          local out = zeros($(eltype(typeof(_paramValue!(g, b.name)))), $(dims...))
+          for I in CartesianIndices(($(dims[1:ncomp]...),))
+            $(Expr(:let, Expr(:block, parts...), :(out[Tuple(I)..., $(rest...)] = $(jl(g, b.values[1])))))
+          end
+          out
+        end)
     elseif b.kind == :each
       :(fill($(jl(g, b.values[1])), $(dims...)))
     else
@@ -4707,6 +4834,13 @@ function _bindingCode(g::Gen, b::ParameterBinding)
     return nothing
   end
 end
+
+"""
+The part of a component array's parameter `x` of the component `I` (its first dimensions): an element where those are
+all its dimensions, else the array of the rest (`:components` bindings).
+"""
+_componentOf(x::AbstractArray, I::CartesianIndex) =
+  ndims(x) == length(I) ? x[I] : x[Tuple(I)..., ntuple(_ -> Colon(), ndims(x) - length(I))...]
 
 include("arrayEvents.jl")
 include("arrayAsserts.jl")

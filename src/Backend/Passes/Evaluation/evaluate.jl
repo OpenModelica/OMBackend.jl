@@ -572,6 +572,9 @@ function evaluate(@nospecialize(e::IR.Expression), values::StartValues)::Union{N
     return record === nothing ? interpretScalar(e, values) : evaluate(record.elements[e.index], values)
   end
   e isa IR.TUPLE_ELEMENT && return interpretScalar(e, values)
+  #= a reduction over elements by an iterator, `sum(opa.lay[i].R for i in 1:3)` (Buildings' MultiLayer: its R, the
+     layers' start temperatures from it; Case600FF's rolled conExt elements): run (`reductionValue`) =#
+  e isa IR.REDUCTION && return interpretScalar(e, values)
   return nothing
 end
 

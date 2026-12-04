@@ -1472,17 +1472,22 @@ FunctionVariable(cref::ComponentRef, ty::ModelicaType, binding::Union{Nothing, E
   FunctionVariable(cref.name, ty, binding, fieldBindings, cref)
 
 """
-    FunctionDerivative(derivative, order, excludedInputs)
+    FunctionDerivative(derivative, order, excludedInputs[, zeroInputs])
 
 An annotation derivative (MLS 12.7.1): the function computing the derivative of order
-`order`, and the inputs (by position) zeroDerivative or noDerivative exclude (the derivative
-function has no derivative input for them).
+`order`, the inputs (by position) zeroDerivative or noDerivative exclude (the derivative
+function has no derivative input for them), and of these the zeroDerivative ones (the
+annotation holds only where they are constant; a partial by one is not 0).
 """
 struct FunctionDerivative <: Node
   derivative::Symbol
   order::Int
   excludedInputs::Vector{Int}
+  zeroInputs::Vector{Int}
 end
+
+FunctionDerivative(derivative::Symbol, order::Int, excludedInputs::Vector{Int}) =
+  FunctionDerivative(derivative, order, excludedInputs, Int[])
 
 """
     FunctionInverse(input, inverse, arguments)

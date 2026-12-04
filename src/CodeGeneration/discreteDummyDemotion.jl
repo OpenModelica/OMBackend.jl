@@ -403,6 +403,31 @@ function _collectCyclicSCCDiscretes(simCode::SC.SIM_CODE, whenAssignedSet::Order
 end
 
 """
+`0 ~ p - d` or `0 ~ d - p` (`+` too): a discrete `d` no when-equation assigns set to a parameter `p` (Buildings'
+LimPID with reset = None: `con1.y = I.trigger`, `con1.y` a BooleanConstant's output and its `k`, so `0 ~ con1_k -
+trigger`; its `der(trigger) ~ 0` dummy over-determined the system by one per controller,
+DHC FlowDistributionPumpControl). Returns the discrete's name, or nothing.
+"""
+function _matchParameterDefinedDiscrete(@nospecialize(rhs), discreteSet::OrderedSet{String},
+                                        whenAssignedSet::OrderedSet{String}, simCode::SC.SIM_CODE)
+  rhs = _unwrap(rhs)
+  (rhs isa Expr && rhs.head === :call && length(rhs.args) == 3 && rhs.args[1] in (:+, :-)) || return nothing
+  local a = _unwrap(rhs.args[2])
+  local b = _unwrap(rhs.args[3])
+  (a isa Symbol && b isa Symbol) || return nothing
+  local (nameA, nameB) = (string(a), string(b))
+  _isParameterName(simCode, nameA) && nameB in discreteSet && !(nameB in whenAssignedSet) && return nameB
+  _isParameterName(simCode, nameB) && nameA in discreteSet && !(nameA in whenAssignedSet) && return nameA
+  return nothing
+end
+
+"Whether `name` is a parameter of `simCode` (its simulation variable's kind)."
+function _isParameterName(simCode::SC.SIM_CODE, name::String)::Bool
+  local entry = get(simCode.stringToSimVarHT, name, nothing)
+  return entry !== nothing && last(entry).varKind isa SC.PARAMETER
+end
+
+"""
 Walk the residual equations once and collect every cref name that is
 definitionally pinned by some match pattern. Returns a tuple of
 (aliasPinned, comparisonPinned). comparisonPinned tracks the
@@ -412,7 +437,8 @@ discount can reclaim them first.
 function _scanDefinitionalPinning(equations::Vector{Expr},
                                   discreteSet::OrderedSet{String},
                                   whenAssignedSet::OrderedSet{String},
-                                  conditionalTargets::OrderedSet{String})
+                                  conditionalTargets::OrderedSet{String},
+                                  simCode::SC.SIM_CODE)
   local aliasPinned = OrderedSet{String}()
   local comparisonPinned = String[]
   for eq in equations
@@ -421,6 +447,9 @@ function _scanDefinitionalPinning(equations::Vector{Expr},
       local rhsExp = eq.args[3]
       local pinned = _matchAlias(rhsExp)
       pinned !== nothing && push!(aliasPinned, pinned)
+
+      local parDef = _matchParameterDefinedDiscrete(rhsExp, discreteSet, whenAssignedSet, simCode)
+      parDef !== nothing && push!(aliasPinned, parDef)
 
       local ifelseDef = _matchIfelseDefinedDiscrete(rhsExp, discreteSet)
       ifelseDef !== nothing && push!(aliasPinned, ifelseDef)
@@ -591,7 +620,7 @@ function planDemotions(simCode::SC.SIM_CODE,
 
   #= Pre-pass: definitionally pinned discretes. =#
   local (aliasPinned, comparisonPinned) =
-    _scanDefinitionalPinning(equations, discreteSet, whenAssignedSet, conditionalTargets)
+    _scanDefinitionalPinning(equations, discreteSet, whenAssignedSet, conditionalTargets, simCode)
 
   #= Comparison-defined demotions are the least certain (they also match
      StateGraph edge pulses). Reclaim them up to the duplicate discount. =#

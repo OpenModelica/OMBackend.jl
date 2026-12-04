@@ -698,14 +698,17 @@ end
 """
 A PeriodicCallback for a Pulse-style periodic when: the body at the
 `integer((time-startTime)/period)` increments, t = startTime + n*period for the n in
-(tspan[1], stopTime]. `_firstEdge` is the first such instant assuming tspan[1] = 0 (Modelica's
-`integer` is floor), in (0, period]: a valid non-negative phase. A bare `phase =
+(tspan[1], stopTime]. `_firstEdge` is the first such instant after the generation's start
+`SC.BUILD_START_TIME[]` (Modelica's `integer` is floor), less that start: in (0, period], a
+valid non-negative phase (PeriodicCallback counts it from the solve's start; _startTimeGuard
+refuses another start). A bare `phase =
 mod(startTime, period)` with `initial_affect = false` dropped the first edge whenever
 startTime < 0 (-0.035), shifting the whole pulse train by one period.
 """
 function _emitPulsePeriodicWhen(eq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE, callbacks::Int, startTime::Float64, period::Float64)::Expr
   local body = eq.whenEquation.body
-  local _firstEdge = startTime + (floor(-startTime / period) + 1.0) * period
+  local t0::Float64 = SC.BUILD_START_TIME[]
+  local _firstEdge::Float64 = startTime + (floor((t0 - startTime) / period) + 1.0) * period - t0
   #= pre(v) from the state before the instant (instantPre), as the periodic sample() path. =#
   local whenStmts = Base.ScopedValues.with(MTK_CodeGenerationUtil.PRE_FROM_SNAPSHOT => true) do
     createWhenStatementsMTK(body, simCode)
@@ -908,11 +911,13 @@ end
 
 """
 (interval, phase, a tick at the initial time) of `sample(start, interval)`. The ticks are
-start + i*interval, i = 0, 1, ...: the phase is the first one from the initial time (taken as
-0). A start not known here is refused (generated code cannot read the parameters at module
-level); a negative one ticks from its first tick after 0 (sample(-0.15, 0.25) at 0.1, not
-0.25). A tick at the initial time is taken too, after the initialization (omc, Dymola: MSL
-RealFFT1's `when sample(0, Ts)` samples y(0) into its FFT buffer).
+start + i*interval, i = 0, 1, ...: the phase is the first one from the initial time, the
+generation's start `SC.BUILD_START_TIME[]` (PeriodicCallback counts it from the solve's start;
+_startTimeGuard refuses another start). A start not known here is refused (generated code
+cannot read the parameters at module level); an earlier one ticks from its first tick after the
+initial time (from 0, sample(-0.15, 0.25) at 0.1, not 0.25). A tick at the initial time is
+taken too, after the initialization (omc, Dymola: MSL RealFFT1's `when sample(0, Ts)` samples
+y(0) into its FFT buffer).
 """
 function _sampleClock(sampleCall::SC.CALL, simCode::SC.SIM_CODE)::Tuple{Any, Float64, Bool}
   local (start, interval) = (sampleCall.args[1], sampleCall.args[2])
@@ -922,7 +927,7 @@ function _sampleClock(sampleCall::SC.CALL, simCode::SC.SIM_CODE)::Tuple{Any, Flo
   #= one an initial algorithm assigns (CDL's samplers and pulses: t0) =#
   startValue === nothing && (startValue = SC.valueAtBuildStart(start, simCode))
   startValue === nothing && unsupported("a sample() start not known at the build", start)
-  local firstTick = startValue
+  local firstTick::Float64 = startValue - SC.BUILD_START_TIME[]
   if firstTick < 0
     intervalValue === nothing && unsupported("a negative sample() start with an interval not known at the build", sampleCall)
     firstTick += ceil(-firstTick / intervalValue) * intervalValue
@@ -1179,20 +1184,54 @@ function _continuousWhen(eq::SC.WHEN_EQUATION, cond::SC.Exp, simCode::SC.SIM_COD
 end
 
 """
-Whether a sample when's body can run again at its instant (relationRefresh.jl `_tickRan!`): assignments only, none
-reading what the body assigns outside pre() (an algorithm's `n := n + 1` would count twice), and no other
-when-equation assigns its variables.
+Whether a sample when's body can run again at its instant (relationRefresh.jl `_tickRan!`): assignments only (to a
+variable, or a call's outputs to variables: Buildings GroundTemperatureResponse's `(curCel, QAggShi_flow) =
+shiftAggregationCells(..., QAgg_flow, ...)` read the QAgg_flow of the tick before), none reading what the body
+assigns outside pre() before the body assigns it (an algorithm's `n := n + 1` would count twice; its
+`derDelTBor0 := (delTBor0 - delTBor) / tLoaAgg` after `delTBor0 := ...` reads the new value again), no impure
+call (a new value at each run), and no other when-equation assigns its variables. Names are compared by overlap
+(`_namesOverlap`): a whole array `buf` read and its elements `buf[1]`, ... written are the same variable.
 """
 function _rerunnableTick(body::Vector{SC.Statement}, simCode::SC.SIM_CODE)::Bool
-  all(s -> s isa SC.ASSIGN && s.left isa SC.EXP_CREF, body) || return false
+  all(_rerunnableAssign, body) || return false
+  any(s -> SC.anyExp(_isImpureCall, (s::SC.ASSIGN).right), body) && return false
   local writes::OrderedSet{String} = _bodyWrites(body)
   isempty(writes) && return false
-  any(r -> r in writes, _whenReads(SC.Exp[], body)) && return false
-  local count::Dict{String, Int} = Dict{String, Int}()
-  for w::SC.WHEN_EQUATION in simCode.whenEquations, n in SC.whenTargets!(OrderedSet{String}(), w.whenEquation)
-    count[n] = get(count, n, 0) + 1
+  local assigned = Set{String}()
+  for s::SC.Statement in body
+    for r::String in _whenReads(SC.Exp[], SC.Statement[s])
+      #= a read of what the body writes, not all of it assigned before it =#
+      any(w -> _namesOverlap(r, w), writes) && !any(a -> r == a || _isPartOf(r, a), assigned) && return false
+    end
+    union!(assigned, SC.allCrefNames((s::SC.ASSIGN).left))
   end
-  return all(n -> get(count, n, 0) <= 1, writes)
+  local others::Vector{OrderedSet{String}} =
+    OrderedSet{String}[_whenAssigns!(OrderedSet{String}(), w.whenEquation) for w::SC.WHEN_EQUATION in simCode.whenEquations]
+  return all(w -> count(ns -> any(n -> _namesOverlap(n, w), ns), others) <= 1, writes)
+end
+
+"An assignment to a variable, or of a call's outputs to variables (not records: their fields are written), arrays of them or `_`."
+_rerunnableAssign(s::SC.Statement)::Bool =
+  s isa SC.ASSIGN && (s.left isa SC.EXP_CREF || (s.left isa SC.TUPLE && all(_tupleTarget, s.left.elements)))
+_tupleTarget(@nospecialize(e::SC.Exp))::Bool =
+  e isa SC.WILD || _plainCref(e) || (e isa SC.ARRAY_EXP && all(_plainCref, e.elements))
+_plainCref(@nospecialize(e::SC.Exp))::Bool = e isa SC.EXP_CREF && !(SC.scalarType(e.ty) isa SC.TYPE_COMPLEX)
+
+_isImpureCall(@nospecialize(e::SC.Exp))::Bool = e isa SC.CALL && e.kind === SC.CALL_IMPURE_FUNCTION
+
+"Whether `a` and `b` name the same variable or one a part of the other (an element `[`, a field `.`)."
+_namesOverlap(a::String, b::String)::Bool = a == b || _isPartOf(a, b) || _isPartOf(b, a)
+_isPartOf(part::String, whole::String)::Bool =
+  ncodeunits(part) > ncodeunits(whole) && startswith(part, whole) && codeunit(part, ncodeunits(whole) + 1) in (UInt8('['), UInt8('.'))
+
+"The variables a when assigns (`SC.whenTargets!`) and those of its tuple assignments."
+function _whenAssigns!(names::OrderedSet{String}, w::SC.WHEN_STMTS)::OrderedSet{String}
+  SC.whenTargets!(names, w)
+  for s in w.body
+    s isa SC.ASSIGN && s.left isa SC.TUPLE && union!(names, SC.allCrefNames(s.left))
+  end
+  w.elsewhenPart === nothing || _whenAssigns!(names, w.elsewhenPart)
+  return names
 end
 
 """

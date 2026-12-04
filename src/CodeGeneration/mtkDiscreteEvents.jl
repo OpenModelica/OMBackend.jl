@@ -433,7 +433,12 @@ function _affectValue(@nospecialize(e::SC.Exp), obsAcc::Dict{Symbol, Symbol}, si
      which read row 1) is the equation form's. =#
   if e isa SC.ASUB
     any(s -> s isa SC.WHOLE_DIMENSION, e.subs) && throw(_UnsupportedInAffect(e))
-    return :(OMBackend.CodeGeneration.constTableLookup($(expToJuliaExpMTK(e.exp, simCode)), $((rec(s) for s in e.subs)...)))
+    #= an array of parameters known at the build as its values (Buildings GFunction_1borehole_5meters' `t2 =
+       tGFun[k + 1]`, tGFun the initialization's: the name of the array was no binding here) =#
+    local known = e.exp isa SC.EXP_CREF ? MTK_CodeGenerationUtil._knownArray(e.exp, simCode) : nothing
+    #= one element: a matrix's row `m[k]` is not its linear index k =#
+    local table = known === nothing || ndims(known) != length(e.subs) ? expToJuliaExpMTK(e.exp, simCode) : known
+    return :(OMBackend.CodeGeneration.constTableLookup($(table), $((rec(s) for s in e.subs)...)))
   end
   #= an array of values the body reads (relations, variables) element by element, as the other operands:
      MSL 4's Batteries PulseSeries, `oneTrue({time >= Tstart1[1] and ..., ...})`, passed the symbolic relations

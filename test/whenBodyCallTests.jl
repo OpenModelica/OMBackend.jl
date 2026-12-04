@@ -31,6 +31,8 @@ _wbcDefinitions(code::Expr)::Int =
 
 "The final value of the variable `v` of `sol`."
 _wbcFinal(sol::WBC_SOLUTION, v::String)::Float64 = OMBackend.variableValues(sol, v)[end]
+"The value of `v` at the first saved time from `t` on."
+_wbcAt(sol::WBC_SOLUTION, v::String, t::Float64)::Float64 = OMBackend.variableValues(sol, v)[searchsortedfirst(sol.t, t)]
 
 @testset "A when body's repeated call evaluated once" begin
   local file::String = joinpath(@__DIR__, "Models", "WhenBodyCalls.mo")
@@ -87,4 +89,21 @@ end
     @test string(sol.retcode) == "Success"
     @test [sol(t; idxs = :n) for t in (0.05, 0.2, 0.4, 0.7, 0.9)] == [1.0, 2.0, 3.0, 4.0, 5.0]
   end
+end
+
+#= Whens on one sample() run as a PeriodicCallback each, the tuple call's before the one that assigns q (the lowering's
+   reversed order): a tuple assignment's body was not run again at the tick (_rerunnableTick), so s was shift of the
+   tick before's q, nor one that reads its own d after assigning it. Buildings ConstantHeatInjection_100Boreholes'
+   aggregation cells filled at half the rate: TBorAve 8 K low at 10 years. =#
+@testset "A tuple call in a when reads what another when of the tick assigns" begin
+  local file::String = joinpath(@__DIR__, "Models", "WhenBodyCalls.mo")
+  local (fm::OMFrontend.Frontend.FLAT_MODEL, cache::OMFrontend.Frontend.FunctionTreeImpl.Tree) =
+    OMFrontend.instantiateSCodeToFM("WhenBodyCalls.TupleAfterAssign", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  local sol::WBC_SOLUTION = OMBackend.simulate(OMBackend.canonicalName("WhenBodyCalls.TupleAfterAssign"); tspan = (0.0, 0.25))
+  @test string(sol.retcode) == "Success"
+  #= after the ticks 0, 0.1, 0.2: q {1, 0, 0}, {1, 1, 0}, {1, 1, 1}; s {0, 1, 0}, {0, 1, 1}, {0, 1, 1} =#
+  @test [_wbcAt(sol, "s[3]", t) for t in (0.05, 0.15, 0.25)] == [0.0, 1.0, 1.0]
+  @test [_wbcAt(sol, "d", t) for t in (0.05, 0.15, 0.25)] == [1.0, 2.0, 2.0]
+  @test [_wbcAt(sol, "e", t) for t in (0.05, 0.15, 0.25)] == [2.0, 3.0, 3.0]
 end

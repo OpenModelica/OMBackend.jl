@@ -237,6 +237,11 @@ function _foreachRead(v::_VisitReads, e::Exp)::Nothing
   elseif e isa ASUB && e.exp isa EXP_CREF
     if all(s::Exp -> s isa ICONST, e.subs)
       v.f(e.exp.cref, Int[(s::ICONST).value for s in e.subs], false)
+    elseif all(s::Exp -> s isa ICONST || _isLiteralRange(s), e.subs)
+      #= a slice by literal ranges reads each element it names (Buildings' FlowDistribution: `sum(mUni[1:1])`) =#
+      for index in Iterators.product((_literalIndices(s) for s in e.subs)...)
+        v.f(e.exp.cref, Int[index...], false)
+      end
     elseif any(s::Exp -> anyExp(x::Exp -> x isa CrefExp, s), e.subs)
       v.f(e.exp.cref, nothing, true)
     end
@@ -244,6 +249,14 @@ function _foreachRead(v::_VisitReads, e::Exp)::Nothing
   traverseFields(e, v, nothing)
   return nothing
 end
+
+"A range of Integer literals (`1:3`, `1:2:5`)."
+_isLiteralRange(s::Exp)::Bool = s isa RANGE && s.start isa ICONST && s.stop isa ICONST && (s.step === nothing || s.step isa ICONST)
+
+"The indices a literal subscript names: an Integer's, a literal range's."
+_literalIndices(s::ICONST)::StepRange{Int, Int} = s.value:1:s.value
+_literalIndices(s::RANGE)::StepRange{Int, Int} =
+  (s.start::ICONST).value:(s.step === nothing ? 1 : (s.step::ICONST).value):(s.stop::ICONST).value
 
 """
     Read(cref, dynamic)

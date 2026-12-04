@@ -304,7 +304,8 @@ end
 A branch's equations over the if-equations in it: each nested one multiplies the branch into
 one entry per inner branch, with the inner condition (the negation of all, for the inner
 else) as the entry's extra guard, its equations spliced at its position. `nothing` as the
-guard: no nested if-equation. The last entry is every nested one's else.
+guard: no nested if-equation. The last entry is every nested one's else. Not supported above `IF_BRANCH_LIMIT`
+entries (k nested if-equations side by side are 2^k).
 """
 function expandBranchEquations(eqs::Vector{IR.Equation})::Vector{Tuple{Union{Nothing, IR.Expression}, Vector{IR.Equation}}}
   local at = findfirst(e -> e isa IR.IF_EQUATION, eqs)
@@ -312,17 +313,25 @@ function expandBranchEquations(eqs::Vector{IR.Equation})::Vector{Tuple{Union{Not
   local inner = flattenIfEquation(eqs[at])
   local (before, after) = (eqs[1:at-1], eqs[at+1:end])
   local out = Tuple{Union{Nothing, IR.Expression}, Vector{IR.Equation}}[]
+  local push = (guard::IR.Expression, extra::Union{Nothing, IR.Expression}, sub::Vector{IR.Equation}) -> begin
+    length(out) < IF_BRANCH_LIMIT ||
+      unsupported("an if-equation of more than $(IF_BRANCH_LIMIT) branches with its nested ones flattened", IR.toString(guard))
+    push!(out, (extra === nothing ? guard : IR.LBINARY(guard, IR.AND, extra), sub))
+  end
   for b in inner.branches
     for (extra, sub) in expandBranchEquations(vcat(before, b.equations, after))
-      push!(out, (extra === nothing ? b.condition : IR.LBINARY(b.condition, IR.AND, extra), sub))
+      push(b.condition, extra, sub)
     end
   end
   local elseGuard = negateAll(IR.Expression[b.condition for b in inner.branches])
   for (extra, sub) in expandBranchEquations(vcat(before, inner.elseEquations, after))
-    push!(out, (extra === nothing ? elseGuard : IR.LBINARY(elseGuard, IR.AND, extra), sub))
+    push(elseGuard, extra, sub)
   end
   return out
 end
+
+"The most branches an if-equation's flattening (`expandBranchEquations`) makes."
+const IF_BRANCH_LIMIT = 1024
 
 "`not c1 and not c2 and ...` (left to right); `true` for none."
 function negateAll(conditions::Vector{IR.Expression})::IR.Expression

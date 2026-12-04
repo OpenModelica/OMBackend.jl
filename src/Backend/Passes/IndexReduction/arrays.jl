@@ -456,7 +456,72 @@ function elements(variables::IR.VariableSet; passesFollow::Bool = false,
     end
   end
   addDerivedArrays!(E, derived)
+  addStructuralElements!(E, variables)
   return E
+end
+
+"""
+    addStructuralElements!(E, variables)
+
+The values of the elements of the structural Integer array parameters of `variables` whose binding is an array of
+Integers (also through the structural parameters, `withStructural`), into `E.structural` by the elements' names: a
+loop's range read by an element (Buildings ThermalZones.Detailed: `for k in 1:roo.conExtWin[i2].opa.lay[i1].nSta`,
+`lay.nSta = {2, 2, 2}`) is then constant at the iterators' values (`iterationRange`). A binding shaped as the
+trailing dimensions of the array is the same for each element of the leading ones, the enclosing component arrays
+(`w.lay.nSta :: Integer[2, 3] = {2, 2, 2}`): its values repeat (the elements' names are in row-major order).
+"""
+function addStructuralElements!(E::Elements, variables::IR.VariableSet)::Nothing
+  for v in variables
+    (v.kind isa IR.PARAMETER && v.kind.structural && v.ty isa IR.T_ARRAY && IR.elementType(v.ty) isa IR.T_INTEGER &&
+     v.binding !== nothing) || continue
+    local names::Union{Nothing, Vector{Symbol}} = get(E.elements, v.name, nothing)
+    names === nothing && continue
+    local binding::IR.Expression = withStructural(v.binding, E.structural)
+    local values::Union{Nothing, Vector{Int}} = integerLeaves(binding)
+    (values === nothing || isempty(values)) && continue
+    length(values) == length(names) || sharedOverLeading(binding, v.ty) || continue
+    for (j::Int, n::Symbol) in enumerate(names)
+      E.structural[n] = values[(j - 1) % length(values) + 1]
+    end
+  end
+  return nothing
+end
+
+"Whether the array literal `e`'s shape is the trailing dimensions (sizes) of `ty`, fewer than all."
+function sharedOverLeading(@nospecialize(e::IR.Expression), ty::IR.T_ARRAY)::Bool
+  local shape::Vector{Int} = Int[]
+  local x::IR.Expression = e
+  while x isa IR.ARRAY
+    push!(shape, length(x.elements))
+    isempty(x.elements) && break
+    x = x.elements[1]
+  end
+  local dims = ty.dimensions
+  (isempty(shape) || length(shape) >= length(dims)) && return false
+  for (k::Int, s::Int) in enumerate(shape)
+    local d::IR.Dimension = dims[length(dims) - length(shape) + k]
+    (d isa IR.DIM_SIZE && d.size == s) || return false
+  end
+  return true
+end
+
+"The Integers of the array literal `e` (nested) in row-major order (`foldInteger` of each); `nothing` where one is not."
+function integerLeaves(@nospecialize(e::IR.Expression))::Union{Nothing, Vector{Int}}
+  local out::Vector{Int} = Int[]
+  return integerLeaves!(out, e) ? out : nothing
+end
+
+function integerLeaves!(out::Vector{Int}, @nospecialize(e::IR.Expression))::Bool
+  if e isa IR.ARRAY
+    for x::IR.Expression in e.elements
+      integerLeaves!(out, x) || return false
+    end
+    return true
+  end
+  local k::Union{Nothing, Int} = foldInteger(e)
+  k === nothing && return false
+  push!(out, k)
+  return true
 end
 
 "The number of elements of the array variable `v` where its dimensions are sizes (0 for another): for size hints."
@@ -496,11 +561,15 @@ function structuralValues(variables::IR.VariableSet)::Dict{Symbol, Int}
   return values
 end
 
-"`e` with the references to the structural parameters of `values` (`structuralValues`) replaced by their values."
+"""
+`e` with the references to the structural parameters of `values` (`structuralValues`) replaced by their values; an
+element of a structural array by literal subscripts too (`addStructuralElements!`).
+"""
 function withStructural(e::IR.Expression, values::Dict{Symbol, Int})::IR.Expression
   isempty(values) && return e
   local replace = (@nospecialize(x::IR.Expression)) -> begin
-    (x isa IR.CREF && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) || return x
+    (x isa IR.CREF && haskey(values, x.cref.name) &&
+     (!IR.hasSubscripts(x.cref) || all(IR.isLiteralSubscript, IR.subscripts(x.cref)))) || return x
     return IR.INTEGER(values[x.cref.name])
   end
   return IR.mapExp(replace, e)
@@ -696,13 +765,15 @@ end
 
 """
 The reference to the element `index` of the array of records `cref` names: the subscripts on the parts whose types
-are arrays (`s.pin[2].i`).
+are arrays (`s.pin[2].i`); a part of no dimensions as it is (`c[1]` of a component array its type does not give:
+`withoutFixedElementParts`).
 """
 function recordElementCref(cref::IR.ComponentRef, index::Vector{Int})::IR.ComponentRef
   local parts::Vector{IR.CrefPart} = IR.CrefPart[]
   local k::Int = 0
   for p in cref.parts
     local n::Int = length(IR.dimensions(p.ty))
+    n == 0 && (push!(parts, p); continue)
     push!(parts, IR.CrefPart(p.name, IR.Subscript[IR.INDEX(IR.INTEGER(i)) for i in index[k + 1:k + n]], p.ty))
     k += n
   end
@@ -722,9 +793,32 @@ function recordReference(e::IR.CREF)::IR.Expression
   element isa IR.T_RECORD || return e
   local sizes::Union{Nothing, Vector{Int}} = recordSizes(e.cref)
   (sizes === nothing || isempty(sizes)) && return e
-  local selection::Union{Nothing, Vector{Union{Int, Vector{Int}}}} = referenceSelection(e.cref, sizes)
+  local selecting::Union{Nothing, IR.ComponentRef} = withoutFixedElementParts(e.cref)
+  selecting === nothing && return e
+  local selection::Union{Nothing, Vector{Union{Int, Vector{Int}}}} = referenceSelection(selecting, sizes)
   selection === nothing && return e
   return selectedRecords(e.cref, Int[], selection, sizes, element)
+end
+
+"""
+    withoutFixedElementParts(cref) -> Union{Nothing, ComponentRef}
+
+`cref` without the subscripts of its parts whose types have no dimensions (`c[1]` of `c[1].g[2].r`, a component
+array its part's type does not give: `recordSizes` counts none of it), the subscripts of the dimensions `recordSizes`
+counts; `nothing` where such a subscript is not literal.
+"""
+function withoutFixedElementParts(cref::IR.ComponentRef)::Union{Nothing, IR.ComponentRef}
+  any(p -> isempty(IR.dimensions(p.ty)) && !isempty(p.subscripts), cref.parts) || return cref
+  local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(cref.parts))
+  for (j::Int, p::IR.CrefPart) in enumerate(cref.parts)
+    if isempty(IR.dimensions(p.ty)) && !isempty(p.subscripts)
+      all(IR.isLiteralSubscript, p.subscripts) || return nothing
+      parts[j] = IR.CrefPart(p.name, IR.Subscript[], p.ty)
+    else
+      parts[j] = p
+    end
+  end
+  return IR.ComponentRef(parts)
 end
 
 "The records of the array `cref` names that `selection` picks after `index`: `selectedElements` of record references."
@@ -1004,8 +1098,8 @@ function scalarWithIterators(e::IR.Expression, values::Dict{Symbol, Int}, E::Ele
     local direct::Union{Nothing, IR.CREF} = directElement(x, values, E)
     direct === nothing || return (direct, false)
     local parts::Vector{IR.CrefPart} =
-      IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
-                                                   for s in p.subscripts], p.ty) for p in x.cref.parts]
+      IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
+                  for p in x.cref.parts]
     return (IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), false)
   end
 end
@@ -1131,8 +1225,8 @@ function plainReference(x::IR.CREF, values::Dict{Symbol, Int}, E::Elements)::Tup
   element === nothing || return (element, true)
   isempty(values) && return (elementReference(x, E), false)
   local parts::Vector{IR.CrefPart} =
-    IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteIterators(s.exp, values)) : s
-                                                 for s in p.subscripts], p.ty) for p in x.cref.parts]
+    IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
+                for p in x.cref.parts]
   return (elementReference(IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), E), false)
 end
 
@@ -1213,6 +1307,20 @@ struct ArrayValue <: ElementValue
 end
 
 """
+    NestedValue(value, ty, kept)
+
+An array value of the variable's dimensions `kept`, the same over the others: the frontend keeps the value of an outer
+component array's field for the inner components of a nested one, without their dimensions (Buildings'
+ZonedBorefields, `borHol[2]`'s `intHex[6]` with `each borFieDat = borFieDat`: `kFil[2, 6] = {1.15, 1.15}`, `cooBor[2,
+6, 228, 2]` of a `[2, 228, 2]` value). Its element picked by the indices of those dimensions.
+"""
+struct NestedValue <: ElementValue
+  value::IR.Expression
+  ty::IR.T_ARRAY
+  kept::Vector{Int}
+end
+
+"""
     ComponentValue(value, cref, ty, lead)
 
 A value of a variable `cref` in a component array that reads fields of its own component (`p.L * cos(p.angle)` of
@@ -1234,7 +1342,8 @@ elementValue(::Nothing, ::IR.Variable, ::Elements)::Nothing = nothing
 
 The attribute or binding `a` of the array variable `v` for its elements: one reading fields of `v`'s own component
 (`isComponentField`) a `ComponentValue`; another array value, of `v`'s dimensions or of its trailing ones (a field
-array of a component array, the value of each component), an `ArrayValue`; another scalar one an `EachValue` (read
+array of a component array, the value of each component), an `ArrayValue`; one of its dimensions without a block of inner
+ones, a `NestedValue`; another scalar one an `EachValue` (read
 as written). A dimension of the value without a literal size (`fill(0.0, n)` typed `Real[n]`) is the variable's.
 NotHandled for an array value of other dimensions.
 """
@@ -1243,9 +1352,12 @@ function elementValue(@nospecialize(a::IR.Expression), v::IR.Variable, E::Elemen
   local ty = IR.typeOf(a)
   local dims::Vector{Int} = ty isa IR.T_ARRAY ? Int[something(IR.dimensionSize(d), -1) for d in IR.dimensions(ty)] : Int[]
   local lead::Int = length(sizes) - length(dims)
-  if ty isa IR.T_ARRAY
-    (lead >= 0 && all(k -> dims[k] == -1 || dims[k] == sizes[lead + k], eachindex(dims))) ||
+  if ty isa IR.T_ARRAY && !(lead >= 0 && all(k -> dims[k] == -1 || dims[k] == sizes[lead + k], eachindex(dims)))
+    #= of the variable's dimensions without a block of inner ones (`NestedValue`), where not of the last ones =#
+    local kept::Union{Nothing, Vector{Int}} = lead > 0 ? nestedDimensions(dims, sizes) : nothing
+    (kept !== nothing && !IR.anyExp(x -> isComponentField(x, v.cref, sizes, E), a)) ||
       throw(NotHandled("an attribute of $(v.name) of dimensions $(dims), the variable's $(sizes)"))
+    return NestedValue(scalarExpression(a, NO_ITERATORS, E), ty, kept)
   end
   IR.anyExp(x -> isComponentField(x, v.cref, sizes, E), a) && return ComponentValue(a, v.cref, ty, lead)
   local value::IR.Expression = scalarExpression(a, NO_ITERATORS, E)
@@ -1268,9 +1380,14 @@ function componentDimensions(x::IR.CREF, E::Elements)::Int
      binding `cp_default = Medium.specificHeatCapacityCp(state_default)` of Buildings' volumes in `vol[5]`): the
      dimensions of its fields' arrays before the fields' own. Read whole, every element's binding named the fields'
      arrays, which the scalarized model does not have (UndefVarError `..._state_default_p`) =#
-  if (full === nothing || isempty(full)) && x.ty isa IR.T_RECORD && !IR.hasSubscripts(x.cref)
+  #= so where a part's type gives fewer: `reg.ele.sta` of a binding in `reg[2].ele[1, 3]`, its part `reg` typed
+     unknown, gave [1, 3]; `reg[i].ele.sta` then read every `ele`'s record (Buildings' discretized coils,
+     `hexReg[1].ele[1, 3]`: UndefVarError `hex_hexReg[1]_ele[1][1]_sta1_nominal`) =#
+  if x.ty isa IR.T_RECORD && !IR.hasSubscripts(x.cref)
     local byField::Union{Nothing, Vector{Int}} = recordFieldSizes(x.cref.name, x.ty, E)
-    byField === nothing || (full = byField)
+    if byField !== nothing && (full === nothing || length(byField) > length(full))
+      full = byField
+    end
   end
   full === nothing && return 0
   return length(full) - count(s -> s isa IR.INDEX, allSubscripts(x.cref)) - length(IR.dimensions(x.ty))
@@ -1370,6 +1487,27 @@ function literalElement(@nospecialize(e::IR.Expression), index::Vector{Int}, lea
   return at isa LiteralValue ? at : nothing
 end
 valueAt(v::ComponentValue, index::Vector{Int}, E::Elements)::IR.Expression = checkedValue(componentElement(v, index, E), E)
+function valueAt(v::NestedValue, index::Vector{Int}, E::Elements)::IR.Expression
+  local at::Vector{Int} = index[v.kept]
+  local literal::Union{Nothing, IR.Expression} = literalElement(v.value, at, 0)
+  literal === nothing || return literal
+  return checkedValue(pickElement(v.value, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in at], IR.elementType(v.ty), E), E)
+end
+
+"""
+The dimensions of `sizes` that a value of dimensions `dims` (a literal size each) has, the others a block after the
+first one (`NestedValue`): `[1]` of `[2, 6]` for `[2]`, `[1, 3, 4]` of `[2, 6, 228, 2]` for `[2, 228, 2]`; the
+first such block. Nothing where there is none.
+"""
+function nestedDimensions(dims::Vector{Int}, sizes::Vector{Int})::Union{Nothing, Vector{Int}}
+  local skip::Int = length(sizes) - length(dims)
+  (skip > 0 && !isempty(dims)) || return nothing
+  for a::Int in 1:length(dims)
+    dims[1:a] == sizes[1:a] && dims[(a + 1):end] == sizes[(a + skip + 1):end] &&
+      return Int[1:a; (a + skip + 1):length(sizes)]
+  end
+  return nothing
+end
 
 "`value`, scalarized for an element; NotHandled where it is not (`valueAt`)."
 function checkedValue(@nospecialize(value::IR.Expression), E::Elements)::IR.Expression

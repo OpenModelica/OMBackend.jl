@@ -49,8 +49,9 @@ const SC = SimCode
    cached problem for a tspan from that start. A simulation from another start builds there
    once and caches that build (buildAt!). OM.simulate builds at its startTime at translate
    (withBuildStart); a model translated at 0 and simulated from another start (OMBackend.simulate,
-   OMCompiler.simulate) builds twice, then reuses. =#
-const IMTK_BUILD_START = Ref(0.0)
+   OMCompiler.simulate) builds twice, then reuses. The code generation evaluates what reads time
+   before the simulation at it too (the same Ref, SimCode.BUILD_START_TIME). =#
+const IMTK_BUILD_START = SC.BUILD_START_TIME
 _buildTspan() = (IMTK_BUILD_START[], IMTK_BUILD_START[] + 1.0)
 
 """
@@ -148,7 +149,14 @@ function generateIMTKCode(simCode::SC.SIM_CODE)
   elseif !SC.hasStructuralTransitions(simCode) &&
          !SC.hasSubModels(simCode)
     TUNABLE_SETS[cname] = copy(_OMBackend().TUNABLE_PARAMETERS[])
-    _buildAndCache(modelName, modelCode)
+    try
+      _buildAndCache(modelName, modelCode)
+    catch
+      #= the code of a build that failed, too (OMBACKEND_CODE_DUMP_DIR): its error names a line of it =#
+      #= a dump that fails (disk, permissions) does not replace the build's error =#
+      try _OMBackend().dumpGeneratedCode(modelName, modelCode) catch end
+      rethrow()
+    end
   else
     forgetBuild(cname)
     push!(BUILT_AT_SIMULATE, cname)
@@ -223,6 +231,34 @@ function _buildHash(OMB::Module, modelCode::Expr)::UInt64
                OMB.DIRECT_JAC_TREE_NODE_LIMIT[], OMB.DIRECT_JAC_FUNCTION_NODE_LIMIT[], OMB.DIRECT_RHS_TYPE_ERASE[]))
 end
 
+"The stack of a build's task (`_onLargeStack`): 256 MiB, reserved, not committed."
+const BUILD_STACK_BYTES = 256 * 1024 * 1024
+
+"""
+    _onLargeStack(f)
+
+`f()` on a task with a stack of `BUILD_STACK_BYTES`; its exception rethrown as raised, with the backtrace where it was
+raised for `_fallback` (`rethrowFromTask`). Compiling a large model's build function overflowed the default stack in
+the compiler: a StackOverflowError without Julia frames (Buildings' Borefields.Examples.Borefields and DHC Series*Flow:
+a 14 MB model function, 4503 parameter statements; built on a 1 GiB stack in 52 s). The task shares the caller's
+task-local storage (the call memo of a build, kept across its retry with numeric partials); an interrupt of the waiting
+caller is passed to the task, so the build does not go on alone.
+"""
+function _onLargeStack(f::Function)
+  task_local_storage()
+  local t = Task(f, BUILD_STACK_BYTES)
+  t.storage = current_task().storage
+  schedule(t)
+  try
+    wait(t; throw = false)
+  catch e
+    istaskdone(t) || try schedule(t, e; error = true) catch end
+    rethrow()
+  end
+  istaskfailed(t) && _OMBackend().rethrowFromTask(t)
+  return fetch(t)
+end
+
 """
     _cacheBuild!(OMB, modelName, cname, buildHash)
 
@@ -230,10 +266,12 @@ Invoke the evaluated module's `<name>Model(_buildTspan())` (runs structural_simp
 `BUILT_HASH`, the post-simplify System in `REDUCED_SYSTEMS` and the pristine parameters. Throws when the build fails.
 """
 function _cacheBuild!(OMB::Module, modelName::String, cname::String, buildHash::UInt64)::Nothing
-  local build = () -> Base.invokelatest() do
-    local mod = getfield(OMB, Symbol(modelName))
-    local modelFn = getfield(mod, Symbol(string(modelName, "Model")))
-    modelFn(_buildTspan())
+  local build = () -> _onLargeStack() do
+    Base.invokelatest() do
+      local mod = getfield(OMB, Symbol(modelName))
+      local modelFn = getfield(mod, Symbol(string(modelName, "Model")))
+      modelFn(_buildTspan())
+    end
   end
   #= A derivative of a call without a derivative annotation that the index reduction
      needs: once more with the numeric partials (CodeGeneration.NUMERIC_PARTIALS). By the
@@ -379,14 +417,39 @@ function simulateIMTK(modelName::String, tspan, solver; parameters = nothing, kw
       #= A user interrupt or a violated Modelica assert must propagate, not
          trigger a retry of the same solve; the fallback cannot apply `parameters`. =#
       (e isa InterruptException || e isa OMB.CodeGeneration.ModelicaAssertionError || parameters !== nothing) && rethrow()
+      #= The default sparse LU refuses a Jacobian whose pattern changed ("snlu! requires the same sparsity
+         pattern", after an event): once more with KLU, which checks the pattern (Buildings' Borefields). =#
+      local klu = _isSparsityPatternError(e) ? _withKLU(solver) : nothing
+      if klu !== nothing
+        @info "[IMTK] the sparse LU refused a changed pattern; solving again with KLU" model = modelName
+        return simulateIMTK(modelName, tspan, klu; parameters, kwargs...)
+      end
       OMB._fallback(e, :imtkCachedSolve, impact = :result)
       @warn "[IMTK] cached-build solve failed; falling back to module simulate" model = modelName exception = e
     end
   end
   parameters === nothing ||
     error("simulating $(modelName) with `parameters` needs its cached build (translate it in IMTK mode)")
-  return Base.invokelatest() do
-    getfield(OMB, Symbol(cname)).simulate(tspan, solver; kwargs...)
+  #= on a large stack: the module's simulate builds the model again (`_onLargeStack`) =#
+  return _onLargeStack() do
+    Base.invokelatest() do
+      getfield(OMB, Symbol(cname)).simulate(tspan, solver; kwargs...)
+    end
+  end
+end
+
+"Whether `e` is the sparse LU's refusal of a matrix of another sparsity pattern than the one it analyzed."
+_isSparsityPatternError(@nospecialize(e))::Bool =
+  e isa ArgumentError && occursin("same sparsity pattern", e.msg)
+
+"`solver` with KLU (its pattern checked at each factorization) as its linear solver; `nothing` for a solver without a
+`linsolve` or with one chosen."
+function _withKLU(@nospecialize(solver))
+  (hasfield(typeof(solver), :linsolve) && solver.linsolve === nothing) || return nothing
+  local klu = CodeGeneration.LinearSolve.KLUFactorization(; check_pattern = true)
+  #= a solver Setfield cannot rebuild: no retry, the module simulate's fallback goes on =#
+  return _OMBackend()._tryOr(nothing, :imtkKLUSolver) do
+    CodeGeneration.Setfield.set(solver, CodeGeneration.Setfield.PropertyLens{:linsolve}(), klu)
   end
 end
 

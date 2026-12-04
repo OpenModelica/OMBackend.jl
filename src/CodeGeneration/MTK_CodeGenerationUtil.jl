@@ -313,6 +313,59 @@ const HOMOTOPY_LAMBDA = :_homotopyLambda
    λ there (an UndefVarError at the first event), and λ is 1 after the initialization. =#
 const HOMOTOPY_BLEND = Base.ScopedValues.ScopedValue(false)
 
+#= Whether an if-expression a branch of which calls a model function is lowered as `_blendOrBranch` (each branch a
+   thunk): in the initialization's constraints (generateInitialEquationsAsConstraints), where a branch's call with the
+   build's values may fail where the branch is not taken. =#
+const LAZY_CALL_BRANCHES = Base.ScopedValues.ScopedValue(false)
+
+#= Whether a scalar if-expression a branch of which calls a model function is an `ifelse`, not the blend: in a
+   parameter's binding (`_parameterBindingExpr`), whose value the build resolves with the parameters' values; the branch
+   not taken calls the function with values it fails for (NaN), and the blend's `0 * NaN` was NaN (Buildings'
+   FlowMachineInterface `powEu_internal = if curve == 1 then Euler.power(...) else ...`: "parameters that do not
+   resolve to finite numbers"). =#
+const IFELSE_CALL_BRANCHES = Base.ScopedValues.ScopedValue(false)
+#= Both are `_blendOrBranch`: a parameter's binding the build evaluates with values (`w = if curve == 1 then
+   curveSlope(V) else curveSlope(V2)`) calls only the branch taken where the other throws. =#
+
+"""
+    _blendOrBranch(c, a, b, useIfelse)
+
+An if-expression of the condition `c` and the branches' thunks `a`, `b` at the build: the blend `c * a + (1 - c) * b`
+where both branches evaluate (`ifelse` where `useIfelse`, as `expToJuliaExpMTK` of the if-expression); where one throws a Modelica error (`error`, an assertion of a function: Buildings'
+FlowMachineInterface, `if curve == 1 then preDer1 = splineDerivatives(pCur1...) elseif ...`, the curves of the other
+cases zeros, "x must be strictly increasing"), the branch `c` takes, or for a symbolic `c` an `ifelse` with NaN for
+that branch (the branch not taken: a Modelica error in the taken one fails the simulation anyway).
+"""
+function _blendOrBranch(c, a::F, b::G, useIfelse::Bool) where {F <: Function, G <: Function}
+  local va = _branchValue(a)
+  local vb = _branchValue(b)
+  if va !== nothing && vb !== nothing
+    return useIfelse ? ifelse(_noEventCondition(c), va, vb) : c * va + (1 - c) * vb
+  end
+  #= a value, not a symbolic `Num` (a Number too); the branch taken evaluated already where it did =#
+  if c isa Union{Bool, Integer, AbstractFloat}
+    return _noEventCondition(c) ? (va === nothing ? a() : va) : (vb === nothing ? b() : vb)
+  end
+  (va === nothing && vb === nothing) && return a()
+  local x = va === nothing ? _nanLike(vb) : va
+  local y = vb === nothing ? _nanLike(va) : vb
+  local cond = _noEventCondition(c)
+  return x isa AbstractArray ? map((p, q) -> ifelse(cond, p, q), x, y) : ifelse(cond, x, y)
+end
+
+"The value of a branch's thunk; `nothing` where it throws a Modelica error (`_blendOrBranch`)."
+function _branchValue(f::F) where {F <: Function}
+  try
+    return f()
+  catch err
+    err isa Union{ErrorException, OMBackend.CodeGeneration.ModelicaAssertionError} || rethrow()
+    return nothing
+  end
+end
+
+_nanLike(x::AbstractArray) = fill(NaN, size(x))
+_nanLike(::Any) = NaN
+
 #= Where `pre(v)` of a variable is read while a when body is lowered: false, from `v` itself;
    true (within `with(PRE_FROM_SNAPSHOT => true)`), from `PRE_SNAPSHOT`, so a body sees the
    pre() values even when an earlier body of the same sweep assigned the variable. =#
@@ -417,8 +470,35 @@ function expToJuliaExpMTK(e::SC.IFEXP, simCode::SC.SIM_CODE)::Expr
   local a = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.thenExp, simCode))
   local b = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.elseExp, simCode))
   (_ifexpBranchIsNonReal(e.thenExp) || _ifexpBranchIsNonReal(e.elseExp)) && return :(ifelse(Bool($(c)), $(a), $(b)))
+  #= not of array branches: Symbolics' ifelse of a Num condition takes scalars =#
+  local useIfelse::Bool = !(SC.typeOf(e.thenExp) isa SC.TYPE_ARRAY) && (_dividesByVariable(e.thenExp) || _dividesByVariable(e.elseExp))
+  local callsFunction::Bool = (LAZY_CALL_BRANCHES[] || IFELSE_CALL_BRANCHES[]) &&
+                              (_callsModelFunction(e.thenExp) || _callsModelFunction(e.elseExp))
+  #= a parameter's binding: the branch not taken, a call of the build's values that fails, NaN in the blend
+     (IFELSE_CALL_BRANCHES) =#
+  useIfelse = useIfelse || (callsFunction && IFELSE_CALL_BRANCHES[] && !(SC.typeOf(e.thenExp) isa SC.TYPE_ARRAY))
+  callsFunction &&
+    return :(OMBackend.CodeGeneration.MTK_CodeGenerationUtil._blendOrBranch($(c), () -> $(a), () -> $(b), $(useIfelse)))
+  useIfelse && return :(ifelse(OMBackend.CodeGeneration.MTK_CodeGenerationUtil._noEventCondition($(c)), $(a), $(b)))
   return :($(c) * $(a) + (1 - $(c)) * $(b))
 end
+
+"Whether `e` calls a model function (not a built-in)."
+_callsModelFunction(e::SC.Exp)::Bool = SC.anyExp((x::SC.Exp) -> x isa SC.CALL && x.kind !== SC.CALL_BUILTIN, e)
+
+"""
+    _dividesByVariable(e) -> Bool
+
+Whether `e` divides by an expression that is not a literal. The branch an if-expression does not take is evaluated as
+well, and at a zero denominator its term in `c * a + (1 - c) * b` is `0 * Inf`, NaN: such an if-expression is an
+`ifelse` (Buildings' inverseXRegularized, `if x > delta or x < -delta then 1 / x else ...` at `x = 0`, a volume's
+`m_flowInv` at zero flow: DHC FlowDistributionPumpControl NaN at its start).
+"""
+_dividesByVariable(e::SC.Exp)::Bool =
+  SC.anyExp((x::SC.Exp) -> x isa SC.BINARY && x.op === SC.OP_DIV && !_isLiteral(x.exp2), e)
+
+"A literal or its negation (`-2.0`)."
+_isLiteral(e::SC.Exp)::Bool = e isa SC.ValueLiteral || (e isa SC.UNARY && e.exp isa SC.ValueLiteral)
 
 """
     _ifexpBranchIsNonReal(e)
@@ -500,12 +580,35 @@ NamedTuple, a Symbolics Num of a Complex term: Magnetic.FundamentalWave's
 outputs.
 """
 function expToJuliaExpMTK(e::SC.RSUB, simCode::SC.SIM_CODE)::Expr
+  local ix = AlgorithmicCodeGeneration._positionalFieldIndex(e.exp, e.index)
+  #= a field of a model function's record result by its position: as an output of the call (TSUB), whose symbolic
+     arguments make a term of the field; the call with them was one term, no record (Buildings' Movers
+     `Euler.getPeak(...).V_flow` of the pressure curve's parameters: FieldError on a Num) =#
+  if ix >= 1 && e.exp isa SC.CALL && e.exp.kind !== SC.CALL_BUILTIN && !(e.fieldName in ("re", "im"))
+    local fnName = String(e.exp.name)
+    local i = findfirst(f -> f.name == fnName, simCode.functions)
+    #= one output, the record (its fields' names share the head): with more, TSUB's index would pick an output =#
+    if i !== nothing && _oneOutput(simCode.functions[i])
+      return expToJuliaExpMTK(SC.TSUB(e.exp, ix, e.ty), simCode)
+    end
+  end
   local inner = expToJuliaExpMTK(e.exp, simCode)
   e.fieldName == "re" && return :(OMBackend.CodeGeneration._recordFieldRe($inner))
   e.fieldName == "im" && return :(OMBackend.CodeGeneration._recordFieldIm($inner))
-  local ix = AlgorithmicCodeGeneration._positionalFieldIndex(e.exp, e.index)
   return :(OMBackend.CodeGeneration._recordField($inner, $(QuoteNode(Symbol(e.fieldName))), $(ix)))
 end
+
+"""
+Whether a function has one output: its outputs (a record output as its fields', `peak_V_flow`, `peak_dp`) of one
+cref's head (`peak.V_flow`, `peak.dp`).
+"""
+function _oneOutput(f::SC.ModelicaFunction)::Bool
+  isempty(f.outputs) && return false
+  local head = _crefHead(f.outputs[1])
+  return all(o -> _crefHead(o) == head, f.outputs)
+end
+
+_crefHead(v::SC.FunctionVariable)::SubString{String} = first(split(String(v.cref.name), '.'))
 
 """
 A record value: Modelica's `Complex(re, im)` as Julia's; another as a NamedTuple of its
@@ -538,6 +641,8 @@ A reduction: `sum`, `product`, `min`, `max` of a generator; an array constructor
 (MLS 10.4.1.2; a Julia comprehension's first iterator is).
 """
 function expToJuliaExpMTK(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Expr
+  local unrolled = _unrolledReduction(e, simCode)
+  unrolled === nothing || return unrolled
   local body = expToJuliaExpMTK(e.body, simCode)
   local iterators = Expr[Expr(:(=), it.name, expToJuliaExpMTK(it.range, simCode)) for it in e.iterators]
   e.reducer === :array && return Expr(:comprehension, body, reverse(iterators)...)
@@ -547,6 +652,65 @@ function expToJuliaExpMTK(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Expr
 end
 
 const REDUCERS_MTK = Dict{Symbol, Symbol}(:sum => :sum, :product => :prod, :min => :minimum, :max => :maximum)
+
+"The most terms `_unrolledReduction` writes out."
+const MAX_UNROLLED_TERMS = 256
+
+"""
+The value of an Integer expression of literals (`2 - 1`, a for-equation's bound with its iterator's value in: Buildings'
+SingleLayer `sum(RNod[k] for k in 1:i - 1)`); else nothing.
+"""
+function _constantInteger(@nospecialize(e::SC.Exp))::Union{Nothing, Int}
+  e isa SC.ICONST && return e.value
+  if e isa SC.UNARY && e.op === SC.OP_UMINUS
+    local a = _constantInteger(e.exp)
+    return a === nothing ? nothing : -a
+  elseif e isa SC.BINARY && e.op in (SC.OP_ADD, SC.OP_SUB, SC.OP_MUL)
+    local (a, b) = (_constantInteger(e.exp1), _constantInteger(e.exp2))
+    (a === nothing || b === nothing) && return nothing
+    return e.op === SC.OP_ADD ? a + b : e.op === SC.OP_SUB ? a - b : a * b
+  end
+  return nothing
+end
+
+"""
+`sum`, `product`, `min` or `max` over one iterator of a constant range (_constantInteger) whose body subscripts an
+array by the iterator, written out term by term: each `r[k]` then the element `r[2]` the table names. The generator
+read the array whole, which the scalar code does not define (Buildings' Conduction.SingleLayer start values and
+initial for-equation `sum(RNod[k] for k in 1:i - 1)`: UndefVarError `con_RNod`). Nothing otherwise, or past
+MAX_UNROLLED_TERMS terms.
+"""
+function _unrolledReduction(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Union{Nothing, Expr}
+  (e.reducer in (:sum, :product, :min, :max) && length(e.iterators) == 1) || return nothing
+  local it::SC.Iterator = only(e.iterators)
+  local r = it.range
+  r isa SC.RANGE || return nothing
+  local (start, stop) = (_constantInteger(r.start), _constantInteger(r.stop))
+  local step = r.step === nothing ? 1 : _constantInteger(r.step)
+  (start === nothing || stop === nothing || step === nothing || step == 0) && return nothing
+  local values = start:step:stop
+  length(values) <= MAX_UNROLLED_TERMS || return nothing
+  local isIterator = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === it.name && isempty(x.cref.subs)
+  SC.anyExp(x -> x isa SC.ASUB && any(s -> SC.anyExp(isIterator, s), x.subs), e.body) || return nothing
+  local terms = Expr[]
+  for v in values
+    #= a nested reduction of an iterator of the same name keeps its own =#
+    local valued = first(SC.traverseExpTopDown(e.body, (x::SC.Exp, acc::Nothing) ->
+      isIterator(x) ? (SC.ICONST(v), false, acc) :
+      (x isa SC.REDUCTION && any(i::SC.Iterator -> i.name === it.name, x.iterators)) ? (x, false, acc) : (x, true, acc),
+      nothing))
+    push!(terms, expToJuliaExpMTK(valued, simCode))
+  end
+  if isempty(terms)
+    #= an Expr (a bare literal is not one); Integer for an Integer reduction; an array body's zero has its shape =#
+    (e.reducer in (:sum, :product) && !(e.ty isa SC.TYPE_ARRAY)) || return nothing
+    local unit = e.reducer === :sum ? 0 : 1
+    return Expr(:block, e.ty isa SC.TYPE_INTEGER ? unit : Float64(unit))
+  end
+  length(terms) == 1 && return only(terms)
+  local op = e.reducer === :sum ? :+ : e.reducer === :product ? :* : e.reducer
+  return Expr(:call, op, terms...)
+end
 
 function expToJuliaExpMTK(e::SC.RANGE, simCode::SC.SIM_CODE)::Expr
   local start = expToJuliaExpMTK(e.start, simCode)
@@ -706,12 +870,14 @@ function _literalSubscriptExpr(e::SC.ASUB, subs::Vector{Int}, simCode::SC.SIM_CO
      Xorshift128plus.initialState, Integer[4]): a term of its own for symbolic arguments (a
      parameter binding: MSL PlanarLoops_analytic's normalizeWithAssert(n)[2]: an array whose
      size follows the arguments is one opaque term). With literal arguments the indexing stays:
-     the result is numbers, evaluated once for all its elements (_parameterBindingExpr). =#
-  if length(subs) == 1 && _isModelFunctionCall(inner, simCode) &&
+     the result is numbers, evaluated once for all its elements (_parameterBindingExpr). A matrix's element by its
+     two subscripts (Buildings' borehole coordinates `computeCoordinates(nBor, dxy)[i, 1]`). =#
+  if length(subs) in (1, 2) && _isModelFunctionCall(inner, simCode) &&
      !(inner.ty isa SC.TYPE_ARRAY && all(_isLiteralExp, inner.args))
+    local index = length(subs) == 1 ? only(subs) : Tuple(subs)
     local callOnce::Union{Nothing, Symbol} = _whenBodyCall(inner)
-    callOnce === nothing || return :($callOnce()[$(only(subs))])
-    return :(OMBackend.CodeGeneration.tupleElementCall($(QuoteNode(inner.name)), $(only(subs)),
+    callOnce === nothing || return :(OMBackend.CodeGeneration.tupleArrayElementOf($callOnce(), $(Tuple(subs))))
+    return :(OMBackend.CodeGeneration.tupleElementCall($(QuoteNode(inner.name)), $index,
                                                       $(_modelicaFunctionCallArgs(inner.args, simCode)...)))
   end
   return quote $(expToJuliaExpMTK(inner, simCode))[$(subs...)] end
@@ -778,7 +944,7 @@ function _dynamicSubscriptLookup(ref::SC.IR.ComponentRef, simCode::SC.SIM_CODE):
   for p::SC.IR.CrefPart in ref.parts[k + 1:end]
     SC.IR.literalIndices(p.subscripts) === nothing && return nothing
   end
-  local index::Vector{Union{Int, Symbol}} = Union{Int, Symbol}[]
+  local index::Vector{DynamicIndex} = DynamicIndex[]
   for s::SC.IR.Subscript in ref.parts[k].subscripts
     local i::Union{Nothing, Int, Symbol} = _dynamicIndex(s, simCode)
     i === nothing && return nothing
@@ -790,15 +956,17 @@ end
 """
     _dynamicSubscriptLookup(ref, subs, simCode)
 
-The array reference `ref` subscripted by the expressions `subs` (an `ASUB`'s: literal Integers and variables), after
-the literal subscripts of its last part (no other part subscripted): `_dynamicElementLookup`; nothing otherwise.
+The array reference `ref` subscripted by the expressions `subs` (an `ASUB`'s: literal Integers, variables, other
+Integer expressions as their code: Buildings GFunction_1borehole_5meters' `dspline[pre(k) + 1]`, dspline computed by
+the initialization), after the literal subscripts of its last part (no other part subscripted):
+`_dynamicElementLookup`; nothing otherwise.
 """
 function _dynamicSubscriptLookup(ref::SC.IR.ComponentRef, subs::Vector{SC.Exp}, simCode::SC.SIM_CODE)::Union{Expr, Nothing}
   local array::SC.IR.ComponentRef = SC.IR.upToFirstSubscripted(ref)
   length(array.parts) == length(ref.parts) || return nothing
   local own::Union{Nothing, Vector{Int}} = SC.IR.literalIndices(SC.IR.subscripts(ref))
   own === nothing && return nothing
-  local index::Vector{Union{Int, Symbol}} = Union{Int, Symbol}[own...]
+  local index::Vector{DynamicIndex} = DynamicIndex[own...]
   for s::SC.Exp in subs
     if s isa SC.ICONST
       push!(index, s.value)
@@ -806,12 +974,20 @@ function _dynamicSubscriptLookup(ref::SC.IR.ComponentRef, subs::Vector{SC.Exp}, 
       local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(simCode.stringToSimVarHT, SC.crefName(s.cref), nothing)
       entry === nothing && return nothing
       push!(index, Symbol(last(entry).name))
+    elseif !(s isa Union{SC.RANGE, SC.ARRAY_EXP}) && SC.typeOf(s) isa Union{SC.TYPE_INTEGER, SC.TYPE_REAL}
+      #= Real too: the relay of an Integer an algorithm sets is (Buildings' CubicHermite `d[i + 1]` as
+         `d[ifEq_tmp0 + 1]`); the lookup rounds it =#
+      push!(index, expToJuliaExpMTK(s, simCode))
     else
+      #= a range, an array of indices, a whole dimension: not one element =#
       return nothing
     end
   end
   return _dynamicElementLookup(array, index, SC.IR.CrefPart[], simCode)
 end
+
+"An index of `_dynamicElementLookup`: a literal, a variable's symbol, the code of an Integer expression."
+const DynamicIndex = Union{Int, Symbol, Expr}
 
 "The identifier of the element `index` of the array reference `array` followed by the parts `fields` (`identifierOf`)."
 _elementIdentifier(simCode::SC.SIM_CODE, array::SC.IR.ComponentRef, index::Vector{Int}, fields::Vector{SC.IR.CrefPart})::String =
@@ -835,7 +1011,7 @@ extent of each dimension from the element variables), indexed at run time; for e
 (`fixed = false` parameters the initialization computes, variables), one subscript a variable, the element the index
 selects among their variables; nothing otherwise. The elements by their references' identifiers (`identifierOf`).
 """
-function _dynamicElementLookup(array::SC.IR.ComponentRef, index::Vector{Union{Int, Symbol}}, fields::Vector{SC.IR.CrefPart},
+function _dynamicElementLookup(array::SC.IR.ComponentRef, index::Vector{DynamicIndex}, fields::Vector{SC.IR.CrefPart},
                                simCode::SC.SIM_CODE)::Union{Expr, Nothing}
   all(i -> i isa Int, index) && return nothing
   local ht::SC.HT = simCode.stringToSimVarHT
@@ -862,6 +1038,17 @@ function _dynamicElementLookup(array::SC.IR.ComponentRef, index::Vector{Union{In
     push!(symbols, Symbol(last(entry).name))
   end
   return quote $(_selectionChain(symbols, index[d])) end
+end
+
+"""
+The values of the array of parameters `e` (one or two dimensions), all known at the build, or nothing.
+"""
+function _knownArray(e::SC.EXP_CREF, simCode::SC.SIM_CODE)::Union{Nothing, Array{Float64}}
+  e.ty isa SC.TYPE_ARRAY || return nothing
+  local dims::Vector{Int} = (e.ty::SC.TYPE_ARRAY).dims
+  (1 <= length(dims) <= 2 && all(>(0), dims)) || return nothing
+  local names = map(I::CartesianIndex -> SC.crefName(e.cref, collect(Int, Tuple(I))), CartesianIndices(Tuple(dims)))
+  return _knownValues(names, simCode)
 end
 
 """
@@ -1671,11 +1858,13 @@ function _tupleEquationTargets(lhs::SC.Exp, rhs::SC.Exp)::Union{Nothing, Vector{
 end
 
 """
-`e` with `time` read as 0.0, the start time of the build.
+`e` with `time` read as the start time of the build, `SC.BUILD_START_TIME[]`.
 """
-_timeAtBuildStart(e::SC.Exp)::SC.Exp =
-  SC.mapExp((@nospecialize(x::SC.Exp)) ->
-              (x isa SC.EXP_CREF && x.cref.sym === :time && isempty(x.cref.subs)) ? SC.RCONST(0.0) : x, e)
+function _timeAtBuildStart(e::SC.Exp)::SC.Exp
+  local t0::Float64 = SC.BUILD_START_TIME[]
+  return SC.mapExp((@nospecialize(x::SC.Exp)) ->
+                     (x isa SC.EXP_CREF && x.cref.sym === :time && isempty(x.cref.subs)) ? SC.RCONST(t0) : x, e)
+end
 
 """
 `(p1, p2, ...) = f(...)`, every free parameter of the equation alone on the left and none in
@@ -1687,6 +1876,9 @@ parameters' values, else the output's expression (its symbolic term did not fold
 String argument, the instance name). Not an impure f (one call for each output).
 """
 function _bindTupleOfFreeParameters!(lhs::SC.Exp, rhs::SC.Exp, freeParams::Vector{String}, simCode::SC.SIM_CODE)::Bool
+  (lhs isa SC.TUPLE && rhs isa SC.CALL) || return false
+  _bindTupleByEvaluation!(lhs, rhs, freeParams, simCode) && return true
+  rhs.kind === SC.CALL_IMPURE_FUNCTION && return false
   local targets = _tupleEquationTargets(lhs, rhs)
   targets === nothing && return false
   local binds = Tuple{String, SC.Exp, SC.SType}[(SC.crefName(t.cref), e, ty) for (t, e, ty) in targets]
@@ -1698,6 +1890,63 @@ function _bindTupleOfFreeParameters!(lhs::SC.Exp, rhs::SC.Exp, freeParams::Vecto
     local (idx, sv) = ht[name]
     local value = ty isa SC.TYPE_REAL ? SC.valueAtBuildStart(element, simCode) : nothing
     ht[name] = (idx, SC.withKind(sv, SC.PARAMETER(value === nothing ? element : SC.RCONST(value))))
+  end
+  return true
+end
+
+"""
+`(p1, {p2[1], p2[2]}, _) = f(...)`, its free parameters alone on the left and none in the call: the call evaluated
+once at the build, its arguments' parameters by their bindings, each p bound to its output's (element's) number. An
+impure f is called once (Buildings' `(labels, cluSiz) = clusterBoreholes(...)`, a k-means with a random start); a
+pure one once for all its outputs (Buildings' `(tGFun, gFun) = gFunction(...)`, 152 parameters: bound each to its
+element of the call, the parameters reading them expanded to a call per element, and the build did not end in 9 min).
+False where an argument is not known at the build, the call fails or an output is not a number.
+"""
+function _bindTupleByEvaluation!(lhs::SC.TUPLE, rhs::SC.CALL, freeParams::Vector{String}, simCode::SC.SIM_CODE)::Bool
+  rhs.ty isa SC.TYPE_TUPLE && length(rhs.ty.types) >= length(lhs.elements) || return false
+  local types::Vector{SC.SType} = rhs.ty.types
+  #= (name, output k, its element j; 0 for the output itself, its declared type Integer) =#
+  local binds = Tuple{String, Int, Int, Bool}[]
+  for (k, t) in enumerate(lhs.elements)
+    if t isa SC.WILD
+      continue
+    elseif t isa SC.EXP_CREF && !(types[k] isa SC.TYPE_ARRAY)
+      push!(binds, (SC.crefName(t.cref), k, 0, types[k] isa SC.TYPE_INTEGER))
+    elseif t isa SC.ARRAY_EXP && types[k] isa SC.TYPE_ARRAY && length(types[k].dims) == 1 &&
+           all(e -> e isa SC.EXP_CREF, t.elements)
+      for (j, e) in enumerate(t.elements)
+        push!(binds, (SC.crefName((e::SC.EXP_CREF).cref), k, j, types[k].elementType isa SC.TYPE_INTEGER))
+      end
+    else
+      return false
+    end
+  end
+  local names = String[first(b) for b in binds]
+  (!isempty(names) && allunique(names) && issetequal(names, freeParams)) || return false
+  any(c -> c in names, SC.allCrefNames(rhs)) && return false
+  #= a tunable parameter's value at the build would be frozen in the bindings =#
+  _readsTunableParameter(rhs, simCode) && return false
+  local shouldEval = Ref(true)
+  local substituted = _substituteBoundParameters(rhs, simCode; shouldEval)
+  shouldEval[] || return false
+  local value = try
+    _evalInCodeGeneration(expToJuliaExpMTK(substituted, simCode))
+  catch err
+    OMBackend._fallback(err, :tupleAtBuild; expect = Union{UndefVarError, MethodError, ErrorException})
+    return false
+  end
+  (value isa Tuple && length(value) >= length(lhs.elements)) || return false
+  #= an array output as long as its targets (a matrix, a shorter vector: not bound) =#
+  for (k, t) in enumerate(lhs.elements)
+    t isa SC.ARRAY_EXP && !(value[k] isa AbstractVector && length(value[k]) == length(t.elements)) && return false
+  end
+  local numbers = Any[j == 0 ? value[k] : value[k][j] for (_, k, j, _) in binds]
+  all(x -> x isa Real && !(x isa Bool) && isfinite(x), numbers) || return false
+  local ht = simCode.stringToSimVarHT
+  for ((name, _, _, asInteger), x) in zip(binds, numbers)
+    local (idx, sv) = ht[name]
+    #= the declared type, not the number's: a Real output computed as 0 is Real =#
+    ht[name] = (idx, SC.withKind(sv, SC.PARAMETER(asInteger ? SC.ICONST(round(Int, x)) : SC.RCONST(Float64(x)))))
   end
   return true
 end
@@ -1718,6 +1967,34 @@ _readsName(@nospecialize(e::SC.Exp), name::String; integer::Bool = false)::Bool 
   SC.anyExp(x -> x isa SC.EXP_CREF && SC.crefName(x.cref) == name && (!integer || x.ty isa SC.TYPE_INTEGER), e)
 
 """
+The other side of an equation `lhs = rhs` where the reference `name` is alone on one side and the other does not read
+it; else nothing.
+"""
+function _aloneOnASide(lhs::SC.Exp, rhs::SC.Exp, name::String)::Union{Nothing, SC.Exp}
+  local isName = (e::SC.Exp) -> e isa SC.EXP_CREF && SC.crefName(e.cref) == name
+  local other::Union{Nothing, SC.Exp} = isName(lhs) ? rhs : isName(rhs) ? lhs : nothing
+  (other === nothing || _readsName(other, name)) && return nothing
+  return other
+end
+
+"""
+Whether every reference `subst` (an expression after `_substituteBoundParameters`) still reads is a String or data
+structure parameter: what the build cannot evaluate but the parameter assignments compute. Not a variable, a free
+parameter (scalar or array element), a name the table lacks or a cyclic binding. Not an external object: it exists
+only when the model runs, so the initialization computes a call on it.
+"""
+function _onlyStringsUnresolved(@nospecialize(subst::SC.Exp), simCode::SC.SIM_CODE)::Bool
+  local ht = simCode.stringToSimVarHT
+  return all(SC.allCrefNames(subst)) do n
+    local entry = get(ht, n, nothing)
+    entry === nothing && return false
+    local sv = last(entry)
+    local externalObject = sv.elementType isa SC.TYPE_COMPLEX && !sv.elementType.isRecord
+    sv.varKind isa SC.STRING || (sv.varKind isa SC.DATA_STRUCTURE && !externalObject)
+  end
+end
+
+"""
 `name` bound to `binding` in the table (a free parameter the build solved).
 """
 function _bindParameter!(simCode::SC.SIM_CODE, name::String, binding::SC.Exp)::Nothing
@@ -1733,9 +2010,9 @@ The initial equations that only involve parameters (no states or algebraic varia
 numerically for their free parameters (`fixed = false`, no binding): the table bound to the
 solved values, to a fixed point (each pass may bind a free parameter another equation reads;
 at most one pass per equation finishes a chain in the worst order), then the coupled ones
-(`_solveCoupledParametricInitialEquations!`). At the build the start time is 0 (`t0 = time`,
-MSL Blocks.Math.Mean; simulateFromBuild refuses another start time for such a model,
-_startTimeGuard).
+(`_solveCoupledParametricInitialEquations!`). `time` is the build's start time,
+`SC.BUILD_START_TIME[]` (`t0 = time`, MSL Blocks.Math.Mean; the model refuses another start
+time, _startTimeGuard).
 """
 function solveParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
   local ht = simCode.stringToSimVarHT
@@ -1792,8 +2069,21 @@ function solveParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
         (lhsEvalOk, rhsEvalOk) = (rhsEvalOk, lhsEvalOk)
       end
       local freeIsInteger = _readsName(ieqLhs, freeName; integer = true) || _readsName(ieqRhs, freeName; integer = true)
-      #= A reference substitution left unresolved: the fixed point tries again. =#
-      lhsEvalOk[] || continue
+      #= A reference substitution left unresolved: the fixed point tries again. One that does not resolve here (a String
+         parameter's SHA, an external C function: Buildings' borefield `timSer = temperatureResponseMatrix(..., SHAgfun,
+         ...)`) with the free parameter alone on a side: bound to the other side, computed with the parameters (it was
+         left to the initialization, whose first residuals read it as 0: `kappa = aggregationWeightingFactors(timSer)`
+         asserted "x must be strictly increasing"). Only then: another unresolved reference (a free parameter, a
+         variable, a cyclic binding) stays with the initialization. `lhsSubst` is the other side after the swap. =#
+      if !lhsEvalOk[]
+        local other = _aloneOnASide(ieqLhs, ieqRhs, freeName)
+        if other !== nothing && _onlyStringsUnresolved(lhsSubst, simCode)
+          _bindParameter!(simCode, freeName, other)
+          push!(solvedNames, freeName)
+          solvedThisPass = true
+        end
+        continue
+      end
       #= Interpreted first: it calls the model's functions, which the generated code does not
          have yet (CDL's TimeTable: t0 = round(integer(time/timeRange)*timeRange, 6), read by
          its table's startTime at module level). =#

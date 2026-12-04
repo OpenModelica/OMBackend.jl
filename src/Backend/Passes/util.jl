@@ -142,8 +142,10 @@ allSubscripts(cref::IR.ComponentRef)::Vector{IR.Subscript} = IR.Subscript[s for 
     foldInteger(e)
 
 The value of an Integer expression of literals, `+`, `-` and `*` (`2 - 1` after a loop's
-iterator was replaced) and of an element of a range of them (`(1:2 - 1)[1]`, the frontend's
-element of a slice); `nothing` for another.
+iterator was replaced), of an element of a range or an array literal of them (`(1:2 - 1)[1]`, the
+frontend's element of a slice; `{1, 2, 2}[k]`, `{{1, 2, 2}}[1, k]`) and of a sum of them over a range
+(`sum({1, 2, 2}[k] for k in 1:(1 - 1))`, Buildings' layer offsets of `conExtWin[1].opa.Q_flow`: 0);
+`nothing` for another.
 """
 function foldInteger(e::IR.Expression)::Union{Nothing, Int}
   e isa IR.INTEGER && return e.value
@@ -151,6 +153,27 @@ function foldInteger(e::IR.Expression)::Union{Nothing, Int}
     local values::Union{Nothing, Vector{Int}} = rangeValues(e.exp)
     local k::Union{Nothing, Int} = foldInteger(e.subscripts[1].exp)
     return (values === nothing || k === nothing || !(1 <= k <= length(values))) ? nothing : values[k]
+  end
+  if e isa IR.SUBSCRIPTED && e.exp isa IR.ARRAY && all(s -> s isa IR.INDEX, e.subscripts)
+    #= an index per level of the literal (`{{1, 2, 2}}[1, k]`: an array of components' layer sizes) =#
+    local x::IR.Expression = e.exp
+    for s::IR.Subscript in e.subscripts
+      local j::Union{Nothing, Int} = foldInteger((s::IR.INDEX).exp)
+      (x isa IR.ARRAY && j !== nothing && 1 <= j <= length(x.elements)) || return nothing
+      x = x.elements[j]
+    end
+    return foldInteger(x)
+  end
+  if e isa IR.REDUCTION && e.reducer === :sum && length(e.iterators) == 1
+    local over::Union{Nothing, Vector{Int}} = rangeValues(e.iterators[1].range)
+    over === nothing && return nothing
+    local total::Int = 0
+    for v::Int in over
+      local x::Union{Nothing, Int} = foldInteger(substituteIterators(e.body, Dict{Symbol, Int}(e.iterators[1].name => v)))
+      x === nothing && return nothing
+      total += x
+    end
+    return total
   end
   if e isa IR.UNARY && e.op === IR.UMINUS
     local v = foldInteger(e.exp)
@@ -179,6 +202,16 @@ function substituteIterators(e::IR.Expression, values::Dict{Symbol, Int})::IR.Ex
   end
   return IR.mapExp(replace, e)
 end
+
+"""
+    subscriptWithIterators(s, values) -> Subscript
+
+The subscript `s` with the iterators of `values` replaced (`substituteIterators`): an index's expression, a slice's
+(`x[i:5]` at `i = 2` is `x[2:5]`: a sum over a slice by a comprehension's iterator, Buildings' DHC FlowDistribution).
+"""
+subscriptWithIterators(s::IR.INDEX, values::Dict{Symbol, Int})::IR.Subscript = IR.INDEX(substituteIterators(s.exp, values))
+subscriptWithIterators(s::IR.SLICE, values::Dict{Symbol, Int})::IR.Subscript = IR.SLICE(substituteIterators(s.exp, values))
+subscriptWithIterators(s::IR.Subscript, ::Dict{Symbol, Int})::IR.Subscript = s
 
 "`cref` with its index subscripts folded to literals where they are integer constants."
 function foldSubscripts(cref::IR.ComponentRef)::IR.ComponentRef

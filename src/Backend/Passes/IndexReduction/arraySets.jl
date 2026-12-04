@@ -241,7 +241,14 @@ function distributedCref(v::IR.Variable, subscripts::Vector{IR.Subscript})::IR.C
   local k::Int = 0
   for (j::Int, p::IR.CrefPart) in enumerate(v.cref.parts)
     local n::Int = length(IR.dimensions(p.ty))
-    (n > 0 && !isempty(p.subscripts)) && throw(NotHandled("the array $(v.name), a part of its reference subscripted"))
+    if n > 0 && !isempty(p.subscripts)
+      #= an element of a component array by literals (`c[1]` of `c[1].a.x`): that part as it is, of no dimensions of
+         the variable's =#
+      (length(p.subscripts) == n && all(IR.isLiteralSubscript, p.subscripts)) ||
+        throw(NotHandled("the array $(v.name), a part of its reference subscripted"))
+      parts[j] = p
+      continue
+    end
     k + n <= length(subscripts) || throw(NotHandled("the array $(v.name), its reference of more dimensions than $(length(subscripts))"))
     #= a part without dimensions and subscripts as it is; one with all of them by `subscripts` itself (values, shared) =#
     parts[j] = (n == 0 && isempty(p.subscripts)) ? p :

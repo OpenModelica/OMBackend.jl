@@ -83,7 +83,7 @@ module IndexReduction
 
 import ..OMJLIR
 import ..builtinCall
-import ..substituteIterators, ..foldSubscripts, ..expressionLargerThan, ..nodesUpTo, ..foldInteger, ..mapRoots, ..rowMajor,
+import ..substituteIterators, ..subscriptWithIterators, ..foldSubscripts, ..expressionLargerThan, ..nodesUpTo, ..foldInteger, ..mapRoots, ..rowMajor,
        ..unsubscriptedName, ..variableNameOf, ..allSubscripts, ..recordEquations, ..constantRecord,
        ..bodyRecordEquations
 import ...envSwitch

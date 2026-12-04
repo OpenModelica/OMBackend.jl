@@ -114,4 +114,43 @@ package ZeroFlow "Zero flow and zero speed: MSL FluidHeatFlow WaterPump's compon
     der(V) = m_flow;
   end FlatZeroFlow;
 
+  function valveDp "m |m| / k^2 by an if-statement (Buildings basicFlowFunction_m_flow): its derivative holds for a constant k"
+    input Real m;
+    input Real k;
+    output Real dp;
+  protected
+    Real r = m / k;
+  algorithm
+    dp := if m > 0 then r ^ 2 else -r ^ 2;
+    annotation(Inline = false, derivative(zeroDerivative = k) = valveDpDer);
+  end valveDp;
+
+  function valveDpDer
+    input Real m;
+    input Real k;
+    input Real der_m;
+    output Real der_dp;
+  algorithm
+    der_dp := 2 * abs(m) / k ^ 2 * der_m;
+  end valveDpDer;
+
+  model ValveOpening "a valve whose k follows its flow (Buildings FlowDistributionPumpControl: k from the opening, a controller's output): x = valveDp(m, 1 + m^2), the tank drains"
+    Real x(start = 0.1, fixed = true);
+    Real m(start = 0.3);
+    Real k;
+  equation
+    der(x) = -m;
+    k = 1 + m ^ 2;
+    x = valveDp(m, k);
+  end ValveOpening;
+
+  model ValveNearlyClosed "ValveOpening with k near 1e-6 (a valve near closing): the numeric partial's step by k below k"
+    Real x(start = 0.1, fixed = true);
+    Real m(start = 0.3);
+    Real k;
+  equation
+    der(x) = -m;
+    k = 1e-6 * (1 + m ^ 2);
+    x = 1e-12 * valveDp(m, k);
+  end ValveNearlyClosed;
 end ZeroFlow;

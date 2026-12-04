@@ -414,6 +414,15 @@ Base.hash(w::ModelicaFunctionWrapper{N}, h::UInt) where {N} = hash(N, hash(w.nam
    derivatives it takes), set by the generated functions (generateFunctions). =#
 const FUNCTION_DERIVATIVE_RULES = Dict{Symbol, Tuple{Symbol, Vector{Int}}}()
 
+#= The Real zeroDerivative inputs of a function in FUNCTION_DERIVATIVE_RULES, by position. The
+   annotation holds only where they are constant (MLS 12.7.1), so the partial by one is the
+   numeric one, not 0: Buildings' basicFlowFunction_m_flow(m_flow, k, m_flow_turbulent) with
+   zeroDerivative = k, in a valve whose k follows its opening, a controller's output. Without
+   it the Jacobian entry of FlowDistributionPumpControl's valve by its flow was 59761 for
+   92396: the projection's Newton converged linearly, Rodas stopped Unstable at 207 s.
+   noDerivative inputs keep 0: the derivative function covers them. =#
+const FUNCTION_ZERO_DERIVATIVE_INPUTS = Dict{Symbol, Vector{Int}}()
+
 function Symbolics.derivative_rule(w::ModelicaFunctionWrapper{N}, ::Val{N},
                                    args::SymbolicUtils.ROArgsT{Symbolics.VartypeT}, ::Val{I}) where {N, I}
   local rule = get(FUNCTION_DERIVATIVE_RULES, w.name, nothing)
@@ -421,7 +430,10 @@ function Symbolics.derivative_rule(w::ModelicaFunctionWrapper{N}, ::Val{N},
   dw === nothing && return NUMERIC_PARTIALS[] ? _partialTerm(ModelicaFunctionPartial{N, 1}(w.name, (I,)), args) : nothing
   local withDer = rule[2]
   local k = findfirst(==(I), withDer)
-  k === nothing && return Symbolics.SConst(0)
+  if k === nothing
+    return NUMERIC_PARTIALS[] && I in get(FUNCTION_ZERO_DERIVATIVE_INPUTS, w.name, Int[]) ?
+           _partialTerm(ModelicaFunctionPartial{N, 1}(w.name, (I,), I), args) : Symbolics.SConst(0)
+  end
   local r = Symbolics.unwrap(dw(args..., ntuple(j -> j == k ? 1.0 : 0.0, length(withDer))...))
   return r isa SymbolicUtils.BasicSymbolic ? r : Symbolics.SConst(r)
 end
@@ -453,35 +465,39 @@ end
    annotation (an if-statement on an input: Buildings' smoothExponential, Media property
    functions; the derivative function of an annotation, for second derivatives): the
    function's implementation by central differences at run time (external C functions too),
-   by the inputs `idx` in turn. Its own partials nest. =#
+   by the inputs `idx` in turn. Its own partials nest. The step for input `relIn` (a zeroDerivative input) is
+   relative to its value, so a small input is not stepped past 0. =#
 struct ModelicaFunctionPartial{N, K} <: Function
   name::Symbol
   idx::NTuple{K, Int}
+  relIn::Int
 end
+ModelicaFunctionPartial{N, K}(name::Symbol, idx::NTuple{K, Int}) where {N, K} = ModelicaFunctionPartial{N, K}(name, idx, 0)
 Base.nameof(p::ModelicaFunctionPartial) = Symbol(p.name, "_d", Base.join(p.idx, "_"))
 Base.show(io::IO, p::ModelicaFunctionPartial) = print(io, nameof(p))
-Base.hash(p::ModelicaFunctionPartial, h::UInt) = hash(p.idx, hash(p.name, hash(:ModelicaFunctionPartial, h)))
+Base.hash(p::ModelicaFunctionPartial, h::UInt) = hash(p.relIn, hash(p.idx, hash(p.name, hash(:ModelicaFunctionPartial, h))))
 
 function (p::ModelicaFunctionPartial{N, K})(args::Vararg{Any, N}) where {N, K}
   any(a -> a isa Symbolics.Num || a isa SymbolicUtils.BasicSymbolic, args) &&
     return _partialTerm(p, Any[Symbolics.unwrap(a) for a in args])
-  return _centralPartial(MODELICA_FUNCTION_IMPLS[p.name], args, p.idx, eps(Float64)^(1 / (K + 2)))
+  return _centralPartial(MODELICA_FUNCTION_IMPLS[p.name], args, p.idx, eps(Float64)^(1 / (K + 2)), p.relIn)
 end
 
-function _centralPartial(impl, args::Tuple, idx::Tuple, rel::Float64)::Float64
+function _centralPartial(impl, args::Tuple, idx::Tuple, rel::Float64, relIn::Int = 0)::Float64
   if isempty(idx)
     local r = Base.invokelatest(impl, args...)
     return Float64(r isa Tuple ? first(r) : r)
   end
   local i = last(idx)
   local x = Float64(args[i])
-  local h = rel * max(1.0, abs(x))
-  local up = _sidePartial(impl, Base.setindex(args, x + h, i), Base.front(idx), rel)
-  local dn = _sidePartial(impl, Base.setindex(args, x - h, i), Base.front(idx), rel)
+  #= relative to the input, with a floor near 0 =#
+  local h = i == relIn && x != 0.0 ? rel * max(abs(x), 1.0e-12) : rel * max(1.0, abs(x))
+  local up = _sidePartial(impl, Base.setindex(args, x + h, i), Base.front(idx), rel, relIn)
+  local dn = _sidePartial(impl, Base.setindex(args, x - h, i), Base.front(idx), rel, relIn)
   (up isa Float64 && dn isa Float64) && return (up - dn) / (2h)
   #= One side outside the function's domain (its assert or error at x - h: a region check at
      a boundary the state is at, the MSL StepRejection pattern of IF97's): one-sided from x. =#
-  local mid = _centralPartial(impl, args, Base.front(idx), rel)
+  local mid = _centralPartial(impl, args, Base.front(idx), rel, relIn)
   up isa Float64 && return (up - mid) / h
   dn isa Float64 && return (mid - dn) / h
   throw(up)
@@ -490,9 +506,9 @@ end
 """
 A partial at one side, or the error of a function evaluation there (_RHS_STEP_ERRORS).
 """
-function _sidePartial(impl, args::Tuple, idx::Tuple, rel::Float64)::Union{Float64, Exception}
+function _sidePartial(impl, args::Tuple, idx::Tuple, rel::Float64, relIn::Int = 0)::Union{Float64, Exception}
   try
-    return _centralPartial(impl, args, idx, rel)
+    return _centralPartial(impl, args, idx, rel, relIn)
   catch err
     err isa _RHS_STEP_ERRORS || rethrow()
     return err
@@ -503,7 +519,7 @@ _partialTerm(p::ModelicaFunctionPartial, args::AbstractVector) = SymbolicUtils.T
 
 function Symbolics.derivative_rule(p::ModelicaFunctionPartial{N, K}, ::Val{N},
                                    args::SymbolicUtils.ROArgsT{Symbolics.VartypeT}, ::Val{I}) where {N, K, I}
-  return _partialTerm(ModelicaFunctionPartial{N, K + 1}(p.name, (p.idx..., I)), args)
+  return _partialTerm(ModelicaFunctionPartial{N, K + 1}(p.name, (p.idx..., I), p.relIn), args)
 end
 
 """
@@ -1163,14 +1179,16 @@ When called with symbolic arguments, creates a Term{Real} wrapping an
 element-specific RTG function that extracts element `ix` at numeric evaluation time.
 When called with numeric arguments, calls the function impl directly and extracts element `ix`.
 
-All symbolic terms are created via `makeSymbolicTerm`.
+All symbolic terms are created via `makeSymbolicTerm`. `ix`: an index, or a matrix
+output's two (`tupleArrayElementOf`).
 """
-function tupleElementCall(funcName::Symbol, ix::Int, args...)
+function tupleElementCall(funcName::Symbol, ix::Union{Int, Tuple{Int, Int}}, args...)
+  local indices::Union{Tuple{Int}, Tuple{Int, Int}} = ix isa Int ? (ix,) : ix
   if hasSymbolicArgs(args...)
     local expander = get(EAGER_SYMBOLIC_EXPANSIONS, funcName, nothing)
     if expander !== nothing
       local expanded = expander(args...)
-      expanded === nothing || return expanded[ix]
+      expanded === nothing || return tupleArrayElementOf(expanded, indices)
     end
     #= Try eager evaluation: call impl with original (Num-wrapped) args.
        Produces elementary symbolic expressions Symbolics can differentiate.
@@ -1180,7 +1198,7 @@ function tupleElementCall(funcName::Symbol, ix::Int, args...)
         local impl = _symbolicImpl(MODELICA_FUNCTION_IMPLS[funcName])
         local preparedArgs = _prepareArgsForEagerEval(args)
         local result = Base.invokelatest(impl, preparedArgs...)
-        return result[ix]
+        return tupleArrayElementOf(result, indices)
       catch err
         #= Symbolic arguments: the opaque extractors below (_EAGER_SYMBOLIC_FAILURE). =#
         _eagerFailure!(funcName, args, err)
@@ -1193,17 +1211,17 @@ function tupleElementCall(funcName::Symbol, ix::Int, args...)
     if hasArrayArgs
       local flatArgs, shapes = _flattenSymArgs(uwArgs)
       local nFlat = length(flatArgs)
-      local elemFunc = _getOrCreateFlatElemFunc(funcName, (ix,), nFlat, shapes)
+      local elemFunc = _getOrCreateFlatElemFunc(funcName, indices, nFlat, shapes)
       return makeSymbolicTerm(elemFunc, flatArgs)
     else
       local nArgs = length(uwArgs)
-      local elemFunc = getOrCreateElemFunc(funcName, (ix,), nArgs)
+      local elemFunc = getOrCreateElemFunc(funcName, indices, nArgs)
       return makeSymbolicTerm(elemFunc, uwArgs)
     end
   else
     local impl = MODELICA_FUNCTION_IMPLS[funcName]
     local result = Base.invokelatest(impl, args...)
-    return result[ix]
+    return tupleArrayElementOf(result, indices)
   end
 end
 

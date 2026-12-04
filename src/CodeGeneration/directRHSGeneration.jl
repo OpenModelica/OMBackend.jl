@@ -2481,6 +2481,14 @@ function _symbolicCallValue(expr, nameToNumeric::Dict{String, Float64})
     return v isa Union{Number, AbstractString} ? v : nothing
   end
   if SymbolicUtils.iscall(expr)
+    #= an ifelse by its condition: the branch it takes only (the other a call of values it fails for: Buildings'
+       FlowMachineInterface `powEu_internal = if curve == 1 then Euler.power(...) else ...`) =#
+    if SymbolicUtils.operation(expr) === ifelse
+      local (c, t, f) = SymbolicUtils.arguments(expr)
+      local cv = _symbolicCallValue(c, nameToNumeric)
+      cv isa Real || return nothing
+      return _symbolicCallValue(MTK_CodeGenerationUtil._noEventCondition(cv) ? t : f, nameToNumeric)
+    end
     local args = Any[]
     for a in SymbolicUtils.arguments(expr)
       local av = _symbolicCallValue(a, nameToNumeric)
@@ -3064,11 +3072,12 @@ function _tryToFloat64(val; resolvedParams::Union{Dict{String,Float64},Nothing}=
     OMBackend._fallback(_e, :_tryToFloat64_1)
     return nothing
   end
-  #= A start value reading time: the build's start time, 0 (u0 is built once;
-     _startTimeGuard refuses another start time). It was 0.0 with a warning. =#
+  #= A start value reading time: the build's start time, SC.BUILD_START_TIME[] (u0 is built
+     once; _startTimeGuard refuses another start time). =#
   local timeVars::Vector{Any} = Any[v for v in freeVars if isIndependentVariable(v)]
   if !isempty(timeVars)
-    return _tryToFloat64(Symbolics.substitute(unwrapped, Dict{Any, Any}(v => 0.0 for v in timeVars));
+    local t0::Float64 = SC.BUILD_START_TIME[]
+    return _tryToFloat64(Symbolics.substitute(unwrapped, Dict{Any, Any}(v => t0 for v in timeVars));
                          resolvedParams = resolvedParams)
   end
   if resolvedParams !== nothing

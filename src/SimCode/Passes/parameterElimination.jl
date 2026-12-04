@@ -231,8 +231,32 @@ function valueVisitor(e::Exp, values::OrderedDict{String, ParameterValue})::Tupl
     local name = elementName(e)
     local v = name === nothing ? nothing : get(values, name, nothing)
     v === nothing || return (elementLiteral(v, typeOf(e)), false, values)
+    local slice = sliceValues(e, values)
+    slice === nothing || return (slice, false, values)
   end
   return (e, true, values)
+end
+
+"""
+    sliceValues(e, values)
+
+The array of the literals of a slice of a parameter array by a range of literals or of parameters with values
+(`mUni[1:2]`, `mUni[1:nUni]`) whose elements all have values;
+`nothing` otherwise (Buildings' FlowDistribution: `mDis_flow_nominal[1] = sum(mUni_flow_nominal[1:nUni])`).
+"""
+function sliceValues(e::ASUB, values::OrderedDict{String, ParameterValue})::Union{Nothing, Exp}
+  (e.exp isa EXP_CREF && length(e.subs) == 1 && e.subs[1] isa RANGE) || return nothing
+  #= its bounds parameters as well (`mUni[1:nUni]`): the top-down substitution reaches them after the slice =#
+  local range::Exp = substituteValues(e.subs[1], values)
+  _isLiteralRange(range) || return nothing
+  local elementTy::SType = scalarType(typeOf(e.exp))
+  local elements = Exp[]
+  for i in _literalIndices(range::RANGE)
+    local v = get(values, elementKey(e.exp.cref, Int[i]), nothing)
+    v === nothing && return nothing
+    push!(elements, literalOf(v, elementTy))
+  end
+  return ARRAY_EXP(TYPE_ARRAY(elementTy, Int[length(elements)]), false, elements)
 end
 
 """
@@ -351,6 +375,11 @@ function eliminateConstantParameters(simCode::SIM_CODE)::SIM_CODE
   initialEquationNames!(read, initialEquations)
   ifEquationNames!(read, ifEquations)
   foreach(w -> whenCrefNames!(read, w.whenEquation), whenEquations)
+  #= and the bindings of the parameters that stay: one the substitution did not reach reads a name the code needs =#
+  for (name, (_, v)) in newHT
+    local b = bindingOf(v.varKind)
+    (v.varKind isa Union{PARAMETER, STRING} && b !== nothing && !haskey(values, name)) && crefNames!(read, b)
+  end
   local stillRead = String[n for n in keys(values) if n in read]
   isempty(stillRead) || @debug "[SIMCODE: $(simCode.name): eliminateConstantParameters] parameters still read after the substitution, kept" stillRead
   local eliminated = String[n for n in keys(values) if !(n in read)]
@@ -479,7 +508,9 @@ function eliminateDeadParameters(simCode::SIM_CODE)::SIM_CODE
   complexFieldNames!(read, simCode.initialEquations, simCode)
   for (_, (_, v)) in ht
     local b = bindingOf(v.varKind)
-    (v.varKind isa Union{PARAMETER, DATA_STRUCTURE} && b !== nothing) && crefNames!(read, b; dynamic)
+    #= a String's binding as well (Buildings' Plotters: `plotMode = "mode: '" + (if connectPoints then "lines+" else
+       "") + "markers',"`; its Boolean dropped, an UndefVarError at module load) =#
+    (v.varKind isa Union{PARAMETER, DATA_STRUCTURE, STRING} && b !== nothing) && crefNames!(read, b; dynamic)
   end
   dataStructureArrayElements!(read, simCode; dynamic)
   dynamicallyIndexedElements!(read, simCode, dynamic)

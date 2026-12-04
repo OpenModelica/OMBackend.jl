@@ -120,14 +120,31 @@ function substituteBody(e::IR.Expression, inputs::Dict{Symbol, IR.Expression}, e
     local v = get(inputs, parts[1].name, nothing)
     v === nothing && return (x, true)
     local out = v
-    isempty(parts[1].subscripts) || (out = subscripted(out, parts[1].subscripts, length(parts) == 1 ? x.ty : parts[1].ty))
+    isempty(parts[1].subscripts) ||
+      (out = subscripted(out, substituteSubscripts(parts[1].subscripts, inputs, env, own, unknown),
+                         length(parts) == 1 ? x.ty : parts[1].ty))
     for k in 2:length(parts)
       out = fieldOf(out, parts[k].name, parts[k].ty)
       out === nothing && (unknown[] = true; return (x, false))
-      isempty(parts[k].subscripts) || (out = subscripted(out, parts[k].subscripts, k == length(parts) ? x.ty : parts[k].ty))
+      isempty(parts[k].subscripts) ||
+        (out = subscripted(out, substituteSubscripts(parts[k].subscripts, inputs, env, own, unknown),
+                           k == length(parts) ? x.ty : parts[k].ty))
     end
     return (expandWhole(out), false)
   end
+end
+
+"""
+The subscripts of a reference in a function's body with the body's variables in them substituted (`substituteBody`):
+`y[k1 - 1]` of Buildings' smoothInterpolation, `k1 := integer(x)`; kept as they were, the inlined value read the local
+`k1` in the model ("unknown variable k1": ThermalZones.Detailed, Case600FF). Literal subscripts as they are.
+"""
+function substituteSubscripts(subscripts::Vector{IR.Subscript}, inputs::Dict{Symbol, IR.Expression},
+                              env::Dict{Symbol, IR.Expression}, own::Set{Symbol}, unknown::Ref{Bool})::Vector{IR.Subscript}
+  all(s -> IR.literalIndex(s) !== nothing || s isa IR.WHOLE, subscripts) && return subscripts
+  return IR.Subscript[s isa IR.INDEX ? IR.INDEX(substituteBody(s.exp, inputs, env, own, unknown)) :
+                      s isa IR.SLICE ? IR.SLICE(substituteBody(s.exp, inputs, env, own, unknown)) : s
+                      for s in subscripts]
 end
 
 """

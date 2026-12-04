@@ -46,7 +46,7 @@
 `bindExp`: a binding, or a start value (a parameter without a binding).
 """
 function _parameterBindingExpr(@nospecialize(bindExp::SC.Exp), simCode::SC.SIM_CODE)
-  local e = expToJuliaExpMTK(bindExp, simCode)
+  local e = Base.ScopedValues.@with(MTK_CodeGenerationUtil.IFELSE_CALL_BRANCHES => true, expToJuliaExpMTK(bindExp, simCode))
   _isLiteralCallElement(bindExp) || return e
   #= the indexing, inside the quote blocks of the translation =#
   local ref = e
@@ -212,7 +212,10 @@ function createStringParameterAssignments(simCode::SC.SIM_CODE)::Vector{Expr}
   #= at module level the model's functions are CodeGeneration's (Buildings' ShaGFunction:
      a String parameter bound to a function's SHA) =#
   local funcNames = OrderedSet{Symbol}(Symbol(f.name) for f in simCode.functions)
+  #= the parameters that cannot be computed at module level (_emitDataStructureParameter!) =#
+  local failed = Set{String}()
   for varName in keys(simCode.stringToSimVarHT)
+    varName in emitted && continue
     OMBackend.isTunableParameter(varName) && continue
     local simVar = last(simCode.stringToSimVarHT[varName])
     local k = simVar.varKind
@@ -237,6 +240,11 @@ function createStringParameterAssignments(simCode::SC.SIM_CODE)::Vector{Expr}
       local gone = [c for c in reads if c in eliminated]
       isempty(gone) || OMBackend.unsupported("a String variable that reads an eliminated variable",
                                              varName * ": " * join(gone, ", "))
+      #= the computed parameters it reads at module level first, each after what it reads (Buildings' SHAgfun, the
+         SHA of the borehole coordinates computeCoordinates gives: UndefVarError at module load before) =#
+      for r::String in reads
+        _emitDataStructureParameter!(exprs, r, simCode, emitted, Set{String}(), failed, funcNames)
+      end
     end
     #= Only emit literal bindings at module level. Computed defaults / cross-
        parameter refs cannot be safely lowered before MTK builds `pars`. The
@@ -249,12 +257,41 @@ function createStringParameterAssignments(simCode::SC.SIM_CODE)::Vector{Expr}
       OMBackend._fallback(_e, :stringParameterBinding; only = UnsupportedLowering, impact = :result)
       continue
     end
+    #= and the names its lowered form reads: a whole array is read by its elements, resolved through their aliases
+       (Buildings' ChillerBorefield: the borefield data's cooBor, the elements of the model's cooBor[i][j], an
+       UndefVarError at module load) =#
+    if simVar.varKind isa SC.STRING
+      for r::String in _tableNamesRead(rhs, simCode)
+        _emitDataStructureParameter!(exprs, r, simCode, emitted, Set{String}(), failed, funcNames)
+      end
+    end
     rhs isa Expr && !isempty(funcNames) && qualifyModelicaFunctions!(rhs, funcNames)
     push!(exprs, :( $(Symbol(simVar.name)) = $(rhs) ))
     push!(emitted, varName)
   end
   append!(exprs, _dataStructureParameterPrelude(simCode, emitted))
   return exprs
+end
+
+"""
+The names of the table's variables the lowered Julia expression `ex` reads, in their order.
+"""
+function _tableNamesRead(@nospecialize(ex), simCode::SC.SIM_CODE)::Vector{String}
+  local out = OrderedSet{String}()
+  _collectTableNames!(out, ex, simCode)
+  return collect(out)
+end
+
+function _collectTableNames!(out::OrderedSet{String}, @nospecialize(x), simCode::SC.SIM_CODE)::Nothing
+  if x isa Symbol
+    local s = String(x)
+    haskey(simCode.stringToSimVarHT, s) && push!(out, s)
+  elseif x isa Expr
+    for a in x.args
+      _collectTableNames!(out, a, simCode)
+    end
+  end
+  return nothing
 end
 
 """
@@ -474,59 +511,137 @@ frees it (a structural mode's are its model's).
 function createDataStructureAssignments(dataStructureVariables::Vector{String}, simCode::SC.SIM_CODE;
                                         owner::String = simCode.name)::Vector{Expr}
   local dsAssignments::Vector = Expr[]
-  local ht = simCode.stringToSimVarHT
   #= Same Modelica-function name set used by rewriteEquations: needed to qualify
      bare calls (e.g. Modelica_Blocks_Types_ExternalCombiTimeTable_constructor)
      so they resolve to the OMBackend.CodeGeneration wrapper rather than failing
      with UndefVarError in the per-model module scope. Surfaces on every model
      using CombiTable / CombiTimeTable / ExternalObject constructors. =#
   local funcNames = OrderedSet{Symbol}(Symbol(f.name) for f in simCode.functions)
+  local order = _DataStructureOrder(Set{String}(dataStructureVariables), Set{String}(), Set{String}(), Set{String}(),
+                                    Dict{String, Bool}())
   for ds in dataStructureVariables
-    local simVar = last(ht[ds])
-    #= An unbound DATA_STRUCTURE is a dead/eliminated record field with no remaining reference
-       (a Medium `data` field whose uses were constant-folded away); emit nothing rather than
-       failing the model. =#
-    local bindExp = simVar.varKind isa SC.DATA_STRUCTURE ? simVar.varKind.bindExp : nothing
-    bindExp === nothing && continue
-    local rhs = expToJuliaExpMTK(bindExp, simCode)
-    if rhs isa Expr
-      qualifyModelicaFunctions!(rhs, funcNames)
+    _assignDataStructure!(dsAssignments, ds, simCode, order, funcNames, owner)
+  end
+  append!(dsAssignments, _recordArrayFieldArrays(dataStructureVariables, simCode))
+  return dsAssignments
+end
+
+"""
+The data structures of `createDataStructureAssignments` (`names`) assigned or on the way (`assigned`), the
+parameters reading one assigned among them (`parameters`; `failed`: those that do not lower), and whether a
+parameter reads one (`reads`).
+"""
+struct _DataStructureOrder
+  names::Set{String}
+  assigned::Set{String}
+  parameters::Set{String}
+  failed::Set{String}
+  reads::Dict{String, Bool}
+end
+
+"""
+Whether the binding of the scalar parameter `nm` reads a data structure, itself or through the parameters it reads:
+not computed in the prelude (`_emitDataStructureParameter!`), assigned with the data structures instead.
+"""
+function _readsDataStructure(nm::String, simCode::SC.SIM_CODE, order::_DataStructureOrder)::Bool
+  local known::Union{Nothing, Bool} = get(order.reads, nm, nothing)
+  known === nothing || return known
+  order.reads[nm] = false
+  local e = get(simCode.stringToSimVarHT, nm, nothing)
+  local sv = e === nothing ? nothing : last(e)
+  (sv !== nothing && SC.isScalarParameter(sv) && !OMBackend.isTunableParameter(nm) && sv.varKind.bindExp !== nothing) ||
+    return false
+  local r::Bool = any(SC.allCrefNames(sv.varKind.bindExp)) do x::String
+    local xe = get(simCode.stringToSimVarHT, x, nothing)
+    (xe !== nothing && last(xe).varKind isa SC.DATA_STRUCTURE) || _readsDataStructure(x, simCode, order)
+  end
+  order.reads[nm] = r
+  return r
+end
+
+"""
+The assignment of the parameter `nm` that reads a data structure (`_readsDataStructure`) onto `out`, after those of
+the data structures and such parameters its binding reads (Buildings' ETS heat pump: the table of the electric power,
+scaled by `QHeaDes_flow_nominal` over the capacity another table gives at the nominal temperatures, the
+`getTable2DValue` of that table's object; its constructor read `table[1][1]`, not defined at module load). Its other
+reads are the prelude's.
+"""
+function _assignReadingParameter!(out::Vector, nm::String, simCode::SC.SIM_CODE, order::_DataStructureOrder,
+                                  funcNames::OrderedSet{Symbol}, owner::String)::Nothing
+  (nm in order.parameters || nm in order.failed) && return nothing
+  push!(order.parameters, nm)
+  local sv::SC.SIMVAR = last(simCode.stringToSimVarHT[nm])
+  local b::SC.Exp = sv.varKind.bindExp
+  for x::String in SC.allCrefNames(b)
+    if x in order.names
+      _assignDataStructure!(out, x, simCode, order, funcNames, owner)
+    elseif _readsDataStructure(x, simCode, order)
+      _assignReadingParameter!(out, x, simCode, order, funcNames, owner)
     end
-    #= an external object by its name in the terms that read it (ExternalObjectRef), owned by
-       this model's build and freed with it by its class's destructor =#
-    local callee = bindExp isa SC.CALL ? String(bindExp.name) : ""
-    local destructor = endswith(callee, "_constructor") ? Symbol(replace(callee, r"_constructor$" => "_destructor")) : Symbol("")
-    local expr = quote
-      $(LineNumberNode(@__LINE__, "$ds eq"))
-      $(Symbol(simVar.name)) = OMBackend.CodeGeneration._externalObjectRef($(QuoteNode(Symbol(simVar.name))), $(rhs),
-                                                                        $(QuoteNode(destructor)), $(OMBackend.canonicalName(owner)))
-    end
-    push!(dsAssignments, expr)
-    #= A record's fields by their flattened names too (`Medium_data[1]_MM`): the equations
-       read the record, the eliminated observed equations its fields (the MSL ideal-gas
-       mixtures' molar masses: UndefVarError). =#
-    if bindExp isa SC.RECORD && length(bindExp.fieldNames) == length(bindExp.exps)
-      for (field, fieldExp) in zip(bindExp.fieldNames, bindExp.exps)
-        local fieldRhs = try
-          expToJuliaExpMTK(fieldExp, simCode)
-        catch _e
-          OMBackend._fallback(_e, :recordFieldBinding; only = UnsupportedLowering, impact = :result)
-          continue
-        end
-        local fieldRef::SC.IR.ComponentRef = SC.fieldCref(SC.irRef(simVar), field)
-        local fieldSym::Symbol = Symbol(SC.identifierOf(simCode, fieldRef))
-        push!(dsAssignments, :($(fieldSym) = $(fieldRhs)))
-        #= An array field's elements by their scalarized names too (`Medium_data_alow[1]`). =#
-        if fieldExp isa SC.ARRAY_EXP
-          for k in eachindex(fieldExp.elements)
-            push!(dsAssignments, :($(Symbol(SC.identifierOf(simCode, SC.IR.elementCref(fieldRef, Int[k])))) = $(fieldSym)[$(k)]))
-          end
+  end
+  local rhs = OMBackend._tryOr(() -> expToJuliaExpMTK(b, simCode), nothing, :dataStructureReadingParameter;
+                               only = UnsupportedLowering, impact = :result)
+  rhs === nothing && (push!(order.failed, nm); return nothing)
+  rhs isa Expr && !isempty(funcNames) && qualifyModelicaFunctions!(rhs, funcNames)
+  push!(out, :($(Symbol(sv.name)) = $(rhs)))
+  return nothing
+end
+
+"""
+The assignment of the data structure `ds` onto `out` (`createDataStructureAssignments`), once, after the parameters
+reading a data structure that its binding reads.
+"""
+function _assignDataStructure!(out::Vector, ds::String, simCode::SC.SIM_CODE, order::_DataStructureOrder,
+                               funcNames::OrderedSet{Symbol}, owner::String)::Nothing
+  ds in order.assigned && return nothing
+  push!(order.assigned, ds)
+  local dsAssignments::Vector = out
+  local simVar = last(simCode.stringToSimVarHT[ds])
+  #= An unbound DATA_STRUCTURE is a dead/eliminated record field with no remaining reference
+     (a Medium `data` field whose uses were constant-folded away); emit nothing rather than
+     failing the model. =#
+  local bindExp = simVar.varKind isa SC.DATA_STRUCTURE ? simVar.varKind.bindExp : nothing
+  bindExp === nothing && return nothing
+  for x::String in SC.allCrefNames(bindExp)
+    _readsDataStructure(x, simCode, order) && _assignReadingParameter!(out, x, simCode, order, funcNames, owner)
+  end
+  local rhs = expToJuliaExpMTK(bindExp, simCode)
+  if rhs isa Expr
+    qualifyModelicaFunctions!(rhs, funcNames)
+  end
+  #= an external object by its name in the terms that read it (ExternalObjectRef), owned by
+     this model's build and freed with it by its class's destructor =#
+  local callee = bindExp isa SC.CALL ? String(bindExp.name) : ""
+  local destructor = endswith(callee, "_constructor") ? Symbol(replace(callee, r"_constructor$" => "_destructor")) : Symbol("")
+  local expr = quote
+    $(LineNumberNode(@__LINE__, "$ds eq"))
+    $(Symbol(simVar.name)) = OMBackend.CodeGeneration._externalObjectRef($(QuoteNode(Symbol(simVar.name))), $(rhs),
+                                                                      $(QuoteNode(destructor)), $(OMBackend.canonicalName(owner)))
+  end
+  push!(dsAssignments, expr)
+  #= A record's fields by their flattened names too (`Medium_data[1]_MM`): the equations
+     read the record, the eliminated observed equations its fields (the MSL ideal-gas
+     mixtures' molar masses: UndefVarError). =#
+  if bindExp isa SC.RECORD && length(bindExp.fieldNames) == length(bindExp.exps)
+    for (field, fieldExp) in zip(bindExp.fieldNames, bindExp.exps)
+      local fieldRhs = try
+        expToJuliaExpMTK(fieldExp, simCode)
+      catch _e
+        OMBackend._fallback(_e, :recordFieldBinding; only = UnsupportedLowering, impact = :result)
+        continue
+      end
+      local fieldRef::SC.IR.ComponentRef = SC.fieldCref(SC.irRef(simVar), field)
+      local fieldSym::Symbol = Symbol(SC.identifierOf(simCode, fieldRef))
+      push!(dsAssignments, :($(fieldSym) = $(fieldRhs)))
+      #= An array field's elements by their scalarized names too (`Medium_data_alow[1]`). =#
+      if fieldExp isa SC.ARRAY_EXP
+        for k in eachindex(fieldExp.elements)
+          push!(dsAssignments, :($(Symbol(SC.identifierOf(simCode, SC.IR.elementCref(fieldRef, Int[k])))) = $(fieldSym)[$(k)]))
         end
       end
     end
   end
-  append!(dsAssignments, _recordArrayFieldArrays(dataStructureVariables, simCode))
-  return dsAssignments
+  return nothing
 end
 
 """

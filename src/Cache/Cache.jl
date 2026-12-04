@@ -84,10 +84,12 @@ end
 What `sizeOf` does not follow: modules (a build's closures reach the generated model module, whose bindings would
 count every model's), types, methods and compiled code. A RuntimeGeneratedFunction's body holds GlobalRefs, and
 since Julia 1.12 a GlobalRef holds its binding, whose backedges lead into the compiler's code instances and all they
-cache: every MSL model with an event iteration measured the session's 1.7 GiB, in 150 s.
+cache: every MSL model with an event iteration measured the session's 1.7 GiB, in 150 s. Nor tasks and weak
+references: an MTK System's task-local IR structure is keyed by a WeakRef to the task that built it, and that task
+(the REPL's, a worker's) reaches the whole session: a 12-equation model measured for minutes with 8 GiB live.
 """
 const NOT_COUNTED = Union{Module, DataType, Core.TypeName, Core.MethodInstance, Core.CodeInstance, Method, GlobalRef,
-                          (isdefined(Core, :Binding) ? Core.Binding : Union{})}
+                          Task, WeakRef, (isdefined(Core, :Binding) ? Core.Binding : Union{})}
 
 """
     sizeOf(x) -> Int
