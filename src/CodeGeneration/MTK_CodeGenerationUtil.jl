@@ -1140,12 +1140,16 @@ function handleArrayExp(e::SC.ARRAY_EXP, simCode::SC.SIM_CODE)::Expr
       return quote hvcat($(ntuple(_ -> nCols, steps)), $(scalars...)) end
     end
   end
-  return quote
-    let rows = [$(elemExprs...)]
-      ndims(first(rows)) >= 2 ? stack(rows; dims = 1) : Matrix(transpose(stack(rows)))
-    end
-  end
+  return :(OMBackend.CodeGeneration.MTK_CodeGenerationUtil.stackRows([$(elemExprs...)]))
 end
+
+"""
+    stackRows(rows)
+
+The rows of an array literal (`handleArrayExp`) stacked along the first dimension; vectors as the rows of a matrix. A
+call, not a `let` in the generated code: a scope per literal made the lowering of a large model function slow.
+"""
+stackRows(rows::AbstractVector) = ndims(first(rows)) >= 2 ? stack(rows; dims = 1) : Matrix(transpose(stack(rows)))
 
 #= ==================================================================================== =#
 #= Calls                                                                                =#

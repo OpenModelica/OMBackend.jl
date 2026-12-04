@@ -142,7 +142,7 @@ function createArrayParametersMTK(arrayParameters::Vector, simCode::SC.SIM_CODE)
       push!(exprs, :($(Symbol(simVar.name)) = zeros(Float64, $(simVar.dims...))))
     end
   end
-  return exprs
+  return _shareIndexedCalls(exprs, "sharedArrayCall#")
 end
 
 """
@@ -190,7 +190,76 @@ function createParameterAssignmentsMTK(parameters::Vector, simCode::SC.SIM_CODE)
     end
     push!(parameterEquations, expr)
   end
-  return parameterEquations
+  return _shareIndexedCalls(parameterEquations, "sharedCall#")
+end
+
+"`x` without the quote blocks of the translation around it: the one statement inside them."
+function _unquoted(@nospecialize(x::Any))
+  while x isa Expr && x.head === :block
+    local stmts = filter(s -> !(s isa LineNumberNode), x.args)
+    length(stmts) == 1 || return x
+    x = only(stmts)
+  end
+  return x
+end
+
+"Heads whose parts are evaluated conditionally, repeatedly or later: a call inside them is not shared."
+const _UNSHARED_HEADS = (:if, :elseif, :&&, :||, :->, :function, :let, :for, :while, :try, :generator, :comprehension)
+
+"`counts` of the calls that `x` indexes (`f(...)[i, ...]`), outside the parts in `_UNSHARED_HEADS`."
+function _countIndexedCalls!(counts::Dict{Expr, Int}, @nospecialize(x::Any))::Nothing
+  (x isa Expr && !(x.head in _UNSHARED_HEADS)) || return nothing
+  if x.head === :ref
+    local c = _unquoted(x.args[1])
+    c isa Expr && c.head === :call && (counts[c] = get(counts, c, 0) + 1)
+  end
+  foreach(a -> _countIndexedCalls!(counts, a), x.args)
+  return nothing
+end
+
+"""
+`x` with each call indexed more than once (`counts`) replaced by its local; the assignment of a local new to `locals`
+pushed to `hoisted`, after those of the shared calls in its arguments.
+"""
+function _replaceIndexedCalls(@nospecialize(x::Any), counts::Dict{Expr, Int}, locals::Dict{Expr, Symbol},
+                              hoisted::Vector{Expr}, prefix::String)
+  (x isa Expr && !(x.head in _UNSHARED_HEADS)) || return x
+  local args = Any[_replaceIndexedCalls(a, counts, locals, hoisted, prefix) for a in x.args]
+  if x.head === :ref
+    local c = _unquoted(x.args[1])
+    if c isa Expr && c.head === :call && get(counts, c, 0) >= 2
+      local v = get(locals, c, nothing)
+      if v === nothing
+        v = locals[c] = Symbol(prefix, length(locals) + 1)
+        push!(hoisted, Expr(:(=), v, args[1]))
+      end
+      args[1] = v
+    end
+  end
+  return Expr(x.head, args...)
+end
+
+"""
+    _shareIndexedCalls(statements, prefix)
+
+The statements of the model function, with a call that they index more than once (`x[1] = f(a)[1]`,
+`x[2] = f(a)[2]`, or the elements of one array literal) assigned once to a local (`prefix` and a number) before the
+first statement that reads it; they index the local. The call and its arguments were written, and evaluated, once per
+element, and the size of the model function made its lowering slow.
+"""
+function _shareIndexedCalls(statements::Vector{Expr}, prefix::String)::Vector{Expr}
+  local counts = Dict{Expr, Int}()
+  foreach(s -> _countIndexedCalls!(counts, s), statements)
+  any(>(1), values(counts)) || return statements
+  local locals = Dict{Expr, Symbol}()
+  local out = Expr[]
+  for s in statements
+    local hoisted = Expr[]
+    local r = _replaceIndexedCalls(s, counts, locals, hoisted, prefix)
+    append!(out, hoisted)
+    push!(out, r)
+  end
+  return out
 end
 
 
