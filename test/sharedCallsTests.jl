@@ -131,6 +131,15 @@ end
 @testset "Shared calls of parameter bindings (model function)" begin
   #= an array parameter bound by a call of a parameter: each element's binding indexed the call, written and evaluated
      once per element (Buildings' window glass data: a 22 MB model function, 198 s to lower); now one call =#
+  #= an assignment of an argument ends the share (the assignments are not in the order of their dependencies); a call
+     in a branch stays there =#
+  local stmts::Vector{Expr} = Expr[:(p1 = f(p2)[1]), :(p2 = 3.0), :(p3 = f(p2)[2]), :(p4 = f(p2)[1]),
+                                   :(q = if p1 > 0; f(p2)[1] else 0.0 end)]
+  local shared::Vector{Expr} = OMBackend.CodeGeneration._shareIndexedCalls(stmts, "s#")
+  local runStatements = (ss::Vector{Expr}) ->
+    Base.invokelatest(Core.eval(Main, :((f, p2) -> begin $(ss...); (p1, p3, p4, q) end)), x -> [x, 2x], 1.0)
+  @test runStatements(shared) == runStatements(stmts) == (1.0, 6.0, 3.0, 3.0)
+  @test count(s -> s.head === :(=) && startswith(string(s.args[1]), "s#"), shared) == 2
   local program = OMFrontend.OpenModelicaParser.Modelica"""
     package SharedParameterCalls
       function g

@@ -669,7 +669,10 @@ function _constantInteger(@nospecialize(e::SC.Exp), simCode::Union{Nothing, SC.S
     return e.op === SC.OP_ADD ? a + b : e.op === SC.OP_SUB ? a - b : a * b
   elseif e isa SC.EXP_CREF && simCode !== nothing && depth < 8
     #= an Integer parameter of a constant value or binding (a size: `nLay`) =#
-    local entry = get(simCode.stringToSimVarHT, SC.crefName(e.cref), nothing)
+    local name::String = SC.crefName(e.cref)
+    #= a tunable one keeps its parameter: a new value changes the unrolled sum =#
+    OMBackend.isTunableParameter(name) && return nothing
+    local entry = get(simCode.stringToSimVarHT, name, nothing)
     entry === nothing && return nothing
     local v::SC.SIMVAR = last(entry)
     (v.varKind isa SC.PARAMETER && v.elementType isa SC.TYPE_INTEGER && isempty(v.dims)) || return nothing

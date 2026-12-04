@@ -203,12 +203,24 @@ function _unquoted(@nospecialize(x::Any))
   return x
 end
 
-"Heads whose parts are evaluated conditionally, repeatedly or later: a call inside them is not shared."
-const _UNSHARED_HEADS = (:if, :elseif, :&&, :||, :->, :function, :let, :for, :while, :try, :generator, :comprehension)
+"Heads whose parts are evaluated conditionally, repeatedly, later or in a scope of their own: a call inside them is not
+shared."
+const _UNSHARED_HEADS = (:if, :elseif, :&&, :||, :->, :function, :let, :for, :while, :try, :generator, :comprehension,
+                         :typed_comprehension, :quote, :macrocall, :struct, :module)
+
+"Whether a call inside `x` is not shared: `x` has a head of `_UNSHARED_HEADS` or defines a function (`f(x) = ...`)."
+_unshared(x::Expr)::Bool = x.head in _UNSHARED_HEADS || (x.head === :(=) && x.args[1] isa Expr && (x.args[1]::Expr).head === :call)
+
+"The names that `x` reads or assigns."
+function _namesIn!(names::Set{Symbol}, @nospecialize(x::Any))::Set{Symbol}
+  x isa Symbol && push!(names, x)
+  x isa Expr && foreach(a -> _namesIn!(names, a), x.args)
+  return names
+end
 
 "`counts` of the calls that `x` indexes (`f(...)[i, ...]`), outside the parts in `_UNSHARED_HEADS`."
 function _countIndexedCalls!(counts::Dict{Expr, Int}, @nospecialize(x::Any))::Nothing
-  (x isa Expr && !(x.head in _UNSHARED_HEADS)) || return nothing
+  (x isa Expr && !_unshared(x)) || return nothing
   if x.head === :ref
     local c = _unquoted(x.args[1])
     c isa Expr && c.head === :call && (counts[c] = get(counts, c, 0) + 1)
@@ -222,15 +234,15 @@ end
 pushed to `hoisted`, after those of the shared calls in its arguments.
 """
 function _replaceIndexedCalls(@nospecialize(x::Any), counts::Dict{Expr, Int}, locals::Dict{Expr, Symbol},
-                              hoisted::Vector{Expr}, prefix::String)
-  (x isa Expr && !(x.head in _UNSHARED_HEADS)) || return x
-  local args = Any[_replaceIndexedCalls(a, counts, locals, hoisted, prefix) for a in x.args]
+                              hoisted::Vector{Expr}, prefix::String, number::Base.RefValue{Int})
+  (x isa Expr && !_unshared(x)) || return x
+  local args = Any[_replaceIndexedCalls(a, counts, locals, hoisted, prefix, number) for a in x.args]
   if x.head === :ref
     local c = _unquoted(x.args[1])
     if c isa Expr && c.head === :call && get(counts, c, 0) >= 2
       local v = get(locals, c, nothing)
       if v === nothing
-        v = locals[c] = Symbol(prefix, length(locals) + 1)
+        v = locals[c] = Symbol(prefix, number[] += 1)
         push!(hoisted, Expr(:(=), v, args[1]))
       end
       args[1] = v
@@ -253,13 +265,34 @@ function _shareIndexedCalls(statements::Vector{Expr}, prefix::String)::Vector{Ex
   any(>(1), values(counts)) || return statements
   local locals = Dict{Expr, Symbol}()
   local out = Expr[]
+  local number = Base.RefValue{Int}(0)
   for s in statements
     local hoisted = Expr[]
-    local r = _replaceIndexedCalls(s, counts, locals, hoisted, prefix)
+    local r = _replaceIndexedCalls(s, counts, locals, hoisted, prefix, number)
     append!(out, hoisted)
     push!(out, r)
+    #= a statement that assigns a name a shared call reads ends that share: the calls after it read the new value (the
+       assignments are not in the order of their dependencies) =#
+    local assigned = _assignedNames(s)
+    isempty(assigned) || filter!(p -> isdisjoint(_namesIn!(Set{Symbol}(), first(p)), assigned), locals)
   end
   return out
+end
+
+"The names that the statement `s` assigns (`x = ...`, in its blocks)."
+function _assignedNames(s::Expr)::Set{Symbol}
+  local names = Set{Symbol}()
+  local visit!(@nospecialize(x::Any))::Nothing = begin
+    x isa Expr || return nothing
+    if x.head === :(=) && x.args[1] isa Symbol
+      push!(names, x.args[1]::Symbol)
+    elseif x.head === :block
+      foreach(visit!, x.args)
+    end
+    return nothing
+  end
+  visit!(s)
+  return names
 end
 
 
