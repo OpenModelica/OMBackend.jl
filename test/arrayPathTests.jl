@@ -2046,6 +2046,11 @@ end DivideInLoop;
          read the dropped element (UndefVarError `dis[1]_mUni[1]`; Buildings' SeriesConstantFlow) =#
       local sums::String = _arrayPathTranslate("ArrayPath.SliceSumParameters"; scalarized = false)
       @test _values(OMBackend.simulate(sums; tspan = (0.0, 1.0)), ["dis[1].x[1]", "dis[2].x[1]"]) ≈ [6.0, 4.0] .* (1 - exp(-1)) atol = 1e-6
+      #= a for-statement in an algorithm of several statements, its body over slices by the iterator: one body per
+         iteration (`c[i, 3, :]` with i unbound was the whole array, unknown in the code) =#
+      local loop::String = _arrayPathTranslate("ArrayPath.SliceInAlgorithmLoop"; scalarized = false)
+      @test loop in OMBackend.BACKEND_SCALARIZED_MODELS
+      @test only(_values(OMBackend.simulate(loop; tspan = (0.0, 1.0)), ["w"])) ≈ 14.5 atol = 1e-6
     end
   end
 

@@ -2590,6 +2590,26 @@ package ArrayPath
     SliceSumParameter dis[2](mTot = {6, 4});
   end SliceSumParameters;
 
+  model SliceInAlgorithmLoop "an algorithm of several statements with a for-statement over slices by its iterator (Buildings' window AbsorbedRadiation); w = 14.5 at 1"
+    parameter Integer n = 1;
+    parameter Real c[2, 3, n](each fixed = false);
+    Real r[2, n];
+    Real w(start = 0, fixed = true);
+  initial equation
+    for i in 1:2 loop
+      for j in 1:3 loop
+        c[i, j, 1:n] = fill(i + 2 * j, n);
+      end for;
+    end for;
+  algorithm
+    r[1, 1:n] := zeros(n);
+    for i in 1:2 loop
+      r[i, 1:n] := time * c[i, 3, 1:n] + c[i, 1, 1:n];
+    end for;
+  equation
+    der(w) = r[1, 1] + r[2, 1];
+  end SliceInAlgorithmLoop;
+
   model WhenIfArrayTarget "WhenArrayTarget, the array assigned in the branches of an if: d + 1 at 0.25, doubled at 0.75"
     discrete Real d[2](start = {3, 4}, each fixed = true);
     Real x(start = 0, fixed = true);

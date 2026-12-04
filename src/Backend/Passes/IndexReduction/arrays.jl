@@ -1835,11 +1835,63 @@ function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrig
   for c in eq.outputs
     pushReferences!(outputs, elementReference(IR.CREF(withIteratorCref(c, values), IR.T_UNKNOWN()), E))
   end
-  local statements::Vector{IR.Statement} = IR.Statement[wholeTargets(s, x, values) for (s, x) in
-                                                        zip(eq.statements, scalarStatements(eq.statements, values, E))]
+  local statements::Vector{IR.Statement} = IR.Statement[]
+  algorithmStatements!(statements, eq.statements, values, E)
   push!(out, IR.ALGORITHM(statements, outputs, eq.source, unlinked(eq.attributes)))
   push!(origins, origin)
   return nothing
+end
+
+"""
+The statements of `body` scalarized into `out` (`scalarStatements`, `wholeTargets`); a for-statement over a literal
+range whose body reads a slice by its iterator (`x[i, :]`) one body per iteration: with the iterator unbound the slice
+was not its elements (a whole array the elements replaced, unknown in the code).
+"""
+function algorithmStatements!(out::Vector{IR.Statement}, body::Vector{IR.Statement}, values::Dict{Symbol, Int},
+                              E::Elements)::Nothing
+  for s in body
+    local range::Union{Nothing, StepRange{Int, Int}} = unrolledRange(s, values, E)
+    if range === nothing
+      local scalar::Vector{IR.Statement} = scalarStatements(IR.Statement[s], values, E)
+      push!(out, wholeTargets(s, only(scalar), values))
+    else
+      local loop::IR.FOR_STATEMENT = s
+      local inner::Dict{Symbol, Int} = copy(values)
+      for k in range
+        inner[loop.iterator.name] = k
+        algorithmStatements!(out, loop.body, inner, E)
+      end
+    end
+  end
+  return nothing
+end
+
+"The range a for-statement `s` is unrolled over (`algorithmStatements!`); `nothing` for one kept as a loop."
+function unrolledRange(s::IR.Statement, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, StepRange{Int, Int}}
+  s isa IR.FOR_STATEMENT || return nothing
+  local name::Symbol = s.iterator.name
+  any(_hasJump, s.body) && return nothing
+  any(b -> IR.anyExp(x -> x isa IR.CREF && sliceByIterator(x.cref, name), b), s.body) || return nothing
+  local range::Union{Nothing, StepRange{Int, Int}} = iterationRange(s.iterator.range, values, E)
+  return range !== nothing && length(range) <= MAX_UNROLLED_ITERATIONS ? range : nothing
+end
+
+"How many iterations a for-statement is unrolled over at most (`unrolledRange`)."
+const MAX_UNROLLED_ITERATIONS = 256
+
+"Whether a statement has a break or a return in it (`unrolledRange` keeps its loop)."
+_hasJump(s::IR.Statement)::Bool = s isa Union{IR.BREAK, IR.RETURN}
+_hasJump(s::IR.FOR_STATEMENT)::Bool = any(_hasJump, s.body)
+_hasJump(s::IR.WHILE_STATEMENT)::Bool = any(_hasJump, s.body)
+_hasJump(s::IR.IF_STATEMENT)::Bool = any(b -> any(_hasJump, b.body), s.branches) || any(_hasJump, s.elseBody)
+_hasJump(s::IR.WHEN_STATEMENT)::Bool = any(b -> any(_hasJump, b.body), s.branches)
+
+"Whether `cref` is a slice (a subscript not an index) with an index by the iterator `name` (`x[i, :]`)."
+function sliceByIterator(cref::IR.ComponentRef, name::Symbol)::Bool
+  local subscripts::Vector{IR.Subscript} = allSubscripts(cref)
+  any(s -> !(s isa IR.INDEX), subscripts) || return false
+  return any(s -> s isa IR.INDEX && IR.anyExp(x -> x isa IR.CREF && x.cref.name === name && !IR.hasSubscripts(x.cref), s.exp),
+             subscripts)
 end
 
 "The references of `e` (a reference, or an array literal of them, `elementReference`) into `out`."
