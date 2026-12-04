@@ -657,15 +657,27 @@ const MAX_UNROLLED_TERMS = 256
 The value of an Integer expression of literals (`2 - 1`, a for-equation's bound with its iterator's value in: Buildings'
 SingleLayer `sum(RNod[k] for k in 1:i - 1)`); else nothing.
 """
-function _constantInteger(@nospecialize(e::SC.Exp))::Union{Nothing, Int}
+function _constantInteger(@nospecialize(e::SC.Exp), simCode::Union{Nothing, SC.SIM_CODE} = nothing,
+                          depth::Int = 0)::Union{Nothing, Int}
   e isa SC.ICONST && return e.value
   if e isa SC.UNARY && e.op === SC.OP_UMINUS
-    local a = _constantInteger(e.exp)
+    local a = _constantInteger(e.exp, simCode, depth)
     return a === nothing ? nothing : -a
   elseif e isa SC.BINARY && e.op in (SC.OP_ADD, SC.OP_SUB, SC.OP_MUL)
-    local (a, b) = (_constantInteger(e.exp1), _constantInteger(e.exp2))
+    local (a, b) = (_constantInteger(e.exp1, simCode, depth), _constantInteger(e.exp2, simCode, depth))
     (a === nothing || b === nothing) && return nothing
     return e.op === SC.OP_ADD ? a + b : e.op === SC.OP_SUB ? a - b : a * b
+  elseif e isa SC.EXP_CREF && simCode !== nothing && depth < 8
+    #= an Integer parameter of a constant value or binding (a size: `nLay`) =#
+    local entry = get(simCode.stringToSimVarHT, SC.crefName(e.cref), nothing)
+    entry === nothing && return nothing
+    local v::SC.SIMVAR = last(entry)
+    (v.varKind isa SC.PARAMETER && v.elementType isa SC.TYPE_INTEGER && isempty(v.dims)) || return nothing
+    for x in (v.varKind.value, v.varKind.bindExp)
+      x === nothing && continue
+      local c = _constantInteger(x, simCode, depth + 1)
+      c === nothing || return c
+    end
   end
   return nothing
 end
@@ -682,8 +694,8 @@ function _unrolledReduction(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Union{Nothin
   local it::SC.Iterator = only(e.iterators)
   local r = it.range
   r isa SC.RANGE || return nothing
-  local (start, stop) = (_constantInteger(r.start), _constantInteger(r.stop))
-  local step = r.step === nothing ? 1 : _constantInteger(r.step)
+  local (start, stop) = (_constantInteger(r.start, simCode), _constantInteger(r.stop, simCode))
+  local step = r.step === nothing ? 1 : _constantInteger(r.step, simCode)
   (start === nothing || stop === nothing || step === nothing || step == 0) && return nothing
   local values = start:step:stop
   length(values) <= MAX_UNROLLED_TERMS || return nothing
