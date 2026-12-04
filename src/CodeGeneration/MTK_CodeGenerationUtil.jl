@@ -233,16 +233,6 @@ function _operandScaleExpr(xs::Vector{Any})
 end
 
 """
-A literal: a constant, its negation, an array of them.
-"""
-function _isLiteralExp(e::SC.Exp)::Bool
-  e isa SC.ScalarLiteral && return true
-  e isa SC.UNARY && return _isLiteralExp(e.exp)
-  e isa SC.ARRAY_EXP && return all(_isLiteralExp, e.elements)
-  return false
-end
-
-"""
 The literal value of a condition (as at the initialization), as a Julia Bool expression
 over `observed.zcK`: each relation from its own crossing function, `<`/`>` strict and
 `<=`/`>=` closed, and/or/not as such. `obsKws` collects the observed crossing functions.
