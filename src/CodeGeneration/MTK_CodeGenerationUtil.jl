@@ -2233,44 +2233,54 @@ end
 
 """
 The equations `sides` solved by Newton's method for the free parameters `names`, as many as the equations; the
-parameters bound to the solution where it converges, left unbound otherwise.
+parameters bound to the solution where it converges to a regular root within their min and max (an Integer one to an
+integer), left unbound otherwise.
 """
 function _solveParameterGroup!(simCode::SC.SIM_CODE, sides::Vector{Tuple{SC.Exp, SC.Exp}}, names::Vector{String})::Nothing
   local ht = simCode.stringToSimVarHT
   local free = OrderedSet{String}(names)
-  local residuals = Any[]
+  local lefts = Any[]
+  local rights = Any[]
   for (lhs, rhs) in sides
     local ok = Ref(true)
     local l = _substituteBoundParameters(lhs, simCode; skipNames = free, shouldEval = ok)
     local r = _substituteBoundParameters(rhs, simCode; skipNames = free, shouldEval = ok)
     ok[] || return nothing
-    push!(residuals, :($(expToJuliaExpMTK(l, simCode)) - $(expToJuliaExpMTK(r, simCode))))
+    push!(lefts, expToJuliaExpMTK(l, simCode)); push!(rights, expToJuliaExpMTK(r, simCode))
   end
-  local residualFn = try
-    _evalInCodeGeneration(Expr(:->, Expr(:tuple, Symbol.(names)...), Expr(:vect, residuals...)))
+  local sidesFn = try
+    _evalInCodeGeneration(Expr(:->, Expr(:tuple, Symbol.(names)...),
+                               Expr(:tuple, Expr(:vect, lefts...), Expr(:vect, rights...))))
   catch err
     OMBackend._fallback(err, :coupledParametricInitResidual; expect = Union{UndefVarError, MethodError}, impact = :result)
     return nothing
   end
-  local f = x -> Float64.(Base.invokelatest(residualFn, x...))
+  local sidesAt = x -> ((l, r) = Base.invokelatest(sidesFn, x...); (Float64.(l), Float64.(r)))
+  local f = x -> ((l, r) = sidesAt(x); l .- r)
   local x = Float64[something(_startNumber(last(ht[n]), simCode), 0.0) for n in names]
   local n = length(x)
+  local jacobian = x -> begin
+    local J = Matrix{Float64}(undef, n, n)
+    for k in 1:n
+      local h = max(abs(x[k]) * 1e-7, 1e-9)
+      local xp = copy(x); xp[k] += h
+      local xm = copy(x); xm[k] -= h
+      J[:, k] = (f(xp) .- f(xm)) ./ (2h)
+    end
+    J
+  end
   local converged = false
   try
     for _ in 1:50
-      local fx = f(x)
+      local (l, r) = sidesAt(x)
+      local fx = l .- r
       all(isfinite, fx) || break
-      if maximum(abs, fx) <= 1e-10 * max(1.0, maximum(abs, x))
+      #= each equation to its own sides' scale =#
+      if all(abs.(fx) .<= 1e-10 .* max.(1.0, abs.(l) .+ abs.(r)))
         converged = true
         break
       end
-      local J = Matrix{Float64}(undef, n, n)
-      for k in 1:n
-        local h = max(abs(x[k]) * 1e-7, 1e-9)
-        local xp = copy(x); xp[k] += h
-        local xm = copy(x); xm[k] -= h
-        J[:, k] = (f(xp) .- f(xm)) ./ (2h)
-      end
+      local J = jacobian(x)
       #= singular at the start (`Q = LMED * UASta` from LMED = 0): the least-squares step =#
       local step = try
         J \ fx
@@ -2281,15 +2291,36 @@ function _solveParameterGroup!(simCode::SC.SIM_CODE, sides::Vector{Tuple{SC.Exp,
       all(isfinite, step) || break
       x .-= step
     end
+    #= a parameter no equation determines kept its start: not a solution =#
+    converged && (converged = LinearAlgebra.rank(jacobian(x)) == n)
   catch err
     OMBackend._fallback(err, :coupledParametricInitNewton; expect = Union{UndefVarError, MethodError, LinearAlgebra.SingularException}, impact = :result)
     return nothing
   end
   converged || return nothing
-  foreach(((k, name),) -> _bindParameter!(simCode, name, SC.RCONST(x[k])), enumerate(names))
+  local values = SC.Exp[]
+  for (k, name) in enumerate(names)
+    local sv = last(ht[name])
+    local lo = _attributeNumber(sv.attributes.min, simCode)
+    local hi = _attributeNumber(sv.attributes.max, simCode)
+    if (lo !== nothing && x[k] < lo) || (hi !== nothing && x[k] > hi)
+      return nothing
+    end
+    if sv.elementType isa SC.TYPE_INTEGER
+      isapprox(x[k], round(x[k]); atol = 1e-8) || return nothing
+      push!(values, SC.ICONST(Int(round(x[k]))))
+    else
+      push!(values, SC.RCONST(x[k]))
+    end
+  end
+  foreach(((k, name),) -> _bindParameter!(simCode, name, values[k]), enumerate(names))
   @debug "[SIMCODE: solveParametricInitialEquations] solved $(n) coupled free parameters" names x
   return nothing
 end
+
+"""An attribute's value (min, max) as a number, or nothing where it is absent or not a constant."""
+_attributeNumber(e::Union{Nothing, SC.Exp}, simCode::SC.SIM_CODE)::Union{Float64, Nothing} =
+  _isEvaluableConstant(e) ? _t0Number(() -> evalConstant(e, simCode)) : nothing
 
 #= ==================================================================================== =#
 #= If-equations                                                                         =#
