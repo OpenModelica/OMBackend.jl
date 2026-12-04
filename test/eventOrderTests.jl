@@ -36,6 +36,11 @@ end
     @test [sol(1.5; idxs = v) for v in (:q, :aActive, :bActive)] == [1.0, 0.0, 1.0]
     @test sol(2.0; idxs = :y) ≈ 2.0 atol = 1.0e-6
   end
+  @testset "a timed transition on a sampled condition" begin
+    local sol::EO_SOLUTION = _eoSimulate("EventOrder.TimedTransition")
+    @test sol(2.0; idxs = :tStart12) == 0.5
+    @test [sol(t; idxs = :s2Active) for t in (0.6, 0.8, 2.0)] == [0.0, 1.0, 1.0]
+  end
 end
 
 @testset "A when condition's change() of a variable named x (the MTK code)" begin

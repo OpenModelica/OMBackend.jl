@@ -775,8 +775,8 @@ Phases 1 and 2 of a sweep (see the top of the file); the first of an
 instant reads pre() from the state before it (instantPre). Whether
 anything changed.
 """
-function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
-  local pre = firstSweep ? instantPre(integrator) : copy(integrator.u)
+function _sweep!(e::EventIteration, integrator, firstSweep::Bool; pre0::Union{Nothing, Vector{Float64}} = nothing)
+  local pre = pre0 !== nothing ? copy(pre0) : firstSweep ? instantPre(integrator) : copy(integrator.u)
   local relPre = [copy(c.rel) for c in e.clusters]
   #= The first sweep hides every reinit() of the instant, a later one those of its own bodies. =#
   local since = firstSweep ? 0 : _reinitializedCount(integrator)
@@ -1082,17 +1082,33 @@ unknowns follow it first, as after a continuous event.
 """
 _terminated(integrator) = integrator.sol.retcode == ModelingToolkit.SciMLBase.ReturnCode.Terminated
 
+"Per integrator: the time and the state where an iteration that left its instant open settled (`_iterate!`)."
+const _SETTLED_OPEN = WeakKeyDict{Any, Tuple{Float64, Vector{Float64}}}()
+
 function _iterate!(e::EventIteration, integrator, resolve::Bool = false; endInstant::Bool = true)
   #= The left limit, before the algebraic unknowns follow another callback's
      change, with the clusters' members at their held values (`_putBack!`);
-     whether the callbacks before the iteration changed the state. =#
+     whether the callbacks before the iteration changed the state. Where an
+     iteration already settled at this instant (at a time event, before the
+     discrete callbacks), this one goes on from its state: pre() is that state,
+     as in a further iteration of the instant. From the left limit again, a when
+     whose edge the settled state took fired on the left limit's values (MSL
+     StateGraph's `when enableFire then t_start = time` at its own transition:
+     the timer started again and the transition never fired). =#
+  local settled = ismutable(integrator) ? get(_SETTLED_OPEN, integrator, nothing) : nothing
+  local continued::Bool = settled !== nothing && settled[1] == integrator.t
   try
-    local pre = instantPre(integrator)
-    foreach(c -> _putBack!(c, integrator, pre), e.clusters)
-    _iterateInstant!(e, integrator, resolve, !isequal(pre, integrator.u))
+    local pre = continued ? copy(settled[2]) : instantPre(integrator)
+    continued || foreach(c -> _putBack!(c, integrator, pre), e.clusters)
+    _iterateInstant!(e, integrator, resolve, !isequal(pre, integrator.u); from = continued ? pre : nothing)
   finally
     foreach(c -> _hold!(c, integrator), e.clusters)
-    endInstant && _endInstant!(integrator)
+    if endInstant
+      ismutable(integrator) && delete!(_SETTLED_OPEN, integrator)
+      _endInstant!(integrator)
+    elseif ismutable(integrator) && integrator.u isa Vector{Float64}
+      _SETTLED_OPEN[integrator] = (Float64(integrator.t), copy(integrator.u))
+    end
   end
   return nothing
 end
@@ -1100,7 +1116,8 @@ end
 "Whether the step that ended at the integrator's time stopped at a tstop: a time event (a sample()'s tick)."
 _atTimeEvent(integrator)::Bool = hasproperty(integrator, :just_hit_tstop) && integrator.just_hit_tstop
 
-function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected::Bool; retried::Bool = false)
+function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected::Bool; retried::Bool = false,
+                          from::Union{Nothing, Vector{Float64}} = nothing)
   #= The selections of the if-relations' literals below only where nothing
      else runs in the iteration: a when or a cluster body fired at every pass
      of a cycle and every repeat of the instant (a when on the comparator's
@@ -1125,7 +1142,7 @@ function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected
   end
   local forced = 0
   for n in 1:e.limit
-    local changed = _sweep!(e, integrator, n == 1)
+    local changed = _sweep!(e, integrator, n == 1 && from === nothing; pre0 = n == 1 ? from : nothing)
     #= A body ran terminate(): the solve ends at this event (no tstops left to
        restart a step against). =#
     _terminated(integrator) && return nothing
