@@ -636,8 +636,14 @@ function _solveDAEInitializationErased!(u0, rhsAt0::ErasedRHS, p_vec, mm; maxite
   end
   #= Phase 2 again from phase 1's endpoint: its algebraic rows hold, the states are left to move (a
      capacitor's `der(T) = 0`). From the entry point the free rows of counters (`k = 1 + floor(t/p)`)
-     can stall it. =#
-  if !isempty(alg_unpinned) && !isempty(all_unpinned) && u0_phase1 != u0 && all(isfinite, u0_phase1)
+     can stall it. Only from an endpoint nearer the root than the entry point. =#
+  local residualNorm = v -> begin
+    rhsFunc(du, v, p_vec, 0.0)
+    local r = _initResidualVec(du, v, eq_idx, eq_target, extra_residuals)
+    isempty(r) ? 0.0 : all(isfinite, r) ? maximum(abs, r) : Inf
+  end
+  if !isempty(alg_unpinned) && !isempty(all_unpinned) && u0_phase1 != u0 && all(isfinite, u0_phase1) &&
+     residualNorm(u0_phase1) < residualNorm(u0)
     local u0_fromP1 = copy(u0_phase1)
     if _solveDAEPhaseAnchored!(u0_fromP1, rhsFunc, p_vec, eq_idx, all_unpinned, u0_guess;
                                targets=eq_target, maxiter=maxiter, tol=tol,
