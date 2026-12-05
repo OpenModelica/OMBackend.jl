@@ -2200,9 +2200,9 @@ end
 """
 NotSupported for an assignment of a when-equation's statement (`entries`) that reads its own target, in its value or in
 the statement's call it takes an output of (`(s, y) = step(s)`, a temporary), while no entry of `body` in `before`
-(`_whenStatements!`) assigns that element first or starts the variable from pre(): `x = f(x)` is a loop in x (omc:
-"Failed to solve equation"), not f(pre(x)); the body runs in every pass of the event iteration, and x moved in each. An
-algorithm's body reads pre(x) there or sets x := pre(x) first (`Passes.preStarts`).
+(`_whenStatements!`) assigns that element first (for a target `x[k]`: or starts an element from pre()): `x = f(x)` is
+a loop in x (omc: "Failed to solve equation"), not f(pre(x)); the body runs in every pass of the event iteration, and x
+moved in each. An algorithm's body reads pre(x) there or sets x := pre(x) first (`Passes.preStarts`).
 """
 function _selfReads(body::Vector{Tuple{Symbol, Ref, IR}}, entries::Vector{Tuple{Symbol, Ref, IR}},
                     before::Tuple{Int, Int})::Nothing
@@ -2212,8 +2212,13 @@ function _selfReads(body::Vector{Tuple{Symbol, Ref, IR}}, entries::Vector{Tuple{
     (_readsRef(value, (r::Ref) -> _sameElement(r, target)) ||
      any(e::Tuple{Symbol, Ref, IR} -> e[1] === :call && e[3] isa Op && e[3].op === :setlocal &&
                                       _readsRef(e[3].args[2], (r::Ref) -> r.name == target.name), entries)) || continue
+    #= an element's start from pre() (`x[i] := pre(x[i])`) covers a target through a subscript known at run time
+       (`x[k]`), which may be that element =#
+    local dynamic::Bool = !all(s::IR -> s isa Lit, target.subs)
     any(e::Tuple{Symbol, Ref, IR} -> e[1] === :assign &&
-                                     (_sameElement(e[2], target) || (e[3] isa Pre && e[3].ref.name == target.name)),
+                                     (_sameElement(e[2], target) ||
+                                      (dynamic && e[2].name == target.name && e[3] isa Pre &&
+                                       _sameElement(e[2], e[3].ref))),
         window) ||
       ns("a when-equation reading the variable it assigns: $(target.name)")
   end

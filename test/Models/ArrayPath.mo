@@ -3938,11 +3938,11 @@ package ArrayPath
       c := mod(c + 1, 24);
     end when;
   end WhenAlgorithmReadsTarget;
-  model WhenEquationReadsTargetElement "x[1] = 1; x[2] = x[2] + 1 in a when-equation: the loop of WhenEquationReadsTarget in x[2] (x[1]'s assignment does not start x[2]), declined; x = {1, 3} at t = 2.5"
+  model WhenEquationReadsTargetElement "x[1] = pre(x[1]); x[2] = x[2] + 1 in a when-equation: the loop of WhenEquationReadsTarget in x[2] (x[1]'s assignment does not start x[2]), declined; x = {0, 3} at t = 2.5"
     discrete Real x[2](each start = 0, each fixed = true);
   equation
     when sample(0.0, 1.0) then
-      x[1] = 1;
+      x[1] = pre(x[1]);
       x[2] = x[2] + 1;
     end when;
   end WhenEquationReadsTargetElement;
@@ -3971,6 +3971,13 @@ package ArrayPath
       x[k] := x[k] + 1;
     end when;
   end WhenAlgorithmReadsTargetElement;
+  model WhenAlgorithmShiftsArray "buf := cat(1, {time + 1}, buf[1:2]) in a when algorithm: buf from pre(buf) (MLS 11.1.2), on the array path; buf = {3, 2, 1} at t = 2.5"
+    discrete Real buf[3](each start = 0, each fixed = true);
+  algorithm
+    when sample(0.0, 1.0) then
+      buf := cat(1, {time + 1}, buf[1:2]);
+    end when;
+  end WhenAlgorithmShiftsArray;
   model InitialSampleTick "a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, the tick at the start comes after the initialization (omc): n = 1, 2, 3 at t = 0, 0.25, 0.5"
     parameter Real period = 0.25;
     parameter Real t0(fixed = false);

@@ -1781,6 +1781,8 @@ end DivideInLoop;
     for m in ("WhenEquationReadsTargetElement", "WhenEquationTupleReadsTarget")
       local nm = _arrayPathTranslate("ArrayPath." * m; scalarized = false)
       @test !_arrayPathTaken(nm) && selfRead(nm)
+      m == "WhenEquationReadsTargetElement" &&
+        @test _values(OMBackend.simulate(nm; tspan = (0.0, 2.5)), ["x[1]", "x[2]"]) == [0.0, 3.0]
     end
     #= an algorithm reads pre(c) there: kept =#
     local nwa = _arrayPathTranslate("ArrayPath.WhenAlgorithmReadsTarget"; scalarized = false)
@@ -1790,6 +1792,9 @@ end DivideInLoop;
     local nwk = _arrayPathTranslate("ArrayPath.WhenAlgorithmReadsTargetElement"; scalarized = false)
     @test _arrayPathTaken(nwk)
     @test _values(OMBackend.simulate(nwk; tspan = (0.0, 2.5)), ["x[1]", "x[2]"]) == [2.0, 1.0]
+    local nws = _arrayPathTranslate("ArrayPath.WhenAlgorithmShiftsArray"; scalarized = false)
+    @test _arrayPathTaken(nws)
+    @test _values(OMBackend.simulate(nws; tspan = (0.0, 2.5)), ["buf[1]", "buf[2]", "buf[3]"]) == [3.0, 2.0, 1.0]
     #= a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, its body's
        sample() scheduled ("sample() in an initial algorithm" before); omc: n = 1, 2, 3 at 0, 0.25, 0.5 =#
     local nst = _arrayPathTranslate("ArrayPath.InitialSampleTick"; scalarized = false)
