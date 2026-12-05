@@ -1129,6 +1129,15 @@ end
 "Whether the step that ended at the integrator's time stopped at a tstop: a time event (a sample()'s tick)."
 _atTimeEvent(integrator)::Bool = hasproperty(integrator, :just_hit_tstop) && integrator.just_hit_tstop
 
+"What the algebraic unknowns are solved on: the state and the if-relations' buffers."
+_solveInputs(e::EventIteration, integrator)::Tuple{AbstractVector, Vector{Float64}} =
+  (copy(integrator.u), e.ifRelations === nothing ? Float64[] : _bufferValues(e.ifRelations.buffers, integrator))
+
+"Whether the state and the if-relations' buffers are those of `solved` (`_solveInputs`)."
+_sameSolveInputs(solved::Tuple{AbstractVector, Vector{Float64}}, e::EventIteration, integrator)::Bool =
+  isequal(integrator.u, solved[1]) &&
+  (e.ifRelations === nothing || isequal(_bufferValues(e.ifRelations.buffers, integrator), solved[2]))
+
 function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected::Bool; retried::Bool = false,
                           from::Union{Nothing, Vector{Float64}} = nothing)
   #= The selections of the if-relations' literals below only where nothing
@@ -1142,7 +1151,11 @@ function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected
      V*sign(i)` has none there, the arc-off `i = Goff*v` has; where the steps land relative to the window moved with
      OrdinaryDiffEqCore 4.19): the return code and the state are put back (`_staleResolve!`) and the sweep reads the
      relations at the located crossing. The event fails if none changes, or if the solve in the new modes fails too. =#
-  local unsolved::Bool = (resolve || _continuousEventFired(integrator)) && !_staleResolve!(integrator, e.reinit)
+  local solving::Bool = resolve || _continuousEventFired(integrator)
+  local unsolved::Bool = solving && !_staleResolve!(integrator, e.reinit)
+  #= The state and the if-relations' buffers the algebraic unknowns were last solved on in this instant =#
+  local solvedOn::Union{Nothing, Tuple{AbstractVector, Vector{Float64}}} =
+    solving && !unsolved ? _solveInputs(e, integrator) : nothing
   #= The same instant again and again (a comparator with positive feedback at
      its fold, MSL SignalGenerator's fifth switch: the linear branch settled
      where it meets the saturated one, and its crossing fired at once): the
@@ -1181,12 +1194,17 @@ function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected
       foreach(d -> _follow!(d, integrator), e.discreteWhens)
       return nothing
     end
-    #= Phase 3: the branches or the state changed; the algebraic unknowns follow. =#
+    #= Phase 3: the branches or the state changed; the algebraic unknowns follow. Not where only the relations of
+       clusters and whens changed (their bodies kept the state): the unknowns were solved on this state and these
+       branches, and a solve again moves them only within its tolerance, which crosses a relation located on its
+       boundary back (a hysteresis' `u > uHigh` on a controlled u, its crossing at +-5e-8 in turn, 351 sweeps). =#
+    solvedOn !== nothing && _sameSolveInputs(solvedOn, e, integrator) && continue
     if !_resolveAlgebraics!(integrator, e.reinit)
       @error "[events] the algebraic variables could not be solved after the event at t = $(integrator.t)"
       return nothing
     end
     unsolved = false
+    solvedOn = _solveInputs(e, integrator)
   end
   #= The if-equation relations may switch back and forth where the loop has
      a solution on another branch (a comparator with positive feedback): one
