@@ -367,14 +367,14 @@ then the initialization equations' `extra_residuals`) in causal order, as OpenMo
 block-lower-triangular form: each row matched to an unknown (a maximum matching by the Jacobian's
 structure `sparsity`; the initialization equations' rows by finite differences, `_initIncidence`), the
 strongly connected blocks of the matched rows' dependencies solved one after
-the other, in dependency order, each by Newton over its own unknowns (`_solveDAEPhase!`) with the
-blocks before it known. A block that does not converge ends the pass: the simultaneous phases go on
-from the blocks solved before it, whose values hold at every solution with theirs. Nothing where the
-system is one block or has no perfect matching. MSL EngineV6's slider-cranks: a loop's positions are a
-block of their own; solved together with the gas forces (polynomials of the piston position, far
-outside their range at the start guesses), the phases stalled at residuals of 35 and the free
-initialization moved the fixed load speed (test/initializationCausalRowsTests.jl). Returns how many unknowns were
-solved.
+the other, in dependency order, each by Newton over its own unknowns (`_solveDAEPhase!`, then by
+Levenberg-Marquardt, `_levenbergMarquardtBlock!`) with the blocks before it known. A block that does
+not converge ends the pass: the simultaneous phases go on from the blocks solved before it, whose
+values hold at every solution with theirs. Nothing where the system is one block or has no perfect
+matching. MSL EngineV6's slider-cranks: a loop's positions are a block of their own; solved together
+with the gas forces (polynomials of the piston position, far outside their range at the start
+guesses), the phases stalled at residuals of 35 and the free initialization moved the fixed load speed
+(test/initializationCausalRowsTests.jl). Returns how many unknowns were solved.
 """
 function _solveCausalBlocks!(u0::Vector{Float64}, rhsFunc::F, p_vec::Vector{Float64}, eq_idx::Vector{Int},
                              eq_target::Vector{Float64}, extra_residuals::Union{Nothing, ErasedResiduals},
@@ -416,6 +416,13 @@ function _solveCausalBlocks!(u0::Vector{Float64}, rhsFunc::F, p_vec::Vector{Floa
     local converged::Bool = _solveDAEPhase!(trial, rhsFunc, p_vec, eq_idx[eqRows], vars; targets = eq_target[eqRows],
                                             maxiter = maxiter, tol = tol, extraRes = blockExtra, phaseLabel = "block")
     if !converged
+      copyto!(trial, u0)
+      #= behind an inference barrier: the solver's call graph is inferred where a block needs it, not with this pass =#
+      converged = Base.inferencebarrier(_levenbergMarquardtBlock!)(trial, rhsFunc, p_vec, eq_idx[eqRows], vars,
+                                                                   eq_target[eqRows], blockExtra; tol = tol)::Bool
+      traceInit && converged && println("[initblocks] block of ", length(rows), " rows solved by Levenberg-Marquardt")
+    end
+    if !converged
       traceInit && println("[initblocks] block of ", length(rows), " rows did not converge; ", solved, " of ",
                            length(unknowns), " unknowns solved block by block")
       break
@@ -425,6 +432,45 @@ function _solveCausalBlocks!(u0::Vector{Float64}, rhsFunc::F, p_vec::Vector{Floa
   end
   return solved
 end
+
+"""
+    _levenbergMarquardtBlock!(u, rhsFunc, p_vec, eq_idx, vars, targets, extraRes; tol) -> Bool
+
+A block of `_solveCausalBlocks!` by Levenberg-Marquardt (NonlinearSolve, a finite-difference Jacobian) where the
+damped phase failed: a residual that must rise before it falls (a flow from 0 through a saturated valve, a term
+flat at 0 flow). The phase's line search rejected every step; full Newton steps cycled. Accepted at `tol` or at
+the round-off floor, as the phase; `u` changes only then. Blocks of up to `BLOCK_LM_MAX_UNKNOWNS` unknowns.
+"""
+function _levenbergMarquardtBlock!(u::Vector{Float64}, rhsFunc::F, p_vec::Vector{Float64}, eq_idx::Vector{Int},
+                                   vars::Vector{Int}, targets::Vector{Float64},
+                                   extraRes::Union{Nothing, ErasedResiduals}; tol::Float64)::Bool where {F}
+  length(vars) <= BLOCK_LM_MAX_UNKNOWNS || return false
+  local du::Vector{Float64} = similar(u)
+  local w::Vector{Float64} = copy(u)
+  local residual! = (out::Vector{Float64}, x::Vector{Float64}, _) -> begin
+    for (k, j) in enumerate(vars)
+      w[j] = x[k]
+    end
+    rhsFunc(du, w, p_vec, 0.0)
+    out .= _initResidualVec(du, w, eq_idx, targets, extraRes)
+    return nothing
+  end
+  local problem = NonlinearSolve.NonlinearProblem(NonlinearSolve.NonlinearFunction(residual!), u[vars])
+  local solver = NonlinearSolve.LevenbergMarquardt(; autodiff = ADTypes.AutoFiniteDiff())
+  local solution = NonlinearSolve.solve(problem, solver; abstol = tol, maxiters = BLOCK_LM_MAXITERS)
+  local final::Vector{Float64} = similar(solution.u)
+  residual!(final, solution.u, nothing)
+  local largest::Float64 = maximum(abs, final; init = 0.0)
+  local uMax::Float64 = max(1.0, maximum(abs, solution.u; init = 0.0))
+  (isfinite(largest) && (largest < tol || largest <= 1.0e3 * eps(Float64) * uMax)) || return false
+  u[vars] .= solution.u
+  return true
+end
+
+"The iterations of `_levenbergMarquardtBlock!` (a valve loop of three unknowns took 61)."
+const BLOCK_LM_MAXITERS = 200
+"The largest block `_levenbergMarquardtBlock!` solves: each iteration's Jacobian takes a right-hand side per unknown."
+const BLOCK_LM_MAX_UNKNOWNS = 100
 
 """
     _solveDAEInitialization!(u0, rhsAt0, p_vec, mm; extra_residuals, kwargs...) -> u0
