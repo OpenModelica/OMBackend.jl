@@ -436,8 +436,10 @@ end
    Array reductions
    ============================================================================ =#
 
-modelica_sum(a) = sum(a)
-modelica_product(a) = prod(a)
+"""Modelica's sum: 0 for an empty array, of any element type (`sum(Any[])` has no zero to start from)."""
+modelica_sum(a) = isempty(a) ? (eltype(a) <: Number ? zero(eltype(a)) : 0) : sum(a)
+"""Modelica's product: 1 for an empty array, of any element type."""
+modelica_product(a) = isempty(a) ? (eltype(a) <: Number ? one(eltype(a)) : 1) : prod(a)
 
 """
 min/max: Modelica overloads these for both scalars and arrays
