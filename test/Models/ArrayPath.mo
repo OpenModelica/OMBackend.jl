@@ -4005,4 +4005,21 @@ package ArrayPath
     end C;
     C c[3](k = {1, 2, 3});
   end WholeParameterBinding;
+  model InlinedIntegerNoEvent "a function's integer(x), inlined into an equation: no event and no crossing function (a function's body generates no events; Buildings' smoothInterpolation, 525 crossing functions of a window's angle tables): v = 2.5 at x = 2.5"
+    function interp
+      input Real y[:];
+      input Real x;
+      output Real v;
+    protected
+      Integer k;
+    algorithm
+      k := integer(x);
+      v := y[k] + (x - k) * (y[k + 1] - y[k]);
+    end interp;
+    Real x(start = 1, fixed = true);
+    Real v;
+  equation
+    der(x) = 1;
+    v = interp({0, 1, 4, 9}, x);
+  end InlinedIntegerNoEvent;
 end ArrayPath;

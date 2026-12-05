@@ -795,18 +795,24 @@ end
 """
     withoutEvents(e, ty) -> Expression
 
-The inlined body `e` of a call of the scalar type `ty` as `noEvent(e)` where it holds a relation: the relations of a
-function's body generate no events (MLS 3.7.5, 12.2), and inlined as they are they became the equation's, with events
-(MSL Fluid's `regSquare2(m_flow, m_flow_small, k1, k2)`, `if x >= x_small then k1 * x^2 else ...` in the equation of
+The inlined body `e` of a call of the scalar type `ty` as `noEvent(e)` where it holds a relation or an event-generating
+call (`integer(x)`, `floor(x)`, ...): those of a function's body generate no events (MLS 3.7.5, 12.2), and inlined as
+they are they became the equation's, with events (MSL Fluid's `regSquare2(m_flow, m_flow_small, k1, k2)`, `if x >= x_small then k1 * x^2 else ...` in the equation of
 a tank's port pressure: its branch held during the solve of the loop it is in, the loop's residual kinked at zero
 flow; AST_BatchPlant TwoTanks failed where the levels meet). A record or array value stays as it is (its fields and
 elements are picked from the literal).
 """
 function withoutEvents(e::IR.Expression, ty::IR.ModelicaType)::IR.Expression
   ty isa IR.NumberType || return e
-  (IR.isBuiltinCall(e, :noEvent) || !IR.anyExp((@nospecialize(x::IR.Expression)) -> x isa IR.RELATION, e)) && return e
+  (IR.isBuiltinCall(e, :noEvent) || !IR.anyExp(_generatesEvents, e)) && return e
   return builtinCall(:noEvent, IR.Expression[e], ty)
 end
+
+const _EVENT_FUNCTIONS = (:integer, :floor, :ceil, :div, :mod, :rem)
+
+"Whether `x` generates events outside a function: a relation, a call of `integer`, `floor`, `ceil`, `div`, `mod`, `rem`."
+_generatesEvents(@nospecialize(x::IR.Expression))::Bool =
+  x isa IR.RELATION || (x isa IR.CALL && x.attributes.builtin && x.name in _EVENT_FUNCTIONS)
 
 """
     subscriptedReference(e) -> Expression
