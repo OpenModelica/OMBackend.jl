@@ -1135,8 +1135,7 @@ _solveInputs(e::EventIteration, integrator)::Tuple{AbstractVector, Vector{Float6
 
 "Whether the state and the if-relations' buffers are those of `solved` (`_solveInputs`)."
 _sameSolveInputs(solved::Tuple{AbstractVector, Vector{Float64}}, e::EventIteration, integrator)::Bool =
-  isequal(integrator.u, solved[1]) &&
-  (e.ifRelations === nothing || isequal(_bufferValues(e.ifRelations.buffers, integrator), solved[2]))
+  integrator.u == solved[1] && (e.ifRelations === nothing || _bufferValues(e.ifRelations.buffers, integrator) == solved[2])
 
 function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected::Bool; retried::Bool = false,
                           from::Union{Nothing, Vector{Float64}} = nothing)
@@ -1197,7 +1196,7 @@ function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected
     #= Phase 3: the branches or the state changed; the algebraic unknowns follow. Not where only the relations of
        clusters and whens changed (their bodies kept the state): the unknowns were solved on this state and these
        branches, and a solve again moves them only within its tolerance, which crosses a relation located on its
-       boundary back (a hysteresis' `u > uHigh` on a controlled u, its crossing at +-5e-8 in turn, 351 sweeps). =#
+       boundary back (a hysteresis' `u > uHigh` on a controlled u, its crossing function at +1.8e-8 and -5.7e-8 in turn, 351 sweeps). =#
     solvedOn !== nothing && _sameSolveInputs(solvedOn, e, integrator) && continue
     if !_resolveAlgebraics!(integrator, e.reinit)
       @error "[events] the algebraic variables could not be solved after the event at t = $(integrator.t)"
