@@ -1724,6 +1724,15 @@ end DivideInLoop;
     @test _arrayPathTaken(nse)
     @test _values(OMBackend.simulate(nse; tspan = (0.0, 1.0)), ["c[1].x[1]", "c[1].x[2]", "c[2].x[1]", "c[2].x[2]"]) ≈
           [u / k * (1 - exp(-k)) for u in (1, 2) for k in (1, 2)] atol = 1e-6
+    #= such an element in a branch not taken at an iterator value, c[1].x[i - 1] at i = 1: read through the index
+       ("unknown variable c[1].x" before); a top-level initial for-equation assigning such elements =#
+    local nsd = _arrayPathTranslate("ArrayPath.SplitDeadBranch"; scalarized = false)
+    @test _arrayPathTaken(nsd)
+    @test _values(OMBackend.simulate(nsd; tspan = (0.0, 1.0)), ["w[1]", "w[2]"]) ≈ [0, 1 - exp(-1)] atol = 1e-6
+    local nsi = _arrayPathTranslate("ArrayPath.SplitInitialAssign"; scalarized = false)
+    local ssi = OMBackend.simulate(nsi; tspan = (0.0, 1.0))
+    @test [OMBackend.variableValues(ssi, v)[k] for v in ("c[1].d[1]", "c[1].d[2]", "c[2].d[1]") for k in (1, length(ssi.t))] ==
+          [1.0, 2.0, 2.0, 3.0, 0.0, 1.0]
     #= a lifted cluster's trigger, the change of a comparison of discrete values, `(if <hysteresis> then 1 else 0) > t`
        (CDL Hysteresis, BooleanToInteger, IntegerGreaterThreshold): "change of ..." before (`_isBooleanIR`) =#
     local nct = _arrayPathTranslate("ArrayPath.ComparisonTrigger"; scalarized = false)

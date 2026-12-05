@@ -874,7 +874,8 @@ function _splitElementsIRx(g::Gen, base::SC.EXP_CREF, subs::Vector{IR})::Union{N
   local known::Function = (x::String) -> haskey(g.vars, x) || haskey(g.derOf, x)
   (all(known, String["$(name)[$(k)]" for k in 1:n]) && !known("$(name)[$(n + 1)]")) || return nothing
   local i::IR = _folded(subs[1])
-  (i isa Lit && i.v isa Integer) && return 1 <= i.v <= n ? _elementRefIR(g, "$(name)[$(i.v)]", IR[]) : nothing
+  #= out of range: through the index, as an expression subscript (a branch not taken, `if i == 1 then 0 else c[i-1]`) =#
+  (i isa Lit && i.v isa Integer && 1 <= i.v <= n) && return _elementRefIR(g, "$(name)[$(i.v)]", IR[])
   return Op(:index, IR[Op(:vect, IR[_elementRefIR(g, "$(name)[$(k)]", IR[]) for k in 1:n]), i])
 end
 
@@ -1570,11 +1571,25 @@ end
 Whether an equation of `body` reads an element of an array declared element by element (`_isSplitArray`) at the
 iterator `name`: unrolled, each its element (`_splitElementsIRx`).
 """
-function _splitReadOver(g::Gen, body::Vector{SC.Equation}, name::Symbol)::Bool
+_splitReadOver(g::Gen, body::Vector{SC.Equation}, name::Symbol)::Bool = _bodyHas(body, _splitElementAt(g, name))
+
+"Whether `x` is an element of an array declared element by element (`_isSplitArray`) at the iterator `name`."
+function _splitElementAt(g::Gen, name::Symbol)::Function
   local readsIt::Function = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)
-  return _bodyHas(body, (x::SC.Exp) -> x isa SC.ASUB && x.exp isa SC.EXP_CREF && isempty(x.exp.cref.subs) &&
-                                       any((s::SC.Exp) -> SC.anyExp(readsIt, s), x.subs) &&
-                                       _isSplitArray(g, String(x.exp.cref.sym)))
+  return (x::SC.Exp) -> x isa SC.ASUB && x.exp isa SC.EXP_CREF && isempty(x.exp.cref.subs) &&
+                        any((s::SC.Exp) -> SC.anyExp(readsIt, s), x.subs) && _isSplitArray(g, String(x.exp.cref.sym))
+end
+
+"Whether a left-hand side of `body` (in nested for- and if-equations too) has such an element (`_splitElementAt`)."
+function _splitWriteOver(g::Gen, body::Vector{SC.Equation}, name::Symbol)::Bool
+  local found::Function = _splitElementAt(g, name)
+  return any(body) do eq::SC.Equation
+    eq isa SC.EQUATION && return SC.anyExp(found, eq.lhs)
+    eq isa SC.FOR_EQUATION && return _splitWriteOver(g, eq.body, name)
+    eq isa SC.INLINE_IF_EQUATION && return any((b::Vector{SC.Equation}) -> _splitWriteOver(g, b, name), eq.branchesTrue) ||
+      _splitWriteOver(g, eq.branchElse, name)
+    return false
+  end
 end
 
 "Whether an expression of an equation of `body` (in nested for- and if-equations too) has a part `found` holds for."
@@ -1891,6 +1906,10 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
        iterators per group of the outer columns with the same values (`_rangeGroups`). So too one that reads an array
        declared element by element at the iterator: each copy reads its element =#
     local reduction::Bool = _reductionOver(eq.body, eq.iterator.name)
+    #= a top-level initial one that assigns such elements: not an initial assignment (`_initialElementAssignment`
+       takes a variable's element), its start would stay =#
+    (initial && nIter == 0 && _splitWriteOver(g, eq.body, eq.iterator.name)) &&
+      ns("an initial for-equation assigning an array declared element by element at its iterator")
     if reduction || (!(initial && nIter == 0) && _splitReadOver(g, eq.body, eq.iterator.name))
       #= a top-level initial one: its equations would miss the initial assignments of `_addInitialEquations!` =#
       (initial && nIter == 0) && ns("an initial for-equation with a reduction over its iterator")

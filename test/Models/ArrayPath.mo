@@ -3948,4 +3948,40 @@ package ArrayPath
       n = pre(n) + 1;
     end when;
   end InitialTupleDiscrete;
+  model SplitDeadBranch "a for-equation reading an array declared element by element (SplitElements' cells) in a branch not taken at an iterator value, c[1].x[i - 1] at i = 1: w[1] = 0, w[2] = c[1].x[1] = 1 - exp(-t)"
+    model Cell
+      parameter Integer m;
+      Real x[2](each start = 0, each fixed = true);
+      Real z[m](each start = 1, each fixed = true);
+    equation
+      for i in 1:2 loop
+        der(x[i]) = -i * x[i] + 1;
+      end for;
+      der(z) = -z;
+    end Cell;
+    Cell c[2](m = {1, 2});
+    Real w[2];
+  equation
+    for i in 1:2 loop
+      w[i] = if i == 1 then 0 else c[1].x[i - 1];
+    end for;
+  end SplitDeadBranch;
+  model SplitInitialAssign "a top-level initial for-equation assigning a discrete array declared element by element (SplitElements' cells): c[1].d = {1, 2} at the start, +1 at t = 0.5"
+    model Cell
+      parameter Integer m;
+      discrete Real d[2];
+      Real z[m](each start = 1, each fixed = true);
+    equation
+      der(z) = -z;
+      when time > 0.5 then
+        d = pre(d) + {1, 1};
+      end when;
+    end Cell;
+    Cell c[2](m = {1, 2});
+  initial equation
+    for i in 1:2 loop
+      c[1].d[i] = i;
+      c[2].d[i] = 0;
+    end for;
+  end SplitInitialAssign;
 end ArrayPath;
