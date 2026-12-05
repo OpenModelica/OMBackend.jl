@@ -634,6 +634,19 @@ function _solveDAEInitializationErased!(u0, rhsAt0::ErasedRHS, p_vec, mm; maxite
     completeInit!(latched_unpinned)
     return u0
   end
+  #= Phase 2 again from phase 1's endpoint: its algebraic rows hold, the states are left to move (a
+     capacitor's `der(T) = 0`). From the entry point the free rows of counters (`k = 1 + floor(t/p)`)
+     can stall it. =#
+  if !isempty(alg_unpinned) && !isempty(all_unpinned) && u0_phase1 != u0 && all(isfinite, u0_phase1)
+    local u0_fromP1 = copy(u0_phase1)
+    if _solveDAEPhaseAnchored!(u0_fromP1, rhsFunc, p_vec, eq_idx, all_unpinned, u0_guess;
+                               targets=eq_target, maxiter=maxiter, tol=tol,
+                               extraRes=extra_residuals, phaseLabel="p2-from-p1")
+      copyto!(u0, u0_fromP1)
+      completeInit!(latched_unpinned)
+      return u0
+    end
+  end
   #= Phase 3 escape hatch: free EVERY var, including pinned. Some kinematic
      loops (PersonalityAspects, multibody overconstrained connectors) are
      not consistent with all fixed=true starts simultaneously and need the

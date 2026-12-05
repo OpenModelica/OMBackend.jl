@@ -103,3 +103,31 @@ end
   @test u[1] ≈ 2.0 atol = 1.0e-8
   @test u[2] ≈ 4.0 atol = 1.0e-8
 end
+
+#=
+Phase 2 again from phase 1's endpoint (_solveDAEInitializationErased!): a capacitor started in steady state, its
+surface temperature Tg in a loop with it and far from its start (2e4). Phase 1 (T held) ends near the root; phase 2
+from the entry point does not reach it within the iterations, the same phase from phase 1's endpoint does (Buildings
+OnlyExteriorWallWithWindowInteriorShade: the window capacitors' `der(T) = 0`, phase 2 from the entry stalled on the
+weather counters' rows).
+=#
+@testset "Initialization: phase 2 from phase 1's endpoint" begin
+  local CG = OMBackend.CodeGeneration
+  local q = (Tg::Real) -> 5.67e-8 * 0.84 * (Tg^4 - 280.0^4) + 3.0 * (Tg - 280.0)
+  #= u = [T, m, Tg]: T differential (der(T) = 0 a target), m = time, T - Tg = 0.01 q(Tg) also an initial equation =#
+  local rhs!(du, u, p, t) = begin
+    du[1] = (200.0 - q(u[3])) / 1.0e4
+    du[2] = t - u[2]
+    du[3] = u[1] - u[3] - 0.01 * q(u[3])
+    nothing
+  end
+  local extra = (du, u) -> [u[1] - u[3] - 0.01 * q(u[3])]
+  local mm = zeros(3, 3)
+  mm[1, 1] = 1.0
+  local converged = Ref(true)
+  local u = CG._solveDAEInitialization!([293.15, 0.0, 2.0e4], rhs!, Float64[], mm; derivative_targets = [1 => 0.0],
+                                        extra_residuals = extra, maxiter = 12, converged = converged)
+  @test converged[]
+  @test q(u[3]) ≈ 200.0 rtol = 1.0e-8
+  @test u[1] - u[3] ≈ 2.0 rtol = 1.0e-8
+end
