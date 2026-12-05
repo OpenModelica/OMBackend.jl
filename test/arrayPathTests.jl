@@ -1742,6 +1742,9 @@ end DivideInLoop;
     local nwp = _arrayPathTranslate("ArrayPath.WholeParameterBinding"; scalarized = false)
     @test _arrayPathTaken(nwp)
     @test _values(OMBackend.simulate(nwp; tspan = (0.0, 1.0)), ["c[1].x", "c[2].x", "c[3].x"]) ≈ [3, 6, 9] atol = 1e-6
+    #= an override of an element of b leaves a (b's rule a copy: c[1].v = a[1] was 5) =#
+    local rwp = OMBackend.resimulate(nwp; tspan = (0.0, 1.0), parameters = Dict("c[1].b[1]" => 5.0))
+    @test [OMBackend.variableValues(rwp, v)[end] for v in ("c[1].x", "c[1].v")] ≈ [7, 1] atol = 1e-6
     #= a lifted cluster's trigger, the change of a comparison of discrete values, `(if <hysteresis> then 1 else 0) > t`
        (CDL Hysteresis, BooleanToInteger, IntegerGreaterThreshold): "change of ..." before (`_isBooleanIR`) =#
     local nct = _arrayPathTranslate("ArrayPath.ComparisonTrigger"; scalarized = false)

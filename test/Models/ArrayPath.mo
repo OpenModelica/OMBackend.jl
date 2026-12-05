@@ -3984,7 +3984,7 @@ package ArrayPath
       c[2].d[i] = 0;
     end for;
   end SplitInitialAssign;
-  model WholeParameterBinding "a parameter array bound to another as a whole, b = a, where a has no value at the translation (a function the evaluation does not take, a slice assignment; Buildings' window radiation data): both computed at the start; c[j].x = b[1] + b[2] = 3 j at t = 1"
+  model WholeParameterBinding "a parameter array bound to another as a whole, b = a, where a has no value at the translation (a function the evaluation does not take, a slice assignment; Buildings' window radiation data): both computed at the start; c[j].x = b[1] + b[2] = 3 j at t = 1, c[j].v = a[1] = j"
     function f
       input Real k;
       output Real y[2];
@@ -3999,6 +3999,7 @@ package ArrayPath
       parameter Real a[2] = f(k);
       parameter Real b[2] = a;
       Real x(start = 0, fixed = true);
+      Real v = a[1];
     equation
       der(x) = b[1] + b[2];
     end C;

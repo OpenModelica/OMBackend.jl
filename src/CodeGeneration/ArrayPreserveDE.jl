@@ -4823,8 +4823,11 @@ function _bindingCode(g::Gen, b::ParameterBinding)
     local whole = (d::String) -> d in perComponent ? Symbol(g.paramSyms[d], "#all") : g.paramSyms[d]
     local locals::Vector{Expr} = Expr[:(local $(whole(d))::$(typeof(_paramValue!(g, d))) = vals[$(QuoteNode(g.paramSyms[d]))])
                                       for d in b.deps]
-    local value::Any = if b.kind in (:scalar, :value)
+    local value::Any = if b.kind == :scalar
       jl(g, b.values[1])
+    elseif b.kind == :value
+      #= a copy: another parameter's array as a whole (`b = a`) is its own after an element override =#
+      :(copy($(jl(g, b.values[1]))))
     elseif b.kind == :components
       local parts::Vector{Expr} = Expr[:($(g.paramSyms[d]) = OMBackend.CodeGeneration.ArrayPreserveDE._componentOf($(whole(d)), I))
                                        for d in perComponent]
