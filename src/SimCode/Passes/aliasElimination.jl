@@ -179,7 +179,8 @@ The unknowns of the residuals `a - b` and `a + b` (`aliasPair`) replaced by one 
 per connected component of such residuals (`representativePriority`), negated where the path
 to it negates; not a shared variable, nor one the events need (irreducible) unless both are
 states. A component's residuals that, substituted, read one variable or join variables joined
-already are removed; the others stay. The representative takes the eliminated variables'
+already are removed, except one whose sign contradicts the others' (it pins the component to 0);
+the others stay. The representative takes the eliminated variables'
 attributes it lacks (`mergeAliasAttributes`). Every equation, when-clause, initial equation
 and algorithm, assert is substituted; an eliminated variable still read is kept. Each
 eliminated variable is paired with a removed residual of it (`observationPairs`) for its
@@ -206,6 +207,7 @@ function eliminateAliasVariables(simCode::SIM_CODE)::SIM_CODE
   end
   isempty(pairs) && return simCode
   local namesOf = Dict{Int, Tuple{String, String}}(p.equation => (p.first, p.second) for p in pairs)
+  local negatedOf = Dict{Int, Bool}(p.equation => p.negated for p in pairs)
   local replacements = Replacements()
   local representativeOf = Dict{String, String}()
   local entries = AliasEntry[]
@@ -229,10 +231,18 @@ function eliminateAliasVariables(simCode::SIM_CODE)::SIM_CODE
       mergedAttributes[best] = mergeAliasAttributes(get(mergedAttributes, best, representative.attributes),
                                                     representative.elementType, v, n)
     end
-    #= the residuals that, substituted, join no two apart variables go =#
+    #= the residuals that, substituted, join no two apart variables go; but one whose sign contradicts the others'
+       (`a = b` and `a = -b`) says `2 a = 0` and stays (the first of them) =#
     local parent = Dict{String, String}()
+    local negationOf = Dict{String, Bool}(members)
+    local contradictionKept = false
     for i in equations
-      local (r1, r2) = map(n -> get(representativeOf, n, n), namesOf[i])
+      local (n1, n2) = namesOf[i]
+      local (r1, r2) = (get(representativeOf, n1, n1), get(representativeOf, n2, n2))
+      if r1 == r2 && !contradictionKept && negatedOf[i] != xor(negationOf[n1], negationOf[n2])
+        contradictionKept = true
+        continue
+      end
       (r1 == r2 || !join!(parent, r1, r2)) && push!(removed, i)
     end
   end
