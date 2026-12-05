@@ -1306,6 +1306,9 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
   elseif builtin && (fname == "sample" || endswith(fname, ".sample"))
     #= in a when-condition (an equation refuses it: ctx.nsam) =#
     length(args) == 2 || ns("sample with $(length(args)) arguments")
+    #= in an initial algorithm (a lifted cluster's initial arm, `y := sample(t0, period)`): false, a tick at the start
+       comes after the initialization (omc) =#
+    ctx.atStart && return Lit(false)
     ctx.nsam[] += 1
     return Op(:sample, IR[toIR(g, args[1], ctx), toIR(g, args[2], ctx), Lit(ctx.nsam[])])
   elseif fname == "pre"

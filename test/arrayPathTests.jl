@@ -1729,6 +1729,13 @@ end DivideInLoop;
     local nct = _arrayPathTranslate("ArrayPath.ComparisonTrigger"; scalarized = false)
     @test _arrayPathTaken(nct)
     @test only(_values(OMBackend.simulate(nct; tspan = (0.0, 1.0)), ["z"])) ≈ 0.5 atol = 1e-6
+    #= a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, its body's
+       sample() scheduled ("sample() in an initial algorithm" before); omc: n = 1, 2, 3 at 0, 0.25, 0.5 =#
+    local nst = _arrayPathTranslate("ArrayPath.InitialSampleTick"; scalarized = false)
+    @test _arrayPathTaken(nst)
+    local sst = OMBackend.simulate(nst; tspan = (0.0, 0.9))
+    @test OMBackend.variableValues(sst, "n")[[1, end]] == [1.0, 3.0]
+    @test OMBackend.variableValues(sst, "s")[1] == 0.0
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin

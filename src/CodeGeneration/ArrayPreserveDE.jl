@@ -3157,6 +3157,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     if w.nsample > 0
       local samples = Dict{Int, Op}()
       _collectSamples!(samples, w.cond)
+      #= read in the body too (a lifted cluster's `y := sample(t0, period)`) =#
+      foreach(b -> _collectSamples!(samples, b[3]), w.body)
       for j in 1:size(w.domain, 2), id in 1:w.nsample
         local sx = samples[id]
         (_parametersOnly(g, sx.args[1]) && _parametersOnly(g, sx.args[2])) ||

@@ -3911,4 +3911,19 @@ package ArrayPath
     g = i > t;
     der(z) = if g then 1 else 0;
   end ComparisonTrigger;
+  model InitialSampleTick "a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, the tick at the start comes after the initialization (omc): n = 1, 2, 3 at t = 0, 0.25, 0.5"
+    parameter Real period = 0.25;
+    parameter Real t0(fixed = false);
+    Real u = 1 - time;
+    Boolean g = u > 0.3;
+    Boolean s = sample(t0, period);
+    Boolean a = g and s;
+    Integer n(start = 0, fixed = true);
+  initial equation
+    t0 = integer(time / period) * period;
+  equation
+    when a then
+      n = pre(n) + 1;
+    end when;
+  end InitialSampleTick;
 end ArrayPath;
