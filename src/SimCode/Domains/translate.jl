@@ -821,7 +821,11 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
     text === nothing || return text
   end
   local subs::Vector{IR} = IR[toIR(g, s, ctx) for s in e.subs]
-  base isa SC.EXP_CREF && isempty(base.cref.subs) && return _elementRefIR(g, String(base.cref.sym), subs)
+  if base isa SC.EXP_CREF && isempty(base.cref.subs)
+    local split::Union{Nothing, IR} = _splitElementsIRx(g, base, subs)
+    split === nothing || return split
+    return _elementRefIR(g, String(base.cref.sym), subs)
+  end
   #= a reference by its leading subscripts (`X[1]`, a row) at the others: the element at all of them =#
   base isa SC.EXP_CREF && return _elementRefIR(g, String(base.cref.sym), IR[IR[Lit(k) for k in base.cref.subs]; subs])
   base isa SC.DER && return _elementRefIR(g, String(base.cref.sym), subs; der = true)
@@ -851,6 +855,20 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   (_isFunctionCall(g, base) || base isa SC.RSUB ||
    (base isa SC.CALL && base.kind == SC.CALL_BUILTIN && base.name === :cat)) || ns("an element of $(_str(base))")
   return Op(:index, IR[_valueIRx(g, base, ctx); subs])
+end
+
+"""
+`x[i]` of a vector `x` that is no variable but whose elements `x[1]`, ..., `x[n]` (`n` its size) are: an array declared
+element by element, in an array of components whose elements size it themselves. The vector of the elements indexed;
+`nothing` for another.
+"""
+function _splitElementsIRx(g::Gen, base::SC.EXP_CREF, subs::Vector{IR})::Union{Nothing, IR}
+  local name::String = String(base.cref.sym)
+  (length(subs) == 1 && !haskey(g.vars, name) && !haskey(g.derOf, name)) || return nothing
+  (base.ty isa SC.TYPE_ARRAY && length(base.ty.dims) == 1 && base.ty.dims[1] > 0) || return nothing
+  local elements::Vector{String} = String["$(name)[$(k)]" for k in 1:base.ty.dims[1]]
+  all((x::String) -> haskey(g.vars, x) || haskey(g.derOf, x), elements) || return nothing
+  return Op(:index, IR[Op(:vect, IR[_elementRefIR(g, x, IR[]) for x in elements]), subs[1]])
 end
 
 "The value of an array literal of literals (a vector, a matrix of rows of equal length); `nothing` for another."

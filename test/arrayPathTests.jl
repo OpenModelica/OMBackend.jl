@@ -1717,6 +1717,12 @@ end DivideInLoop;
     local rcf = _arrayPathTranslate("ArrayPath.RecordCallField"; scalarized = false)
     @test _arrayPathTaken(rcf)
     @test only(_values(OMBackend.simulate(rcf; tspan = (0.0, 1.0)), ["x"])) ≈ exp(-1.5) atol = 1e-6
+    #= arrays of a component array declared element by element, read by an iterator (`c[1].u[\$i1]`; Buildings'
+       conExtWin QAbsUns_flow): the vector of the elements ("unknown variable c[2].u" before; `_splitElementsIRx`) =#
+    local nse = _arrayPathTranslate("ArrayPath.SplitElements"; scalarized = false)
+    @test _arrayPathTaken(nse)
+    @test _values(OMBackend.simulate(nse; tspan = (0.0, 1.0)), ["c[1].x[1]", "c[1].x[2]", "c[2].x[1]", "c[2].x[2]"]) ≈
+          [u / k + (1 - u / k) * exp(-k) for u in (1, 2) for k in (1, 2)] atol = 1e-6
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin
