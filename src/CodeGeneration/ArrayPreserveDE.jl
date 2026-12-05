@@ -2056,7 +2056,7 @@ _definedName(def::Expr)::Symbol = def.args[1].args[1]::Symbol
 """
     importParentNames!(m, own)
 
-Imports into the model module's submodule `m` (`ColdCode`) the names its parent defines or imports so far (the
+Imports into the model module's submodule `m` (`ColdCode`, `StartCode`) the names its parent defines or imports so far (the
 generated functions, the constants, the drivers' bindings), except `own`, the functions `m` defines. Called first in
 `m`, so that what `m`'s functions call resolves as in the parent.
 """

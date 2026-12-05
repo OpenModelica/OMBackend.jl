@@ -774,6 +774,10 @@ end
     @test ccall(:jl_get_module_optlevel, Cint, (Any,), mod) != 0
     @test parentmodule(getglobal(mod, :equations!)) === cold && parentmodule(getglobal(mod, :invariants!)) === cold
     @test parentmodule(getglobal(mod, :RHS!)) === mod
+    #= the start-only functions in StartCode at level 0 (long straight-line code, LLVM's SLP vectorizer) =#
+    local start::Module = getglobal(mod, :StartCode)
+    @test ccall(:jl_get_module_optlevel, Cint, (Any,), start) == 0
+    @test parentmodule(getglobal(mod, :initialAlgorithms!)) === start && parentmodule(getglobal(mod, :parameterStarts!)) === start
   end
 
   @testset "The time derivative's step does not grow with time" begin
