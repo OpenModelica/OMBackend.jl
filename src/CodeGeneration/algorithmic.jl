@@ -1270,14 +1270,14 @@ function generateStatement(stmt::SC.FOR)::Expr
 end
 
 """
-  `if ... elseif ... else ... end if`: each condition compared with 0 (a Boolean discrete lives
-  numerically, 0.0/1.0, on the state vector, so a bare `if <float>` throws a TypeError; `!= 0`
-  is idempotent on a Bool).
+  `if ... elseif ... else ... end if`: each condition by `boolValue` (a Boolean discrete lives
+  numerically, 0.0/1.0, on the state vector, so a bare `if <float>` throws a TypeError; true above 1/2,
+  a Bool as it is).
 """
 function generateStatement(stmt::SC.IF)::Expr
   local tail = isempty(stmt.elseBody) ? nothing : Expr(:block, generateStatements(stmt.elseBody)...)
   for (k, b) in Iterators.reverse(enumerate(stmt.branches))
-    local cond = :($(expToJuliaExpAlg(b.condition)) != 0)
+    local cond = :(OMBackend.CodeGeneration.boolValue($(expToJuliaExpAlg(b.condition))))
     local blck = Expr(:block, generateStatements(b.body)...)
     local head = k == 1 ? :if : :elseif
     tail = tail === nothing ? Expr(head, cond, blck) : Expr(head, cond, blck, tail)
@@ -1359,18 +1359,18 @@ function expToJuliaExpAlg(e::SC.BINARY)::Expr
 end
 
 """
-Boolean discretes read back from the state are 0/1 numbers: compared with 0 before `not`.
+Boolean discretes read back from the state are 0/1 numbers: read by `boolValue` before `not`.
 """
-expToJuliaExpAlg(e::SC.LUNARY)::Expr = :($(CodeGeneration.opKindToJuliaOperator(e.op))($(expToJuliaExpAlg(e.exp)) != 0))
+expToJuliaExpAlg(e::SC.LUNARY)::Expr = :($(CodeGeneration.opKindToJuliaOperator(e.op))(OMBackend.CodeGeneration.boolValue($(expToJuliaExpAlg(e.exp)))))
 
 """
-`||` and `&&` are special forms, `Expr(:||, ...)`; their operands compared with 0 (Boolean
+`||` and `&&` are special forms, `Expr(:||, ...)`; their operands read by `boolValue` (Boolean
 discretes read back from the state are 0/1 numbers: a bare `&&` threw a TypeError).
 """
 function expToJuliaExpAlg(e::SC.LBINARY)::Expr
   local (lhs, rhs) = (expToJuliaExpAlg(e.exp1), expToJuliaExpAlg(e.exp2))
-  e.op === SC.OP_OR && return Expr(:||, :($(lhs) != 0), :($(rhs) != 0))
-  e.op === SC.OP_AND && return Expr(:&&, :($(lhs) != 0), :($(rhs) != 0))
+  e.op === SC.OP_OR && return Expr(:||, :(OMBackend.CodeGeneration.boolValue($(lhs))), :(OMBackend.CodeGeneration.boolValue($(rhs))))
+  e.op === SC.OP_AND && return Expr(:&&, :(OMBackend.CodeGeneration.boolValue($(lhs))), :(OMBackend.CodeGeneration.boolValue($(rhs))))
   return :($(CodeGeneration.opKindToJuliaOperator(e.op))($(lhs), $(rhs)))
 end
 
@@ -1378,11 +1378,11 @@ expToJuliaExpAlg(e::SC.RELATION)::Expr =
   :($(CodeGeneration.opKindToJuliaOperator(e.op))($(expToJuliaExpAlg(e.exp1)), $(expToJuliaExpAlg(e.exp2))))
 
 """
-The condition compared with 0: a numerically encoded Boolean discrete made `if <float>`
+The condition by `boolValue`: a numerically encoded Boolean discrete made `if <float>`
 throw a TypeError.
 """
 function expToJuliaExpAlg(e::SC.IFEXP)::Expr
-  local cond = :($(expToJuliaExpAlg(e.cond)) != 0)
+  local cond = :(OMBackend.CodeGeneration.boolValue($(expToJuliaExpAlg(e.cond))))
   local thenExp = expToJuliaExpAlg(e.thenExp)
   local elseExp = expToJuliaExpAlg(e.elseExp)
   quote

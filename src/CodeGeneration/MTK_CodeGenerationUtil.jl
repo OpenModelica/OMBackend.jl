@@ -97,7 +97,7 @@ function expToJuliaBoolMTK(cond::SC.Exp, simCode::SC.SIM_CODE; cachedChange::Boo
       local prev = (!(arg isa SC.EXP_CREF) && "time" in SC.allCrefNames(arg)) ? :(let t = integrator.tprev; $(curr) end) :
                    _preValueLookup(arg, simCode; cachedChange)
       #= a Boolean discrete is a Float64 (0.0/1.0) in the state vector (`boolValue`) =#
-      return cond.name === :change ? :(($(curr)) != ($(prev))) :
+      return cond.name === :change ? _changedExpr(arg, curr, prev) :
         :(OMBackend.CodeGeneration.boolValue($(curr)) && !OMBackend.CodeGeneration.boolValue($(prev)))
     end
     cond.name in (:initial, :terminal) && return false
@@ -522,9 +522,18 @@ is the arithmetic of the logical operators (`a or b` is `a + b - a * b`, `expToJ
 `ifelse` must be a `Bool`": Buildings' `noEvent(if u > 1e-6 or u < -1e-6 then ...)`, 15 models).
 """
 _noEventCondition(c::Bool)::Bool = c
-_noEventCondition(c::Number)::Bool = !iszero(c)
+_noEventCondition(c::Number)::Bool = c > 0.5
 _noEventCondition(c::Symbolics.Num) = _isSymbolicBool(Symbolics.unwrap(c)) ? c : c > 0.5
 _noEventCondition(c::SymbolicUtils.BasicSymbolic) = _isSymbolicBool(c) ? c : c > 0.5
+
+"""
+`change(x)` of the values `curr` and `prev`: of a Boolean reference by `boolValue` (a Float64 0/1 in the state
+vector, off by rounding when solved), of another by its value.
+"""
+function _changedExpr(@nospecialize(x::SC.Exp), curr, prev)::Expr
+  (x isa SC.EXP_CREF && x.ty isa SC.TYPE_BOOL) || return :(($(curr)) != ($(prev)))
+  return :(OMBackend.CodeGeneration.boolValue($(curr)) != OMBackend.CodeGeneration.boolValue($(prev)))
+end
 
 "Whether `x` is a Bool that stays one when rebuilt: a variable or a comparison, a logical operation."
 function _isSymbolicBool(x::SymbolicUtils.BasicSymbolic)::Bool
@@ -1221,7 +1230,7 @@ function _builtinCallMTK(e::SC.CALL, simCode::SC.SIM_CODE)::Expr
     local now = lower(e.args[1])
     local before::Expr = _preExpr(e.args[1], simCode)
     return name === :edge ? :(OMBackend.CodeGeneration.boolValue($now) && !OMBackend.CodeGeneration.boolValue($before)) :
-      :(($now) != ($before))
+      _changedExpr(e.args[1], now, before)
   elseif name === :String
     #= a String parameter's binding (createStringParameterAssignments): the argument types
        from the expressions, not from the values =#

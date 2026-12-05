@@ -1982,7 +1982,7 @@ end
 """
 A condition in a when body as a Julia Bool: and, or and not by short circuit (the arithmetic lowering evaluates both
 operands: `not (d < 0) and sqrt(d) > 0` took the square root of a negative d), another by its value, a number being true
-where it is not zero.
+above 1/2 (`boolValue`).
 """
 function _whenConditionMTK(@nospecialize(c::SC.Exp), simCode::SC.SIM_CODE)::Expr
   if c isa SC.LBINARY

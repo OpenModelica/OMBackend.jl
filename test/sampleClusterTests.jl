@@ -179,7 +179,10 @@ end
   local integ = Base.invokelatest(OMBackend.DifferentialEquations.init, s.prob, s.alg)
   local i = findfirst(==(:b), OMBackend.CodeGeneration.getStatesAsSymbols(integ.f))
   local generated = Base.invokelatest(getproperty, OMBackend, Symbol(OMBackend.canonicalName("SampleClusters.NoisyTrigger")))
-  local condition = Base.invokelatest(getproperty, generated, :condition1)
-  local u = copy(integ.u)
-  @test map((0.0, 4e-17, 1.0)) do v; u[i] = v; Base.invokelatest(condition, u, 0.5, integ, false) end == (false, false, true)
+  #= `when b` and `when change(b)`, from pre(b) = 0 =#
+  for c in (:condition1, :condition2)
+    local condition = Base.invokelatest(getproperty, generated, c)
+    local u = copy(integ.u)
+    @test map((0.0, 4e-17, 1.0)) do v; u[i] = v; Base.invokelatest(condition, u, 0.5, integ, false) end == (false, false, true)
+  end
 end

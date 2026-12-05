@@ -684,7 +684,7 @@ function _collectIfCondRefresh(writtenLHS::OrderedSet{String}, simCode::SC.SIM_C
       push!(assigns, quote
         let _pidx = get(lookuptableParams, $(QuoteNode(nameSym)), nothing)
           if _pidx !== nothing
-            integrator.p[_pidx] = ($(expToJuliaBoolMTK(branch.condition, simCode)) ? 1.0 : 0.0)
+            integrator.p[_pidx] = (OMBackend.CodeGeneration.boolValue($(expToJuliaBoolMTK(branch.condition, simCode))) ? 1.0 : 0.0)
           end
         end
       end)
@@ -1145,7 +1145,7 @@ function _continuousWhenElseWhen(eq::SC.WHEN_EQUATION, elsePart::SC.WHEN_EQUATIO
           @error "integrator.dt was zero. Aborting."
           fail()
         end
-        if $(expToJuliaBoolMTK(wEq.condition, simCode))
+        if OMBackend.CodeGeneration.boolValue($(expToJuliaBoolMTK(wEq.condition, simCode)))
           $(thenStatements...)
           add_tstop!(integrator, integrator.t + 1E-12) #=TODO: Some small number for now=#
         else

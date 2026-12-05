@@ -840,7 +840,7 @@ function _initialWhenOpToJulia(wStmt::SC.Statement, simCode::SC.SIM_CODE,
     local chain::Expr = Expr(:block, Expr[_initialWhenOpToJulia(x, simCode, renamedNames, given) for x in wStmt.elseBody]...,
                              :nothing)
     for b in Iterators.reverse(wStmt.branches)
-      local holds::Expr = :(let _c = $(lowerAlg(b.condition)); _c isa Bool ? _c : _c != 0 end)
+      local holds::Expr = :(OMBackend.CodeGeneration.boolValue($(lowerAlg(b.condition))))
       chain = Expr(:if, holds, Expr(:block, Expr[_initialWhenOpToJulia(x, simCode, renamedNames, given) for x in b.body]...,
                                     :nothing), chain)
     end
