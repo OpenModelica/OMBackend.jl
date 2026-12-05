@@ -873,7 +873,7 @@ function _splitElementsIRx(g::Gen, base::SC.EXP_CREF, subs::Vector{IR})::Union{N
   local n::Int = base.ty.dims[1]
   local known::Function = (x::String) -> haskey(g.vars, x) || haskey(g.derOf, x)
   (all(known, String["$(name)[$(k)]" for k in 1:n]) && !known("$(name)[$(n + 1)]")) || return nothing
-  local i::IR = subs[1]
+  local i::IR = _folded(subs[1])
   (i isa Lit && i.v isa Integer) && return 1 <= i.v <= n ? _elementRefIR(g, "$(name)[$(i.v)]", IR[]) : nothing
   return Op(:index, IR[Op(:vect, IR[_elementRefIR(g, "$(name)[$(k)]", IR[]) for k in 1:n]), i])
 end
@@ -1875,9 +1875,10 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
        out once per class (`_reductionIRx`), so the loop unrolled, the iterator its value; over a range of the outer
        iterators per group of the outer columns with the same values (`_rangeGroups`). So too one that reads an array
        declared element by element at the iterator: each copy reads its element =#
-    if _reductionOver(eq.body, eq.iterator.name) || _splitReadOver(g, eq.body, eq.iterator.name)
+    local reduction::Bool = _reductionOver(eq.body, eq.iterator.name)
+    if reduction || (!(initial && nIter == 0) && _splitReadOver(g, eq.body, eq.iterator.name))
       #= a top-level initial one: its equations would miss the initial assignments of `_addInitialEquations!` =#
-      (initial && nIter == 0) && ns("an initial for-equation unrolled over its iterator")
+      (initial && nIter == 0) && ns("an initial for-equation with a reduction over its iterator")
       local groups::Vector{Tuple{StepRange{Int, Int}, Matrix{Int}}} = _rangeGroups(g, eq.iterator.range, iters, idom)
       local copies::Int = sum((x::Tuple{StepRange{Int, Int}, Matrix{Int}}) -> length(x[1]), groups; init = 0) * length(eq.body)
       copies <= Passes.MAX_ELEMENT_TERMS || ns("a for-equation with a reduction over its iterator, unrolled to $(copies) equations")
