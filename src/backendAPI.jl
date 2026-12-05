@@ -459,6 +459,8 @@ end
 function generateTargetCode(model::OMJLIR.Model; mode::BackendMode,
                             eliminateNonDynamic::SimCode.EliminationSetting,
                             observedFilter::Union{Nothing, Vector{String}, Vector{Regex}}, checkSimCode::Bool)
+  envSwitch("OMBACKEND_SOLVE_BY_INVERSES") &&
+    @BACKEND_PERFLOG "[backendAPI] solveByInverses" Passes.IndexReduction.solveByInverses!(model)
   local simCode = mtkSimCode(model; eliminateNonDynamic, observedFilter)
   _checkSimCodeBeforeCodegen(simCode, checkSimCode)
   local genCode = if mode == IMTK_MODE

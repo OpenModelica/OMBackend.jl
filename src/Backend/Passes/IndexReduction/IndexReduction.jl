@@ -114,5 +114,6 @@ include("arraySolve.jl")
 include("arraySets.jl")
 include("arrayAliases.jl")
 include("explain.jl")
+include("inverseSolve.jl")
 
 end # IndexReduction

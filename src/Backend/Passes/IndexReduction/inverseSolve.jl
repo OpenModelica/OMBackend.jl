@@ -1,0 +1,111 @@
+#= Equations solved by the inverse annotations of their functions (MLS 12.8) on the scalar path. =#
+
+"An equation `y = f(..., u, ...)` and the same equation solved for `u` by an inverse annotation of `f`."
+struct InverseCandidate
+  unknown::Symbol
+  solved::IR.SCALAR_EQUATION
+end
+
+"Whether each of `vs` is a scalar Real, Integer or Boolean."
+scalarFunctionVariables(vs::Vector{IR.FunctionVariable})::Bool =
+  all((v::IR.FunctionVariable) -> v.ty isa Union{IR.T_REAL, IR.T_INTEGER, IR.T_BOOLEAN}, vs)
+
+"How many times `e` reads the variable `name`."
+function readCount(@nospecialize(e::IR.Expression), name::Symbol)::Int
+  local n = Ref(0)
+  IR.anyExp((x::IR.Expression) -> (x isa IR.CREF && x.cref.name === name && (n[] += 1); false), e)
+  return n[]
+end
+
+"""
+    inverseCandidate(eq, functions, variables, discretes) -> Union{Nothing, InverseCandidate}
+
+`eq` as `u = g(...)` where it is `y = f(..., u, ...)` (either side; `f(...)` also as `homotopy`'s actual argument), `u`
+a continuous variable that `eq` reads once, at an input of `f` that an inverse annotation gives as `g`'s call. Under
+`homotopy(f(...), s)`: `u = homotopy(g(...), u + (y - s))`, `y = s` at λ = 0. `nothing` for another equation.
+"""
+function inverseCandidate(eq::IR.SCALAR_EQUATION, functions::Dict{Symbol, IR.ModelicaFunction}, variables::IR.VariableSet,
+                          discretes::Set{Symbol})::Union{Nothing, InverseCandidate}
+  for (side::IR.Expression, other::IR.Expression) in ((eq.rhs, eq.lhs), (eq.lhs, eq.rhs))
+    local actual::IR.Expression = side
+    local simplified::Union{Nothing, IR.Expression} = nothing
+    if side isa IR.CALL && side.name === :homotopy && length(side.arguments) == 2
+      actual = side.arguments[1]
+      simplified = side.arguments[2]
+    end
+    actual isa IR.CALL || continue
+    local f::Union{Nothing, IR.ModelicaFunction} = get(functions, actual.name, nothing)
+    (f === nothing || isempty(f.inverses)) && continue
+    (length(f.outputs) == 1 && length(actual.arguments) == length(f.inputs) && scalarFunctionVariables(f.inputs) &&
+     scalarFunctionVariables(f.outputs)) || continue
+    for inverse::IR.FunctionInverse in f.inverses
+      local g::Union{Nothing, IR.ModelicaFunction} = get(functions, inverse.inverse, nothing)
+      (g !== nothing && length(g.outputs) == 1 && length(g.inputs) == length(inverse.arguments) &&
+       scalarFunctionVariables(g.inputs) && scalarFunctionVariables(g.outputs)) || continue
+      (1 <= inverse.input <= length(actual.arguments) && all(k -> 0 <= k <= length(actual.arguments), inverse.arguments)) ||
+        continue
+      local a::IR.Expression = actual.arguments[inverse.input]
+      a isa IR.CREF || continue
+      local u::Symbol = a.cref.name
+      (haskey(variables, u) && isContinuousVariable(variables[u], discretes)) || continue
+      (readCount(actual, u) == 1 && readCount(other, u) == 0) || continue
+      local call = IR.CALL(inverse.inverse, IR.Expression[k == 0 ? other : actual.arguments[k] for k in inverse.arguments],
+                           IR.T_REAL(), actual.attributes)
+      local value::IR.Expression = simplified === nothing ? call :
+        IR.CALL(:homotopy, IR.Expression[call, IR.BINARY(a, IR.ADD, IR.BINARY(other, IR.SUB, simplified, IR.T_REAL()), IR.T_REAL())],
+                IR.T_REAL(), IR.BUILTIN_CALL)
+      return InverseCandidate(u, IR.SCALAR_EQUATION(a, value, eq.ty, eq.source, eq.attributes))
+    end
+  end
+  return nothing
+end
+
+"""
+    solveByInverses!(model) -> Model
+
+The equations `y = f(..., u, ...)` of the first partition (`inverseCandidate`) that a matching of the continuous
+system gives `u`, written `u = g(...)` by `f`'s inverse annotation, as omc solves them: `f` and `g` need not be exact
+inverses (Buildings' basicFlowFunction_m_flow and basicFlowFunction_dp differ by up to 40% below the turbulent flow).
+The matching gives those equations their `u` first. A model without such an equation as it is.
+"""
+function solveByInverses!(model::IR.Model)::IR.Model
+  (isempty(model.continuous) || !any((f::IR.ModelicaFunction) -> !isempty(f.inverses), model.functions)) && return model
+  local functions = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
+  local partition::IR.Partition = model.continuous[1]
+  local discretes::Set{Symbol} = discreteTargets(partition)
+  local candidates = Dict{Int, InverseCandidate}()
+  for i in eachindex(partition.equations)
+    isassigned(partition.equations, i) || continue
+    local eq::IR.Equation = partition.equations[i]
+    eq isa IR.SCALAR_EQUATION || continue
+    local c = inverseCandidate(eq, functions, model.variables, discretes)
+    c === nothing || (candidates[i] = c)
+  end
+  isempty(candidates) && return model
+  #= a structure the reads do not give (der() of an expression: index reduction left to MTK): as it is =#
+  local s::Structure = try
+    Structure(model.variables, partition, model.functions)
+  catch err
+    err isa NotHandled || rethrow()
+    return model
+  end
+  local m = PantelidesMatching(zeros(Int, length(s.variables)), zeros(Int, length(s.rows)))
+  for (r::Int, row::Row) in enumerate(s.rows)
+    local c = get(candidates, row.equation, nothing)
+    c === nothing && continue
+    local v::Int = get(s.index, c.unknown, 0)
+    (v != 0 && isHighest(s, v) && m.variableRow[v] == 0 && v in s.incidence[r]) || continue
+    m.variableRow[v] = r
+    m.rowVariable[r] = v
+  end
+  local search::Search = growMarks!(Search(), length(s.rows), length(s.variables))
+  for r in eachindex(s.rows)
+    m.rowVariable[r] == 0 && augmentingPath!(s, m, search, r)
+  end
+  for (r::Int, row::Row) in enumerate(s.rows)
+    local c = get(candidates, row.equation, nothing)
+    (c !== nothing && m.rowVariable[r] != 0 && s.variables[m.rowVariable[r]] === c.unknown) || continue
+    partition.equations[row.equation] = c.solved
+  end
+  return model
+end

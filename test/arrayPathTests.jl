@@ -4971,5 +4971,35 @@ end DivideInLoop;
       :f => fn(:f, I.T_REAL(), [I.FunctionInverse(1, :g, [0, 2])]), :g => fn(:g, I.T_REAL(), I.FunctionInverse[]),
       :fv => fn(:fv, vector, [I.FunctionInverse(1, :gv, [0, 2])]), :gv => fn(:gv, vector, I.FunctionInverse[]))
     @test OMBackend.Passes.solvesByInverse(byName[:f], byName) && !OMBackend.Passes.solvesByInverse(byName[:fv], byName)
+    #= the scalar path by the inverse too (`solveByInverses!`): dp given, m = g(dp) 0.0919236 as omc; f solved for m
+       gave 0.1302 (Buildings FanCoils.FourPipe: the fan coil's air flow at fan speed 0.1 60% above omc's) =#
+    local inverseFlow = Modelica"""
+      model InverseFlow
+        function f
+          input Real m; input Real k; input Real mt; output Real dp;
+        protected
+          Real dpt = (mt/k)^2; Real mn = m/mt;
+        algorithm
+          dp := if noEvent(abs(m) > mt) then sign(m)*(m/k)^2 else (0.375 + (0.75 - 0.125*mn^2)*mn^2)*dpt*mn;
+          annotation(Inline = false, inverse(m = InverseFlow.g(dp, k, mt)));
+        end f;
+        function g
+          input Real dp; input Real k; input Real mt; output Real m;
+        protected
+          Real dpt = (mt/k)^2; Real dn = dp/dpt;
+        algorithm
+          m := if noEvent(abs(dp) > dpt) then sign(dp)*k*sqrt(abs(dp)) else (1.40625 + (0.15625*dn^2 - 0.5625)*dn^2)*mt*dn;
+          annotation(Inline = false);
+        end g;
+        parameter Real k = 0.1;
+        parameter Real mt = 0.3;
+        Real dp = 1 + time;
+        Real m;
+      equation
+        dp = homotopy(f(m, k, mt), 10 * m);
+      end InverseFlow;
+    """
+    local flow = OMBackend.simulate(_translateProgram(inverseFlow, "InverseFlow"; scalarized = true); tspan = (0.0, 1.0))
+    @test _values(flow, ["m"])[1] ≈ 0.0919236 rtol = 1e-6
   end
 end
