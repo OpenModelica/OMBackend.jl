@@ -1770,12 +1770,26 @@ end DivideInLoop;
                    get(OMBackend.ARRAY_PATH_REASONS, nwr, Dict{String, String}())["array code after index reduction"])
     @test only(_values(OMBackend.simulate(nwr; tspan = (0.0, 2.5)), ["c"])) == 3.0
     #= the read in another branch of an if-equation than the assignment: the same loop =#
+    local selfRead = (n::String) -> occursin("reading the variable it assigns",
+                                             get(get(OMBackend.ARRAY_PATH_REASONS, n, Dict{String, String}()),
+                                                 "array code after index reduction", ""))
     local nwi = _arrayPathTranslate("ArrayPath.WhenEquationReadsTargetInIf"; scalarized = false)
-    @test !_arrayPathTaken(nwi)
+    @test !_arrayPathTaken(nwi) && selfRead(nwi)
+    local swi = OMBackend.simulate(nwi; tspan = (0.0, 2.5))
+    @test [only(OMBackend.variableValues(swi, "c")[findlast(==(t), swi.t)]) for t in (0.0, 1.0, 2.0)] == [0.0, 1.0, 0.0]
+    #= the loop in x[2] after x[1]'s assignment; through a tuple call's temporary =#
+    for m in ("WhenEquationReadsTargetElement", "WhenEquationTupleReadsTarget")
+      local nm = _arrayPathTranslate("ArrayPath." * m; scalarized = false)
+      @test !_arrayPathTaken(nm) && selfRead(nm)
+    end
     #= an algorithm reads pre(c) there: kept =#
     local nwa = _arrayPathTranslate("ArrayPath.WhenAlgorithmReadsTarget"; scalarized = false)
     @test _arrayPathTaken(nwa)
     @test only(_values(OMBackend.simulate(nwa; tspan = (0.0, 2.5)), ["c"])) == 3.0
+    #= x[k] := x[k] + 1: each element's start pre() before it =#
+    local nwk = _arrayPathTranslate("ArrayPath.WhenAlgorithmReadsTargetElement"; scalarized = false)
+    @test _arrayPathTaken(nwk)
+    @test _values(OMBackend.simulate(nwk; tspan = (0.0, 2.5)), ["x[1]", "x[2]"]) == [2.0, 1.0]
     #= a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, its body's
        sample() scheduled ("sample() in an initial algorithm" before); omc: n = 1, 2, 3 at 0, 0.25, 0.5 =#
     local nst = _arrayPathTranslate("ArrayPath.InitialSampleTick"; scalarized = false)

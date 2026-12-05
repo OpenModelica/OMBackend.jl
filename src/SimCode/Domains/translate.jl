@@ -2198,17 +2198,23 @@ function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statemen
 end
 
 """
-NotSupported for an assignment of a when-equation's statement (`entries`) whose value reads its own target while no
-entry of `body` in `before` (`_whenStatements!`) assigns that variable: `x = f(x)` is a loop in x (omc: "Failed to
-solve equation"), not f(pre(x)); the body runs in every pass of the event iteration, and x moved in each. An
+NotSupported for an assignment of a when-equation's statement (`entries`) that reads its own target, in its value or in
+the statement's call it takes an output of (`(s, y) = step(s)`, a temporary), while no entry of `body` in `before`
+(`_whenStatements!`) assigns that element first or starts the variable from pre(): `x = f(x)` is a loop in x (omc:
+"Failed to solve equation"), not f(pre(x)); the body runs in every pass of the event iteration, and x moved in each. An
 algorithm's body reads pre(x) there or sets x := pre(x) first (`Passes.preStarts`).
 """
 function _selfReads(body::Vector{Tuple{Symbol, Ref, IR}}, entries::Vector{Tuple{Symbol, Ref, IR}},
                     before::Tuple{Int, Int})::Nothing
+  local window = view(body, before[1]:min(before[2], length(body)))
   for (kind::Symbol, target::Ref, value::IR) in entries
-    (kind === :assign && _readsElement(value, target)) || continue
-    any(e::Tuple{Symbol, Ref, IR} -> e[1] === :assign && e[2].name == target.name,
-        view(body, before[1]:min(before[2], length(body)))) ||
+    kind === :assign || continue
+    (_readsRef(value, (r::Ref) -> _sameElement(r, target)) ||
+     any(e::Tuple{Symbol, Ref, IR} -> e[1] === :call && e[3] isa Op && e[3].op === :setlocal &&
+                                      _readsRef(e[3].args[2], (r::Ref) -> r.name == target.name), entries)) || continue
+    any(e::Tuple{Symbol, Ref, IR} -> e[1] === :assign &&
+                                     (_sameElement(e[2], target) || (e[3] isa Pre && e[3].ref.name == target.name)),
+        window) ||
       ns("a when-equation reading the variable it assigns: $(target.name)")
   end
   return nothing
@@ -2217,12 +2223,12 @@ end
 "Whether `x` and `y` are one variable element: one name, the same subscripts (`irKey`)."
 _sameElement(x::Ref, y::Ref)::Bool = x.name == y.name && x.der == y.der && irKey(x) == irKey(y)
 
-"Whether `x` reads the variable element `r`, other than through pre()."
-function _readsElement(x::IR, r::Ref)::Bool
-  x isa Ref && return _sameElement(x, r) || any(s::IR -> _readsElement(s, r), x.subs)
-  x isa Op && return any(a::IR -> _readsElement(a, r), x.args)
-  x isa Rel && return _readsElement(x.lhs, r) || _readsElement(x.rhs, r)
-  x isa EvFn && return _readsElement(x.arg, r)
+"Whether `x` reads a variable reference `r` with `match(r)`, other than through pre()."
+function _readsRef(x::IR, match::Function)::Bool
+  x isa Ref && return match(x) || any(s::IR -> _readsRef(s, match), x.subs)
+  x isa Op && return any(a::IR -> _readsRef(a, match), x.args)
+  x isa Rel && return _readsRef(x.lhs, match) || _readsRef(x.rhs, match)
+  x isa EvFn && return _readsRef(x.arg, match)
   return false
 end
 
