@@ -4029,4 +4029,15 @@ package ArrayPath
     der(x) = 1;
     v = interp({0, 1, 4, 9}, x);
   end InlinedIntegerNoEvent;
+  model InlinedArgumentEvent "an inlined function without events of its own, called with floor(time): the argument keeps its events (MLS 3.8.4), two crossing functions; x = 0 + 1 + 0.5 * 2 = 2 at t = 2.5"
+    function twice
+      input Real u;
+      output Real y;
+    algorithm
+      y := 2 * u;
+    end twice;
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = twice(floor(time)) / 2;
+  end InlinedArgumentEvent;
 end ArrayPath;

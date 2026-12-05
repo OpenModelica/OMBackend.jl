@@ -285,7 +285,7 @@ into one expression (MLS: InlineAfterIndexReduction, Inline; `inlinedEquation`);
 with an assert (inlined, its check is lost: normalizeWithAssert) or one without Inline = true whose inverse annotation
 the array code solves by (`solvesByInverse`: as a call, `y = f(u)` is solved for `u` by the inverse,
 `Domains._solveFor`; inlined, by Newton's method on f's body, another value where the two are not exact inverses).
-The relations of an inlined body generate no events (`IndexReduction.withoutEvents`).
+The relations and event functions of an inlined body generate no events (`IndexReduction.withoutEvents`).
 """
 function inlineAfterIndexReduction!(model::IR.Model)::IR.Model
   local byName::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)

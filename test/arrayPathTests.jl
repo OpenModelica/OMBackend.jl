@@ -1751,6 +1751,12 @@ end DivideInLoop;
     @test _arrayPathTaken(nin)
     @test only(_values(OMBackend.simulate(nin; tspan = (0.0, 1.5)), ["v"])) ≈ 2.5 atol = 1e-6
     @test getglobal(OMBackend._modelModule(Symbol(nin)), :N_RELATIONS) == 0
+    #= a function without events of its own, called with floor(time): the caller's event stays (noEvent wrapped the
+       whole inlined value, arguments too, before) =#
+    local nae = _arrayPathTranslate("ArrayPath.InlinedArgumentEvent"; scalarized = false)
+    @test _arrayPathTaken(nae)
+    @test only(_values(OMBackend.simulate(nae; tspan = (0.0, 2.5)), ["x"])) ≈ 2.0 atol = 1e-5
+    @test getglobal(OMBackend._modelModule(Symbol(nae)), :N_RELATIONS) == 2
     #= a lifted cluster's trigger, the change of a comparison of discrete values, `(if <hysteresis> then 1 else 0) > t`
        (CDL Hysteresis, BooleanToInteger, IntegerGreaterThreshold): "change of ..." before (`_isBooleanIR`) =#
     local nct = _arrayPathTranslate("ArrayPath.ComparisonTrigger"; scalarized = false)
