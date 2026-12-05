@@ -179,3 +179,36 @@ end
   local sol = OMBackend.simulate(OMBackend.canonicalName("ParametricInitFunctions.CoupledFree"); tspan = (0.0, 1.0))
   @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-1.0) rtol = 1e-5
 end
+
+#= The free parameters an initial equation reads through bound ones, found by their names: the bindings substituted and
+   evaluated again for each equation took 49 s of 460 equations reading a window's glass data. =#
+@testset "Free parameters read through bindings" begin
+  isdefined(@__MODULE__, :BackendTestMocks) || include(joinpath(@__DIR__, "BackendTestMocks.jl"))
+  local M = BackendTestMocks
+  local SC = OMBackend.SimCode
+  local U = OMBackend.CodeGeneration.MTK_CodeGenerationUtil
+  local add = (a::String, b::String) -> SC.BINARY(M.simCref(a), SC.OP_ADD, M.simCref(b))
+  #= c = a + b, a = f + c and b = g + a (a cycle through a), f and g free, x a state =#
+  local simCode = M.mockSimCode([M.simVar("f", SC.PARAMETER(nothing)), M.simVar("g", SC.PARAMETER(nothing)),
+                                 M.simVar("a", SC.PARAMETER(add("f", "c"))), M.simVar("b", SC.PARAMETER(add("g", "a"))),
+                                 M.simVar("c", SC.PARAMETER(add("a", "b"))), M.simVar("x", SC.STATE())])
+  local memo = Dict{String, U.OrderedSet{String}}()
+  local names = U.OrderedSet{String}()
+  @test !U._freeParametersRead!(names, add("c", "x"), simCode, memo)
+  @test Set(names) == Set(["f", "g"])
+  #= the names the substitution leaves =#
+  local free = (n::String) -> n in ("f", "g")
+  @test Set(filter(free, U._referenceNames(OMBackend.CodeGeneration._substituteBoundParameters(add("c", "x"), simCode)))) ==
+        Set(names)
+  #= a parameter met on a cycle is not kept; read again, the same names =#
+  @test isempty(memo)
+  local again = U.OrderedSet{String}()
+  U._freeParametersRead!(again, M.simCref("b"), simCode, memo)
+  @test Set(again) == Set(["f", "g"])
+  #= a chain without a cycle: kept for the next equation =#
+  local chain = M.mockSimCode([M.simVar("f", SC.PARAMETER(nothing)), M.simVar("g", SC.PARAMETER(nothing)),
+                               M.simVar("a", SC.PARAMETER(add("f", "g"))), M.simVar("b", SC.PARAMETER(add("a", "a")))])
+  local chainMemo = Dict{String, U.OrderedSet{String}}()
+  @test U._freeParametersRead!(U.OrderedSet{String}(), M.simCref("b"), chain, chainMemo)
+  @test Set(keys(chainMemo)) == Set(["a", "b"]) && Set(chainMemo["b"]) == Set(["f", "g"])
+end

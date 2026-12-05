@@ -2005,6 +2005,48 @@ function _referenceNames(e::SC.Exp)::Vector{String}
 end
 
 """
+The free parameters (scalar, no binding) `e` reads, directly or through the bindings of the parameters it reads, added
+to `names`: those `_substituteBoundParameters` leaves, without building the substituted expression. `memo` keeps a
+bound parameter's free parameters across calls; one whose bindings met a cycle only for this call (`partial`).
+Whether no cycle was met.
+"""
+function _freeParametersRead!(names::OrderedSet{String}, @nospecialize(e::SC.Exp), simCode::SC.SIM_CODE,
+                              memo::Dict{String, OrderedSet{String}},
+                              active::OrderedSet{String} = OrderedSet{String}(),
+                              partial::Dict{String, OrderedSet{String}} = Dict{String, OrderedSet{String}}())::Bool
+  local ht = simCode.stringToSimVarHT
+  local complete = true
+  for key in _referenceNames(e)
+    local entry = get(ht, key, nothing)
+    (entry === nothing || SC.isStateOrAlgebraic(last(entry))) && continue
+    local sv = last(entry)
+    local bindExp = sv.varKind isa SC.PARAMETER ? sv.varKind.bindExp : nothing
+    if bindExp === nothing
+      SC.isScalarParameter(sv) && !SC.hasBindingExp(sv) && push!(names, key)
+      continue
+    end
+    if key in active
+      complete = false
+      continue
+    end
+    local found = get(memo, key, nothing)
+    if found === nothing && haskey(partial, key)
+      found = partial[key]
+      complete = false
+    end
+    if found === nothing
+      found = OrderedSet{String}()
+      push!(active, key)
+      local ok = _freeParametersRead!(found, bindExp, simCode, memo, active, partial)
+      delete!(active, key)
+      ok ? (memo[key] = found) : (complete = false; partial[key] = found)
+    end
+    union!(names, found)
+  end
+  return complete
+end
+
+"""
 Whether `e` reads the variable `name` (of Integer type, with `integer`).
 """
 _readsName(@nospecialize(e::SC.Exp), name::String; integer::Bool = false)::Bool =
@@ -2224,19 +2266,16 @@ parameter (its run's value is not known here) or the solve does not converge: th
 unbound, as before.
 """
 function _solveCoupledParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
-  local ht = simCode.stringToSimVarHT
-  local isFreeParam = key::String -> begin
-    local entry = get(ht, key, nothing)
-    entry !== nothing && SC.isScalarParameter(last(entry)) && !SC.hasBindingExp(last(entry))
-  end
   local equations = Tuple{SC.Exp, SC.Exp, OrderedSet{String}}[]
+  local memo = Dict{String, OrderedSet{String}}()
   for ieq in simCode.initialEquations
     isParametricOnlyEquation(ieq, simCode) || continue
     local (lhs, rhs) = map(_timeAtBuildStart, equationSides(ieq))
     #= the free parameters read through bound ones too =#
-    local names = OrderedSet{String}(n for side in (lhs, rhs)
-                                       for n in _referenceNames(_substituteBoundParameters(side, simCode; shouldEval = Ref(true)))
-                                       if isFreeParam(n))
+    local names = OrderedSet{String}()
+    for side in (lhs, rhs)
+      _freeParametersRead!(names, side, simCode, memo)
+    end
     isempty(names) || push!(equations, (lhs, rhs, names))
   end
   for group in _parameterEquationGroups(equations)
