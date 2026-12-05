@@ -1756,6 +1756,11 @@ end DivideInLoop;
     local nct = _arrayPathTranslate("ArrayPath.ComparisonTrigger"; scalarized = false)
     @test _arrayPathTaken(nct)
     @test only(_values(OMBackend.simulate(nct; tspan = (0.0, 1.0)), ["z"])) ≈ 0.5 atol = 1e-6
+    #= a when-equation reading the variable it assigns: its body ran in every pass, c moved in each (the event iteration
+       did not settle at t = 0); declined, the scalar route reads pre(c) =#
+    local nwr = _arrayPathTranslate("ArrayPath.WhenEquationReadsTarget"; scalarized = false)
+    @test !_arrayPathTaken(nwr)
+    @test only(_values(OMBackend.simulate(nwr; tspan = (0.0, 2.5)), ["c"])) == 3.0
     #= a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, its body's
        sample() scheduled ("sample() in an initial algorithm" before); omc: n = 1, 2, 3 at 0, 0.25, 0.5 =#
     local nst = _arrayPathTranslate("ArrayPath.InitialSampleTick"; scalarized = false)

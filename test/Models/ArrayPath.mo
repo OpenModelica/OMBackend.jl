@@ -3911,6 +3911,13 @@ package ArrayPath
     g = i > t;
     der(z) = if g then 1 else 0;
   end ComparisonTrigger;
+  model WhenEquationReadsTarget "a when-equation reading the variable it assigns, c = mod(c + 1, 24) (OMJL's VariablePowerSource; omc: Failed to solve equation): declined, the scalar route takes c as pre(c); c = 3 at t = 2.5"
+    discrete Real c(start = 0, fixed = true);
+  equation
+    when sample(0.0, 1.0) then
+      c = mod(c + 1, 24);
+    end when;
+  end WhenEquationReadsTarget;
   model InitialSampleTick "a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, the tick at the start comes after the initialization (omc): n = 1, 2, 3 at t = 0, 0.25, 0.5"
     parameter Real period = 0.25;
     parameter Real t0(fixed = false);

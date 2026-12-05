@@ -2131,7 +2131,7 @@ function _addWhen!(g::Gen, eq::SC.WHEN_EQUATION, iterNames::Vector{String}, idom
     isempty(triggers) && ns("a when-branch without a condition: $(_str(eq))")
     push!(conds, length(triggers) == 1 ? triggers[1] : Op(:vect, triggers))
     push!(starts, length(body) + 1)
-    _whenStatements!(body, g, branch.body, nothing, ctx, eq)
+    _whenStatements!(body, g, branch.body, nothing, ctx, eq, starts[end])
     branch = branch.elsewhenPart
   end
   local cond::IR = length(conds) == 1 ? conds[1] : Op(:elsewhen, conds)
@@ -2140,14 +2140,15 @@ function _addWhen!(g::Gen, eq::SC.WHEN_EQUATION, iterNames::Vector{String}, idom
 end
 
 """
-    _whenStatements!(body, g, statements, guard, ctx, eq)
+    _whenStatements!(body, g, statements, guard, ctx, eq, from)
 
 A when-branch's statements onto its body (`_addWhen!`), in order. `guard`: `nothing` at the branch's top level; in a
 branch of an if-statement that assigns (`_whenIf!`) the temporary that holds whether that branch is taken: each
-assignment then `x := if taken then value else x`, each effect under it (`_guarded`).
+assignment then `x := if taken then value else x`, each effect under it (`_guarded`). `from`: the branch's first entry
+in `body`.
 """
 function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statements::Vector{SC.Statement},
-                          guard::Union{Nothing, Slot}, ctx::Ctx, eq::SC.WHEN_EQUATION)::Nothing
+                          guard::Union{Nothing, Slot}, ctx::Ctx, eq::SC.WHEN_EQUATION, from::Int)::Nothing
   local noTarget::Ref = Ref("", IR[], false)
   local entries::Vector{Tuple{Symbol, Ref, IR}} = Tuple{Symbol, Ref, IR}[]
   for st in statements
@@ -2158,7 +2159,7 @@ function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statemen
          the tuple assignments =#
       local branch::SC.Branch = SC.Branch(st.right.cond, SC.Statement[SC.ASSIGN(st.left, st.right.thenExp, st.source)])
       _whenIf!(body, g, SC.IF([branch], SC.Statement[SC.ASSIGN(st.left, st.right.elseExp, st.source)], st.source),
-               guard, ctx, eq)
+               guard, ctx, eq, from)
     elseif st isa SC.ASSIGN && st.left isa SC.TUPLE && st.right isa SC.TUPLE
       append!(entries, _tupleOfPreAssignments(g, st, ctx))
     elseif st isa SC.ASSIGN && st.left isa SC.TUPLE && _isFunctionCall(g, st.right)
@@ -2171,7 +2172,15 @@ function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statemen
       local target::IR = toIR(g, st.left, ctx)
       (target isa Ref && g.vars[target.name].kind == :discrete) ||
         ns("when assigns a non-discrete variable: $(_str(st.left))")
-      push!(entries, (:assign, target, toIR(g, st.right, ctx)))
+      local value::IR = toIR(g, st.right, ctx)
+      #= `x = f(x)` before any assignment of x in the branch: a loop in x (omc: "Failed to solve equation"), not
+         f(pre(x)); a body runs in every pass of the event iteration and moved x in each. An algorithm's body reads
+         pre(x) there or sets x := pre(x) first (`Passes.preStarts`) =#
+      (eq.attr.everyEvent || !_readsElement(value, target) ||
+       any(e::Tuple{Symbol, Ref, IR} -> e[1] === :assign && _sameElement(e[2], target),
+           view(body, from:length(body)))) ||
+        ns("a when-equation reading the variable it assigns: $(_str(st.left))")
+      push!(entries, (:assign, target, value))
     elseif st isa SC.REINIT
       guard === nothing || ns("reinit in an if-statement of a when-statement: $(_str(eq))")
       #= of an element of an array state: the state at the element's subscripts =#
@@ -2183,7 +2192,7 @@ function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statemen
       local switch::Bool = ref !== nothing && Passes.IndexReduction.isStateSetRef(ref)
       push!(entries, (switch ? :switch : :reinit, state, toIR(g, st.value, ctx)))
     elseif st isa SC.IF && _assignsIn(st)
-      _whenIf!(body, g, st, guard, ctx, eq)
+      _whenIf!(body, g, st, guard, ctx, eq, from)
     elseif st isa WhenEffect
       push!(entries, (:call, noTarget, _whenEffect(g, st, ctx)))
     else
@@ -2192,6 +2201,18 @@ function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statemen
     foreach(e::Tuple{Symbol, Ref, IR} -> push!(body, _guarded(e, guard)), entries)
   end
   return nothing
+end
+
+"Whether `x` and `y` are one variable element: one name, the same subscripts (`irKey`)."
+_sameElement(x::Ref, y::Ref)::Bool = x.name == y.name && x.der == y.der && irKey(x) == irKey(y)
+
+"Whether `x` reads the variable element `r`, other than through pre()."
+function _readsElement(x::IR, r::Ref)::Bool
+  x isa Ref && return _sameElement(x, r) || any(s::IR -> _readsElement(s, r), x.subs)
+  x isa Op && return any(a::IR -> _readsElement(a, r), x.args)
+  x isa Rel && return _readsElement(x.lhs, r) || _readsElement(x.rhs, r)
+  x isa EvFn && return _readsElement(x.arg, r)
+  return false
 end
 
 """
@@ -2227,7 +2248,7 @@ function _assignsIn(st::SC.IF)::Bool
 end
 
 """
-    _whenIf!(body, g, st, guard, ctx, eq)
+    _whenIf!(body, g, st, guard, ctx, eq, from)
 
 An if-statement that assigns, in a when-branch (MSL SignalExtrema's `if y_min < pre(y_min) then t_min = time; t_max =
 pre(t_max); elseif ... end if` in its when-equation): its conditions evaluated first, at the instant (noEvent, as
@@ -2236,7 +2257,7 @@ the enclosing `guard`); then each branch's statements under its temporary (`_whe
 under none of the conditions holding.
 """
 function _whenIf!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, st::SC.IF, guard::Union{Nothing, Slot}, ctx::Ctx,
-                  eq::SC.WHEN_EQUATION)::Nothing
+                  eq::SC.WHEN_EQUATION, from::Int)::Nothing
   local actx::Ctx = _with(ctx; noEvent = true)
   local noTarget::Ref = Ref("", IR[], false)
   local open::Union{Nothing, Slot} = guard   #= no earlier branch taken (and the guard) =#
@@ -2252,9 +2273,9 @@ function _whenIf!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, st::SC.IF, guard
     open = rest
   end
   for (b, slot) in zip(st.branches, taken)
-    _whenStatements!(body, g, b.body, slot, ctx, eq)
+    _whenStatements!(body, g, b.body, slot, ctx, eq, from)
   end
-  isempty(st.elseBody) || _whenStatements!(body, g, st.elseBody, open, ctx, eq)
+  isempty(st.elseBody) || _whenStatements!(body, g, st.elseBody, open, ctx, eq, from)
   return nothing
 end
 
