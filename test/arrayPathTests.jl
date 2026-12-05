@@ -1737,6 +1737,11 @@ end DivideInLoop;
     local ssi = OMBackend.simulate(nsi; tspan = (0.0, 1.0))
     @test [OMBackend.variableValues(ssi, v)[k] for v in ("c[1].d[1]", "c[1].d[2]", "c[2].d[1]") for k in (1, length(ssi.t))] ==
           [1.0, 2.0, 2.0, 3.0, 0.0, 1.0]
+    #= a parameter array bound to another as a whole (`b = a`), computed at the start: its value ("the value of
+       parameter c.b: computed at the start, and its binding has no array code" before; `_wholeParameter`) =#
+    local nwp = _arrayPathTranslate("ArrayPath.WholeParameterBinding"; scalarized = false)
+    @test _arrayPathTaken(nwp)
+    @test _values(OMBackend.simulate(nwp; tspan = (0.0, 1.0)), ["c[1].x", "c[2].x", "c[3].x"]) ≈ [3, 6, 9] atol = 1e-6
     #= a lifted cluster's trigger, the change of a comparison of discrete values, `(if <hysteresis> then 1 else 0) > t`
        (CDL Hysteresis, BooleanToInteger, IntegerGreaterThreshold): "change of ..." before (`_isBooleanIR`) =#
     local nct = _arrayPathTranslate("ArrayPath.ComparisonTrigger"; scalarized = false)

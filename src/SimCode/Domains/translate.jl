@@ -162,6 +162,13 @@ function _orderParameters!(g::Gen, nm::String, state::Dict{String, Int}, order::
   return nothing
 end
 
+"Whether `b` is a parameter array of the dimensions `dims` as a whole (no subscripts)."
+function _wholeParameter(g::Gen, b::SC.Exp, dims::Vector{Int})::Bool
+  (b isa SC.EXP_CREF && isempty(b.cref.subs)) || return false
+  local v::Union{Nothing, VarInfo} = get(g.vars, String(b.cref.sym), nothing)
+  return v !== nothing && v.kind == :param && v.vtype != :other && v.dims == dims
+end
+
 "The binding of the parameter `nm` (`ParameterBinding`): `:none` where it reads no parameter or does not translate."
 function _parameterBinding(g::Gen, nm::String)::ParameterBinding
   local info::VarInfo = g.vars[nm]
@@ -181,6 +188,8 @@ function _parameterBinding(g::Gen, nm::String)::ParameterBinding
     #= a binding of each component of a component array, reading its own component's fields (references of fewer
        dimensions than their arrays, `IndexReduction.ComponentValue`): no code, its value the lowering's =#
     _readsComponentFields(g, b) && return ParameterBinding(nm, deps, :none, IR[])
+    #= another parameter array of its dimensions as a whole (`b = a`): its value =#
+    _wholeParameter(g, b, info.dims) && return ParameterBinding(nm, deps, :value, IR[_valueIRx(g, b, ctx)])
     if !(b isa SC.ARRAY_EXP)
       #= one value for every element (`each`); an array binding not written per element has no code =#
       _expType(b) isa SC.TYPE_ARRAY && ns("the array binding of $(nm), not per element")

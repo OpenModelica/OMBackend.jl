@@ -3984,4 +3984,24 @@ package ArrayPath
       c[2].d[i] = 0;
     end for;
   end SplitInitialAssign;
+  model WholeParameterBinding "a parameter array bound to another as a whole, b = a, where a has no value at the translation (a function the evaluation does not take, a slice assignment; Buildings' window radiation data): both computed at the start; c[j].x = b[1] + b[2] = 3 j at t = 1"
+    function f
+      input Real k;
+      output Real y[2];
+    protected
+      Real m[2, 1];
+    algorithm
+      m[:, 1] := {k, 2 * k};
+      y := m[:, 1];
+    end f;
+    model C
+      parameter Real k;
+      parameter Real a[2] = f(k);
+      parameter Real b[2] = a;
+      Real x(start = 0, fixed = true);
+    equation
+      der(x) = b[1] + b[2];
+    end C;
+    C c[3](k = {1, 2, 3});
+  end WholeParameterBinding;
 end ArrayPath;
