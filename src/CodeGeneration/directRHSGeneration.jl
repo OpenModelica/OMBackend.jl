@@ -254,6 +254,8 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
     local emptyRHS = (du, _, _, _) -> (du[1] = 0.0)
     local f0 = ModelingToolkit.ODEFunction{true}(emptyRHS; sys = reducedSystem)
     local p0 = _buildParamVector(params, pars; resolvedParams=resolvedParams)
+    _setStartValueParameters!(p0, params, finalInitialValues, nothing, ModelingToolkit.guesses(reducedSystem),
+                              resolvedParams; observedEquations = ModelingToolkit.observed(reducedSystem))
     if assignParams! !== nothing
       assignParams!(p0, Float64[], tspan[1])
       DAE_REINIT[reducedSystem] = pv -> (assignParams!(pv, Float64[], tspan[1]); [0.0])
@@ -301,7 +303,18 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
                                 hardInitialValues=hardInitialValues,
                                 observedEquations=observedEquations)
   local p_vec = _buildParamVector(params, pars; resolvedParams=resolvedParams)
-  _setStartValueParameters!(p_vec, params, finalInitialValues, hardInitialValues, systemGuesses, resolvedParams)
+  _setStartValueParameters!(p_vec, params, finalInitialValues, hardInitialValues, systemGuesses, resolvedParams;
+                            observedEquations = observedEquations)
+  #= the same for other tunable parameter values (DAE_REINIT, below; `r` a `resolvedAt` result) =#
+  local startValueParameters! = (pv, r) -> begin
+    r === nothing && return nothing
+    _setStartValueParameters!(pv, params, finalInitialValues,
+                              first(_collectHardInitializationValues(reducedSystem, finalInitialValues;
+                                                                     resolvedParams = r.initResolved,
+                                                                     valuesMayDiffer = valuesMayDiffer)),
+                              systemGuesses, r.resolved; observedEquations = observedEquations)
+    nothing
+  end
   #= The followers from the roots' start values, as the entry probes and the Jacobian's read them (with free roots
      only, no assignment runs before those). =#
   if follow! !== nothing
@@ -373,7 +386,9 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
        parameters the initialization assigns. =#
     DAE_REINIT[reducedSystem] = pv -> begin
       followTunable!(pv)
-      local u = entryAt(resolvedAt(pv))
+      local r = resolvedAt(pv)
+      startValueParameters!(pv, r)
+      local u = entryAt(r)
       assignParams! === nothing || assignParams!(pv, u, tspan[1])
       u
     end
@@ -667,6 +682,7 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
     DAE_REINIT[reducedSystem] = pv -> begin
       followTunable!(pv)
       local r = resolvedAt(pv)
+      startValueParameters!(pv, r)
       #= The entries the values change (a fixed start p, `x = p`) start from
          their new entry values, the others from this solution. =#
       local entry = entryAt(r)
@@ -2440,15 +2456,25 @@ end
 
 """
 MTK's parameter `x#0` of a variable x with `der(x) = 0` (observed `x ~ x#0`; MTK's own initialization solves it):
-x's initial value, its fixed start, else its start. 0 before, a fixed start of x could not hold.
+x's initial value, its fixed start, else its start. 0 before, a fixed start of x could not hold. Only where x is
+`x#0` itself (`observedEquations`, when given): in `x ~ v#0 t + x#0` it is x's value at t = 0, not its start.
 """
 function _setStartValueParameters!(p_vec::Vector{Float64}, params, finalInitialValues, hardInitialValues,
-                                   systemGuesses, resolvedParams::Dict{String, Float64})
+                                   systemGuesses, resolvedParams::Dict{String, Float64}; observedEquations = nothing)
   local idx = Dict{String, Int}()
   for (i, p) in enumerate(params)
     local name::Union{Nothing, String} = variableName(p)
     (name === nothing || !endswith(name, "#0")) && continue
     idx[chop(name; tail = 2)] = i
+  end
+  isempty(idx) && return p_vec
+  if observedEquations !== nothing
+    local plain = Set{String}()
+    for eq in observedEquations
+      local (l, r) = (variableName(eq.lhs), variableName(eq.rhs))
+      (l !== nothing && r == string(l, "#0")) && push!(plain, l)
+    end
+    filter!(kv -> first(kv) in plain, idx)
   end
   isempty(idx) && return p_vec
   local done = Set{String}()

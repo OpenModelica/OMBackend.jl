@@ -43,4 +43,10 @@ end
                                [v("Xi") => 0.02, v("z") => par("k"), v("w") => par("u")], Dict(v("Xi") => 0.01),
                                Dict(v("y") => 2.5), Dict{String, Float64}("k" => 3.0))
   @test p == [0.01, 5.0, 2.5, 3.0, -1.0]
+  #= only where x is x#0 itself: in `q ~ v#0 t + q#0` q#0 is q's value at t = 0 =#
+  local q = [0.0, 0.0]
+  CG._setStartValueParameters!(q, [v("Xi#0"), v("q#0")], [v("Xi") => 0.01, v("q") => 4.0], nothing, nothing,
+                               Dict{String, Float64}();
+                               observedEquations = [v("Xi") ~ v("Xi#0"), v("q") ~ v("v#0") * v("t") + v("q#0")])
+  @test q == [0.01, 0.0]
 end
