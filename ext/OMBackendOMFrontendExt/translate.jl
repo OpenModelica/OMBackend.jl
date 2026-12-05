@@ -197,8 +197,10 @@ function _translateArraysKept(fm::F.FLAT_MODEL;
     result = @BACKEND_PERFLOG "[backendAPI] generateReducedArrayPreserveDECode" generateReducedArrayPreserveDETargetCode(name,
                                                                                                            reduced; observedFilter)
     result === nothing || return result
-    local model::Union{Nothing, OMJLIR.Model} =
-      envSwitch("OMBACKEND_SCALARIZED_REDUCED_MODEL") ? scalarizedReducedModel(name, reduced) : nothing
+    local scalarized::Bool = envSwitch("OMBACKEND_SCALARIZED_REDUCED_MODEL")
+    scalarized ||
+      declineArrayPath!(name, "array index reduction", "its scalarization switched off (OMBACKEND_SCALARIZED_REDUCED_MODEL)")
+    local model::Union{Nothing, OMJLIR.Model} = scalarized ? scalarizedReducedModel(name, reduced) : nothing
     model === nothing || (result = _translateKept(fm, model, "array index reduction", "the reduced model"; options...))
     result === nothing || return result
   end
