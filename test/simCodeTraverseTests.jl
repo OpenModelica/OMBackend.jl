@@ -306,6 +306,16 @@ isdefined(@__MODULE__, :BackendTestMocks) || include(joinpath(@__DIR__, "Backend
       local orCond = let _a = u > 1e-6, _b = u < -1e-6; _a + _b - _a * _b end
       local orIf = ifelse(CG.MTK_CodeGenerationUtil._noEventCondition(orCond), u, 1.0)
       @test Sy.substitute(orIf, Dict(u => 3u)) isa Sy.Num
+      #= nested matrix literals that read a variable: each row's elements lowered once. The rows were lowered as well,
+         2^depth the work (a parameter array bound by functions of nested literals: 0.95 s for each element) =#
+      local col = (rows::Vector{SC.Exp}) -> SC.ARRAY_EXP(SC.TYPE_ARRAY(SC.TYPE_REAL(), [length(rows), 1]), false,
+                                                         SC.Exp[SC.ARRAY_EXP(SC.TYPE_ARRAY(SC.TYPE_REAL(), [1]), false, SC.Exp[r]) for r in rows])
+      local nested
+      nested = (d::Int) -> d == 0 ? x : col(SC.Exp[nested(d - 1), x])
+      @test value(mtk(nested(2)); x = 2.0) == fill(2.0, 3, 1)
+      mtk(nested(4))
+      @test @allocated(mtk(nested(16))) < 4 * @allocated(mtk(nested(8)))
+      @test value(mtk(col(SC.Exp[R(1.0), neg(R(2.0))]))) == reshape([1.0, -2.0], 2, 1)
     end
 
     @testset "expToJuliaExp: the solver's arrays" begin

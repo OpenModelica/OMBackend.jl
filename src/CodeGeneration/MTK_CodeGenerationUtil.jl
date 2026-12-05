@@ -1111,11 +1111,19 @@ function handleArrayExp(e::SC.ARRAY_EXP, simCode::SC.SIM_CODE)::Expr
   local dims = e.ty isa SC.TYPE_ARRAY ? e.ty.dims : Int[length(e.elements)]
   local steps = first(dims)
   steps >= 0 || OMBackend.unsupported("an array literal of a size not known", e)
+  local constant::Bool = all(_isConstantExp, e.elements)
+  #= A matrix of rows with variables or calls: `hvcat` of the rows' elements, each lowered once (lowering the rows
+     as well doubled the work at each level of a nested literal). =#
+  local hvcatCols::Int = _hvcatColumns(e.elements, dims, steps)
+  if !constant && hvcatCols > 0
+    local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in e.elements[1:steps] for x in (r::SC.ARRAY_EXP).elements]
+    return quote hvcat($(ntuple(_ -> hvcatCols, steps)), $(scalars...)) end
+  end
   local elemExprs = Expr[expToJuliaExpMTK(e.elements[i], simCode) for i in 1:steps]
   local values = nothing
-  if all(_isConstantExp, e.elements)
+  if constant
     values = try
-      Any[_evalInCodeGeneration(x) for x in elemExprs]
+      Any[_constantValue(x) for x in elemExprs]
     catch err
       OMBackend._fallback(err, :constantArrayElements; expect = Union{UndefVarError, MethodError})
       nothing
@@ -1135,15 +1143,30 @@ function handleArrayExp(e::SC.ARRAY_EXP, simCode::SC.SIM_CODE)::Expr
     return quote $(arr) end
   end
   length(dims) >= 2 || return quote [$(elemExprs...)] end
-  local rows = e.elements[1:steps]
-  if length(dims) == 2 && all(r -> r isa SC.ARRAY_EXP, rows) && steps > 0
-    local nCols = length(first(rows).elements)
-    if nCols > 0
-      local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in rows for x in r.elements]
-      return quote hvcat($(ntuple(_ -> nCols, steps)), $(scalars...)) end
-    end
+  if hvcatCols > 0
+    local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in e.elements[1:steps] for x in (r::SC.ARRAY_EXP).elements]
+    return quote hvcat($(ntuple(_ -> hvcatCols, steps)), $(scalars...)) end
   end
   return :(OMBackend.CodeGeneration.MTK_CodeGenerationUtil.stackRows([$(elemExprs...)]))
+end
+
+"""
+The value of a lowered constant: a number or an array that the lowering wrote as a literal (`quote 0.834 end`) taken
+as it is, another evaluated (a `Core.eval` for each element of a constant array literal was most of its lowering).
+"""
+function _constantValue(@nospecialize(x::Any))::Any
+  if x isa Expr && x.head === :block
+    local values = Any[a for a in x.args if !(a isa LineNumberNode)]
+    length(values) == 1 && (only(values) isa Union{Number, AbstractArray}) && return only(values)
+  end
+  return _evalInCodeGeneration(x)
+end
+
+"The columns of a matrix literal built by `hvcat` (`handleArrayExp`): its rows' length; 0 if it is not a matrix of row literals."
+function _hvcatColumns(elements::Vector{SC.Exp}, dims::Vector{Int}, steps::Int)::Int
+  (length(dims) == 2 && steps > 0) || return 0
+  all(i -> elements[i] isa SC.ARRAY_EXP, 1:steps) || return 0
+  return length((elements[1]::SC.ARRAY_EXP).elements)
 end
 
 """
