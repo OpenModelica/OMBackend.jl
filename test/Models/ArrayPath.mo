@@ -3946,6 +3946,17 @@ package ArrayPath
       x[2] = x[2] + 1;
     end when;
   end WhenEquationReadsTargetElement;
+  model WhenEquationReadsTargetRolled "WhenEquationReadsTargetElement in a for-equation, x[2*i-1] = pre(x[2*i-1]); x[2*i] = x[2*i] + 1: the start of another element through the iterator does not start x[2*i], declined; x[2] = x[4] = 3 at t = 2.5"
+    parameter Integer n = 2;
+    discrete Real x[2 * n](each start = 0, each fixed = true);
+  equation
+    for i in 1:n loop
+      when sample(0.0, 1.0) then
+        x[2 * i - 1] = pre(x[2 * i - 1]);
+        x[2 * i] = x[2 * i] + 1;
+      end when;
+    end for;
+  end WhenEquationReadsTargetRolled;
   model WhenEquationTupleReadsTarget "(s, y) = step(s) in a when-equation: the loop of WhenEquationReadsTarget through the call's temporary, declined"
     function step
       input Integer s;

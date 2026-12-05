@@ -2212,13 +2212,13 @@ function _selfReads(body::Vector{Tuple{Symbol, Ref, IR}}, entries::Vector{Tuple{
     (_readsRef(value, (r::Ref) -> _sameElement(r, target)) ||
      any(e::Tuple{Symbol, Ref, IR} -> e[1] === :call && e[3] isa Op && e[3].op === :setlocal &&
                                       _readsRef(e[3].args[2], (r::Ref) -> r.name == target.name), entries)) || continue
-    #= an element's start from pre() (`x[i] := pre(x[i])`) covers a target through a subscript known at run time
-       (`x[k]`), which may be that element =#
+    #= an element's start from pre() (`x[1] := pre(x[1])`, literal subscripts as `Passes.preStarts` gives them) covers
+       a target through a subscript known at run time (`x[k]`), which may be that element =#
     local dynamic::Bool = !all(s::IR -> s isa Lit, target.subs)
     any(e::Tuple{Symbol, Ref, IR} -> e[1] === :assign &&
                                      (_sameElement(e[2], target) ||
                                       (dynamic && e[2].name == target.name && e[3] isa Pre &&
-                                       _sameElement(e[2], e[3].ref))),
+                                       all(s::IR -> s isa Lit, e[2].subs) && _sameElement(e[2], e[3].ref))),
         window) ||
       ns("a when-equation reading the variable it assigns: $(target.name)")
   end

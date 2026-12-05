@@ -1784,6 +1784,9 @@ end DivideInLoop;
       m == "WhenEquationReadsTargetElement" &&
         @test _values(OMBackend.simulate(nm; tspan = (0.0, 2.5)), ["x[1]", "x[2]"]) == [0.0, 3.0]
     end
+    local nwr2 = _arrayPathTranslate("ArrayPath.WhenEquationReadsTargetRolled"; scalarized = false)
+    @test !_arrayPathTaken(nwr2) && selfRead(nwr2)
+    @test _values(OMBackend.simulate(nwr2; tspan = (0.0, 2.5)), ["x[2]", "x[4]"]) == [3.0, 3.0]
     #= an algorithm reads pre(c) there: kept =#
     local nwa = _arrayPathTranslate("ArrayPath.WhenAlgorithmReadsTarget"; scalarized = false)
     @test _arrayPathTaken(nwa)
