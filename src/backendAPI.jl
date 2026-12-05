@@ -607,7 +607,13 @@ function scalarizedReducedModel(name::String, reduced::OMJLIR.Model)::Union{Noth
   local scalar::Union{Nothing, OMJLIR.Model} = _arrayReductionStep(name, decline) do
     local view::Passes.IndexReduction.Scalarized = reduction.scalarizeArrays(reduced)
     local s::OMJLIR.Model = view.model
-    Passes.liftIfExpressions!(s, Int[j for (j, origin) in enumerate(view.origins) if origin.equation in inline])
+    local selected = IdSet{OMJLIR.Equation}(s.continuous[1].equations[j] for (j, origin) in enumerate(view.origins)
+                                             if origin.equation in inline)
+    #= the discrete definitions of for-equations, which the arrays-kept passes left (`liftDiscreteEquations!` takes
+       scalar equations): lifted once unrolled, before their if-expressions as in the scalar passes; left equations,
+       their pre() read as the variable itself =#
+    Passes.liftDiscreteEquations!(s)
+    Passes.liftIfExpressions!(s, findall(eq -> eq in selected, s.continuous[1].equations))
     #= the parameter references as the scalar pipeline resolves them (the arrays-kept passes keep them for the array
        code, whose parameters can all be overridden) =#
     Passes.resolveBindingReferences!(s)
