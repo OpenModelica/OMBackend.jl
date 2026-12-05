@@ -28,3 +28,19 @@ import OMFrontend
     end
   end
 end
+
+#= A variable whose derivative MTK finds zero (a volume's mass fraction without flows) is observed as `x ~ x#0`, `x#0`
+   a parameter. It was 0, not x's fixed start: a room's Xi = 0.01 could not hold, and the room fell back (Buildings
+   OnlyExteriorWallWithWindow) or ran on dry air. =#
+@testset "The parameter x#0 of a variable with a zero derivative: x's initial value" begin
+  local CG = OMBackend.CodeGeneration
+  local S = CG.Symbolics
+  local v = (n::String) -> S.variable(Symbol(n))
+  local par = (n::String) -> CG.ModelingToolkit.toparam(v(n))
+  local p = [0.0, 5.0, 0.0, 0.0, -1.0]
+  #= a fixed start over a start; one reading a parameter; a guess; one that cannot be evaluated left as it is =#
+  CG._setStartValueParameters!(p, [v("Xi#0"), v("m"), v("y#0"), v("z#0"), v("w#0")],
+                               [v("Xi") => 0.02, v("z") => par("k"), v("w") => par("u")], Dict(v("Xi") => 0.01),
+                               Dict(v("y") => 2.5), Dict{String, Float64}("k" => 3.0))
+  @test p == [0.01, 5.0, 2.5, 3.0, -1.0]
+end

@@ -301,6 +301,7 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
                                 hardInitialValues=hardInitialValues,
                                 observedEquations=observedEquations)
   local p_vec = _buildParamVector(params, pars; resolvedParams=resolvedParams)
+  _setStartValueParameters!(p_vec, params, finalInitialValues, hardInitialValues, systemGuesses, resolvedParams)
   #= The followers from the roots' start values, as the entry probes and the Jacobian's read them (with free roots
      only, no assignment runs before those). =#
   if follow! !== nothing
@@ -2434,6 +2435,34 @@ function _buildParamVector(params, pars; resolvedParams::Union{Dict{String,Float
     end
   end
   @debug "DirectRHS: resolved $(matched)/$(nParams) parameters to numeric values"
+  return p_vec
+end
+
+"""
+MTK's parameter `x#0` of a variable x with `der(x) = 0` (observed `x ~ x#0`; MTK's own initialization solves it):
+x's initial value, its fixed start, else its start. 0 before, a fixed start of x could not hold.
+"""
+function _setStartValueParameters!(p_vec::Vector{Float64}, params, finalInitialValues, hardInitialValues,
+                                   systemGuesses, resolvedParams::Dict{String, Float64})
+  local idx = Dict{String, Int}()
+  for (i, p) in enumerate(params)
+    local name::Union{Nothing, String} = variableName(p)
+    (name === nothing || !endswith(name, "#0")) && continue
+    idx[chop(name; tail = 2)] = i
+  end
+  isempty(idx) && return p_vec
+  local done = Set{String}()
+  for source in (hardInitialValues, finalInitialValues, systemGuesses)
+    source === nothing && continue
+    for (k, v) in source
+      local name::Union{Nothing, String} = variableName(k)
+      (name === nothing || !haskey(idx, name) || name in done) && continue
+      local val = _tryToFloat64(v; resolvedParams = resolvedParams)
+      val === nothing && continue
+      p_vec[idx[name]] = val
+      push!(done, name)
+    end
+  end
   return p_vec
 end
 
