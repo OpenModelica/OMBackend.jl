@@ -254,8 +254,11 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
     local emptyRHS = (du, _, _, _) -> (du[1] = 0.0)
     local f0 = ModelingToolkit.ODEFunction{true}(emptyRHS; sys = reducedSystem)
     local p0 = _buildParamVector(params, pars; resolvedParams=resolvedParams)
-    _setStartValueParameters!(p0, params, finalInitialValues, nothing, ModelingToolkit.guesses(reducedSystem),
-                              resolvedParams; observedEquations = ModelingToolkit.observed(reducedSystem))
+    _setStartValueParameters!(p0, params, finalInitialValues,
+                              first(_collectHardInitializationValues(reducedSystem, finalInitialValues;
+                                                                     resolvedParams = resolvedParams)),
+                              ModelingToolkit.guesses(reducedSystem), resolvedParams;
+                              observedEquations = ModelingToolkit.observed(reducedSystem))
     if assignParams! !== nothing
       assignParams!(p0, Float64[], tspan[1])
       DAE_REINIT[reducedSystem] = pv -> (assignParams!(pv, Float64[], tspan[1]); [0.0])
