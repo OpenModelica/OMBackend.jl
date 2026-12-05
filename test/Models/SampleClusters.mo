@@ -427,4 +427,14 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       n = pre(n) + 1;
     end when;
   end GuardedThreshold;
+
+  model NoisyTrigger "a when on a Boolean: its condition read at 4e-17 in the state vector (rounding of an algebraic solve) is false"
+    Real x(start = 0, fixed = true);
+    Boolean b = time >= 1;
+  equation
+    der(x) = 1;
+    when b then
+      reinit(x, 0);
+    end when;
+  end NoisyTrigger;
 end SampleClusters;

@@ -169,3 +169,17 @@ end
   local n = OMBackend.variableValues(g, "n")
   @test [n[findlast(<=(t), g.t)] for t in (0.9, 1.5, 2.5, 3.5)] == [0.0, 1.0, 1.0, 2.0]
 end
+
+#= A when's Boolean read from the state vector: 4e-17 is false. An algebraic trigger the solve left at 4e-17 read true
+   (`!= 0`), set the edge latch at the start, and the reset at its real edge was lost (Buildings FanCoils.FourPipe's
+   conFCU3.heaPI at 18000 s). =#
+@testset "when condition: a Boolean off by rounding" begin
+  local s = _sampleClusterSolution("SampleClusters.NoisyTrigger", 2.0)
+  @test s(1.5; idxs = :x) ≈ 0.5
+  local integ = Base.invokelatest(OMBackend.DifferentialEquations.init, s.prob, s.alg)
+  local i = findfirst(==(:b), OMBackend.CodeGeneration.getStatesAsSymbols(integ.f))
+  local generated = Base.invokelatest(getproperty, OMBackend, Symbol(OMBackend.canonicalName("SampleClusters.NoisyTrigger")))
+  local condition = Base.invokelatest(getproperty, generated, :condition1)
+  local u = copy(integ.u)
+  @test map((0.0, 4e-17, 1.0)) do v; u[i] = v; Base.invokelatest(condition, u, 0.5, integ, false) end == (false, false, true)
+end

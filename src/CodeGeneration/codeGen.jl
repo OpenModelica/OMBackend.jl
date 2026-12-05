@@ -482,7 +482,7 @@ function _emitElsewhenThresholdTimeWhen(elseArm::SC.WHEN_EQUATION, simCode::SC.S
   local condCrefs = guard === nothing ? thrCrefs : unique!(vcat(thrCrefs, SC.allCrefNames(guard)))
   local affBindCrefs = vcat(_bodyReads(_elsewhenStmtLst(elseArm)), thrCrefs)
   local guardValue = guard === nothing ? true :
-    :(let _g = $(expToJuliaBoolMTK(guard, simCode)); _g isa Bool ? _g : (_g != 0) end)
+    :(OMBackend.CodeGeneration.boolValue($(expToJuliaBoolMTK(guard, simCode))))
   quote
     let _condCache = Ref{Any}(nothing), _affCache = Ref{Any}(nothing)
       global $(Symbol("condition$(callbacks)"))
@@ -1471,7 +1471,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
   local condValue = quote
     $(_whenLookupBindings(SC.allCrefNames(cond), simCode)...)
     local _r = $(expToJuliaBoolMTK(condition, simCode; cachedChange = true))
-    _r isa Bool ? _r : (_r != 0)
+    OMBackend.CodeGeneration.boolValue(_r)
   end
   local changeSeedPairs = Expr[]
   for c in condCrefs

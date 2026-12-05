@@ -96,8 +96,9 @@ function expToJuliaBoolMTK(cond::SC.Exp, simCode::SC.SIM_CODE; cachedChange::Boo
          itself, and the hold never ended). =#
       local prev = (!(arg isa SC.EXP_CREF) && "time" in SC.allCrefNames(arg)) ? :(let t = integrator.tprev; $(curr) end) :
                    _preValueLookup(arg, simCode; cachedChange)
-      #= `!= 0`: a Boolean discrete is a Float64 (0.0/1.0) in the state vector =#
-      return cond.name === :change ? :(($(curr)) != ($(prev))) : :((($(curr)) != 0) && !((($(prev)) != 0)))
+      #= a Boolean discrete is a Float64 (0.0/1.0) in the state vector (`boolValue`) =#
+      return cond.name === :change ? :(($(curr)) != ($(prev))) :
+        :(OMBackend.CodeGeneration.boolValue($(curr)) && !OMBackend.CodeGeneration.boolValue($(prev)))
     end
     cond.name in (:initial, :terminal) && return false
   end
@@ -112,7 +113,7 @@ function _boolOperandMTK(e::SC.Exp, simCode::SC.SIM_CODE, cachedChange::Bool)
   local x = expToJuliaBoolMTK(e, simCode; cachedChange)
   local isBool = e isa Union{SC.LogicalExp, SC.BCONST} ||
                  (e isa SC.CALL && e.kind === SC.CALL_BUILTIN && e.name in (:change, :edge, :initial, :terminal))
-  return isBool ? x : :($x != 0)
+  return isBool ? x : :(OMBackend.CodeGeneration.boolValue($x))
 end
 
 """
@@ -1219,7 +1220,8 @@ function _builtinCallMTK(e::SC.CALL, simCode::SC.SIM_CODE)::Expr
   elseif name in (:edge, :change) && PRE_FROM_SNAPSHOT[] && length(e.args) == 1
     local now = lower(e.args[1])
     local before::Expr = _preExpr(e.args[1], simCode)
-    return name === :edge ? :((($now) != 0) && !(($before) != 0)) : :(($now) != ($before))
+    return name === :edge ? :(OMBackend.CodeGeneration.boolValue($now) && !OMBackend.CodeGeneration.boolValue($before)) :
+      :(($now) != ($before))
   elseif name === :String
     #= a String parameter's binding (createStringParameterAssignments): the argument types
        from the expressions, not from the values =#

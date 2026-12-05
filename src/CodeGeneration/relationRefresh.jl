@@ -634,6 +634,13 @@ function whenTrace(tag::String, t::Real, @nospecialize(value))::Nothing
   return nothing
 end
 
+"""
+A Boolean read from the state vector (0.0/1.0): true above 0.5. An algebraic Boolean the solver computes can be off by
+rounding (4e-17 for false), which `!= 0` read as true.
+"""
+boolValue(x::Bool)::Bool = x
+boolValue(x::Real)::Bool = x > 0.5
+
 const _NO_WHEN_INITIALIZE = (_, _, _) -> nothing
 
 """

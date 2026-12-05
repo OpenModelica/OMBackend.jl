@@ -1954,7 +1954,7 @@ function _createWhenStatementsMTK(statements::Vector{SC.Statement}, simCode::SC.
       #= The lowering encodes and/or/not arithmetically: a number, not a Bool. =#
       push!(res, quote
               local _holds = $(expToJuliaExpMTK(wStmt.condition, simCode))
-              if !(_holds isa Bool ? _holds : _holds != 0)
+              if !OMBackend.CodeGeneration.boolValue(_holds)
                 $(violated)
               end
             end)
@@ -1992,7 +1992,7 @@ function _whenConditionMTK(@nospecialize(c::SC.Exp), simCode::SC.SIM_CODE)::Expr
   elseif c isa SC.LUNARY
     return :(!$(_whenConditionMTK(c.exp, simCode)))
   end
-  return :(let _c = $(expToJuliaExpMTK(c, simCode)); _c isa Bool ? _c : _c != 0 end)
+  return :(OMBackend.CodeGeneration.boolValue($(expToJuliaExpMTK(c, simCode))))
 end
 
 """
