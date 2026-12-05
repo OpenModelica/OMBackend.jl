@@ -50,4 +50,11 @@ end
   finally
     OMBackend.forgetModel(name)
   end
+  #= the signs through members not replaced (irreducible): x = y, y = -z, then x = -z holds, x = z contradicts =#
+  local SC = OMBackend.SimCode
+  local (parent, parity) = (Dict{String, String}(), Dict{String, Bool}())
+  @test SC.join!(parent, parity, "x", "y", false) == (true, false)
+  @test SC.join!(parent, parity, "y", "z", true) == (true, false)
+  @test SC.join!(parent, parity, "x", "z", true) == (false, false)
+  @test SC.join!(parent, parity, "x", "z", false) == (false, true)
 end

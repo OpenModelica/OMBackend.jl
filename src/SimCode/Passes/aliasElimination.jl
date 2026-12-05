@@ -154,22 +154,39 @@ function aliasComponents(pairs::Vector{AliasEquation})::Vector{Tuple{Vector{Tupl
   return components
 end
 
-"The root of `x` in the union-find forest `parent` (paths halved)."
-function findRoot!(parent::Dict{String, String}, x::String)::String
-  haskey(parent, x) || (parent[x] = x)
-  while parent[x] != x
-    parent[x] = parent[parent[x]]
-    x = parent[x]
+"""
+The root of `x` in the signed union-find forest `parent` and x's sign relative to it (`parity`: each node's sign
+relative to its parent; paths compressed).
+"""
+function findRoot!(parent::Dict{String, String}, parity::Dict{String, Bool}, x::String)::Tuple{String, Bool}
+  haskey(parent, x) || (parent[x] = x; parity[x] = false)
+  local path = String[]
+  local node = x
+  while parent[node] != node
+    push!(path, node)
+    node = parent[node]
   end
-  return x
+  local sign = false
+  for n in Iterators.reverse(path)
+    sign = xor(sign, parity[n])
+    parity[n] = sign
+    parent[n] = node
+  end
+  return (node, isempty(path) ? false : parity[x])
 end
 
-"Join the sets of `a` and `b`; whether they were apart."
-function join!(parent::Dict{String, String}, a::String, b::String)::Bool
-  local (ra, rb) = (findRoot!(parent, a), findRoot!(parent, b))
-  ra == rb && return false
+"""
+Join `a` and `b` with the sign `negated` between them: whether they were apart, and, if not, whether `negated`
+contradicts the signs they have (a cycle with an odd number of negations).
+"""
+function join!(parent::Dict{String, String}, parity::Dict{String, Bool}, a::String, b::String,
+               negated::Bool)::Tuple{Bool, Bool}
+  local (ra, pa) = findRoot!(parent, parity, a)
+  local (rb, pb) = findRoot!(parent, parity, b)
+  ra == rb && return (false, xor(pa, pb) != negated)
   parent[ra] = rb
-  return true
+  parity[ra] = xor(pa, pb, negated)
+  return (true, false)
 end
 
 """
@@ -232,18 +249,22 @@ function eliminateAliasVariables(simCode::SIM_CODE)::SIM_CODE
                                                     representative.elementType, v, n)
     end
     #= the residuals that, substituted, join no two apart variables go; but one whose sign contradicts the others'
-       (`a = b` and `a = -b`) says `2 a = 0` and stays (the first of them) =#
+       (`a = b` and `a = -b`) says `2 a = 0` and stays (the first of them). The signs relative to the component's
+       first member: a replaced member's is its representative's. =#
     local parent = Dict{String, String}()
+    local parity = Dict{String, Bool}()
     local negationOf = Dict{String, Bool}(members)
     local contradictionKept = false
     for i in equations
       local (n1, n2) = namesOf[i]
       local (r1, r2) = (get(representativeOf, n1, n1), get(representativeOf, n2, n2))
-      if r1 == r2 && !contradictionKept && negatedOf[i] != xor(negationOf[n1], negationOf[n2])
+      local (joined, contradicts) = join!(parent, parity, r1, r2, xor(negatedOf[i], negationOf[n1], negationOf[n2]))
+      joined && continue
+      if contradicts && !contradictionKept
         contradictionKept = true
         continue
       end
-      (r1 == r2 || !join!(parent, r1, r2)) && push!(removed, i)
+      push!(removed, i)
     end
   end
   isempty(replacements) && return simCode
