@@ -154,3 +154,18 @@ end
   @test (e[1], e[findlast(<(1.0), s.t)]) == (-1.0e60, -1.0e60)
   @test e[end] ≈ 1.0
 end
+
+#= Timers of a component array reaching `u and time >= t + pre(entryTime)` at one instant: as separate continuous
+   callbacks only one of them switched (scalar path; Buildings FanCoils.FourPipe's three fan-proven timers). =#
+@testset "simultaneous elsewhen time thresholds ($(scalarized ? "scalar" : "array"))" for scalarized in (true, false)
+  local s = _sampleClusterSolution("SampleClusters.SimultaneousTimers", 7.0; scalarized)
+  local ts::Vector{Float64} = [1.5, 2.5, 4.5, 5.5, 6.5]
+  for k in 1:2
+    local p = OMBackend.variableValues(s, "tim[$k].passed")
+    @test [p[findlast(<=(t), s.t)] for t in ts] == [0.0, 1.0, 0.0, 0.0, 1.0]
+  end
+  #= `g and time >= thr`: g false again releases the threshold, its next rising edge fires (the scalar path fired once) =#
+  local g = _sampleClusterSolution("SampleClusters.GuardedThreshold", 4.0; scalarized)
+  local n = OMBackend.variableValues(g, "n")
+  @test [n[findlast(<=(t), g.t)] for t in (0.9, 1.5, 2.5, 3.5)] == [0.0, 1.0, 1.0, 2.0]
+end

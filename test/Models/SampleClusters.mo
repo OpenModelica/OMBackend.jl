@@ -384,4 +384,47 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       e = time;
     end when;
   end InitialPre;
+  block Timer "CDL Timer's when: passed t after u turned true"
+    parameter Real t = 1;
+    input Boolean u;
+    output Boolean passed;
+    discrete Real entryTime;
+  initial equation
+    pre(entryTime) = time;
+    pre(passed) = t <= 0;
+  equation
+    when u then
+      entryTime = time;
+      passed = t <= 0;
+    elsewhen (u and time >= t + pre(entryTime)) then
+      passed = true;
+      entryTime = pre(entryTime);
+    elsewhen not u then
+      passed = false;
+      entryTime = pre(entryTime);
+    end when;
+  end Timer;
+  model SimultaneousTimers "two timers reaching their thresholds at one instant: both pass at 2 and 6, neither on 4-6"
+    Boolean u = time >= 1 and time < 4 or time >= 5;
+    Timer tim[2](each t = 1);
+  equation
+    for i in 1:2 loop
+      tim[i].u = u;
+    end for;
+  end SimultaneousTimers;
+
+  model GuardedThreshold "elsewhen g and time >= thr fires at each rising edge of g past the threshold: n = 1 on 1-3, 2 after 3"
+    Boolean reset = time >= 10;
+    Boolean enable = time >= 1 and time < 2 or time >= 3;
+    discrete Real t0(start = 0, fixed = true);
+    Integer n(start = 0, fixed = true);
+  equation
+    when reset then
+      t0 = time;
+      n = pre(n);
+    elsewhen enable and time >= pre(t0) + 0.5 then
+      t0 = pre(t0);
+      n = pre(n) + 1;
+    end when;
+  end GuardedThreshold;
 end SampleClusters;
