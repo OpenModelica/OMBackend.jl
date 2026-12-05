@@ -3926,4 +3926,26 @@ package ArrayPath
       n = pre(n) + 1;
     end when;
   end InitialSampleTick;
+  model InitialTupleDiscrete "discrete variables a when-equation assigns, given their start by a tuple initial equation of a call (Buildings' OccupancySchedule, `(tOcc, tNonOcc, occupied, tNext) = getOutput(time, ...)`): tNext = 0.3, then 0.6, 0.9, 1.2 at its events; n = 3, tHalf = 1.35 at t = 1"
+    function next
+      input Real t;
+      input Real p;
+      output Real a;
+      output Real b;
+    algorithm
+      a := (integer(t / p) + 1) * p;
+      b := a + p / 2;
+    end next;
+    parameter Real p = 0.3;
+    discrete Real tNext;
+    discrete Real tHalf;
+    Integer n(start = 0, fixed = true);
+  initial equation
+    (tNext, tHalf) = next(time, p);
+  equation
+    when time >= pre(tNext) then
+      (tNext, tHalf) = next(time, p);
+      n = pre(n) + 1;
+    end when;
+  end InitialTupleDiscrete;
 end ArrayPath;

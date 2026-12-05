@@ -1617,6 +1617,21 @@ function _initialAssignment(g::Gen, lhs::IR, rhs::IR)::Bool
 end
 
 """
+Whether the assignments of an initial tuple equation `(a, b, ...) = call` give discrete variables their initial values
+(`_initialAssignment` of each): every target a discrete variable's element by literal subscripts, `call` reading none
+of them.
+"""
+function _initialDiscreteTuple(g::Gen, assignments::Vector{Stmt}, call::IR)::Bool
+  #= the call into its local first (`_tupleAssignments`), then the targets =#
+  local targets::Vector{Stmt} = filter((st::Stmt) -> st isa SAssign, assignments)
+  (!isempty(targets) && length(targets) == length(assignments) - 1) || return false
+  all((st::Stmt) -> g.vars[st.target.name].kind == :discrete, targets) || return false
+  local names::Set{String} = Set{String}(st.target.name for st in targets)
+  any((r::Ref) -> r.name in names, accesses!(Ref[], call)) && return false
+  return all((st::Stmt) -> _initialAssignment(g, st.target, call), targets)
+end
+
+"""
 Whether the initial equation `lhs = rhs` of a for-equation's body gives pre() of a discrete variable's element its
 value (`pre(d[i]) = expr`): each subscript a literal or an iterator, `expr` reading neither `d` nor a parameter with
 fixed = false (one an initial algorithm gives is known only after it: the scalar equations' order,
@@ -1905,6 +1920,15 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
     tupleCtx.nsam[] == 0 || ns("sample() in an equation")
     local assignments::Vector{Stmt} =
       _tupleAssignments(g, eq.lhs, tupleCall, _expType(eq.rhs), tupleCtx; free = initialTuple)
+    #= of discrete variables (a when-equation's targets given their start by a call, `(tOcc, tNext) = f(time, ...)`):
+       the initial values, an initial algorithm's assignment as `d = expr` (`_initialAssignment`) =#
+    if initial && !initialTuple && nIter == 0 && _initialDiscreteTuple(g, assignments, tupleCall)
+      local startCtx::Ctx = Ctx(iters, Int[], Base.RefValue(0), true)
+      local startCall::IR = toIR(g, eq.rhs, startCtx)
+      push!(g.initAlgs, AlgClass(_tupleAssignments(g, eq.lhs, startCall, _expType(eq.rhs), startCtx), 0, NO_SLOTS, 0, 0,
+                                 _eqText(eq)))
+      return
+    end
     if initialTuple
       push!(g.initAlgs, AlgClass(assignments, nIter, idom, 0, 0, _eqText(eq)))
     else

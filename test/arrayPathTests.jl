@@ -1736,6 +1736,14 @@ end DivideInLoop;
     local sst = OMBackend.simulate(nst; tspan = (0.0, 0.9))
     @test OMBackend.variableValues(sst, "n")[[1, end]] == [1.0, 3.0]
     @test OMBackend.variableValues(sst, "s")[1] == 0.0
+    #= a tuple initial equation that gives discrete variables a when-equation assigns their start (Buildings'
+       OccupancySchedule): an initial algorithm ("algorithm assigns tNext, which an equation or when-equation defines"
+       before; `_initialDiscreteTuple`) =#
+    local ntd = _arrayPathTranslate("ArrayPath.InitialTupleDiscrete"; scalarized = false)
+    @test _arrayPathTaken(ntd)
+    local std = OMBackend.simulate(ntd; tspan = (0.0, 1.0))
+    @test [OMBackend.variableValues(std, v)[k] for v in ("tNext", "tHalf", "n") for k in (1, length(std.t))] ≈
+          [0.3, 1.2, 0.45, 1.35, 0.0, 3.0]
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin
