@@ -1115,10 +1115,7 @@ function handleArrayExp(e::SC.ARRAY_EXP, simCode::SC.SIM_CODE)::Expr
   #= A matrix of rows with variables or calls: `hvcat` of the rows' elements, each lowered once (lowering the rows
      as well doubled the work at each level of a nested literal). =#
   local hvcatCols::Int = _hvcatColumns(e.elements, dims, steps)
-  if !constant && hvcatCols > 0
-    local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in e.elements[1:steps] for x in (r::SC.ARRAY_EXP).elements]
-    return quote hvcat($(ntuple(_ -> hvcatCols, steps)), $(scalars...)) end
-  end
+  (!constant && hvcatCols > 0) && return _hvcatExpr(e.elements, steps, hvcatCols, simCode)
   local elemExprs = Expr[expToJuliaExpMTK(e.elements[i], simCode) for i in 1:steps]
   local values = nothing
   if constant
@@ -1143,16 +1140,18 @@ function handleArrayExp(e::SC.ARRAY_EXP, simCode::SC.SIM_CODE)::Expr
     return quote $(arr) end
   end
   length(dims) >= 2 || return quote [$(elemExprs...)] end
-  if hvcatCols > 0
-    local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in e.elements[1:steps] for x in (r::SC.ARRAY_EXP).elements]
-    return quote hvcat($(ntuple(_ -> hvcatCols, steps)), $(scalars...)) end
-  end
+  hvcatCols > 0 && return _hvcatExpr(e.elements, steps, hvcatCols, simCode)
   return :(OMBackend.CodeGeneration.MTK_CodeGenerationUtil.stackRows([$(elemExprs...)]))
 end
 
+"`hvcat` of the elements of the first `steps` row literals in `rows`, `cols` each (`handleArrayExp`)."
+function _hvcatExpr(rows::Vector{SC.Exp}, steps::Int, cols::Int, simCode::SC.SIM_CODE)::Expr
+  local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in rows[1:steps] for x in (r::SC.ARRAY_EXP).elements]
+  return quote hvcat($(ntuple(_ -> cols, steps)), $(scalars...)) end
+end
+
 """
-The value of a lowered constant: a number or an array that the lowering wrote as a literal (`quote 0.834 end`) taken
-as it is, another evaluated (a `Core.eval` for each element of a constant array literal was most of its lowering).
+The value of a lowered constant: a number or array written as a literal (`quote 0.834 end`) as it is, else evaluated.
 """
 function _constantValue(@nospecialize(x::Any))::Any
   if x isa Expr && x.head === :block
