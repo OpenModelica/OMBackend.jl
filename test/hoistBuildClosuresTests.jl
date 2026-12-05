@@ -94,9 +94,10 @@ end
 end
 
 @testset "Parameter chunks: their names their own" begin
-  #= the parameters declared in chunks (functions of the build function, `decomposeParametersDeclaration`): a name a
-     chunk assigned was the build function's local of the same name (the parameter assignments), captured and boxed;
-     Buildings' MixedAirFreeResponse (6750 parameters) took 119 s to lower, 27 s without =#
+  #= the parameters declared in chunks (`decomposeParametersDeclaration`): inside the build function, a name a chunk
+     assigned was its local of the same name (the parameter assignments), captured and boxed (Buildings'
+     MixedAirFreeResponse, 6750 parameters: 119 s to lower, 27 s without), and its 278 chunks took 96 s of 104 s
+     (OptimalStart): they are functions of the module =#
   local CG = OMBackend.CodeGeneration
   local chunkSize::Int = CG.CHUNK_SIZE[]
   CG.CHUNK_SIZE[] = 2
@@ -119,11 +120,12 @@ end
       end ChunkedParameters;"""
     local (fm, cache) = OMFrontend.instantiateSCodeToFM("ChunkedParameters.M", OMFrontend.translateToSCode(program))
     OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
-    local build::Function = Base.invokelatest(getglobal, Base.invokelatest(getglobal, OMBackend, Symbol(name)),
-                                              Symbol(name, "Model"))
+    local mod::Module = Base.invokelatest(getglobal, OMBackend, Symbol(name))
+    local build::Function = Base.invokelatest(getglobal, mod, Symbol(name, "Model"))
     local lowered::String = string(only(code_lowered(build, (Tuple{Float64, Float64},))))
     @test occursin("_createParams_", lowered)
     @test !occursin("Core.Box", lowered)
+    @test isdefined(mod, Symbol("_", name, "_createParams_0"))
     local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
     @test isapprox(OMBackend.variableValues(sol, "w")[end], 25.0; rtol = 1e-9)
   finally

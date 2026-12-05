@@ -1379,6 +1379,8 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
   local modelPrefix = "_" * MODEL_NAME * "_"
   local (varOuterDefs, varInnerRefs) = decomposeVariables(
     stateVariablesSym, algebraicVariablesSym; modelPrefix = modelPrefix)
+  local (parOuterDefs, parInner) = decomposeParametersDeclaration(
+    parVariablesSym; unassigned = unassignedParameters(parameters, simCode), modelPrefix = modelPrefix)
   #= StateSelect priorities of the declared variables only: one dropped since the
      classification has no binding to set metadata on (UndefVarError: MSL Fluid
      TanksWithOverflow's lowerTank_V, stateSelect = never). =#
@@ -1400,6 +1402,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
        to avoid JIT overhead from compiling nested closures.
        Variable constructors only return symbol tuples, so they have no scope dependencies. =#
     $(varOuterDefs)
+    $(parOuterDefs)
     #= The variables' kinds and the asserts at module level too: in the build function, with
        its thousands of locals, Julia's lowering of it took 55 s (MSL LightningSegmentedTransmissionLine). =#
     function $(Symbol(modelPrefix, "simCodeKinds"))()
@@ -1409,7 +1412,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
     function $(Symbol(MODEL_NAME * "Model"))(tspan = (0.0, 1.0))
       ModelingToolkit.@independent_variables t
       D = ModelingToolkit.Differential(t)
-      $(decomposeParametersDeclaration(parVariablesSym; unassigned = unassignedParameters(parameters, simCode)))
+      $(parInner)
       #= Create array parameters with proper dimensions =#
       $(ARRAY_PARAMETERS...)
       #= Declare ifCond variables as discrete time-dependent parameters.
