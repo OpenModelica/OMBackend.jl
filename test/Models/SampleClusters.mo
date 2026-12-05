@@ -372,4 +372,16 @@ package SampleClusters "sample() read by a discrete cluster (an RS flip-flop: MS
       y = val[idx, :];
     end when;
   end TableRow;
+  model InitialPre "pre(e) of an initial equation, read by the when initial() arm (CDL TrueFalseHold's entry times): e = -1e60 to 1"
+    Boolean y = time > 1;
+    discrete Real e;
+  initial equation
+    pre(e) = -1e60;
+  equation
+    when initial() then
+      e = if y then time else pre(e);
+    elsewhen y then
+      e = time;
+    end when;
+  end InitialPre;
 end SampleClusters;

@@ -145,3 +145,12 @@ end
   @test (y[1][end], y[2][end]) == (0.0, 1.0)
   @test (y[1][findlast(<(0.9), s.t)], y[2][findlast(<(0.9), s.t)]) == (1.0, 0.0)
 end
+
+#= MLS 8.6: an initial equation `pre(e) = c` gives pre(e) at the initialization. The scalar path's initial passes read
+   pre(e) as e's start (0), and e started at 0 (CDL TrueFalseHold: its entry time 0, the hold kept y false). =#
+@testset "pre() of an initial equation in a when initial() arm ($(scalarized ? "scalar" : "array"))" for scalarized in (true, false)
+  local s = _sampleClusterSolution("SampleClusters.InitialPre", 1.5; scalarized)
+  local e = OMBackend.variableValues(s, "e")
+  @test (e[1], e[findlast(<(1.0), s.t)]) == (-1.0e60, -1.0e60)
+  @test e[end] ≈ 1.0
+end
