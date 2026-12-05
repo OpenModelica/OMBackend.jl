@@ -2461,11 +2461,14 @@ function _withAbsProbe(g::Gen, rel::Rel, bounded::IR, ctx::Ctx)::IR
   return Op(:probed, IR[rel, Rel(:>=, only(bounded.args), Lit(0.0), ctx.nrel[])])
 end
 
-"Whether `x` is Boolean-valued in the code: a relation, a logical operation, a Boolean variable or its pre value."
+"""
+Whether `x` is Boolean-valued in the code: a relation (a crossing's or a comparison of values without one), a logical
+operation, a Boolean variable or its pre value.
+"""
 function _isBooleanIR(g::Gen, x::IR)::Bool
   x isa Rel && return true
   x isa Lit && return x.v isa Bool
-  x isa Op && return x.op in (:!, :&&, :||, :initial, :terminal, :probed)
+  x isa Op && return x.op in (:!, :&&, :||, :initial, :terminal, :probed, :<, :<=, :>, :>=, :(==), :!=)
   x isa Ref && return g.vars[x.name].vtype == :bool
   x isa Pre && return _isBooleanIR(g, x.ref)
   return false

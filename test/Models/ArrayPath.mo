@@ -3898,4 +3898,17 @@ package ArrayPath
   equation
     connect(src.y, c.u);
   end SplitElements;
+  model ComparisonTrigger "a hysteresis' output as an Integer compared to a threshold (CDL Hysteresis, BooleanToInteger, IntegerGreaterThreshold): the lifted cluster's trigger is the change of a comparison without a crossing of its own, (if ... then 1 else 0) > t; y is true from u > 0.6 (t = 0.0541) to u < 0.4 (t = 0.5541), z = 0.5 at t = 1"
+    parameter Integer t = 0;
+    Real u = 0.5 + 0.3 * sin(2 * 3.141592653589793 * time);
+    Boolean y(start = false, fixed = true);
+    Integer i;
+    Boolean g;
+    Real z(start = 0, fixed = true);
+  equation
+    y = not pre(y) and u > 0.6 or pre(y) and u >= 0.4;
+    i = if y then 1 else 0;
+    g = i > t;
+    der(z) = if g then 1 else 0;
+  end ComparisonTrigger;
 end ArrayPath;

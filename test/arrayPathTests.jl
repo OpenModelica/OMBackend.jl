@@ -1723,6 +1723,11 @@ end DivideInLoop;
     @test _arrayPathTaken(nse)
     @test _values(OMBackend.simulate(nse; tspan = (0.0, 1.0)), ["c[1].x[1]", "c[1].x[2]", "c[2].x[1]", "c[2].x[2]"]) ≈
           [u / k + (1 - u / k) * exp(-k) for u in (1, 2) for k in (1, 2)] atol = 1e-6
+    #= a lifted cluster's trigger, the change of a comparison of discrete values, `(if <hysteresis> then 1 else 0) > t`
+       (CDL Hysteresis, BooleanToInteger, IntegerGreaterThreshold): "change of ..." before (`_isBooleanIR`) =#
+    local nct = _arrayPathTranslate("ArrayPath.ComparisonTrigger"; scalarized = false)
+    @test _arrayPathTaken(nct)
+    @test only(_values(OMBackend.simulate(nct; tspan = (0.0, 1.0)), ["z"])) ≈ 0.5 atol = 1e-6
   end
 
   @testset "Initial values of discrete variables: the variable on the right, an initial if-equation" begin
