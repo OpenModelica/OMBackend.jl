@@ -3873,13 +3873,13 @@ package ArrayPath
     p = if time > 0.5 then f(a) else f(2 * a);
     der(x) = -(p.V[2] + p.k) / 5 * x;
   end RecordCallField;
-  model SplitElements "an array of cells whose elements differ in size (z[m], m = 1, 2: Buildings' conExtWin, its layers): the frontend declares the cells' arrays element by element, c.u[1,1], c.u[1,2], ..., and the connection reads c.u[j,$i1]; c[j].x[i] = u/k + (1 - u/k) exp(-k t), k = i, u = j"
+  model SplitElements "an array of cells whose elements differ in size (z[m], m = 1, 2: Buildings' conExtWin, its layers): the frontend declares the cells' arrays element by element, c.u[1,1], c.u[1,2], ..., and the connection reads c.u[j,$i1]; c[j].x[i] = u/k (1 - exp(-k t)), k = i, u = j"
     connector In = input Real;
     connector Out = output Real;
     model Cell
       parameter Integer m;
       In u[2];
-      Real x[2](each start = 1, each fixed = true);
+      Real x[2](each start = 0, each fixed = true);
       Real z[m](each start = 1, each fixed = true);
     equation
       for i in 1:2 loop

@@ -857,18 +857,25 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   return Op(:index, IR[_valueIRx(g, base, ctx); subs])
 end
 
+"Whether `name` is no variable but its element `name[1]` is: an array declared element by element (`_splitElementsIRx`)."
+_isSplitArray(g::Gen, name::String)::Bool =
+  !haskey(g.vars, name) && !haskey(g.derOf, name) && (haskey(g.vars, "$(name)[1]") || haskey(g.derOf, "$(name)[1]"))
+
 """
 `x[i]` of a vector `x` that is no variable but whose elements `x[1]`, ..., `x[n]` (`n` its size) are: an array declared
-element by element, in an array of components whose elements size it themselves. The vector of the elements indexed;
-`nothing` for another.
+element by element, in an array of components whose elements differ in size. At a literal `i` its element; at another
+the vector of the elements indexed (a for-equation over `i` is unrolled, `_splitReadOver`); `nothing` for another.
 """
 function _splitElementsIRx(g::Gen, base::SC.EXP_CREF, subs::Vector{IR})::Union{Nothing, IR}
   local name::String = String(base.cref.sym)
-  (length(subs) == 1 && !haskey(g.vars, name) && !haskey(g.derOf, name)) || return nothing
+  (length(subs) == 1 && _isSplitArray(g, name)) || return nothing
   (base.ty isa SC.TYPE_ARRAY && length(base.ty.dims) == 1 && base.ty.dims[1] > 0) || return nothing
-  local elements::Vector{String} = String["$(name)[$(k)]" for k in 1:base.ty.dims[1]]
-  all((x::String) -> haskey(g.vars, x) || haskey(g.derOf, x), elements) || return nothing
-  return Op(:index, IR[Op(:vect, IR[_elementRefIR(g, x, IR[]) for x in elements]), subs[1]])
+  local n::Int = base.ty.dims[1]
+  local known::Function = (x::String) -> haskey(g.vars, x) || haskey(g.derOf, x)
+  (all(known, String["$(name)[$(k)]" for k in 1:n]) && !known("$(name)[$(n + 1)]")) || return nothing
+  local i::IR = subs[1]
+  (i isa Lit && i.v isa Integer) && return 1 <= i.v <= n ? _elementRefIR(g, "$(name)[$(i.v)]", IR[]) : nothing
+  return Op(:index, IR[Op(:vect, IR[_elementRefIR(g, "$(name)[$(k)]", IR[]) for k in 1:n]), i])
 end
 
 "The value of an array literal of literals (a vector, a matrix of rows of equal length); `nothing` for another."
@@ -1552,12 +1559,28 @@ Whether an equation of `body` (in nested for- and if-equations too) has a reduct
 """
 function _reductionOver(body::Vector{SC.Equation}, name::Symbol)::Bool
   local readsIt::Function = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)
-  local overIt::Function = (x::SC.Exp) -> x isa SC.REDUCTION && any((it::SC.Iterator) -> SC.anyExp(readsIt, it.range), x.iterators)
+  return _bodyHas(body, (x::SC.Exp) -> x isa SC.REDUCTION &&
+                                       any((it::SC.Iterator) -> SC.anyExp(readsIt, it.range), x.iterators))
+end
+
+"""
+Whether an equation of `body` reads an element of an array declared element by element (`_isSplitArray`) at the
+iterator `name`: unrolled, each its element (`_splitElementsIRx`).
+"""
+function _splitReadOver(g::Gen, body::Vector{SC.Equation}, name::Symbol)::Bool
+  local readsIt::Function = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)
+  return _bodyHas(body, (x::SC.Exp) -> x isa SC.ASUB && x.exp isa SC.EXP_CREF && isempty(x.exp.cref.subs) &&
+                                       any((s::SC.Exp) -> SC.anyExp(readsIt, s), x.subs) &&
+                                       _isSplitArray(g, String(x.exp.cref.sym)))
+end
+
+"Whether an expression of an equation of `body` (in nested for- and if-equations too) has a part `found` holds for."
+function _bodyHas(body::Vector{SC.Equation}, found::Function)::Bool
   return any(body) do eq::SC.Equation
-    eq isa SC.EQUATION && return SC.anyExp(overIt, eq.lhs) || SC.anyExp(overIt, eq.rhs)
-    eq isa SC.FOR_EQUATION && return SC.anyExp(overIt, eq.iterator.range) || _reductionOver(eq.body, name)
-    eq isa SC.INLINE_IF_EQUATION && return any((c::SC.Exp) -> SC.anyExp(overIt, c), eq.conditions) ||
-      any((b::Vector{SC.Equation}) -> _reductionOver(b, name), eq.branchesTrue) || _reductionOver(eq.branchElse, name)
+    eq isa SC.EQUATION && return SC.anyExp(found, eq.lhs) || SC.anyExp(found, eq.rhs)
+    eq isa SC.FOR_EQUATION && return SC.anyExp(found, eq.iterator.range) || _bodyHas(eq.body, found)
+    eq isa SC.INLINE_IF_EQUATION && return any((c::SC.Exp) -> SC.anyExp(found, c), eq.conditions) ||
+      any((b::Vector{SC.Equation}) -> _bodyHas(b, found), eq.branchesTrue) || _bodyHas(eq.branchElse, found)
     return false
   end
 end
@@ -1847,10 +1870,11 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
     #= a reduction whose range reads the iterator (Buildings' MultiLayer, `T[sum(nSta[k] for k in 1:(i - 1)) + j]`;
        SingleLayer's initial `for i in 2:nSta loop T[i] = ... sum(RNod[k] for k in 1:i - 1)`): its terms are written
        out once per class (`_reductionIRx`), so the loop unrolled, the iterator its value; over a range of the outer
-       iterators per group of the outer columns with the same values (`_rangeGroups`) =#
-    if _reductionOver(eq.body, eq.iterator.name)
+       iterators per group of the outer columns with the same values (`_rangeGroups`). So too one that reads an array
+       declared element by element at the iterator: each copy reads its element =#
+    if _reductionOver(eq.body, eq.iterator.name) || _splitReadOver(g, eq.body, eq.iterator.name)
       #= a top-level initial one: its equations would miss the initial assignments of `_addInitialEquations!` =#
-      (initial && nIter == 0) && ns("an initial for-equation with a reduction over its iterator")
+      (initial && nIter == 0) && ns("an initial for-equation unrolled over its iterator")
       local groups::Vector{Tuple{StepRange{Int, Int}, Matrix{Int}}} = _rangeGroups(g, eq.iterator.range, iters, idom)
       local copies::Int = sum((x::Tuple{StepRange{Int, Int}, Matrix{Int}}) -> length(x[1]), groups; init = 0) * length(eq.body)
       copies <= Passes.MAX_ELEMENT_TERMS || ns("a for-equation with a reduction over its iterator, unrolled to $(copies) equations")
