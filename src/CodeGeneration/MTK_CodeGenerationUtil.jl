@@ -466,7 +466,7 @@ function expToJuliaExpMTK(e::SC.IFEXP, simCode::SC.SIM_CODE)::Expr
   local c = expToJuliaExpMTK(e.cond, simCode)
   local a = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.thenExp, simCode))
   local b = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.elseExp, simCode))
-  (_ifexpBranchIsNonReal(e.thenExp) || _ifexpBranchIsNonReal(e.elseExp)) && return :(ifelse(Bool($(c)), $(a), $(b)))
+  (_ifexpBranchIsNonReal(e.thenExp) || _ifexpBranchIsNonReal(e.elseExp)) && return :(ifelse(OMBackend.CodeGeneration.boolValue($(c)), $(a), $(b)))
   #= not of array branches: Symbolics' ifelse of a Num condition takes scalars =#
   local useIfelse::Bool = !(SC.typeOf(e.thenExp) isa SC.TYPE_ARRAY) && (_dividesByVariable(e.thenExp) || _dividesByVariable(e.elseExp))
   local callsFunction::Bool = (LAZY_CALL_BRANCHES[] || IFELSE_CALL_BRANCHES[]) &&
@@ -522,16 +522,16 @@ is the arithmetic of the logical operators (`a or b` is `a + b - a * b`, `expToJ
 `ifelse` must be a `Bool`": Buildings' `noEvent(if u > 1e-6 or u < -1e-6 then ...)`, 15 models).
 """
 _noEventCondition(c::Bool)::Bool = c
-_noEventCondition(c::Number)::Bool = c > 0.5
+_noEventCondition(c::Number)::Bool = OMBackend.CodeGeneration.boolValue(c)
 _noEventCondition(c::Symbolics.Num) = _isSymbolicBool(Symbolics.unwrap(c)) ? c : c > 0.5
 _noEventCondition(c::SymbolicUtils.BasicSymbolic) = _isSymbolicBool(c) ? c : c > 0.5
 
 """
-`change(x)` of the values `curr` and `prev`: of a Boolean reference by `boolValue` (a Float64 0/1 in the state
+`change(x)` of the values `curr` and `prev`: of a Boolean by `boolValue` (a Float64 0/1 in the state
 vector, off by rounding when solved), of another by its value.
 """
 function _changedExpr(@nospecialize(x::SC.Exp), curr, prev)::Expr
-  (x isa SC.EXP_CREF && x.ty isa SC.TYPE_BOOL) || return :(($(curr)) != ($(prev)))
+  SC.typeOf(x) isa SC.TYPE_BOOL || return :(($(curr)) != ($(prev)))
   return :(OMBackend.CodeGeneration.boolValue($(curr)) != OMBackend.CodeGeneration.boolValue($(prev)))
 end
 

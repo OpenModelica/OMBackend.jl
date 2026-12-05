@@ -605,13 +605,13 @@ A call of Modelica's String with the arguments the frontend fills in, each
 lowered by `lower`: (r, significantDigits, minimumLength, leftJustified),
 (x, minimumLength, leftJustified) of an Integer, Boolean or enumeration
 value, or (r, format). Where the integrator holds the values they are
-Float64s: Integer arguments are rounded, Boolean ones compared with 0, and
+Float64s: Integer arguments are rounded, Boolean ones true above 1/2 (`boolValue`), and
 an enumeration value is its literal's name.
 """
 function modelicaStringCall(args::Vector{SimCode.Exp}, lower)::Expr
   local S = :(OMBackend.CodeGeneration.AlgorithmicCodeGeneration.modelica_String)
   local int = e -> :(round(Int, $(lower(e))))
-  local bool = e -> :($(lower(e)) != 0)
+  local bool = e -> :(OMBackend.CodeGeneration.boolValue($(lower(e))))
   local n = length(args)
   n == 4 && return Expr(:call, S, lower(args[1]), int(args[2]), int(args[3]), bool(args[4]))
   n == 2 && return Expr(:call, S, lower(args[1]), lower(args[2]))
