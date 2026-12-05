@@ -3789,99 +3789,6 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       return nothing
     end
 
-    #= The asserts of the initial equations, once after the initialization. =#
-    function checkInitialAsserts(u, p, t)
-      local du = similar(u); local a = similar(u, $nAlg)
-      equations!(du, a, u, p, t, $(NO_CROSSINGS), false)
-      $(paramLocals...)
-      @inbounds begin
-        $(initAssertBody...)
-      end
-      return nothing
-    end
-
-    #= The initial algorithms that compute parameters from parameters (`_parameterAlgorithms`), once at the start,
-       before the initial system that reads them. =#
-    function parameterAlgorithms!(u, p, t)
-      $(paramLocals...)
-      local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
-      p.checking[1] = true
-      try
-        @inbounds begin
-          $(paramAlgBody...)
-        end
-        $(paramAlgWriteBack...)
-      finally
-        p.checking[1] = false
-      end
-      return nothing
-    end
-
-    #= The initial algorithms, once at the start (asserts checked); the variables they read that the equations
-       compute, from the equations at the initial state, evaluated before the first algorithm that reads one and
-       again where an earlier algorithm's assignments reach them (`_initAlgPlan`). =#
-    function initialAlgorithms!(u, p, t)
-      local dpre0 = p.dpre[$clusterPre]
-      initialAlgorithmsPass!(u, p, t, true) || return nothing
-      #= the second pass from the same pre() as the first (its clusters' pre() set at its end) =#
-      p.dpre[$clusterPre] = dpre0
-      initialAlgorithmsPass!(u, p, t, false)
-      return nothing
-    end
-
-    #= One pass of the initial algorithms; whether an evaluation of the equations before one failed (`guarded`) =#
-    function initialAlgorithmsPass!(u, p, t, guarded::Bool)::Bool
-      $(paramLocals...)
-      #= `a` zeros: the algebraic variables an evaluation of the equations that failed did not reach =#
-      local du = similar(u); local a = zeros(eltype(u), $nAlg)
-      local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
-      local refreshFailed::Bool = false
-      p.checking[1] = true
-      try
-        @inbounds begin
-          $(initAlgCode...)
-        end
-        $(initAlgWriteBack...)
-        #= a lifted cluster's variables: their initialized values are pre() of them from here on (a friction
-           element's mode, Backward by `initial() and w_relfric < 0`; with pre() the start, Unknown, the start's
-           iteration made a clutch at a relative speed of -10 Stuck: MSL Rotational.Examples.Friction) =#
-        for _k in $clusterPre
-          p.dpre[_k] = p.d[_k]
-        end
-      finally
-        p.checking[1] = false
-      end
-      return refreshFailed
-    end
-
-    #= The starts of states and discrete variables that read a parameter, from the parameter values (an override
-       reaches them); the loops' first guesses that are starts of algebraic variables computed at the start. =#
-    function parameterStarts!(u0, p)
-      $(paramLocals...)
-      @inbounds begin
-        $(startStmts...)
-      end
-      return nothing
-    end
-
-    $(isempty(freeStartStmts) ? nothing : quote
-        #= The starts of discrete variables that read a parameter with fixed = false, from its value the
-           initialization and the initial algorithms computed (after them). =#
-        function freeParameterStarts!(p)
-          $(paramLocals...)
-          @inbounds begin
-            $(freeStartStmts...)
-          end
-          return nothing
-        end
-      end)
-
-    #= The sample() starts and intervals from the parameter values (after the initialization). =#
-    function sampleSchedule!(p)
-      $(paramLocals...)
-      $(sampleSchedule...)
-      return nothing
-    end
 
     #= The relations' crossing functions into z (and their values, in mode): only what the relations need, on p.abuf
        (the invariant values from invariants!). A model with when-equations evaluates all (their conditions read what
@@ -4037,6 +3944,114 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       end
     end
     using .ColdCode: equations!, invariants!, assertRows!, whens!
+
+    #= Code run once per simulation at LLVM level 0, after the names it reads: not split in parts, and on long
+       straight-line code LLVM's SLP vectorizer (default level) takes minutes (a parameterAlgorithms! of 40000
+       expression nodes more than 20). The parent's `using .ColdCode` names are not among `names(parent)`. =#
+    module StartCode
+      Base.Experimental.@optlevel 0
+      $(importParentNames!)(@__MODULE__, Symbol[:checkInitialAsserts, :parameterAlgorithms!, :initialAlgorithms!,
+                                                :initialAlgorithmsPass!, :parameterStarts!, :freeParameterStarts!,
+                                                :sampleSchedule!, :equations!, :invariants!, :assertRows!, :whens!])
+      using ..ColdCode: equations!, invariants!, assertRows!, whens!
+
+      #= The asserts of the initial equations, once after the initialization. =#
+      function checkInitialAsserts(u, p, t)
+        local du = similar(u); local a = similar(u, $nAlg)
+        equations!(du, a, u, p, t, $(NO_CROSSINGS), false)
+        $(paramLocals...)
+        @inbounds begin
+          $(initAssertBody...)
+        end
+        return nothing
+      end
+
+      #= The initial algorithms that compute parameters from parameters (`_parameterAlgorithms`), once at the start,
+         before the initial system that reads them. =#
+      function parameterAlgorithms!(u, p, t)
+        $(paramLocals...)
+        local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
+        p.checking[1] = true
+        try
+          @inbounds begin
+            $(paramAlgBody...)
+          end
+          $(paramAlgWriteBack...)
+        finally
+          p.checking[1] = false
+        end
+        return nothing
+      end
+
+      #= The initial algorithms, once at the start (asserts checked); the variables they read that the equations
+         compute, from the equations at the initial state, evaluated before the first algorithm that reads one and
+         again where an earlier algorithm's assignments reach them (`_initAlgPlan`). =#
+      function initialAlgorithms!(u, p, t)
+        local dpre0 = p.dpre[$clusterPre]
+        initialAlgorithmsPass!(u, p, t, true) || return nothing
+        #= the second pass from the same pre() as the first (its clusters' pre() set at its end) =#
+        p.dpre[$clusterPre] = dpre0
+        initialAlgorithmsPass!(u, p, t, false)
+        return nothing
+      end
+
+      #= One pass of the initial algorithms; whether an evaluation of the equations before one failed (`guarded`) =#
+      function initialAlgorithmsPass!(u, p, t, guarded::Bool)::Bool
+        $(paramLocals...)
+        #= `a` zeros: the algebraic variables an evaluation of the equations that failed did not reach =#
+        local du = similar(u); local a = zeros(eltype(u), $nAlg)
+        local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
+        local refreshFailed::Bool = false
+        p.checking[1] = true
+        try
+          @inbounds begin
+            $(initAlgCode...)
+          end
+          $(initAlgWriteBack...)
+          #= a lifted cluster's variables: their initialized values are pre() of them from here on (a friction
+             element's mode, Backward by `initial() and w_relfric < 0`; with pre() the start, Unknown, the start's
+             iteration made a clutch at a relative speed of -10 Stuck: MSL Rotational.Examples.Friction) =#
+          for _k in $clusterPre
+            p.dpre[_k] = p.d[_k]
+          end
+        finally
+          p.checking[1] = false
+        end
+        return refreshFailed
+      end
+
+      #= The starts of states and discrete variables that read a parameter, from the parameter values (an override
+         reaches them); the loops' first guesses that are starts of algebraic variables computed at the start. =#
+      function parameterStarts!(u0, p)
+        $(paramLocals...)
+        @inbounds begin
+          $(startStmts...)
+        end
+        return nothing
+      end
+
+      $(isempty(freeStartStmts) ? nothing : quote
+          #= The starts of discrete variables that read a parameter with fixed = false, from its value the
+             initialization and the initial algorithms computed (after them). =#
+          function freeParameterStarts!(p)
+            $(paramLocals...)
+            @inbounds begin
+              $(freeStartStmts...)
+            end
+            return nothing
+          end
+        end)
+
+      #= The sample() starts and intervals from the parameter values (after the initialization). =#
+      function sampleSchedule!(p)
+        $(paramLocals...)
+        $(sampleSchedule...)
+        return nothing
+      end
+    end
+    using .StartCode: checkInitialAsserts, parameterAlgorithms!, initialAlgorithms!, initialAlgorithmsPass!,
+                      parameterStarts!, sampleSchedule!
+    $(isempty(freeStartStmts) ? nothing : :(using .StartCode: freeParameterStarts!))
 
     const CODE = $(ErasedArrayModelCode)(equations!, whens!, crossings!, delayNow!, initialResiduals!, initialAlgorithms!,
                                          checkAsserts, replayObjects!, USES_LEFT, CROSSINGS_ONLY, $(hasTerminate),
