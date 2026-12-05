@@ -22,10 +22,13 @@ end
 
 `eq` as `u = g(...)` where it is `y = f(..., u, ...)` (either side; `f(...)` also as `homotopy`'s actual argument), `u`
 a continuous variable that `eq` reads once, at an input of `f` that an inverse annotation gives as `g`'s call. Under
-`homotopy(f(...), s)`: `u = homotopy(g(...), u + (y - s))`, `y = s` at λ = 0. `nothing` for another equation.
+`homotopy(f(...), s)`: `u = homotopy(g(...), v)`, `v` the solution of `y = s` for `u`, `s` affine in it (as the array
+path, `Domains._solveFor`). `nothing` for another equation, and for one index reduction differentiated (its derivative
+is that of `f`'s form).
 """
 function inverseCandidate(eq::IR.SCALAR_EQUATION, functions::Dict{Symbol, IR.ModelicaFunction}, variables::IR.VariableSet,
                           discretes::Set{Symbol})::Union{Nothing, InverseCandidate}
+  eq.attributes.derivative === nothing || return nothing
   for (side::IR.Expression, other::IR.Expression) in ((eq.rhs, eq.lhs), (eq.lhs, eq.rhs))
     local actual::IR.Expression = side
     local simplified::Union{Nothing, IR.Expression} = nothing
@@ -50,14 +53,30 @@ function inverseCandidate(eq::IR.SCALAR_EQUATION, functions::Dict{Symbol, IR.Mod
       (haskey(variables, u) && isContinuousVariable(variables[u], discretes)) || continue
       (readCount(actual, u) == 1 && readCount(other, u) == 0) || continue
       local call = IR.CALL(inverse.inverse, IR.Expression[k == 0 ? other : actual.arguments[k] for k in inverse.arguments],
-                           IR.T_REAL(), actual.attributes)
-      local value::IR.Expression = simplified === nothing ? call :
-        IR.CALL(:homotopy, IR.Expression[call, IR.BINARY(a, IR.ADD, IR.BINARY(other, IR.SUB, simplified, IR.T_REAL()), IR.T_REAL())],
-                IR.T_REAL(), IR.BUILTIN_CALL)
+                           g.outputs[1].ty, IR.CallAttributes(false, g.impure, g.inline))
+      local value::Union{Nothing, IR.Expression} = call
+      if simplified !== nothing
+        local v::Union{Nothing, IR.Expression} = affineSolution(other, simplified, u, functions)
+        v === nothing && continue
+        value = IR.CALL(:homotopy, IR.Expression[call, v], IR.T_REAL(), IR.BUILTIN_CALL)
+      end
       return InverseCandidate(u, IR.SCALAR_EQUATION(a, value, eq.ty, eq.source, eq.attributes))
     end
   end
   return nothing
+end
+
+"""
+    affineSolution(y, s, u, functions) -> Union{Nothing, Expression}
+
+`y = s` solved for `u` where `s` is affine in it (its coefficient free of `u`, not zero); `nothing` otherwise.
+"""
+function affineSolution(@nospecialize(y::IR.Expression), @nospecialize(s::IR.Expression), u::Symbol,
+                        functions::Dict{Symbol, IR.ModelicaFunction})::Union{Nothing, IR.Expression}
+  local eq = IR.SCALAR_EQUATION(y, s, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES)
+  local c::Union{Nothing, IR.Expression} = partialDerivative(eq, u, functions)
+  (c === nothing || readCount(c, u) > 0 || isZeroConstant(c)) && return nothing
+  return solvedValue(eq, u, foldTree(c))
 end
 
 """
@@ -87,6 +106,7 @@ function solveByInverses!(model::IR.Model)::IR.Model
     Structure(model.variables, partition, model.functions)
   catch err
     err isa NotHandled || rethrow()
+    @info "[index reduction] $(model.name): equations not solved by inverse annotations ($(sprint(showerror, err)))"
     return model
   end
   local m = PantelidesMatching(zeros(Int, length(s.variables)), zeros(Int, length(s.rows)))

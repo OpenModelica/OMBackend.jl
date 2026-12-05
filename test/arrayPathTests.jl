@@ -4971,10 +4971,11 @@ end DivideInLoop;
       :f => fn(:f, I.T_REAL(), [I.FunctionInverse(1, :g, [0, 2])]), :g => fn(:g, I.T_REAL(), I.FunctionInverse[]),
       :fv => fn(:fv, vector, [I.FunctionInverse(1, :gv, [0, 2])]), :gv => fn(:gv, vector, I.FunctionInverse[]))
     @test OMBackend.Passes.solvesByInverse(byName[:f], byName) && !OMBackend.Passes.solvesByInverse(byName[:fv], byName)
-    #= the scalar path by the inverse too (`solveByInverses!`): dp given, m = g(dp) 0.0919236 as omc; f solved for m
-       gave 0.1302 (Buildings FanCoils.FourPipe: the fan coil's air flow at fan speed 0.1 60% above omc's) =#
+    #= the scalar path by the inverse too (`solveByInverses!`): dp given, m = g(dp) as omc (0.046644 at t = 0 through the
+       homotopy, 0.0919236 at t = 1); f solved for m gave 0.1302 (Buildings FanCoils.FourPipe: the fan coil's air flow
+       at fan speed 0.1 60% above omc's). m given: the equation gives dp, f as written (4.1019 at t = 1). =#
     local inverseFlow = Modelica"""
-      model InverseFlow
+      package InverseFlow
         function f
           input Real m; input Real k; input Real mt; output Real dp;
         protected
@@ -4991,15 +4992,29 @@ end DivideInLoop;
           m := if noEvent(abs(dp) > dpt) then sign(dp)*k*sqrt(abs(dp)) else (1.40625 + (0.15625*dn^2 - 0.5625)*dn^2)*mt*dn;
           annotation(Inline = false);
         end g;
-        parameter Real k = 0.1;
-        parameter Real mt = 0.3;
-        Real dp = 1 + time;
-        Real m;
-      equation
-        dp = homotopy(f(m, k, mt), 10 * m);
+        model PressureGiven
+          parameter Real k = 0.1;
+          parameter Real mt = 0.3;
+          Real dp = 1 + time;
+          Real m;
+        equation
+          dp = homotopy(f(m, k, mt), 10 * m);
+        end PressureGiven;
+        model FlowGiven
+          parameter Real k = 0.1;
+          parameter Real mt = 0.3;
+          Real dp;
+          Real m = 0.1 * (1 + time);
+        equation
+          dp = homotopy(f(m, k, mt), 10 * m);
+        end FlowGiven;
       end InverseFlow;
     """
-    local flow = OMBackend.simulate(_translateProgram(inverseFlow, "InverseFlow"; scalarized = true); tspan = (0.0, 1.0))
-    @test _values(flow, ["m"])[1] ≈ 0.0919236 rtol = 1e-6
+    local flow = OMBackend.simulate(_translateProgram(inverseFlow, "InverseFlow.PressureGiven"; scalarized = true); tspan = (0.0, 1.0))
+    local m = OMBackend.variableValues(flow, "m")
+    @test m[1] ≈ 0.046644 rtol = 1e-5
+    @test m[end] ≈ 0.0919236 rtol = 1e-6
+    local given = OMBackend.simulate(_translateProgram(inverseFlow, "InverseFlow.FlowGiven"; scalarized = true); tspan = (0.0, 1.0))
+    @test _values(given, ["dp"])[1] ≈ 4.10185 rtol = 1e-5
   end
 end
