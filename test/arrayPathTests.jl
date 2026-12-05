@@ -1766,7 +1766,16 @@ end DivideInLoop;
        did not settle at t = 0); declined, the scalar route reads pre(c) =#
     local nwr = _arrayPathTranslate("ArrayPath.WhenEquationReadsTarget"; scalarized = false)
     @test !_arrayPathTaken(nwr)
+    @test occursin("reading the variable it assigns",
+                   get(OMBackend.ARRAY_PATH_REASONS, nwr, Dict{String, String}())["array code after index reduction"])
     @test only(_values(OMBackend.simulate(nwr; tspan = (0.0, 2.5)), ["c"])) == 3.0
+    #= the read in another branch of an if-equation than the assignment: the same loop =#
+    local nwi = _arrayPathTranslate("ArrayPath.WhenEquationReadsTargetInIf"; scalarized = false)
+    @test !_arrayPathTaken(nwi)
+    #= an algorithm reads pre(c) there: kept =#
+    local nwa = _arrayPathTranslate("ArrayPath.WhenAlgorithmReadsTarget"; scalarized = false)
+    @test _arrayPathTaken(nwa)
+    @test only(_values(OMBackend.simulate(nwa; tspan = (0.0, 2.5)), ["c"])) == 3.0
     #= a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, its body's
        sample() scheduled ("sample() in an initial algorithm" before); omc: n = 1, 2, 3 at 0, 0.25, 0.5 =#
     local nst = _arrayPathTranslate("ArrayPath.InitialSampleTick"; scalarized = false)

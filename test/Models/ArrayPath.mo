@@ -3918,6 +3918,26 @@ package ArrayPath
       c = mod(c + 1, 24);
     end when;
   end WhenEquationReadsTarget;
+  model WhenEquationReadsTargetInIf "a when-equation's if-equation, one branch assigning c, the other reading it: the loop of WhenEquationReadsTarget, declined; c = 0, 1, 0 at t = 0, 1, 2 (b alternates)"
+    discrete Real c(start = 0, fixed = true);
+    Boolean b(start = true, fixed = true);
+  equation
+    when sample(0.0, 1.0) then
+      b = not pre(b);
+      if pre(b) then
+        c = 0;
+      else
+        c = c + 1;
+      end if;
+    end when;
+  end WhenEquationReadsTargetInIf;
+  model WhenAlgorithmReadsTarget "the algorithm form of WhenEquationReadsTarget, c := mod(c + 1, 24): c from pre(c) (MLS 11.1.2), on the array path; c = 3 at t = 2.5"
+    discrete Real c(start = 0, fixed = true);
+  algorithm
+    when sample(0.0, 1.0) then
+      c := mod(c + 1, 24);
+    end when;
+  end WhenAlgorithmReadsTarget;
   model InitialSampleTick "a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, the tick at the start comes after the initialization (omc): n = 1, 2, 3 at t = 0, 0.25, 0.5"
     parameter Real period = 0.25;
     parameter Real t0(fixed = false);
