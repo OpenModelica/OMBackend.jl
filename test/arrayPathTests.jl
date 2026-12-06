@@ -1077,6 +1077,12 @@ end
     local (ssp, asp, _) = _bothWays("ArrayPath.StringPath", ["a.x", "b.x"])
     @test isapprox(asp, [exp(-0.5), exp(-0.7)]; rtol = 1e-5)
     @test maximum(abs.(ssp .- asp)) < 1e-6
+    #= an algorithm reading u[i] over a loop of its own i: its trigger the change of each element u[i] may read; it was
+       "change of if i == 1 then u[1] else u[2]" (i's last value). Against the exact values: the frontend-scalarized
+       route gives x = 2, y = 3 =#
+    local ceName::String = _arrayPathTranslate("ArrayPath.ChangeOfElement"; scalarized = false)
+    @test _arrayPathTaken(ceName)
+    @test isapprox(_values(OMBackend.simulate(ceName; tspan = (0.0, 1.0)), ["x", "y"]), [4.0, 5.0]; atol = 1e-6)
     #= components that hold external objects are not rolled into arrays: rolled, the array form refused the array of
        their objects and the model left the array code =#
     local (sr, ar, _) = _bothWays("ArrayPath.RolledTables", ["a.x", "b.x"])

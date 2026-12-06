@@ -3096,6 +3096,24 @@ package ArrayPath
     StringPathPart b(c = 0.7, filNam = Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Utilities/Examples_readRealParameters.txt"));
   end StringPath;
 
+  model ChangeOfElement "an algorithm summing u[i] over a loop of its own i (Buildings' TrueArrayConditional): its trigger change(u[i]), an Integer expression of i's last value; y = u[1] + u[2], 3 then 5"
+    Integer u[2];
+    Integer i;
+    Integer y;
+    Real x(start = 0.0, fixed = true);
+  equation
+    u[1] = if time < 0.5 then 1 else 3;
+    u[2] = 2;
+    der(x) = y;
+  algorithm
+    y := 0;
+    i := 1;
+    while i <= 2 loop
+      y := y + u[i];
+      i := i + 1;
+    end while;
+  end ChangeOfElement;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;
