@@ -693,6 +693,12 @@ function _evalInt(g::Gen, x::IR, d::Matrix{Int}, col::Int)::Int
   elseif x isa Slot
     return d[x.k, col]
   elseif x isa Op
+    #= an element of a literal index vector (`u[{1, 3}[\$i1]]`, a selection) =#
+    if x.op == :index && x.args[1] isa Lit && x.args[1].v isa AbstractArray{<:Integer}
+      local picked = x.args[1].v[(_evalInt(g, y, d, col) for y in x.args[2:end])...]
+      picked isa Integer || ns("subscript")
+      return Int(picked)
+    end
     local a = [_evalInt(g, y, d, col) for y in x.args]
     x.op == :+ && return a[1] + a[2]
     x.op == :- && return a[1] - a[2]

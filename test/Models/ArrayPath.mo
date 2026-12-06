@@ -3007,6 +3007,21 @@ package ArrayPath
     der(x) = -h * x / 2000;
   end SumOfElements;
 
+  model VectorPick "elements of selections u[{1, 3}] and u[2:3] (Buildings' CDL vector filters, u[mskId]): x = {exp(-t), exp(-3 t)}, v = {exp(-2 t), exp(-3 t)}"
+    parameter Boolean msk[3] = {true, false, true};
+    parameter Integer idx[2] = Modelica.Math.BooleanVectors.index(msk);
+    Real u[3] = {1.0, 2.0, 3.0};
+    Real y[2];
+    Real w[2];
+    Real x[2](each start = 1.0, each fixed = true);
+    Real v[2](each start = 1.0, each fixed = true);
+  equation
+    y = u[idx];
+    w = u[2:3];
+    der(x) = -y .* x;
+    der(v) = -w .* v;
+  end VectorPick;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;

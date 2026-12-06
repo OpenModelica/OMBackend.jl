@@ -910,10 +910,11 @@ record's array field the value indexed.
 function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   any((s::SC.Exp) -> s isa SC.WHOLE_DIMENSION || s isa SC.RANGE, e.subs) && ns("a slice of $(_str(e))")
   local base::SC.Exp = e.exp
-  #= an element of an element (`{{1.0, 2.0}, {3.0, 4.0}}[\$i1][\$i2]`, a matrix modifier over a component array): the
-     element at both subscripts =#
-  if base isa SC.ASUB && !any((s::SC.Exp) -> s isa SC.WHOLE_DIMENSION || s isa SC.RANGE, base.subs)
-    return _subscriptedIRx(g, SC.ASUB(base.exp, SC.Exp[base.subs; e.subs]), ctx)
+  #= an element of an element (`{{1.0, 2.0}, {3.0, 4.0}}[\$i1][\$i2]`, a matrix modifier over a component array) or of a
+     selection (`u[{1, 3}][\$i1]`, `u[2:3][\$i1]`): the element at the subscripts composed =#
+  if base isa SC.ASUB
+    local composed::Union{Nothing, Vector{SC.Exp}} = _composedSubscripts(base.subs, e.subs)
+    composed === nothing || return _subscriptedIRx(g, SC.ASUB(base.exp, composed), ctx)
   end
   #= an array literal at a literal first subscript: that element, at the subscripts left (`{X[1], X[2]}[1][2]`, the
      rows of a matrix variable written out: MSL Fluid's `mediums.state.X`, "partial subscripts on ...") =#
@@ -1148,6 +1149,32 @@ function _structuralInt(g::Gen, e::SC.Exp, ctx::Ctx)::Int
   local value = _evalStatic(g, x, Matrix{Int}(undef, 0, 0), 0)
   value isa Integer || ns("no Integer value: $(_str(e))")
   return Int(value)
+end
+
+"""
+The subscripts of `x[inner][outer]` as one subscript list: each selecting subscript of `inner` (a vector `{1, 3}`, a
+range `a:b`, `:`) at the next of `outer`, the scalar ones as they are, then the rest of `outer`. Nothing if `outer` has
+fewer subscripts than `inner` selects.
+"""
+function _composedSubscripts(inner::Vector{SC.Exp}, outer::Vector{SC.Exp})::Union{Nothing, Vector{SC.Exp}}
+  local result::Vector{SC.Exp} = SC.Exp[]
+  local j::Int = 0
+  for s in inner
+    if s isa SC.WHOLE_DIMENSION || s isa SC.RANGE || _expType(s) isa SC.TYPE_ARRAY
+      j += 1
+      j > length(outer) && return nothing
+      local t::SC.Exp = outer[j]
+      push!(result, s isa SC.WHOLE_DIMENSION ? t :
+                    s isa SC.RANGE ? SC.BINARY(s.start, SC.OP_ADD,
+                                               SC.BINARY(SC.BINARY(t, SC.OP_SUB, SC.ICONST(1)), SC.OP_MUL,
+                                                         something(s.step, SC.ICONST(1)))) :
+                    SC.ASUB(s, SC.Exp[t]))
+    else
+      push!(result, s)
+    end
+  end
+  append!(result, outer[(j + 1):end])
+  return result
 end
 
 """

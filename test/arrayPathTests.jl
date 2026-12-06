@@ -1043,7 +1043,7 @@ end
     @test maximum(abs.(sv .- av)) < 1e-6
   end
 
-  @testset "Elements of built-ins: diagonal(v)[i, j], fill(x, n)[i]" begin
+  @testset "Elements of built-ins and selections: diagonal(v)[i, j], fill(x, n)[i], u[{1, 3}]" begin
     #= they were "an element of diagonal({1.0, 1.0} * R)", "an element of fill(x[1], 3)" =#
     local (sd, ad, _) = _bothWays("ArrayPath.DiagonalFill", ["x[1]", "x[2]", "z[3]"])
     @test isapprox(ad, fill(exp(-2), 3); rtol = 1e-5)
@@ -1052,6 +1052,10 @@ end
     local (ss, as, _) = _bothWays("ArrayPath.SumOfElements", ["h", "x"])
     @test as[1] ≈ 1989.0
     @test maximum(abs.(ss .- as) ./ abs.(as)) < 1e-6
+    #= an element of a selection by an index vector: it was "expression ARRAY_EXP: {1, 3}" =#
+    local (sv, av, _) = _bothWays("ArrayPath.VectorPick", ["x[1]", "x[2]", "v[1]", "v[2]"])
+    @test isapprox(av, exp.(-[1.0, 3.0, 2.0, 3.0]); rtol = 1e-5)
+    @test maximum(abs.(sv .- av)) < 1e-6
     #= components that hold external objects are not rolled into arrays: rolled, the array form refused the array of
        their objects and the model left the array code =#
     local (sr, ar, _) = _bothWays("ArrayPath.RolledTables", ["a.x", "b.x"])
