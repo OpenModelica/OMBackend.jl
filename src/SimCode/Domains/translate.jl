@@ -969,6 +969,10 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
       if i isa Lit && j isa Lit && i.v isa Integer && j.v isa Integer
         return i.v == j.v ? _elementIRx(g, base.args[1], Int[i.v], ctx) : zero
       end
+      #= of a vector variable: its element i, read directly =#
+      local v::SC.Exp = base.args[1]
+      (v isa SC.EXP_CREF && isempty(v.cref.subs)) &&
+        return Op(:if, IR[Op(:(==), IR[i, j]), _subscriptedIRx(g, SC.ASUB(v, SC.Exp[e.subs[1]]), ctx), zero])
       local n::Int = _knownDims(_expType(base.args[1]), "an element of $(_str(base))")[1]
       local diag::IR = Op(:vect, IR[_elementIRx(g, base.args[1], Int[k], ctx) for k in 1:n])
       return Op(:if, IR[Op(:(==), IR[i, j]), Op(:index, IR[diag, i]), zero])
@@ -1500,10 +1504,19 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
        (`sum(Xi_instream .+ {dXiAct})`, Buildings' humidifiers) its elements (`_elementIRx`) folded =#
     local fold::Symbol = fname == "sum" ? :+ : fname == "product" ? :* : Symbol(fname)
     local elements::Vector{SC.Exp} = _literalElements!(SC.Exp[], args[1])
-    (args[1] isa SC.ARRAY_EXP && !isempty(elements)) &&
+    (args[1] isa SC.ARRAY_EXP && !isempty(elements) && !any((x::SC.Exp) -> _expType(x) isa SC.TYPE_ARRAY, elements)) &&
       return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, x, ctx) for x in elements])
-    local dims::Vector{Int} = _knownDims(_expType(args[1]), "$(fname) of $(_str(args[1]))")
+    local argType::SC.SType = _expType(args[1])
+    local dims::Vector{Int} = _knownDims(argType, "$(fname) of $(_str(args[1]))")
+    #= of an empty array: sum 0, product 1 (min and max have no value) =#
+    if prod(dims) == 0 && fname in ("sum", "product")
+      local integer::Bool = argType isa SC.TYPE_ARRAY && argType.elementType isa SC.TYPE_INTEGER
+      return Lit(fname == "sum" ? (integer ? 0 : 0.0) : (integer ? 1 : 1.0))
+    end
     (0 < prod(dims) <= Passes.MAX_ELEMENT_TERMS) || ns("$(fname) of $(_str(args[1]))")
+    #= an element is the argument indexed: an impure call in it would be called once per element =#
+    SC.anyExp((x::SC.Exp) -> x isa SC.CALL && x.kind == SC.CALL_IMPURE_FUNCTION, args[1]) &&
+      ns("$(fname) of an impure call's result: $(_str(args[1]))")
     local terms::Vector{IR} = IR[_elementIRx(g, args[1], collect(Int, t), ctx) for t in Iterators.product((1:d for d in dims)...)]
     return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), terms)
   elseif fname == "String"
