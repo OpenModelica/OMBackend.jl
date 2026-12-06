@@ -695,9 +695,10 @@ function _evalInt(g::Gen, x::IR, d::Matrix{Int}, col::Int)::Int
   elseif x isa Op
     #= an element of a literal index vector (`u[{1, 3}[\$i1]]`, a selection) =#
     if x.op == :index && x.args[1] isa Lit && x.args[1].v isa AbstractArray{<:Integer}
-      local picked = x.args[1].v[(_evalInt(g, y, d, col) for y in x.args[2:end])...]
-      picked isa Integer || ns("subscript")
-      return Int(picked)
+      local values = x.args[1].v
+      local ks::Vector{Int} = Int[_evalInt(g, y, d, col) for y in x.args[2:end]]
+      (length(ks) == ndims(values) && checkbounds(Bool, values, ks...)) || ns("subscript out of range")
+      return Int(values[ks...])
     end
     local a = [_evalInt(g, y, d, col) for y in x.args]
     x.op == :+ && return a[1] + a[2]
@@ -950,6 +951,16 @@ function _assignedIn!(names::Set{String}, stmts::Vector{Stmt}, inWhens::Bool)::N
     (st isa SFor || st isa SWhile) && _assignedIn!(names, st.body, inWhens)
   end
   return nothing
+end
+
+"The targets of the assignments in `stmts` (nested ones too, not in when-statements), into `targets`."
+function _assignedTargets!(targets::Vector{Ref}, stmts::Vector{Stmt})::Vector{Ref}
+  for st::Stmt in stmts
+    st isa SAssign && push!(targets, st.target)
+    st isa SIf && foreach((b::Tuple{IR, Vector{Stmt}}) -> _assignedTargets!(targets, b[2]), st.branches)
+    (st isa SFor || st isa SWhile) && _assignedTargets!(targets, st.body)
+  end
+  return targets
 end
 
 """
@@ -1639,7 +1650,8 @@ function _evalIntEnv(g::Gen, x::IR, env::Dict{Int, Int}, d::Matrix{Int}, col::In
   x isa Slot && x.k < 0 && return get(env, x.k) do
     ns("subscript with a loop variable outside its loop")
   end
-  x isa Op && return _evalInt(g, Op(x.op, IR[Lit(_evalIntEnv(g, a, env, d, col)) for a in x.args]), d, col)
+  x isa Op && return _evalInt(g, Op(x.op, IR[(a isa Lit && a.v isa AbstractArray) ? a : Lit(_evalIntEnv(g, a, env, d, col))
+                                             for a in x.args]), d, col)
   return _evalInt(g, x, d, col)
 end
 

@@ -3022,6 +3022,25 @@ package ArrayPath
     der(v) = -w .* v;
   end VectorPick;
 
+  model SampledTransition "a state graph whose rolled transitions fire on a sample() and on a time step (Buildings' Battery): the lifted cluster assigns enableFire[2] alone; x = 0.2 (on from 0.1 to 0.3)"
+    Modelica.StateGraph.InitialStep off(nIn = 1, nOut = 1);
+    Modelica.StateGraph.TransitionWithSignal toOn;
+    Modelica.StateGraph.Step on(nIn = 1, nOut = 1);
+    Modelica.StateGraph.TransitionWithSignal toOff;
+    inner Modelica.StateGraph.StateGraphRoot stateGraphRoot;
+    Modelica.Blocks.Sources.SampleTrigger c1(period = 1.0, startTime = 0.1);
+    Modelica.Blocks.Sources.BooleanStep c2(startTime = 0.3);
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = if on.active then 1.0 else 0.0;
+    connect(c1.y, toOn.condition);
+    connect(c2.y, toOff.condition);
+    connect(off.outPort[1], toOn.inPort);
+    connect(toOn.outPort, on.inPort[1]);
+    connect(on.outPort[1], toOff.inPort);
+    connect(toOff.outPort, off.inPort[1]);
+  end SampledTransition;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;
