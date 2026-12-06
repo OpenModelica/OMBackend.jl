@@ -130,8 +130,9 @@ function domainPasses!(g::Gen)::Gen
      computed by equations: unknowns of the system, kept in the discrete buffer (they change only at events: their
      relations are fixed between events). =#
   #= an element a lifted cluster assigns at literal subscripts (`enableFire[2]` of a rolled component array, in its
-     when-equation and its initial arm): that element alone; the others stay computed by equations. Another when (an
-     algorithm's: its whole array is its output, MLS 11.1.2) or initial algorithm takes the variable. =#
+     when-equation and its initial arm): that element alone; the others stay computed by equations. A variable another
+     when assigns (an algorithm's: its whole array is its output, MLS 11.1.2; when-equations are not told apart from
+     them here) is taken whole, also where an initial algorithm assigns it. =#
   local literal::Function = (t::Ref) -> !isempty(t.subs) && length(t.subs) == length(g.vars[t.name].dims) &&
                                         all((s::IR) -> s isa Lit && s.v isa Integer, t.subs)
   local byElement::Set{String} = Set{String}()
