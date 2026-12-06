@@ -207,42 +207,31 @@ end
     BackendMode
 
 How a scalar model is built: the keyword `mode` of [`translate`](@ref), [`simulate`](@ref) and [`resimulate`](@ref)
-(`DEFAULT_BACKEND_MODE[]` when not given). [`IMTK_MODE`](@ref) (the default) or [`MTK_MODE`](@ref). A model the
-arrays-kept path translated runs its own code in either mode.
+(`DEFAULT_BACKEND_MODE[]` when not given). One mode, [`MTK_MODE`](@ref). A model the arrays-kept path translated runs
+its own code.
 """
 @enum BackendMode begin
   MTK_MODE = 3
-  IMTK_MODE = 5
 end
-
-"""
-    IMTK_MODE
-
-The default [`BackendMode`](@ref): the backend builds the ModelingToolkit system, simplifies it and builds the problem
-at translate time, and caches the build (CodeGeneration/IMTKGen.jl). A simulate remakes the cached problem. The mode
-of tunable parameters: [`withTunableParameters`](@ref), and `parameters` of [`simulate`](@ref) and
-[`resimulate`](@ref).
-"""
-IMTK_MODE
 
 """
     MTK_MODE
 
-A [`BackendMode`](@ref): the generated module is evaluated, its system simplified and its problem built at the first
-simulate. No tunable parameters.
+The [`BackendMode`](@ref): the backend builds the ModelingToolkit system, simplifies it and builds the problem at
+translate time, and caches the build (CodeGeneration/IMTKGen.jl). A simulate remakes the cached problem. Tunable
+parameters: [`withTunableParameters`](@ref), and `parameters` of [`simulate`](@ref) and [`resimulate`](@ref).
 """
 MTK_MODE
 
 """
-Runtime-toggleable default backend mode used by `OM.translate` / `OM.simulate`
-and `OMBackend.translate` / `OMBackend.simulate`. Defaults to `IMTK_MODE`
-(cached build fast path). Flip to revert to the lazy-build MTK path:
+    IMTK_MODE
 
-    OMBackend.DEFAULT_BACKEND_MODE[] = OMBackend.MTK_MODE
-
-Read at each call site, so changes take effect immediately without restarting Julia.
+Deprecated: the same as [`MTK_MODE`](@ref), the one mode.
 """
-const DEFAULT_BACKEND_MODE = Ref{BackendMode}(IMTK_MODE)
+const IMTK_MODE = MTK_MODE
+
+"The backend mode `OM.translate` / `OM.simulate` and `OMBackend.translate` / `OMBackend.simulate` take when not given."
+const DEFAULT_BACKEND_MODE = Ref{BackendMode}(MTK_MODE)
 
 """
   MTK Models that have been compiled one time.
@@ -379,6 +368,7 @@ function clearCaches!(; models::Bool=true,
                       empty!(COMPILED_MODELS_MTK);
                       empty!(IMTKGen.BUILT); empty!(IMTKGen.BUILT_AT_SIMULATE); empty!(IMTKGen.BUILT_HASH);
                       empty!(IMTKGen.REDUCED_SYSTEMS); empty!(IMTKGen.PRISTINE_P);
+                      empty!(IMTKGen.TUNABLE_SETS); empty!(IMTKGen.BUILD_ERRORS);
                       empty!(CodeGeneration.DAE_REINIT);
                       empty!(Runtime.RECOMPILED_MODES);
                       empty!(ARRAY_MODULES);
@@ -463,12 +453,7 @@ function generateTargetCode(model::OMJLIR.Model; mode::BackendMode,
     @BACKEND_PERFLOG "[backendAPI] solveByInverses" Passes.IndexReduction.solveByInverses!(model)
   local simCode = mtkSimCode(model; eliminateNonDynamic, observedFilter)
   _checkSimCodeBeforeCodegen(simCode, checkSimCode)
-  local genCode = if mode == IMTK_MODE
-    @BACKEND_PERFLOG "[backendAPI] generateIMTKTargetCode" generateIMTKTargetCode(simCode)
-  else
-    @BACKEND_PERFLOG "[backendAPI] generateMTKTargetCode" generateMTKTargetCode(simCode)
-  end
-  return _translationResult(genCode)
+  return _translationResult(@BACKEND_PERFLOG "[backendAPI] generateIMTKTargetCode" generateIMTKTargetCode(simCode))
 end
 
 """
@@ -927,7 +912,7 @@ _calls(ex::Expr, f::Function)::Bool =
 """
     mtkSimCode(model; eliminateNonDynamic = nothing, observedFilter = nothing) -> SimCode.SIM_CODE
 
-The simulation code the MTK and IMTK paths generate code from: the OMJLIR model `model` through
+The simulation code MTK mode generates code from: the OMJLIR model `model` through
 the SimCode passes (SimCode.simulationCode), renamed to the generated code's identifiers
 (SimCode.codeView). A translate's, and that of a model recompiled during its simulation
 (Runtime.translateToSimCode).
@@ -969,39 +954,8 @@ end
 const LAST_SIM_CODE = Ref{Any}(nothing)
 
 """
-`generateMTKTargetCode(simCode::SimCode.SIM_CODE)`
-  Generates code interfacing ModelingToolkit.jl
-  The resulting code is saved in a table which contains functions that were simulated
-  this session. Returns the generated modelName and corresponding generated code
-"""
-function generateMTKTargetCode(simCode::SimCode.SIM_CODE)::Tuple{String, Expr}
-  LAST_SIM_CODE[] = simCode
-  #= Target code =#
-  (modelName::String, modelCode::Expr) = CodeGeneration.generateMTKCode(simCode)
-  #= An IMTK build of this model from an earlier translate is not this one. =#
-  IMTKGen.forgetBuild(canonicalName(modelName))
-  local codeHash = hash(modelCode)
-  @info "[MTK GEN] generated target code" model=modelName codeHash=codeHash
-  if haskey(COMPILED_MODELS_MTK, modelName)
-    #= Compare hash instead of full Expr tree to reduce compile-time overhead. =#
-    local previousHash = COMPILED_MODELS_MTK[modelName][3]
-    local changeDetected = previousHash != codeHash
-    COMPILED_MODELS_MTK[modelName] = (modelCode, changeDetected, codeHash)
-  else
-    #= If the module already exists from a previous compilation (e.g. after
-       clearCaches!), mark as needing re-eval so simulate picks up the
-       new code instead of reusing the stale module. =#
-    local moduleAlreadyExists = _modelDefined(Symbol(modelName))
-    COMPILED_MODELS_MTK[modelName] = (modelCode, moduleAlreadyExists, codeHash)
-  end
-  Cache.store!(canonicalName(modelName), () -> modelCode)
-  return (modelName, modelCode)
-end
-
-"""
-`generateIMTKTargetCode(simCode)` — like `generateMTKTargetCode`, but via
-`IMTKGen.generateIMTKCode`, which also builds + structurally simplifies the
-System in the backend and dumps it. Caches into `COMPILED_MODELS_MTK`.
+`generateIMTKTargetCode(simCode)`: the ModelingToolkit code of `simCode` (`IMTKGen.generateIMTKCode`), its system
+built and structurally simplified in the backend and the build cached. Caches the code into `COMPILED_MODELS_MTK`.
 """
 function generateIMTKTargetCode(simCode::SimCode.SIM_CODE)::Tuple{String, Expr}
   LAST_SIM_CODE[] = simCode
@@ -1119,8 +1073,8 @@ Simulate the translated model `modelName` (either name form, [`canonicalName`](@
 (an OrdinaryDiffEq algorithm, `Tsit5()`; [`defaultSolver`](@ref)). `mode` is a [`BackendMode`](@ref).
 `overwriteCache` rebuilds the problem. A run from another start time than the build's (`translate` builds at 0)
 builds at `tspan[1]` once; the next run from there reuses that build. `parameters` (name => value) sets parameters for this run: any parameter of a
-model the arrays-kept path translated, the parameters kept tunable at translate time ([`withTunableParameters`](@ref),
-[`IMTK_MODE`](@ref) only) of another. The other keyword arguments go to `solve`. A violated
+model the arrays-kept path translated, the parameters kept tunable at translate time ([`withTunableParameters`](@ref))
+of another. A build that failed at translate throws its error; it is not built again. The other keyword arguments go to `solve`. A violated
 `assert` throws [`ModelicaAssertionError`](@ref).
 
 ```julia
@@ -1134,66 +1088,26 @@ function simulate(modelName::String;
                   overwriteCache::Bool = false,
                   kwargs...)
   modelName = canonicalName(modelName)
-  local modelCode::Expr
-  #= A model translated by arrayPreserveDE runs its own module, whatever the mode. =#
+  #= A model translated by arrayPreserveDE runs its own module. =#
   modelName in ARRAY_PRESERVE_DE_MODELS && return _simulateArrayPreserveDE(modelName, tspan, solver, overwriteCache; kwargs...)
-  #= `parameters` (tunable parameter values for this run) is handled by the
-     IMTK path only; elsewhere it would reach `solve` as an unknown keyword. =#
-  haskey(kwargs, :parameters) && mode != IMTK_MODE &&
-    error("simulate: `parameters` needs IMTK mode (the default), got $(mode)")
-  if mode == MTK_MODE
-    #= This does a redundant string conversion for now due to modeling toolkit being as is...=#
-    #= An uncompiled model is an error here (it went on to an UndefVarError of modelCode). =#
-    modelCode = getCompiledModel(modelName)
-    try
-      #= Only re-eval if the module does not exist yet or the code changed =#
-      local needsEval = overwriteCache || !_modelDefined(Symbol(modelName)) || modelWasCompiledAgain(modelName)
-      if needsEval
-        #= the replaced module's build and external objects go with it =#
-        IMTKGen.forgetBuild(modelName)
-        @eval $modelCode
-      else
-        CodeGeneration.registerModelFunctions!(_modelModule(Symbol(modelName)))
-      end
-      #= Run in latest world age to see the just-eval'd module. Push the
-         translate-time run dir on the log stack so any dumps emitted during
-         structural_simplify / buildDirectRHSProblem / _solveDAEInitialization!
-         land in the per-model directory instead of the session root. =#
-      local _runDir = get(MODEL_RUN_DIRS, modelName, nothing)
-      local _doSim = () -> Base.invokelatest() do
-        local mod = getfield(OMBackend, Symbol(modelName))
-        mod.simulate(tspan, solver; kwargs...)
-      end
-      _runDir === nothing ? _doSim() : withLogRunDir(_doSim, _runDir)
-    catch err
-      err isa CodeGeneration.ModelicaAssertionError ||
-        @error "Interactive evaluation failed" exception_type=typeof(err) mode=mode model=modelName
-      rethrow(err)
+  #= overwriteCache forces a fresh build: bypass the codeHash reuse check so the cached problem is rebuilt (not just
+     remade) before simulate, at the run's start time (no second build there). A failed rebuild is the simulate's
+     error (simulateIMTK). =#
+  if overwriteCache
+    IMTKGen.withBuildStart(tspan[1]) do
+      IMTKGen._buildAndCache(modelName, getCompiledModel(modelName); overwriteCache = true)
     end
-  elseif mode == IMTK_MODE
-    #= overwriteCache forces a fresh build: bypass the codeHash reuse check so the
-       cached problem is rebuilt (not just remade) before simulate. A failed
-       rebuild warns and forgets the cached build; simulateIMTK then falls back
-       to the module's own simulate. Built at the run's start time: no second build there. =#
-    if overwriteCache
-      IMTKGen.withBuildStart(tspan[1]) do
-        IMTKGen._buildAndCache(modelName, getCompiledModel(modelName); overwriteCache = true)
-      end
-    end
-    #= Reuse the build cached in the backend at translate time (no
-       structural_simplify re-run); simulateIMTK falls back to module simulate. =#
-    local _runDir = get(MODEL_RUN_DIRS, modelName, nothing)
-    local _doSim = () -> IMTKGen.simulateIMTK(modelName, tspan, solver; kwargs...)
-    try
-      return _runDir === nothing ? _doSim() : withLogRunDir(_doSim, _runDir)
-    catch err
-      #= A violated assert is the model's result, not a failure of the tool. =#
-      err isa CodeGeneration.ModelicaAssertionError ||
-        @error "iMTK simulate failed" exception_type=typeof(err) mode=mode model=modelName
-      rethrow(err)
-    end
-  else
-    error("Unsupported mode: $(mode)")
+  end
+  #= the build cached at translate time (no structural_simplify re-run) =#
+  local _runDir = get(MODEL_RUN_DIRS, modelName, nothing)
+  local _doSim = () -> IMTKGen.simulateIMTK(modelName, tspan, solver; kwargs...)
+  try
+    return _runDir === nothing ? _doSim() : withLogRunDir(_doSim, _runDir)
+  catch err
+    #= A violated assert is the model's result, not a failure of the tool. =#
+    err isa CodeGeneration.ModelicaAssertionError ||
+      @error "MTK simulate failed" exception_type=typeof(err) mode=mode model=modelName
+    rethrow(err)
   end
 end
 

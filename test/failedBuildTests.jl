@@ -1,6 +1,6 @@
 #= A failed build freed its external objects (forgetBuild) while its module stayed evaluated: the module's own simulate
    read the freed table ("... was freed with the build it belonged to") instead of failing on the build's error (MSL
-   FullRobot with an observed filter). The module of a failed build is evaluated again at its simulate
+   FullRobot with an observed filter). The simulate throws the build's error; the model is not built a second time
    (Models/FailedBuild.mo). =#
 using Test
 import OMBackend
@@ -22,4 +22,6 @@ import OMFrontend
   local msg::String = err === nothing ? "" : sprint(showerror, err)
   @test occursin("DAE init", msg)
   @test !occursin("freed", msg)
+  #= the error of the build at translate, not one of a second build by the module's simulate =#
+  @test err === get(OMBackend.IMTKGen.BUILD_ERRORS, OMBackend.canonicalName("FailedBuild.TableAtFailedBuild"), nothing)
 end

@@ -14,8 +14,8 @@ Nothing is exported: call them as `OMBackend.name`. Every other name is internal
 ```@docs
 OMBackend.translate
 OMBackend.BackendMode
-OMBackend.IMTK_MODE
 OMBackend.MTK_MODE
+OMBackend.IMTK_MODE
 OMBackend.EliminationOptions
 OMBackend.explainIndexReduction
 OMBackend.scalarizedFallbackReason
