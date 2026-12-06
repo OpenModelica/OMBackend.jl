@@ -3041,6 +3041,22 @@ package ArrayPath
     connect(toOff.outPort, off.inPort[1]);
   end SampledTransition;
 
+  model StepArray "an array of state graph steps, `initial equation active = false` per element (Buildings' DHC StageIndex): pre(newActive[k]) = false; x = 0.2 (s[2] active from 0.4 to 0.6)"
+    Modelica.StateGraph.InitialStep s0(nIn = 1, nOut = 1);
+    Modelica.StateGraph.Step s[2](each nIn = 1, each nOut = 1);
+    Modelica.StateGraph.Transition t[3](each enableTimer = true, each waitTime = 0.2);
+    inner Modelica.StateGraph.StateGraphRoot stateGraphRoot;
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = if s[2].active then 1.0 else 0.0;
+    connect(s0.outPort[1], t[1].inPort);
+    connect(t[1].outPort, s[1].inPort[1]);
+    connect(s[1].outPort[1], t[2].inPort);
+    connect(t[2].outPort, s[2].inPort[1]);
+    connect(s[2].outPort[1], t[3].inPort);
+    connect(t[3].outPort, s0.inPort[1]);
+  end StepArray;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;

@@ -1061,6 +1061,11 @@ end
     local (sst, ast, _) = _bothWays("ArrayPath.SampledTransition", ["x"])
     @test ast[1] ≈ 0.2 atol = 1e-6
     @test abs(sst[1] - ast[1]) < 1e-6
+    #= an initial equation on an element an equation computes (`s[k].active = false`): pre() of what it reads; as an
+       assignment it took the element out of the unknowns, "77 equations for 75 unknowns" =#
+    local (ssa, asa, _) = _bothWays("ArrayPath.StepArray", ["x"])
+    @test asa[1] ≈ 0.2 atol = 1e-6
+    @test abs(ssa[1] - asa[1]) < 1e-6
     #= components that hold external objects are not rolled into arrays: rolled, the array form refused the array of
        their objects and the model left the array code =#
     local (sr, ar, _) = _bothWays("ArrayPath.RolledTables", ["a.x", "b.x"])

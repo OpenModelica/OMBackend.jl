@@ -2877,7 +2877,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local clusterPre::Vector{Int} = Int[]
   for nm::String in sort!(collect(intersect(clusterNames, initAlgOuts)))
     g.vars[nm].kind == :discrete || continue
-    append!(clusterPre, (g.vars[nm].offset + 1):(g.vars[nm].offset + prod(g.vars[nm].dims; init = 1)))
+    #= not an element equations compute (the cluster assigns another element of the array) =#
+    append!(clusterPre, k for k in (g.vars[nm].offset + 1):(g.vars[nm].offset + prod(g.vars[nm].dims; init = 1))
+                        if !haskey(g.discUnknown, k))
   end
   g.relBase = 0; g.relCount = 0
   #= the initial algorithms in their order: those that compute parameters from parameters before the initial system

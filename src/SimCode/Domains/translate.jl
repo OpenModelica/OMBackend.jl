@@ -1937,6 +1937,7 @@ and one equal to several such, as it is.
 """
 function _throughDefinitions(g::Gen, lhs::IR)::IR
   local discrete::Function = (x::IR) -> x isa Ref && !x.der && isempty(x.subs) && g.vars[x.name].kind == :discrete
+  (lhs isa Ref && !isempty(lhs.subs)) && return _elementThroughDefinitions(g, lhs)
   (discrete(lhs) && !_whenAssigned(g, (lhs::Ref).name)) || return lhs
   local equal::Set{String} = Set{String}([lhs.name])
   local pres::Vector{Pre} = Pre[]
@@ -1967,6 +1968,61 @@ function _throughDefinitions(g::Gen, lhs::IR)::IR
   (length(pres) == 1 && isempty(assigned)) && return pres[1]
   (isempty(pres) && length(assigned) == 1) && return assigned[1]
   return lhs
+end
+
+"""
+`_throughDefinitions` of an element at literal subscripts (an array of MSL StateGraph steps, `sta[2].active = false`):
+through the equations at that element, rolled ones at their instance there (`localActive[\$i1] = active[\$i1]`,
+`localActive[\$i1] = pre(newActive[\$i1])`), pre() of the element they give. Of a variable a when-equation assigns, and
+another left side, as it is.
+"""
+function _elementThroughDefinitions(g::Gen, lhs::Ref)::IR
+  local element::Function = (x::IR) -> x isa Ref && !x.der && !isempty(x.subs) && g.vars[x.name].kind == :discrete &&
+                                       all((s::IR) -> s isa Lit && s.v isa Integer, x.subs)
+  (element(lhs) && !_whenAssigned(g, lhs.name)) || return lhs
+  local equal::Set{String} = Set{String}([irKey(lhs)])
+  local names::Set{String} = Set{String}([lhs.name])
+  local pres::Vector{Pre} = Pre[]
+  local grew::Bool = true
+  while grew
+    grew = false
+    for c::EqClass in g.classes, (a::IR, b::IR) in ((c.lhs, c.rhs), (c.rhs, c.lhs))
+      (a isa Ref && a.name in names) || continue
+      for j in 1:max(1, size(c.domain, 2))
+        local ai::Union{Nothing, IR} = _atInstance(a, c, j)
+        (ai !== nothing && element(ai) && irKey(ai) in equal) || continue
+        local bi::Union{Nothing, IR} = _atInstance(b, c, j)
+        if bi isa Pre && element(bi.ref)
+          any((q::Pre) -> irKey(q.ref) == irKey(bi.ref), pres) || push!(pres, bi)
+        elseif bi !== nothing && element(bi) && !(irKey(bi) in equal)
+          _whenAssigned(g, (bi::Ref).name) && return lhs
+          push!(equal, irKey(bi)); push!(names, bi.name)
+          grew = true
+        end
+      end
+    end
+  end
+  return length(pres) == 1 ? pres[1] : lhs
+end
+
+"""
+A reference or pre() of one at the instance `j` of the class `c`: its subscripts literals, slots their values there;
+nothing for another subscript.
+"""
+function _atInstance(x::IR, c::EqClass, j::Int)::Union{Nothing, IR}
+  x isa Pre && return (local r = _atInstance(x.ref, c, j); r isa Ref ? Pre(r) : nothing)
+  (x isa Ref && !x.der) || return nothing
+  local subs::Vector{IR} = IR[]
+  for s::IR in x.subs
+    if s isa Lit && s.v isa Integer
+      push!(subs, s)
+    elseif s isa Slot && 1 <= s.k <= c.nslots
+      push!(subs, Lit(c.domain[s.k, j]))
+    else
+      return nothing
+    end
+  end
+  return Ref(x.name, subs, false)
 end
 
 """
