@@ -961,12 +961,10 @@ function generateIMTKTargetCode(simCode::SimCode.SIM_CODE)::Tuple{String, Expr}
   LAST_SIM_CODE[] = simCode
   #= IMTKGen.generateIMTKCode evals the (current) module while building, so the
      loaded module is already fresh: record changeDetected = false so a later
-     MTK-mode simulate on this model does not needlessly re-eval the module. A
+     simulate on this model does not needlessly re-eval the module. A
      structural model's module is evaluated at its first simulate (simulateIMTK):
-     changed until then. So is the module of a failed build: the failure freed its
-     external objects (forgetBuild), and the module's own simulate read the freed
-     tables ("... was freed with the build it belonged to") instead of failing on
-     the build's error (MSL FullRobot with an observed filter). =#
+     changed until then. So is the module of a failed build (its external objects
+     freed by forgetBuild); its simulate throws the build's error (BUILD_ERRORS). =#
   (modelName::String, modelCode::Expr) = IMTKGen.generateIMTKCode(simCode)
   local codeHash = hash(modelCode)
   @info "[IMTK GEN] generated target code" model=modelName codeHash=codeHash
@@ -1163,7 +1161,7 @@ function getMTKProblem(modelName::String;
     (arrayModel ? modelWasCompiledAgainArrayPreserveDE(modelName) : modelWasCompiledAgain(modelName))
   if needsEval
     #= the replaced module's build and external objects go with it =#
-    arrayModel || IMTKGen.forgetBuild(modelName)
+    arrayModel || IMTKGen.forgetBuild(modelName; keepTunable = true)
     arrayModel ? _evalModelArrayPreserveDE(modelName, modelCode) : @eval($modelCode)
   elseif !arrayModel
     CodeGeneration.registerModelFunctions!(_modelModule(Symbol(modelName)))

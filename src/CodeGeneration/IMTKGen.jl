@@ -99,14 +99,15 @@ const LAST_MODELCODE  = Ref{Any}(nothing)
 const TUNABLE_SETS    = Dict{String, Set{String}}()
 
 """
-Forget a model's cached build (a failed or skipped build, a translate in
-another mode): an older build must not answer for the current one.
+Forget a model's cached build (a failed or skipped build, its module evaluated again): an older build must not answer
+for the current one. `keepTunable`: the tunable parameters its code was translated with stay, for its next build.
 """
-function forgetBuild(cname::String)
+function forgetBuild(cname::String; keepTunable::Bool = false)
   _forgetReinit(cname)
-  for cache in (BUILT, BUILT_AT_SIMULATE, BUILT_HASH, REDUCED_SYSTEMS, PRISTINE_P, TUNABLE_SETS, BUILD_ERRORS)
+  for cache in (BUILT, BUILT_AT_SIMULATE, BUILT_HASH, REDUCED_SYSTEMS, PRISTINE_P, BUILD_ERRORS)
     delete!(cache, cname)
   end
+  keepTunable || delete!(TUNABLE_SETS, cname)
   #= and its external objects (tables): kept, every translate of the model left its tables
      allocated for the rest of the session =#
   _OMBackend().CodeGeneration.freeExternalObjects!(cname)
@@ -181,6 +182,8 @@ function _buildAndCache(modelName::String, modelCode::Expr; overwriteCache::Bool
      flip or another start still rebuilds.
      `overwriteCache` bypasses this reuse check to force a fresh rebuild. =#
   local buildHash::UInt64 = _buildHash(OMB, modelCode)
+  #= this build's error, if any, replaces an earlier one =#
+  delete!(BUILD_ERRORS, cname)
   if !overwriteCache && get(BUILT_HASH, cname, UInt64(0)) == buildHash &&
      haskey(BUILT, cname) && OMB._modelDefined(Symbol(cname))
     @info "[IMTK GEN] regenerated code unchanged; reusing compiled module + cached build" model = modelName
@@ -216,11 +219,11 @@ function _buildAndCache(modelName::String, modelCode::Expr; overwriteCache::Bool
     end
     _cacheBuild!(OMB, modelName, cname, buildHash)
   catch e
+    #= an error of ours (or an interrupt) is thrown here; the model's is the simulate's error (simulateIMTK) =#
+    OMB._fallback(e, :imtkBuild, impact = :result)
     #= No stale build: a previous build of this model (other tunable
        parameters, an older version of it) must not answer for this one. =#
     forgetBuild(cname)
-    #= the simulate's error (simulateIMTK); an interrupt is not the model's =#
-    e isa InterruptException && rethrow()
     BUILD_ERRORS[cname] = e
     @warn "[IMTK GEN] in-backend build / structural_simplify failed" model = modelName exception = e
   end
@@ -316,7 +319,7 @@ function buildAt!(cname::String, t0::Float64)::Bool
     try
       _cacheBuild!(OMB, cname, cname, _buildHash(OMB, OMB.getCompiledModel(cname)))
     catch
-      forgetBuild(cname)
+      forgetBuild(cname; keepTunable = true)
       rethrow()
     end
   end
@@ -365,9 +368,7 @@ function simulateIMTK(modelName::String, tspan, solver; parameters = nothing, kw
      after the translate: the previous translate's module answered with its code, and its tables were freed. =#
   if !OMB._modelDefined(Symbol(cname)) || OMB.modelWasCompiledAgain(cname)
     #= the tunable parameters the code was translated with stay (the build at simulate below) =#
-    local tunable = get(TUNABLE_SETS, cname, nothing)
-    forgetBuild(cname)
-    tunable === nothing || (TUNABLE_SETS[cname] = tunable)
+    forgetBuild(cname; keepTunable = true)
     Core.eval(OMB, OMB.getCompiledModel(cname))
     OMB.modelEvaluated!(cname)
   else
@@ -390,7 +391,7 @@ function simulateIMTK(modelName::String, tspan, solver; parameters = nothing, kw
     try
       _cacheBuild!(OMB, cname, cname, _buildHash(OMB, OMB.getCompiledModel(cname)))
     catch
-      forgetBuild(cname)
+      forgetBuild(cname; keepTunable = true)
       rethrow()
     end
   end
