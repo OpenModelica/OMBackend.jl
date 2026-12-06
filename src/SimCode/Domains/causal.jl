@@ -129,16 +129,25 @@ function domainPasses!(g::Gen)::Gen
   #= Discrete variables not assigned in a when-equation or an initial algorithm (which they keep between events) are
      computed by equations: unknowns of the system, kept in the discrete buffer (they change only at events: their
      relations are fixed between events). =#
-  #= an element assigned at literal subscripts (a lifted cluster's `enableFire[2]` of a rolled component array, in its
-     when-equation and its initial arm): that element alone; the others stay computed by equations =#
+  #= an element a lifted cluster assigns at literal subscripts (`enableFire[2]` of a rolled component array, in its
+     when-equation and its initial arm): that element alone; the others stay computed by equations. Another when (an
+     algorithm's: its whole array is its output, MLS 11.1.2) or initial algorithm takes the variable. =#
+  local literal::Function = (t::Ref) -> !isempty(t.subs) && length(t.subs) == length(g.vars[t.name].dims) &&
+                                        all((s::IR) -> s isa Lit && s.v isa Integer, t.subs)
+  local byElement::Set{String} = Set{String}()
+  local byName::Set{String} = Set{String}()
+  for w in g.whens, (kind, t, _) in w.body
+    kind == :assign || continue
+    push!((w.everyEvent && haskey(g.vars, t.name) && literal(t)) ? byElement : byName, t.name)
+  end
+  setdiff!(byElement, byName)
   local targets::Vector{Ref} = Ref[t for w in g.whens for (kind, t, _) in w.body if kind == :assign]
   foreach((a::AlgClass) -> _assignedTargets!(targets, a.body), g.initAlgs)
   local assigned::Set{String} = Set{String}()
   local assignedElements::Set{Tuple{String, Int}} = Set{Tuple{String, Int}}()
   for t in targets
     local info::Union{Nothing, VarInfo} = get(g.vars, t.name, nothing)
-    if info !== nothing && !isempty(t.subs) && length(t.subs) == length(info.dims) &&
-       all((s::IR) -> s isa Lit && s.v isa Integer, t.subs)
+    if info !== nothing && t.name in byElement && literal(t)
       push!(assignedElements, (t.name, _elementOffset(info, Int[s.v for s in t.subs], t.name) + 1))
     else
       push!(assigned, t.name)
