@@ -1077,6 +1077,11 @@ end
     local (ssp, asp, _) = _bothWays("ArrayPath.StringPath", ["a.x", "b.x"])
     @test isapprox(asp, [exp(-0.5), exp(-0.7)]; rtol = 1e-5)
     @test maximum(abs.(ssp .- asp)) < 1e-6
+    #= the same as one component (a scalar String parameter computed by a function): it was "parameter absFilNam of
+       a type the array path does not pass" =#
+    local (sss, ass, _) = _bothWays("ArrayPath.StringPathScalar", ["x"])
+    @test isapprox(ass, [exp(-0.5)]; rtol = 1e-5)
+    @test maximum(abs.(sss .- ass)) < 1e-6
     #= an algorithm reading u[i] over a loop of its own i: its trigger the change of each element u[i] may read; it was
        "change of if i == 1 then u[1] else u[2]" (i's last value). Against the exact values: the frontend-scalarized
        route gives x = 2, y = 3 =#

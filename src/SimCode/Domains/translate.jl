@@ -752,25 +752,28 @@ function _stringElementValues(g::Gen, name::String)::Union{Nothing, Vector{Strin
 end
 
 """
-The binding of element `k` of the String parameter vector `name` where it is a call of pure functions of String
-parameters (computed where it is read); nothing otherwise.
+The binding of the String parameter `name` (`k` = 0) or of element `k` of the String parameter vector `name` where it is
+a call of pure functions of String parameters (computed where it is read); nothing otherwise.
 """
-function _stringElementCall(g::Gen, name::String, k::Int)::Union{Nothing, SC.CALL}
+function _stringCall(g::Gen, name::String, k::Int)::Union{Nothing, SC.CALL}
   local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
-  (info !== nothing && info.kind == :param && info.vtype == :other && length(info.dims) == 1) || return nothing
+  (info !== nothing && info.kind == :param && info.vtype == :other) || return nothing
+  (k == 0 ? isempty(info.dims) : (k >= 1 && length(info.dims) == 1)) || return nothing
   info.var.simVar.elementType isa SC.TYPE_STRING || return nothing
   local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
-  (b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1] && 1 <= k <= length(b.elements)) || return nothing
-  local x::SC.Exp = b.elements[k]
-  x isa SC.CALL || return nothing
-  SC.anyExp((y::SC.Exp) -> y isa SC.CALL && y.kind == SC.CALL_IMPURE_FUNCTION, x) && return nothing
+  if k > 0
+    (b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1] && k <= length(b.elements)) || return nothing
+    b = b.elements[k]
+  end
+  b isa SC.CALL || return nothing
+  SC.anyExp((y::SC.Exp) -> y isa SC.CALL && y.kind == SC.CALL_IMPURE_FUNCTION, b) && return nothing
   #= its arguments read String parameters only: the reader's rule knows no other dependency =#
-  local other::Bool = SC.anyExp(x) do y::SC.Exp
+  local other::Bool = SC.anyExp(b) do y::SC.Exp
     y isa SC.EXP_CREF || return false
     local v::Union{Nothing, VarInfo} = get(g.vars, String(y.cref.sym), nothing)
     return v === nothing || v.kind != :param || !(v.var.simVar.elementType isa SC.TYPE_STRING)
   end
-  return other ? nothing : x
+  return other ? nothing : b
 end
 
 """
@@ -963,7 +966,7 @@ end
 """
 A reference of the simulation code: a for-equation's iterator its slot, `time`, a variable (its element by its literal
 subscripts); a String parameter of a literal binding (an assert's message: CDL Utilities.Assert), through references
-to others, its read (`_stringRead`).
+to others, its read (`_stringRead`); a String parameter bound to a pure call of String parameters, that call.
 """
 function _crefIRx(g::Gen, e::SC.EXP_CREF, ctx::Ctx)::IR
   local c::SC.SimCref = e.cref
@@ -973,12 +976,14 @@ function _crefIRx(g::Gen, e::SC.EXP_CREF, ctx::Ctx)::IR
     (own == "time" && !haskey(g.vars, own)) && return TimeIR()
     local root::Union{Nothing, Tuple{String, SC.SCONST}} = _stringRoot(g, own)
     root === nothing || return _stringRead(g, root[1], root[2].value)
+    local valueCall::Union{Nothing, SC.Exp} = _stringCall(g, own, 0)
+    valueCall === nothing || return toIR(g, valueCall, ctx)
   else
     local text::Union{Nothing, IR} = _stringElementRead(g, own)
     text === nothing || return text
     local texts::Union{Nothing, Vector{String}} = length(c.subs) == 1 ? _stringElementValues(g, own) : nothing
     (texts === nothing || !(1 <= c.subs[1] <= length(texts))) || return Lit(texts[c.subs[1]])
-    local call::Union{Nothing, SC.Exp} = length(c.subs) == 1 ? _stringElementCall(g, own, c.subs[1]) : nothing
+    local call::Union{Nothing, SC.Exp} = length(c.subs) == 1 ? _stringCall(g, own, c.subs[1]) : nothing
     call === nothing || return toIR(g, call, ctx)
   end
   (haskey(g.vars, own) || haskey(g.derOf, own)) || ns("unknown variable $(own)")
@@ -1029,7 +1034,7 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
     local texts::Union{Nothing, Vector{String}} = _stringElementValues(g, String(base.cref.sym))
     texts === nothing || return Op(:index, IR[Lit(texts); subs])
     if length(subs) == 1 && subs[1] isa Lit && subs[1].v isa Int
-      local call::Union{Nothing, SC.Exp} = _stringElementCall(g, String(base.cref.sym), subs[1].v)
+      local call::Union{Nothing, SC.Exp} = _stringCall(g, String(base.cref.sym), subs[1].v)
       call === nothing || return toIR(g, call, ctx)
     end
     local split::Union{Nothing, IR} = _splitElementsIRx(g, base, subs)

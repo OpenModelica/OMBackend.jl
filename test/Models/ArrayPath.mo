@@ -3096,6 +3096,10 @@ package ArrayPath
     StringPathPart b(c = 0.7, filNam = Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Utilities/Examples_readRealParameters.txt"));
   end StringPath;
 
+  model StringPathScalar "one StringPathPart: its absFilNam a scalar String parameter computed by a function; x = exp(-0.5 t)"
+    extends StringPathPart(c = 0.5, filNam = Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Utilities/Examples_readRealParameters.txt"));
+  end StringPathScalar;
+
   model ChangeOfElement "an algorithm summing u[i] over a loop of its own i (Buildings' TrueArrayConditional): its trigger change(u[i]), an Integer expression of i's last value; y = u[1] + u[2], 3 then 5"
     Integer u[2];
     Integer i;
