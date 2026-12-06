@@ -752,6 +752,28 @@ function _stringElementValues(g::Gen, name::String)::Union{Nothing, Vector{Strin
 end
 
 """
+The binding of element `k` of the String parameter vector `name` where it is a call of pure functions of String
+parameters (computed where it is read); nothing otherwise.
+"""
+function _stringElementCall(g::Gen, name::String, k::Int)::Union{Nothing, SC.CALL}
+  local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
+  (info !== nothing && info.kind == :param && info.vtype == :other && length(info.dims) == 1) || return nothing
+  info.var.simVar.elementType isa SC.TYPE_STRING || return nothing
+  local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
+  (b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1] && 1 <= k <= length(b.elements)) || return nothing
+  local x::SC.Exp = b.elements[k]
+  x isa SC.CALL || return nothing
+  SC.anyExp((y::SC.Exp) -> y isa SC.CALL && y.kind == SC.CALL_IMPURE_FUNCTION, x) && return nothing
+  #= its arguments read String parameters only: the reader's rule knows no other dependency =#
+  local other::Bool = SC.anyExp(x) do y::SC.Exp
+    y isa SC.EXP_CREF || return false
+    local v::Union{Nothing, VarInfo} = get(g.vars, String(y.cref.sym), nothing)
+    return v === nothing || v.kind != :param || !(v.var.simVar.elementType isa SC.TYPE_STRING)
+  end
+  return other ? nothing : x
+end
+
+"""
 The external object that `name` is, through its references to others (`tableID = table.tableID`), and its constructor's
 call; nothing where it is none.
 """
@@ -954,6 +976,10 @@ function _crefIRx(g::Gen, e::SC.EXP_CREF, ctx::Ctx)::IR
   else
     local text::Union{Nothing, IR} = _stringElementRead(g, own)
     text === nothing || return text
+    local texts::Union{Nothing, Vector{String}} = length(c.subs) == 1 ? _stringElementValues(g, own) : nothing
+    (texts === nothing || !(1 <= c.subs[1] <= length(texts))) || return Lit(texts[c.subs[1]])
+    local call::Union{Nothing, SC.Exp} = length(c.subs) == 1 ? _stringElementCall(g, own, c.subs[1]) : nothing
+    call === nothing || return toIR(g, call, ctx)
   end
   (haskey(g.vars, own) || haskey(g.derOf, own)) || ns("unknown variable $(own)")
   return _elementRefIR(g, own, IR[Lit(k) for k in c.subs])
@@ -1002,6 +1028,10 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   if base isa SC.EXP_CREF && isempty(base.cref.subs)
     local texts::Union{Nothing, Vector{String}} = _stringElementValues(g, String(base.cref.sym))
     texts === nothing || return Op(:index, IR[Lit(texts); subs])
+    if length(subs) == 1 && subs[1] isa Lit && subs[1].v isa Int
+      local call::Union{Nothing, SC.Exp} = _stringElementCall(g, String(base.cref.sym), subs[1].v)
+      call === nothing || return toIR(g, call, ctx)
+    end
     local split::Union{Nothing, IR} = _splitElementsIRx(g, base, subs)
     split === nothing || return split
     return _elementRefIR(g, String(base.cref.sym), subs)

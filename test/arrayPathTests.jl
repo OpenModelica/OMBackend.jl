@@ -1071,6 +1071,12 @@ end
     local (ssm, asm, _) = _bothWays("ArrayPath.StringMask", ["x[1]", "x[2]"])
     @test isapprox(asm, [1.0, exp(-1)]; rtol = 1e-5)
     @test maximum(abs.(ssm .- asm)) < 1e-6
+    #= a Real parameter of an impure function of a String parameter computed by a function (rolled components'
+       `absFilNam = getAbsolutePath(filNam)`): it was "the value of parameter a|b.found: computed at the start, and
+       its binding has no array code" =#
+    local (ssp, asp, _) = _bothWays("ArrayPath.StringPath", ["a.x", "b.x"])
+    @test isapprox(asp, [exp(-0.5), exp(-0.7)]; rtol = 1e-5)
+    @test maximum(abs.(ssp .- asp)) < 1e-6
     #= components that hold external objects are not rolled into arrays: rolled, the array form refused the array of
        their objects and the model left the array code =#
     local (sr, ar, _) = _bothWays("ArrayPath.RolledTables", ["a.x", "b.x"])

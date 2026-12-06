@@ -3066,6 +3066,36 @@ package ArrayPath
     der(x) = -s .* x;
   end StringMask;
 
+  function StringPathOf "the absolute path of a file name"
+    input String name;
+    output String path;
+  algorithm
+    path := Modelica.Utilities.Files.loadResource(name);
+  end StringPathOf;
+
+  impure function StringPathFound "1 for a path that is not empty, else 0 (impure as Buildings' getLongitudeTMY3: the frontend does not evaluate it)"
+    input String path;
+    output Real y;
+  algorithm
+    y := if Modelica.Utilities.Strings.length(path) > 0 then 1.0 else 0.0;
+  end StringPathFound;
+
+  model StringPathPart "a Real parameter computed by a function of a String parameter that a function the frontend does not evaluate computes (Buildings' lon = getLongitudeTMY3(absFilNam), absFilNam = getAbsolutePath(filNam))"
+    parameter String filNam = "";
+    parameter Real c = 1.0;
+    parameter Real found = StringPathFound(absFilNam) annotation(Evaluate = true);
+    Real x(start = 1.0, fixed = true);
+  protected
+    final parameter String absFilNam = StringPathOf(filNam);
+  equation
+    der(x) = -c * found * x;
+  end StringPathPart;
+
+  model StringPath "rolled StringPathPart components; x = {exp(-0.5 t), exp(-0.7 t)}"
+    StringPathPart a(c = 0.5, filNam = Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Utilities/Examples_readRealParameters.txt"));
+    StringPathPart b(c = 0.7, filNam = Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Utilities/Examples_readRealParameters.txt"));
+  end StringPath;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;
