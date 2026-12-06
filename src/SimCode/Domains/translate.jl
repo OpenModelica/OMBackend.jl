@@ -606,7 +606,15 @@ parameters the value was made of (structural: an override of one would not reach
 """
 function _stringFoldValue(lookup::Function, e::SC.Exp, seen::Set{String}, reads::Set{String})::Any
   e isa Union{SC.SCONST, SC.ICONST, SC.BCONST} && return e.value
-  if e isa SC.EXP_CREF
+  #= an Integer value cast to Real stays an Integer here: the caller takes it for a Real =#
+  e isa SC.CAST && return _stringFoldValue(lookup, e.exp, seen, reads)
+  if e isa SC.EXP_CREF && length(e.cref.subs) == 1
+    #= an element of an array parameter whose binding is an array literal (`names[2]`) =#
+    local position::Int = e.cref.subs[1]
+    local array::Union{Nothing, SC.ARRAY_EXP} = _arrayBinding(lookup, String(e.cref.sym), seen, reads)
+    (array !== nothing && 1 <= position <= length(array.elements)) || return nothing
+    return _stringFoldValue(lookup, array.elements[position], union(seen, (String(e.cref.sym),)), reads)
+  elseif e isa SC.EXP_CREF
     local nm::String = String(e.cref.sym)
     local v::Union{Nothing, SC.SIMVAR} = (isempty(e.cref.subs) && !(nm in seen)) ? lookup(nm) : nothing
     v === nothing && return nothing
@@ -630,6 +638,27 @@ function _stringFoldValue(lookup::Function, e::SC.Exp, seen::Set{String}, reads:
   elseif e isa SC.LUNARY && e.op == SC.OP_NOT
     local u::Any = _stringFoldValue(lookup, e.exp, seen, reads)
     return u isa Bool ? !u : nothing
+  elseif e isa SC.ASUB && length(e.subs) == 1
+    #= an element of an array literal, of a comprehension `{body for i in a:b}[k]`: the body at i = a + (k - 1) step =#
+    local at::Any = _stringFoldValue(lookup, e.subs[1], seen, reads)
+    (at isa Int && !(at isa Bool)) || return nothing
+    local base::SC.Exp = e.exp isa SC.CAST ? e.exp.exp : e.exp
+    local inner::Set{String} = seen
+    if base isa SC.EXP_CREF && isempty(base.cref.subs)
+      local named::Union{Nothing, SC.ARRAY_EXP} = _arrayBinding(lookup, String(base.cref.sym), seen, reads)
+      named === nothing && return nothing
+      inner = union(seen, (String(base.cref.sym),))
+      base = named
+    end
+    base isa SC.ARRAY_EXP && return (1 <= at <= length(base.elements) ? _stringFoldValue(lookup, base.elements[at], inner, reads) : nothing)
+    (base isa SC.REDUCTION && base.reducer === :array && length(base.iterators) == 1 && base.iterators[1].range isa SC.RANGE) ||
+      return nothing
+    local rng::SC.RANGE = base.iterators[1].range
+    local from::Any = _stringFoldValue(lookup, rng.start, seen, reads)
+    local by::Any = rng.step === nothing ? 1 : _stringFoldValue(lookup, rng.step, seen, reads)
+    local upto::Any = _stringFoldValue(lookup, rng.stop, seen, reads)
+    (from isa Int && by isa Int && upto isa Int && by != 0 && 1 <= at <= length(from:by:upto)) || return nothing
+    return _stringFoldValue(lookup, _withIteratorExp(base.body, base.iterators[1].name, from + (at - 1) * by), inner, reads)
   elseif e isa SC.CALL
     local args::Vector{Any} = Any[]
     for a::SC.Exp in e.args
@@ -652,8 +681,51 @@ function _stringFoldValue(lookup::Function, e::SC.Exp, seen::Set{String}, reads:
   return nothing
 end
 
+"""
+The array literal a parameter `nm` is bound to (its value or its binding), as `_stringFoldValue` reads it; nothing for
+another.
+"""
+function _arrayBinding(lookup::Function, nm::String, seen::Set{String}, reads::Set{String})::Union{Nothing, SC.ARRAY_EXP}
+  nm in seen && return nothing
+  local v::Union{Nothing, SC.SIMVAR} = lookup(nm)
+  (v !== nothing && v.varKind isa Union{SC.PARAMETER, SC.STRING}) || return nothing
+  local k::SC.SimVarType = v.varKind
+  local b::Union{Nothing, SC.Exp} = (k isa SC.PARAMETER && k.value isa SC.ARRAY_EXP) ? k.value : k.bindExp
+  b isa SC.ARRAY_EXP || return nothing
+  push!(reads, nm)
+  return b
+end
+
 _stringFoldValue(sc::SC.SIM_CODE, e::SC.Exp, seen::Set{String}, reads::Set{String})::Any =
   _stringFoldValue((nm::String) -> (h = get(sc.stringToSimVarHT, nm, nothing); h === nothing ? nothing : h[2]), e, seen, reads)
+
+"""
+The values of the `n` elements of an array literal binding by `_stringFoldValue` (row-major, as nested), of the value
+type `vtype` (an Integer for a Real one); nothing if one does not fold.
+"""
+function _foldedElements(sc::SC.SIM_CODE, binding::SC.ARRAY_EXP, nm::String, n::Int, vtype::Symbol,
+                         reads::Set{String})::Union{Nothing, Vector{Any}}
+  local elements::Vector{SC.Exp} = _literalElements!(SC.Exp[], binding)
+  length(elements) == n || return nothing
+  local values::Vector{Any} = Any[]
+  local own::Set{String} = Set{String}()
+  local text::Bool = any((x::SC.Exp) -> SC.anyExp((y::SC.Exp) -> y isa SC.SCONST, x), elements)
+  for x::SC.Exp in elements
+    local v::Any = _stringFoldValue(sc, x, Set{String}((nm,)), own)
+    if vtype == :real && v isa Union{Int, Bool} && !(v isa Bool)
+      push!(values, Float64(v))
+    elseif (vtype == :int && v isa Int && !(v isa Bool)) || (vtype == :bool && v isa Bool)
+      push!(values, v)
+    else
+      return nothing
+    end
+  end
+  #= one that reads no String is computed at each start (an override of what it reads reaches it) =#
+  text || any((r::String) -> (h = get(sc.stringToSimVarHT, r, nothing); h !== nothing && h[2].elementType isa SC.TYPE_STRING), own) ||
+    return nothing
+  union!(reads, own)
+  return values
+end
 
 "The simulation variable of a name of `g` (nothing for none): `_stringFoldValue`'s lookup."
 _simVarLookup(g::Gen)::Function = (nm::String) -> (i = get(g.vars, nm, nothing); i === nothing ? nothing : i.var.simVar)
@@ -2966,6 +3038,12 @@ function _branchEquations(body::Vector{SC.Equation})::Vector{SC.Equation}
   return out
 end
 
+"The expression `e` with the iterator `name` its value (a reduction of its own iterator of that name kept)."
+_withIteratorExp(e::SC.Exp, name::Symbol, value::Int)::SC.Exp =
+  first(SC.traverseExpTopDown(e, (x::SC.Exp, acc::Nothing) ->
+    (x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)) ? (SC.ICONST(value), false, acc) :
+    (x isa SC.REDUCTION && any(it::SC.Iterator -> it.name === name, x.iterators)) ? (x, false, acc) : (x, true, acc), nothing))
+
 """
 The equation `eq` of a for-equation's body with the iterator `name` its value `value` (`_branchEquations`); a nested
 for-equation of the same iterator keeps its own in its body.
@@ -3369,8 +3447,17 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
         local reads::Set{String} = Set{String}()
         local folded::Any = (constant === nothing && isempty(dims) && vtype in (:int, :bool) && sv.varKind isa SC.PARAMETER &&
                              sv.varKind.bindExp !== nothing) ? _stringFoldValue(sc, sv.varKind.bindExp, Set{String}((nm,)), reads) : nothing
+        #= an array of such elements (a trace substance sensor's `s = {if Strings.isEqual(names[i], substanceName) then
+           1 else 0 for i in 1:nC}`) =#
+        local foldedArray::Union{Nothing, Vector{Any}} =
+          (constant === nothing && !isempty(dims) && sv.varKind isa SC.PARAMETER && sv.varKind.bindExp isa SC.ARRAY_EXP) ?
+            _foldedElements(sc, sv.varKind.bindExp, nm, n, vtype, reads) : nothing
         if folded isa (vtype == :int ? Int : Bool)
           value = folded
+          union!(g.structural, reads)
+        elseif foldedArray !== nothing
+          value = length(dims) == 1 ? [x for x in foldedArray] :
+            permutedims(reshape([x for x in foldedArray], reverse(dims)...), length(dims):-1:1)
           union!(g.structural, reads)
         elseif constant === nothing
           #= no value the translation evaluates, but a binding (an impure call: Borefields' TemperatureResponseMatrix):

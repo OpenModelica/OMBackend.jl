@@ -1066,6 +1066,11 @@ end
     local (ssa, asa, _) = _bothWays("ArrayPath.StepArray", ["x"])
     @test asa[1] ≈ 0.2 atol = 1e-6
     @test abs(ssa[1] - asa[1]) < 1e-6
+    #= an array parameter of String comparisons: it was "the value of parameter s: computed at the start, and its
+       binding has no array code" =#
+    local (ssm, asm, _) = _bothWays("ArrayPath.StringMask", ["x[1]", "x[2]"])
+    @test isapprox(asm, [1.0, exp(-1)]; rtol = 1e-5)
+    @test maximum(abs.(ssm .- asm)) < 1e-6
     #= components that hold external objects are not rolled into arrays: rolled, the array form refused the array of
        their objects and the model left the array code =#
     local (sr, ar, _) = _bothWays("ArrayPath.RolledTables", ["a.x", "b.x"])

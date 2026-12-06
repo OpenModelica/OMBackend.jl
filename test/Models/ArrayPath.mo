@@ -3057,6 +3057,15 @@ package ArrayPath
     connect(t[3].outPort, s0.inPort[1]);
   end StepArray;
 
+  model StringMask "an array parameter of String comparisons (Buildings' trace substance sensors, s = {if Strings.isEqual(names[i], substanceName) then 1 else 0 for i in 1:nC}): its value at the translation; x = {1, exp(-t)}"
+    parameter String names[2] = {"A", "B"};
+    parameter String pick = "b";
+    parameter Real s[2] = {if Modelica.Utilities.Strings.isEqual(names[i], pick, false) then 1 else 0 for i in 1:2};
+    Real x[2](each start = 1.0, each fixed = true);
+  equation
+    der(x) = -s .* x;
+  end StringMask;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;
