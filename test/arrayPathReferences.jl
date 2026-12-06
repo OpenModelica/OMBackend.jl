@@ -56,6 +56,7 @@ const SCALARIZED_REFERENCES = Dict{String, Vector{Float64}}(
   "ArrayPath.StepArray | x | (0.0, 1.0) | " => [0.20000000000100035],
   "ArrayPath.StringMask | x[1], x[2] | (0.0, 1.0) | " => [1.0, 0.3678794472678214],
   "ArrayPath.StringPath | a.x, b.x | (0.0, 1.0) | " => [0.6065306600140064, 0.4965853060938426],
+  "ArrayPath.InitialReductionFor | T[1], T[2], T[3] | (0.0, 1.0) | " => [0.0, 0.36787944624020635, 1.1036383387206132],
   "ArrayPath.RolledTables | a.x, b.x | (0.0, 1.0) | " => [0.9999999999999996, 1.9999999999999991],
   "GearedInertias | j1.phi, j2.w, j3.phi | (0.0, 1.0) | abstol = 1.0e-8, reltol = 1.0e-8" => [0.012497666159043458, -0.2157355349177035, 0.08500280060914901],
   "ArrayPath.OverflowingProbe | v | (0.0, 1.0) | " => [0.9812326774139152],

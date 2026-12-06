@@ -1083,6 +1083,11 @@ end
     local ceName::String = _arrayPathTranslate("ArrayPath.ChangeOfElement"; scalarized = false)
     @test _arrayPathTaken(ceName)
     @test isapprox(_values(OMBackend.simulate(ceName; tspan = (0.0, 1.0)), ["x", "y"]), [4.0, 5.0]; atol = 1e-6)
+    #= a top-level initial for-equation with a reduction over its iterator: written out, its equations initial
+       assignments; it was "an initial for-equation with a reduction over its iterator" =#
+    local (sir, air, _) = _bothWays("ArrayPath.InitialReductionFor", ["T[1]", "T[2]", "T[3]"])
+    @test isapprox(air, [0.0, exp(-1), 3 * exp(-1)]; rtol = 1e-5, atol = 1e-8)
+    @test maximum(abs.(sir .- air)) < 1e-6
     #= components that hold external objects are not rolled into arrays: rolled, the array form refused the array of
        their objects and the model left the array code =#
     local (sr, ar, _) = _bothWays("ArrayPath.RolledTables", ["a.x", "b.x"])

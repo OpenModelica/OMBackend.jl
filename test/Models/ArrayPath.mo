@@ -3114,6 +3114,19 @@ package ArrayPath
     end while;
   end ChangeOfElement;
 
+  model InitialReductionFor "a top-level initial for-equation with a reduction over its iterator (Buildings' SingleLayer); T(0) = {0, 1, 3}, T = T(0) exp(-t)"
+    parameter Integer n = 3;
+    parameter Real R[n] = {1.0, 2.0, 3.0};
+    Real T[n];
+  initial equation
+    T[1] = 0.0;
+    for i in 2:n loop
+      T[i] = sum(R[k] for k in 1:(i - 1));
+    end for;
+  equation
+    der(T) = -T;
+  end InitialReductionFor;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;

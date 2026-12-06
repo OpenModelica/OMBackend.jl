@@ -2164,6 +2164,36 @@ function _preNames!(names::Set{String}, x::IR)::Set{String}
 end
 
 """
+The initial equations with each for-equation whose body has a reduction over its iterator (SingleLayer's
+`for i in 2:nSta loop T[i] = ... sum(RNod[k] for k in 1:i - 1)`) written out at its values, where its range is literal
+and its body equations of continuous variables (no parameter, no discrete variable on a left side; no if-equation):
+its equations are then top-level ones (`_addInitialEquations!`).
+"""
+function _unrolledInitial(g::Gen, equations::Vector{SC.Equation})::Vector{SC.Equation}
+  local out::Vector{SC.Equation} = SC.Equation[]
+  for eq in equations
+    if eq isa SC.FOR_EQUATION && _reductionOver(eq.body, eq.iterator.name) &&
+       all((b::SC.Equation) -> b isa SC.EQUATION && _continuousTarget(g, b.lhs), eq.body)
+      local range::Union{Nothing, StepRange{Int, Int}} = _literalRange(eq.iterator.range)
+      if range !== nothing && length(range) * length(eq.body) <= Passes.MAX_ELEMENT_TERMS
+        append!(out, SC.Equation[_withIteratorValue(b, eq.iterator.name, v) for v in range for b in eq.body])
+        continue
+      end
+    end
+    push!(out, eq)
+  end
+  return out
+end
+
+"Whether `lhs` is a reference to (an element of) a variable neither a parameter nor discrete."
+function _continuousTarget(g::Gen, lhs::SC.Exp)::Bool
+  local base::SC.Exp = lhs isa SC.ASUB ? lhs.exp : lhs
+  base isa SC.EXP_CREF || return false
+  local info::Union{Nothing, VarInfo} = get(g.vars, String(base.cref.sym), nothing)
+  return info !== nothing && !(info.kind in (:param, :discrete))
+end
+
+"""
 The initial equations: the assignments among them (a discrete variable's initial value, a parameter with fixed = false
 given its value from parameters: `_initialAssignment`) as initial algorithms, in the order their parameters become
 known (GlobalSeed's `seed`, then `id_impure = initializeImpureRandom(seed)`, whatever the equations' order); the others
@@ -2173,7 +2203,7 @@ does; one that reads pre() of a variable another gives comes after it.
 """
 function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
   local pending::Vector{Tuple{SC.EQUATION, IR, IR, Int}} = Tuple{SC.EQUATION, IR, IR, Int}[]
-  for eq in equations
+  for eq in _unrolledInitial(g, equations)
     if eq isa SC.EQUATION && !(eq.lhs isa SC.TUPLE)
       local ctx::Ctx = Ctx(Dict{String, Int}(), Int[], Base.RefValue(0), true)
       local lhs::IR = toIR(g, eq.lhs, ctx)
