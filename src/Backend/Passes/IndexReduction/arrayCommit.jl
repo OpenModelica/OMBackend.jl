@@ -1307,8 +1307,9 @@ end
 
 """
 The initial equation `eq` with der() of a dummy state (DUMMY_STATE: index reduction's, or one of the variables the
-initial equations read der() of, `initialDerivatives!`) its derivative variable: `der(v) = 0` reads `\$DER.v`, an
-element `der(x[2])` the element `\$DER.x[2]`; `eq` itself where it reads none.
+initial equations read der() of, `initialDerivatives!`), or of a derivative with a dummy derivative, its derivative
+variable: `der(v) = 0` reads `\$DER.v`, an element `der(x[2])` the element `\$DER.x[2]`; `eq` itself where it reads
+none.
 """
 function initialDummyDerivatives(eq::IR.Equation, variables::IR.VariableSet)::IR.Equation
   local isDummy::Function = (@nospecialize(x::IR.Expression)) -> begin
@@ -1318,7 +1319,11 @@ function initialDummyDerivatives(eq::IR.Equation, variables::IR.VariableSet)::IR
     #= a variable of its own (`x[2]` of a model of scalars), else the element of an array =#
     local v::Union{Nothing, IR.Variable} = get(variables, a.cref.name, nothing)
     v === nothing && (v = get(variables, IR.withoutSubscripts(a.cref).name, nothing))
-    return v !== nothing && v.kind isa IR.DUMMY_STATE
+    v === nothing && return false
+    v.kind isa IR.DUMMY_STATE && return true
+    #= a derivative the reduction differentiated (`der(der(x))`, its `der(\$DER.x)`): its dummy derivative =#
+    local d::Union{Nothing, IR.Variable} = get(variables, IR.derivativeCref(IR.withoutSubscripts(a.cref)).name, nothing)
+    return v.kind isa IR.ALGEBRAIC_DER && d !== nothing && d.kind isa IR.DUMMY_DER
   end
   IR.anyExp(isDummy, eq) || return eq
   local replace::Function = (@nospecialize(x::IR.Expression)) ->
