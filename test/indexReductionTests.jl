@@ -1567,19 +1567,25 @@ end
         OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = true
       end
       #= a hysteresis in a for-equation, the array code off: lifted on the scalarized reduced model (left an equation,
-         its pre() read as itself, it stayed off); on above sin(t) = 0.9, held down to sin(t) = 0.3 =#
-      OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = false
-      try
-        local (hysFm, hysFunctions) = _irArrayFlat("HysteresisArray")
-        @test OMBackend.translate(hysFm; functionList = hysFunctions, scalarize = false) !== nothing
-      finally
-        OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = true
-      end
-      local hys = OMBackend.simulate(OMBackend.canonicalName("IndexReduction.HysteresisArray"); tspan = (0.0, 3.5))
-      @test OMBackend.canonicalName("IndexReduction.HysteresisArray") in OMBackend.ARRAY_REDUCED_MODELS
-      for n in ("on[1]", "on[2]")
-        local on::Vector{Float64} = OMBackend.variableValues(hys, n)
-        @test [on[findlast(<=(t), hys.t)] for t in (1.0, 2.0, 2.5, 3.0, 3.5)] == [0.0, 1.0, 1.0, 0.0, 0.0]
+         its pre() read as itself, it stayed off; OMBACKEND_SCALARIZED_REDUCED_MODEL on), and by default scalarized by
+         the backend; on above sin(t) = 0.9, held down to sin(t) = 0.3 =#
+      local hysName::String = OMBackend.canonicalName("IndexReduction.HysteresisArray")
+      for reducedScalarized in (true, false)
+        OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = false
+        try
+          local (hysFm, hysFunctions) = _irArrayFlat("HysteresisArray")
+          withenv(() -> @test(OMBackend.translate(hysFm; functionList = hysFunctions, scalarize = false) !== nothing),
+                  "OMBACKEND_SCALARIZED_REDUCED_MODEL" => reducedScalarized ? "true" : nothing)
+        finally
+          OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = true
+        end
+        @test (hysName in OMBackend.ARRAY_REDUCED_MODELS) == reducedScalarized
+        @test (hysName in OMBackend.BACKEND_SCALARIZED_MODELS) == !reducedScalarized
+        local hys = OMBackend.simulate(hysName; tspan = (0.0, 3.5))
+        for n in ("on[1]", "on[2]")
+          local on::Vector{Float64} = OMBackend.variableValues(hys, n)
+          @test [on[findlast(<=(t), hys.t)] for t in (1.0, 2.0, 2.5, 3.0, 3.5)] == [0.0, 1.0, 1.0, 0.0, 0.0]
+        end
       end
       #= rigid pairs: phi1[i] = i (t - sin t) / 3 =#
       @test arrayCode[1] ≈ (2.0 - sin(2.0)) / 3 rtol = 1e-8
