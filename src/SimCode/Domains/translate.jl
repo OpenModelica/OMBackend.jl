@@ -1977,52 +1977,53 @@ through the equations at that element, rolled ones at their instance there (`loc
 another left side, as it is.
 """
 function _elementThroughDefinitions(g::Gen, lhs::Ref)::IR
-  local element::Function = (x::IR) -> x isa Ref && !x.der && !isempty(x.subs) && g.vars[x.name].kind == :discrete &&
-                                       all((s::IR) -> s isa Lit && s.v isa Integer, x.subs)
-  (element(lhs) && !_whenAssigned(g, lhs.name)) || return lhs
-  local equal::Set{String} = Set{String}([irKey(lhs)])
+  local discrete::Function = (x::IR) -> x isa Ref && !x.der && g.vars[x.name].kind == :discrete
+  (discrete(lhs) && all((s::IR) -> s isa Lit && s.v isa Integer, lhs.subs) && !_whenAssigned(g, lhs.name)) ||
+    return lhs
+  local equal::Set{Tuple{String, Vector{Int}}} = Set([(lhs.name, Int[s.v for s in lhs.subs])])
   local names::Set{String} = Set{String}([lhs.name])
-  local pres::Vector{Pre} = Pre[]
+  local pres::Vector{Tuple{String, Vector{Int}}} = Tuple{String, Vector{Int}}[]
+  local (at::Vector{Int}, other::Vector{Int}) = (Int[], Int[])
   local grew::Bool = true
   while grew
     grew = false
     for c::EqClass in g.classes, (a::IR, b::IR) in ((c.lhs, c.rhs), (c.rhs, c.lhs))
-      (a isa Ref && a.name in names) || continue
-      for j in 1:max(1, size(c.domain, 2))
-        local ai::Union{Nothing, IR} = _atInstance(a, c, j)
-        (ai !== nothing && element(ai) && irKey(ai) in equal) || continue
-        local bi::Union{Nothing, IR} = _atInstance(b, c, j)
-        if bi isa Pre && element(bi.ref)
-          any((q::Pre) -> irKey(q.ref) == irKey(bi.ref), pres) || push!(pres, bi)
-        elseif bi !== nothing && element(bi) && !(irKey(bi) in equal)
-          _whenAssigned(g, (bi::Ref).name) && return lhs
-          push!(equal, irKey(bi)); push!(names, bi.name)
+      (discrete(a) && (a::Ref).name in names) || continue
+      local bRef::Union{Nothing, Ref} = b isa Pre ? b.ref : b isa Ref ? b : nothing
+      (bRef !== nothing && discrete(bRef)) || continue
+      for j in 1:size(c.domain, 2)
+        (_instanceSubs!(at, a, c, j) && (a.name, at) in equal) || continue
+        _instanceSubs!(other, bRef, c, j) || continue
+        if b isa Pre
+          (bRef.name, other) in pres || push!(pres, (bRef.name, copy(other)))
+        elseif !((bRef.name, other) in equal)
+          _whenAssigned(g, bRef.name) && return lhs
+          push!(equal, (bRef.name, copy(other))); push!(names, bRef.name)
           grew = true
         end
       end
     end
   end
-  return length(pres) == 1 ? pres[1] : lhs
+  length(pres) == 1 || return lhs
+  return Pre(Ref(pres[1][1], IR[Lit(k) for k in pres[1][2]], false))
 end
 
 """
-A reference or pre() of one at the instance `j` of the class `c`: its subscripts literals, slots their values there;
-nothing for another subscript.
+The subscripts of the reference `x` at the instance `j` of the class `c`, into `subs`: literals, slots their values
+there; false for another subscript.
 """
-function _atInstance(x::IR, c::EqClass, j::Int)::Union{Nothing, IR}
-  x isa Pre && return (local r = _atInstance(x.ref, c, j); r isa Ref ? Pre(r) : nothing)
-  (x isa Ref && !x.der) || return nothing
-  local subs::Vector{IR} = IR[]
+function _instanceSubs!(subs::Vector{Int}, x::Ref, c::EqClass, j::Int)::Bool
+  empty!(subs)
   for s::IR in x.subs
     if s isa Lit && s.v isa Integer
-      push!(subs, s)
+      push!(subs, s.v)
     elseif s isa Slot && 1 <= s.k <= c.nslots
-      push!(subs, Lit(c.domain[s.k, j]))
+      push!(subs, c.domain[s.k, j])
     else
-      return nothing
+      return false
     end
   end
-  return Ref(x.name, subs, false)
+  return !isempty(subs)
 end
 
 """
@@ -2084,17 +2085,18 @@ function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
     end
   end
   #= two equations that give pre() of one variable: `pre(a) = pre(b)` gives pre(b) where no other does =#
+  #= by element: pre() of two elements of an array (`pre(s.newActive[1])`, `pre(s.newActive[2])`) is not given twice =#
   local given::Dict{String, Int} = Dict{String, Int}()
+  local key::Function = (x::IR) -> irKey(x isa Pre ? x.ref : x)
   for (_, lhs, _, _) in pending
-    local name::Union{Nothing, String} = _initialTarget(lhs)
-    name === nothing || (given[name] = get(given, name, 0) + 1)
+    (lhs isa Pre || (lhs isa Ref && !lhs.der)) && (given[key(lhs)] = get(given, key(lhs), 0) + 1)
   end
   for k in eachindex(pending)
     local (eq::SC.EQUATION, lhs::IR, rhs::IR, nrel::Int) = pending[k]
-    (lhs isa Pre && rhs isa Pre && get(given, lhs.ref.name, 0) > 1 && get(given, rhs.ref.name, 0) == 0) || continue
+    (lhs isa Pre && rhs isa Pre && get(given, key(lhs), 0) > 1 && get(given, key(rhs), 0) == 0) || continue
     pending[k] = (eq, rhs, lhs, nrel)
-    given[lhs.ref.name] -= 1
-    given[rhs.ref.name] = 1
+    given[key(lhs)] -= 1
+    given[key(rhs)] = 1
   end
   local assigned::Bool = true
   #= `ordered`: an equation that reads pre() of a variable another pending one gives waits for it; given up where
