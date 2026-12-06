@@ -331,6 +331,24 @@ function _externalObjectRef(name::Symbol, @nospecialize(value), destructor::Symb
 end
 
 """
+    _replacedExternalObject(old, name, value, destructor, model)
+
+`value` as `_externalObjectRef` makes it, in place of the object `old` of `model`, which is freed (a model's object
+made at each start, made again from other parameter values: `ArrayPreserveDE._startObject!`).
+"""
+function _replacedExternalObject(@nospecialize(old), name::Symbol, @nospecialize(value), destructor::Symbol, model::String)
+  local new = _externalObjectRef(name, value, destructor, model)
+  if old isa ExternalObjectRef
+    lock(EXTERNAL_OBJECTS_LOCK) do
+      local handles = get(EXTERNAL_OBJECTS, model, nothing)
+      handles === nothing || filter!(h -> h !== old.handle, handles)
+    end
+    _freeExternalObject!(old.handle)
+  end
+  return new
+end
+
+"""
 The argument of a C function: the pointer of an external object (agnostic otherwise).
 """
 _externalPtr(@nospecialize(x)) = x

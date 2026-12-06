@@ -82,6 +82,12 @@ The parameters a variable's binding reads.
 function _bindingDeps(g::Gen, v::SimVariable)::Vector{String}
   #= a parameter of no numeric value (a String, a record or external object field) no dependency: the code holds no value of it =#
   local deps::Vector{String} = String[]
+  #= one the start gives (`_startParameters!`): the parameters its initial equation reads =#
+  local atStart::Union{Nothing, IR} = get(g.startBindings, v.simVar.name, nothing)
+  if atStart !== nothing
+    foreach((r::Ref) -> r.name in deps || push!(deps, r.name), accesses!(Ref[], atStart))
+    return deps
+  end
   local b::Union{Nothing, SC.Exp} = SC.bindingOf(v.simVar.varKind)
   b === nothing && return deps
   SC.foreachExp(b) do x::SC.Exp
@@ -173,6 +179,7 @@ end
 function _parameterBinding(g::Gen, nm::String)::ParameterBinding
   local info::VarInfo = g.vars[nm]
   local deps::Vector{String} = _bindingDeps(g, info.var)
+  haskey(g.startBindings, nm) && return ParameterBinding(nm, deps, :scalar, IR[g.startBindings[nm]])
   (isempty(deps) && !(nm in g.startComputed)) && return ParameterBinding(nm, deps, :none, IR[])
   try
     local b::SC.Exp = SC.bindingOf(info.var.simVar.varKind)::SC.Exp
@@ -658,16 +665,47 @@ end
 _destructorName(call::SC.CALL)::String = replace(String(call.name), r"_constructor$" => "_destructor")
 
 """
-The parameters the constructor `call` of the external object `name` reads: structural (the object is made from their
-translated values, an override refused), their values translated. NotSupported for a call without code.
+The parameters the constructor `call` of the external object `name` reads (`Gen.objectReads`; structural unless the
+object is made at each start, `_objectStructure!`), their values translated. NotSupported for a call without code.
 """
 function _objectDependencies!(g::Gen, name::String, call::SC.CALL)::Nothing
   _isFunctionCall(g, call) || ns("the constructor of the external object $(name): $(_str(call))")
-  for d in _bindingDeps(g, g.vars[name].var)
-    push!(g.structural, d)
-    _paramValue!(g, d)
-  end
+  local deps::Vector{String} = _bindingDeps(g, g.vars[name].var)
+  g.objectReads[name] = deps
+  foreach((d::String) -> _paramValue!(g, d), deps)
+  g.objectsClassified && _classifyObject!(g, name, deps, Dict{String, Bool}())
   return nothing
+end
+
+"""
+The external objects made at each start (`Gen.startObjects`): those whose constructors read, through the bindings, a
+parameter the start time gives (`Gen.startBindings`). The parameters the others' constructors read are structural:
+the object is made once, from their translated values. An object found later is classified when it is found.
+"""
+function _objectStructure!(g::Gen)::Nothing
+  local memo::Dict{String, Bool} = Dict{String, Bool}()
+  foreach(((name, deps),) -> _classifyObject!(g, name, deps, memo), g.objectReads)
+  g.objectsClassified = true
+  return nothing
+end
+
+"The external object `name` made at each start, or the parameters `deps` its constructor reads structural."
+function _classifyObject!(g::Gen, name::String, deps::Vector{String}, memo::Dict{String, Bool})::Nothing
+  any((d::String) -> _readsStartGiven(g, d, memo), deps) ? push!(g.startObjects, name) : union!(g.structural, deps)
+  return nothing
+end
+
+"""
+Whether the start time gives the parameter `nm` (`Gen.startBindings`) or its binding reads one it gives, through other
+bindings. Not the other parameters computed at the start: their translated values are placeholders.
+"""
+function _readsStartGiven(g::Gen, nm::String, memo::Dict{String, Bool})::Bool
+  haskey(memo, nm) && return memo[nm]
+  memo[nm] = false   #= a cycle of bindings: none found along it =#
+  local found::Bool = haskey(g.startBindings, nm) ||
+    any((d::String) -> d != nm && _readsStartGiven(g, d, memo), _bindingDeps(g, g.vars[nm].var))
+  memo[nm] = found
+  return found
 end
 
 "The constructor call `call` of the external object `name` as IR; NotSupported where it reads a variable."
@@ -1639,6 +1677,60 @@ function _initialAssignment(g::Gen, lhs::IR, rhs::IR)::Bool
   lhs.name in g.freeParams || return false
   return all(r::Ref -> r.name != lhs.name && g.vars[r.name].kind == :param && known(r.name), reads)
 end
+
+"""
+The scalar parameters with fixed = false that an initial assignment (`_initialAssignment`) gives from the start time,
+from parameters and from others of them (CDL TimeTable's `t0 = integer(time / period) * period`, a table's
+`startTime = t0`): computed at each start from it, before the initialization (`Gen.startComputed`,
+`Gen.startBindings`), not by the initial algorithms. An external object can read them (`_objectStructure!`).
+"""
+function _startParameters!(g::Gen)::Nothing
+  local changed::Bool = true
+  while changed
+    changed = false
+    for k in eachindex(g.initAlgs)
+      local body::Vector{Stmt} = g.initAlgs[k].body
+      (length(body) == 1 && body[1] isa SAssign) || continue
+      local (target::Ref, value::IR) = (body[1].target, body[1].value)
+      (target.name in g.freeParams && isempty(target.subs) && !target.der && isempty(g.vars[target.name].dims)) || continue
+      (_atStart(g, value) && (_readsIR(value, (x::IR) -> x isa TimeIR) ||
+                              any((r::Ref) -> haskey(g.startBindings, r.name), accesses!(Ref[], value)))) || continue
+      g.startBindings[target.name] = value
+      push!(g.startComputed, target.name)
+      filter!(!=(target.name), g.freeParams)
+      deleteat!(g.initAlgs, k)
+      changed = true
+      break
+    end
+  end
+  return nothing
+end
+
+"""
+Whether `x` has a value before the initialization: the start time, literals, and parameters other than those the
+initialization computes, by operators and functions that read nothing else (not an impure one, not an external object).
+"""
+function _atStart(g::Gen, x::IR)::Bool
+  (x isa Lit || x isa TimeIR) && return true
+  if x isa Ref
+    local info::Union{Nothing, VarInfo} = get(g.vars, x.name, nothing)
+    return !x.der && info !== nothing && info.kind == :param && info.vtype != :other && !(x.name in g.freeParams) &&
+           all((s::IR) -> s isa Lit, x.subs)
+  end
+  x isa Op || return false
+  x.op in (:object, :stringparam, :pre, :sample, :sampleof, :initial, :terminal, :delay, :structural, :terminate,
+           :assertcall, :setlocal, :seq, :homotopy, :probed) && return false
+  (x.op == :fcall && replace(String((x.args[1]::Lit).v), "." => "_") in
+                     Set{String}(replace(f, "." => "_") for f in g.impure)) && return false
+  return all((a::IR) -> _atStart(g, a), x.args)
+end
+
+"Whether `x` or a part of it satisfies `match`."
+_readsIR(x::IR, match::Function)::Bool =
+  match(x) || (x isa Op && any((a::IR) -> _readsIR(a, match), x.args)) ||
+  (x isa Ref && any((s::IR) -> _readsIR(s, match), x.subs)) ||
+  (x isa Rel && (_readsIR(x.lhs, match) || _readsIR(x.rhs, match))) || (x isa EvFn && _readsIR(x.arg, match)) ||
+  (x isa Pre && _readsIR(x.ref, match))
 
 """
 Whether the assignments of an initial tuple equation `(a, b, ...) = call` give discrete variables their initial values
@@ -3034,7 +3126,8 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
                 EqClass[], EqClass[], AlgClass[], Tuple{String, String, Bool}[], WhenClass[], AssertClass[], 0, 0, 0, 0,
                 -1000, false, Dict{Int, Int}(), AlgClass[], String[], AssertClass[], functionOutputs, Dict{String, String}(),
                 Set{String}(), Tuple{String, String}[], ObjectSlot[], false, DelaySite[], false,
-                Dict{String, SC.RECORD}(), Tuple{Symbol, String, Symbol}[], Set{String}(), _functionInverses(sc.functions))
+                Dict{String, SC.RECORD}(), Tuple{Symbol, String, Symbol}[], Set{String}(), _functionInverses(sc.functions),
+                Dict{String, IR}(), Dict{String, Vector{String}}(), Set{String}(), false)
   local stateNamesOrdered::Vector{String} = String[]; local algNamesOrdered::Vector{String} = String[]
   local discreteNamesOrdered::Vector{String} = String[]
   local u0::Vector{Float64} = Float64[]; local d0::Vector{Float64} = Float64[]; local a0::Vector{Float64} = Float64[]
@@ -3202,6 +3295,8 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
     end
   end
   _addInitialEquations!(g, sc.arrayInitialEquations)
+  _startParameters!(g)
+  _objectStructure!(g)
   #= arrays it keeps: of its own, or (rolled components too) of a model whose index was reduced in array form; the
      components of a model of index 1 are rolled for nothing it keeps (its loops the scalar path's) =#
   local keepsArrays::Bool = sc.indexReduced || any(((_, (_, v)),) -> SC.isOwnArray(v), sc.stringToSimVarHT)
@@ -3211,7 +3306,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
   for nm in SC.requestedNames(sc)
     local info::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
     (info !== nothing && info.kind == :param && info.vtype != :other && info.var.value !== nothing &&
-     !(nm in g.startComputed)) && _paramValue!(g, nm)
+     (!(nm in g.startComputed) || haskey(g.startBindings, nm))) && _paramValue!(g, nm)
   end
   domainPasses!(g)
   return DomainSystem(g, u0, d0, a0, aNominal, fixedMask, stateNamesOrdered, algNamesOrdered, discreteNamesOrdered,

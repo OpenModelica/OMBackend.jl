@@ -3353,6 +3353,24 @@ end DivideInLoop;
     @test [(round(t; digits = 6), l, r) for (t, l, r) in steps] == [(0.3, 0.0, 10.0), (0.6, 10.0, 2.0)]
   end
 
+  @testset "A table made at each start from a parameter the start time gives" begin
+    #= Buildings CDL TimeTable: t0 (fixed = false) from time, the CombiTimeTable's startTime = shiftTime = t0. The
+       object was made once from the translated values: declined ("startTime with fixed = false used
+       structurally"), and the scalar route takes no start other than 0. omc: x = 0.5 at 1 from 0, x = 1.5 at 4 from 3 =#
+    local name = _arrayPathTranslate("ArrayPath.TableStartFromTime"; scalarized = false)
+    @test _arrayPathTaken(name)
+    local sols = map((((0.0, 1.0), 0.5, 0.0), ((3.0, 4.0), 1.5, 2.0), ((0.0, 1.0), 0.5, 0.0))) do (tspan, x, t0)
+      local sol = OMBackend.simulate(name; tspan)
+      @test sol.retcode == ReturnCode.Success
+      @test isapprox(_values(sol, ["x", "t0"]), [x, t0]; atol = 1e-6)
+      sol
+    end
+    #= the table of each start freed when the next start makes another; a read of the start-3 solution after the
+       start-0 run makes its table again (y = t - 2) =#
+    @test count(h -> h.alive, OMBackend.CodeGeneration.EXTERNAL_OBJECTS[name]) == 1
+    @test isapprox(sols[2](3.5; idxs = :y), 1.5; atol = 1e-6)
+  end
+
   @testset "The array code's abstol: states far below 1e-6" begin
     #= the array code controls the error of its states only: a state of 1e-8 under the solvers' abstol of 1e-6 was
        free to be 100% off (MSL Fluid's RoomCO2WithControls: the ducts' trace substance 1 to 5% off omc; IMC_DOL's

@@ -361,6 +361,16 @@ mutable struct Gen
   impure::Set{String}
   #= the functions' inverse annotations (`_functionInverses`): what `_solveFor` solves `y = f(..., u, ...)` for `u` by =#
   inverses::Dict{String, Vector{SC.FunctionInverse}}
+  #= the parameters with fixed = false whose initial equations give them from the start time and parameters: their
+     values at each start (`_startParameters!`, `Gen.startComputed`) =#
+  startBindings::Dict{String, IR}
+  #= the external objects by name, with the parameters their constructors read (`_objectDependencies!`) =#
+  objectReads::Dict{String, Vector{String}}
+  #= the external objects made at each start: their constructors read a parameter the start time gives (`_objectStructure!`) =#
+  startObjects::Set{String}
+  #= the objects found so far are classified (`_objectStructure!`): one found later (a binding's read, at the code's
+     generation) is at once =#
+  objectsClassified::Bool
 end
 
 "A relation of a template by its expression and scope (the iterators' slots, the element-wise dimensions)."
@@ -2101,7 +2111,7 @@ else -k2`).
 """
 function _nonzeroDivisors(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
-    any(r::Ref -> r.name in g.freeParams, accesses!(Ref[], d)) && return false
+    any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && return false
     local value::Any = try
       _evalStatic(g, d, c.domain, col; structural = false)
     catch err
@@ -2121,7 +2131,7 @@ for any value of the coefficient.
 """
 function _zeroDivisor(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
-    any(r::Ref -> r.name in g.freeParams, accesses!(Ref[], d)) && continue
+    any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && continue
     local value::Any = try
       _evalStatic(g, d, c.domain, col; structural = false)
     catch err

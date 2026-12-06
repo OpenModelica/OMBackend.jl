@@ -3162,6 +3162,20 @@ package ArrayPath
     end for;
   end TableSegments;
 
+  model TableStartFromTime "a table whose start time is a parameter with fixed = false that the start time gives (Buildings CDL TimeTable: t0 = integer(time / period) * period, the CombiTimeTable's startTime = shiftTime = t0): linear from 0 to 1 over [t0, t0 + 1] and beyond, y = time - t0; started at 0, x = 0.5 at 1; at 3, t0 = 2 and x = 1.5 at 4"
+    parameter Real period = 2;
+    parameter Real t0(fixed = false);
+    parameter Real startTime = t0;
+    parameter TimeTable tableID = TimeTable("NoName", "NoName", [0, 0; 1, 1], startTime, {2}, 1, 2, startTime, 3, false, ",", 0);
+    Real y;
+    Real x(start = 0, fixed = true);
+  initial equation
+    t0 = integer(time / period) * period;
+  equation
+    y = timeTableValue(tableID, 1, time, 1e60, 1e60);
+    der(x) = y;
+  end TableStartFromTime;
+
   function differences "two outputs, the first an array (MSL Machines' ToSpacePhasor)"
     input Real x[3];
     output Real y[2];
