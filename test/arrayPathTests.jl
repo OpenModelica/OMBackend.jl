@@ -1041,6 +1041,11 @@ end
     local (sv, av, _) = _bothWays("ArrayPath.TableDriveVariable", ["x[1]", "x[2]"])
     @test isapprox(av, [1.0, 2.0]; atol = 1e-6)
     @test maximum(abs.(sv .- av)) < 1e-6
+    #= its constructor reads a String parameter bound, through another, to an impure call: it was "the constructor of
+       the external object tableID" =#
+    local (sf, af, _) = _bothWays("ArrayPath.TableDriveFileName", ["x[1]", "x[2]"])
+    @test isapprox(af, [0.5, 1.0]; atol = 1e-6)
+    @test maximum(abs.(sf .- af)) < 1e-6
   end
 
   @testset "Elements: diagonal(v)[i, j], fill(x, n)[i], u[{1, 3}], one assigned by a when-equation" begin

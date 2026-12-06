@@ -2953,6 +2953,18 @@ package ArrayPath
     end for;
   end TableDriveVariable;
 
+  model TableDriveFileName "an external object whose constructor reads a String parameter, through another, bound to an impure call (Buildings' Plotters: fileName = plotConfiguration.fileName = fullPathName(...)): MSL's test table tab0, y = t on [0, 1]; x[i] = i t^2 / 2"
+    parameter String file = Modelica.Utilities.Files.fullPathName(Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Tables/test.txt"));
+    parameter String fileName = file;
+    parameter Real data[2, 2] = [0, 0; 1, 2];
+    TimeTable tableID = TimeTable("tab0", fileName, data, 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    Real x[2](each start = 0, each fixed = true);
+  equation
+    for i in 1:2 loop
+      der(x[i]) = i * timeTableValue(tableID, 1, time, 1e60, 1e60);
+    end for;
+  end TableDriveFileName;
+
   function replicate "Buildings.Utilities.Math.Functions.booleanReplicator, of a Real"
     input Real u;
     input Integer nout;

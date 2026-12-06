@@ -752,10 +752,17 @@ function _stringElementValues(g::Gen, name::String)::Union{Nothing, Vector{Strin
 end
 
 """
-The binding of the String parameter `name` (`k` = 0) or of element `k` of the String parameter vector `name` where it is
-a call of pure functions of String parameters (computed where it is read); nothing otherwise.
+Impure functions whose result depends on their arguments only: a constructor may call them where it reads a String
+parameter they give (`_stringCall` with `impure`), once per object.
 """
-function _stringCall(g::Gen, name::String, k::Int)::Union{Nothing, SC.CALL}
+const _ARGUMENT_IMPURE = Set{String}(["Modelica_Utilities_Files_fullPathName"])
+
+"""
+The binding of the String parameter `name` (`k` = 0; through references to others) or of element `k` of the String
+parameter vector `name` where it is a call of pure functions (with `impure` also of `_ARGUMENT_IMPURE`) of String
+parameters (computed where it is read); nothing otherwise.
+"""
+function _stringCall(g::Gen, name::String, k::Int; impure::Bool = false)::Union{Nothing, SC.CALL}
   local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
   (info !== nothing && info.kind == :param && info.vtype == :other) || return nothing
   (k == 0 ? isempty(info.dims) : (k >= 1 && length(info.dims) == 1)) || return nothing
@@ -764,9 +771,23 @@ function _stringCall(g::Gen, name::String, k::Int)::Union{Nothing, SC.CALL}
   if k > 0
     (b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1] && k <= length(b.elements)) || return nothing
     b = b.elements[k]
+  else
+    local seen::Set{String} = Set{String}((name,))
+    while b isa SC.EXP_CREF && isempty(b.cref.subs)
+      local nm::String = String(b.cref.sym)
+      nm in seen && return nothing
+      push!(seen, nm)
+      local v::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
+      (v !== nothing && v.kind == :param && v.vtype == :other && isempty(v.dims) &&
+       v.var.simVar.elementType isa SC.TYPE_STRING) || return nothing
+      b = SC.bindingOf(v.var.simVar.varKind)
+    end
   end
   b isa SC.CALL || return nothing
-  SC.anyExp((y::SC.Exp) -> y isa SC.CALL && y.kind == SC.CALL_IMPURE_FUNCTION, b) && return nothing
+  SC.anyExp(b) do y::SC.Exp
+    y isa SC.CALL && y.kind == SC.CALL_IMPURE_FUNCTION &&
+      !(impure && replace(String(y.name), "." => "_") in _ARGUMENT_IMPURE)
+  end && return nothing
   #= its arguments read String parameters only: the reader's rule knows no other dependency =#
   local other::Bool = SC.anyExp(b) do y::SC.Exp
     y isa SC.EXP_CREF || return false
@@ -863,11 +884,29 @@ function _readsStartGiven(g::Gen, nm::String, memo::Dict{String, Bool})::Bool
   return found
 end
 
-"The constructor call `call` of the external object `name` as IR; NotSupported where it reads a variable."
+"""
+The constructor call `call` of the external object `name` as IR; NotSupported where it reads a variable. A String
+parameter it reads that is bound to a call (`_stringCall`, of `_ARGUMENT_IMPURE` too: the constructor runs once per
+object) is that call.
+"""
 function _objectValue(g::Gen, name::String, call::SC.Exp)::IR
-  local value::IR = _functionCallIRx(g, call, Ctx(Dict{String, Int}(), Int[]))
+  local value::IR = _functionCallIRx(g, _stringCallsInlined(g, call, Set{String}()), Ctx(Dict{String, Int}(), Int[]))
   _parametersOnly(g, value) || ns("the constructor of the external object $(name) reads a variable: $(_str(call))")
   return value
+end
+
+"""
+`e` with each String parameter that has no translated value (`_stringRoot`) but is bound to a call (`_stringCall` with
+`impure`) replaced by that call, recursively; `seen`: the parameters being replaced.
+"""
+function _stringCallsInlined(g::Gen, e::SC.Exp, seen::Set{String})::SC.Exp
+  return SC.mapExp(e) do y::SC.Exp
+    (y isa SC.EXP_CREF && isempty(y.cref.subs)) || return y
+    local nm::String = String(y.cref.sym)
+    (nm in seen || _stringRoot(g, nm) !== nothing) && return y
+    local call::Union{Nothing, SC.CALL} = _stringCall(g, nm, 0; impure = true)
+    return call === nothing ? y : _stringCallsInlined(g, call, union(seen, (nm,)))
+  end
 end
 
 """
