@@ -54,8 +54,8 @@ backend mode `mode` (a [`BackendMode`](@ref)): the model name and the generated 
 code generated for `mode`.
 
 `scalarize = false` (`fm` flattened with its arrays kept): its index reduced in array form (`reducedArrayModel`), to
-the array code (`generateReducedArrayPreserveDETargetCode`), else the reduced model scalarized
-(`scalarizedReducedModel`); where the array form does not take it, or what it made does not translate or build, the
+the array code (`generateReducedArrayPreserveDETargetCode`), else (OMBACKEND_SCALARIZED_REDUCED_MODEL on) the reduced
+model scalarized (`scalarizedReducedModel`); where the array form does not take it, or what it made does not translate or build, the
 model scalarized by the backend before the scalar passes (`backendScalarizedModel`, recorded in
 BACKEND_SCALARIZED_MODELS). `nothing` where none of these takes the model; [`scalarizedFallbackReason`](@ref) gives
 the reasons (OM's translate then throws `ARRAY_PRESERVING_CODEGEN_NOT_SUPPORTED`).
@@ -197,9 +197,8 @@ function _translateArraysKept(fm::F.FLAT_MODEL;
     result = @BACKEND_PERFLOG "[backendAPI] generateReducedArrayPreserveDECode" generateReducedArrayPreserveDETargetCode(name,
                                                                                                            reduced; observedFilter)
     result === nothing || return result
+    #= off (the default): the array code's reason is the decline's; the backend's scalarization next =#
     local scalarized::Bool = envSwitch("OMBACKEND_SCALARIZED_REDUCED_MODEL")
-    scalarized ||
-      declineArrayPath!(name, "array index reduction", "its scalarization switched off (OMBACKEND_SCALARIZED_REDUCED_MODEL)")
     local model::Union{Nothing, OMJLIR.Model} = scalarized ? scalarizedReducedModel(name, reduced) : nothing
     model === nothing || (result = _translateKept(fm, model, "array index reduction", "the reduced model"; options...))
     result === nothing || return result

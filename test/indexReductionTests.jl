@@ -1556,13 +1556,21 @@ end
       @test isapprox(_irArraySimulate("PendulumsFirstForceLaw", firstLaw, 1.0; kept = true), firstLawScalarized;
                      atol = 1e-8, rtol = 1e-8)
       @test OMBackend.canonicalName("IndexReduction.PendulumsFirstForceLaw") in OMBackend.ARRAY_REDUCED_MODELS
-      #= the array code off: the reduced model scalarized, the same results =#
+      #= the array code off: the reduced model scalarized (OMBACKEND_SCALARIZED_REDUCED_MODEL on), by default the model
+         scalarized by the backend; the same results =#
       local inertia::Vector{String} = ["phi1[1]", "phi2[4]", "w2[3]", "tau[2]"]
       local arrayCode::Vector{Float64} = _irArraySimulate("InertiaArray", inertia, 2.0; kept = true)
+      local inertiaName::String = OMBackend.canonicalName("IndexReduction.InertiaArray")
       OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = false
       try
-        @test isapprox(_irArraySimulate("InertiaArray", inertia, 2.0; kept = true), arrayCode; atol = 1e-8, rtol = 1e-8)
-        @test !(OMBackend.canonicalName("IndexReduction.InertiaArray") in OMBackend.ARRAY_PRESERVE_DE_MODELS)
+        for reducedScalarized in (true, false)
+          local values::Vector{Float64} =
+            withenv(() -> _irArraySimulate("InertiaArray", inertia, 2.0; kept = true),
+                    "OMBACKEND_SCALARIZED_REDUCED_MODEL" => reducedScalarized ? "true" : nothing)
+          @test isapprox(values, arrayCode; atol = 1e-8, rtol = 1e-8)
+          @test !(inertiaName in OMBackend.ARRAY_PRESERVE_DE_MODELS)
+          @test (inertiaName in OMBackend.BACKEND_SCALARIZED_MODELS) == !reducedScalarized
+        end
       finally
         OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = true
       end

@@ -70,8 +70,7 @@ end
 
 """
 OMJL's `translate` of the model `name` of `scode`: the frontend's flatten with the arrays kept and
-`translate(fm; scalarize = false)` (the array code, else the scalarized reduced model, else the kept arrays scalarized by the
-backend); an error where none takes the model (OMJL's `ARRAY_PRESERVING_CODEGEN_NOT_SUPPORTED`: no second flatten).
+`translate(fm; scalarize = false)` (the array code, else the kept arrays scalarized by the backend); an error where none takes the model (OMJL's `ARRAY_PRESERVING_CODEGEN_NOT_SUPPORTED`: no second flatten).
 """
 function _precompileTranslate(scode::OMFrontend.SCode.Program, name::String,
                               mode::OMBackend.BackendMode)::Union{Nothing, Tuple{String, Expr}}

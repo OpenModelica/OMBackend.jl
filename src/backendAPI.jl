@@ -666,7 +666,7 @@ simulation code (`SimCode.lowerArraySystem`), from which ArrayPreserveDE generat
 model (`_registerArrayPreserveDEModule!`), recorded in ARRAY_PRESERVE_DE_MODELS and ARRAY_REDUCED_MODELS.
 `nothing` where it is outside the array code's scope (ARRAY_PRESERVE_DE_GENERATION off, tunable parameters,
 an algebraic loop left, ...): the reason logged and recorded (`declineArrayPath!`, "array code after
-index reduction"), and the caller scalarizes the reduced model.
+index reduction"), and the caller goes on with the next route.
 `observedFilter`: the translation's (a validation's reference signals), whose parameters the array code holds
 (`SimCode.Domains.domainSystem`) as the scalar path does.
 """
