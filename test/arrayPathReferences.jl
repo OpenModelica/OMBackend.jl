@@ -86,7 +86,7 @@ const SCALARIZED_REFERENCES = Dict{String, Vector{Float64}}(
   "StringFunctionParameter | x | (0.0, 1.0) | " => [0.13533530567990273],
   "DiscreteArrayBinding | reader.y | (0.0, 0.5) | " => [1.2130613216609423],
   "DiscreteArrayBinding | reader.y | (0.0, 1.0) | " => [0.36787960333082115],
-  "DelayedDecay | x, y | (0.0, 1.0) | abstol = 1.0e-10, reltol = 1.0e-8" => [0.3678794411726548, 0.47248182618810913],
+  "DelayedDecay | x, y | (0.0, 1.0) | abstol = 1.0e-10, reltol = 1.0e-8" => [0.3678794411714492, 0.47236655274102124],
   "DelayedDecay | y | (0.0, 0.2) | " => [1.0],
   "DelayedStep | u, y, x | (0.0, 0.45) | abstol = 1.0e-10, reltol = 1.0e-8" => [1.0, 0.0, 0.0],
   "DelayedStep | u, y, x | (0.0, 1.0) | abstol = 1.0e-10, reltol = 1.0e-8" => [1.0, 1.0, 0.49999999986421484],

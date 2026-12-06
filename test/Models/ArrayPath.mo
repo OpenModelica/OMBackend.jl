@@ -3162,6 +3162,15 @@ package ArrayPath
     end for;
   end TableSegments;
 
+  model DelayedMovingAverage "a moving average by delay() over a window shorter than the solver's steps (Buildings CDL MovingAverage, delta = 300 s over a day): mu = t^3 / 3, y = (mu - delay(mu, 0.1)) / 0.1 = (t^3 - (t - 0.1)^3) / 0.3; y = 99.003 at 10"
+    parameter Real delta = 0.1;
+    Real mu(start = 0, fixed = true);
+    Real y;
+  equation
+    der(mu) = time ^ 2;
+    y = (mu - delay(mu, delta)) / delta;
+  end DelayedMovingAverage;
+
   model TableStartFromTime "a table whose start time is a parameter with fixed = false that the start time gives (Buildings CDL TimeTable: t0 = integer(time / period) * period, the CombiTimeTable's startTime = shiftTime = t0): linear from 0 to 1 over [t0, t0 + 1] and beyond, y = time - t0; started at 0, x = 0.5 at 1; at 3, t0 = 2 and x = 1.5 at 4"
     parameter Real period = 2;
     parameter Real t0(fixed = false);

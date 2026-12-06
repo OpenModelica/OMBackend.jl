@@ -51,16 +51,17 @@ function executableSolver(sparse::Bool)::OrdinaryDiffEq.Rodas5P
 end
 
 """
-    executableIntegrator(problem, callback, nRelations::Int; reltol::Float64, abstol::Float64) -> ODEIntegrator
+    executableIntegrator(problem, callback, nRelations::Int; reltol, abstol, minDelay = Inf, continuousDelays = false)
 
 The integrator of an executable's solve of `problem` (a model's `specializedProblem`) with its event callbacks
 `callback`, made when the executable is built: the options of the model's `simulate` (`_stepKwargs` from the
-`nRelations` relations), the solver of `executableSolver`, no logging (SciMLLogging's levels dispatch at run time).
+`nRelations` relations, the delays of continuous arguments and their shortest time `minDelay`), the solver of `executableSolver`, no logging (SciMLLogging's levels dispatch at run time).
 """
 function executableIntegrator(problem::SciMLBase.ODEProblem, callback::Union{Nothing, SciMLBase.CallbackSet},
-                              nRelations::Int; reltol::Float64, abstol::Float64)::SciMLBase.DEIntegrator
+                              nRelations::Int; reltol::Float64, abstol::Float64,
+                              minDelay::Float64 = Inf, continuousDelays::Bool = false)::SciMLBase.DEIntegrator
   local sparse::Bool = problem.f.jac_prototype !== nothing
-  local step::NamedTuple = _stepKwargs(pairs((;)), problem.tspan, nRelations)
+  local step::NamedTuple = _stepKwargs(pairs((;)), problem.tspan, nRelations, minDelay, continuousDelays)
   return SciMLBase.init(problem, executableSolver(sparse); callback = callback, reltol = reltol, abstol = abstol,
                         step..., verbose = DiffEqBase.DEVerbosity(SciMLLogging.None()))
 end
@@ -141,7 +142,9 @@ function generateExecutableMain(packageName::Symbol, modelModule::Symbol, modelF
     include($modelFile)
     const PROBLEM = $(modelModule).specializedProblem($tspan)
     const INTEGRATOR = $(G).executableIntegrator(PROBLEM[1], PROBLEM[2], $(modelModule).N_RELATIONS;
-                                                 reltol = $reltol, abstol = $abstol)
+                                                 reltol = $reltol, abstol = $abstol,
+                                                 minDelay = $(modelModule).MIN_DELAY_TIME,
+                                                 continuousDelays = $(modelModule).CONTINUOUS_DELAYS)
     function (@main)(args::Vector{String})::Cint
       return $(G).runExecutable(INTEGRATOR, $(modelModule).STATE_NAMES, args)
     end

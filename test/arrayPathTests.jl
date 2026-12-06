@@ -1998,9 +1998,9 @@ end DivideInLoop;
         z = delay(y, td);
       end DelayedJumpThenEvent;
       """
-    #= between the steps the history is linear: the solver's steps at this tolerance leave 1.2e-4 =#
+    #= between the steps the history is linear: the steps at most an output interval (0.002 s) leave 1e-14 =#
     local (sd, ad, _) = _bothWaysOf(delays, "DelayedDecay", ["x", "y"]; reltol = 1e-8, abstol = 1e-10)
-    @test isapprox(ad, [exp(-1), exp(-0.75)]; atol = 2e-4)
+    @test isapprox(ad, [exp(-1), exp(-0.75)]; atol = 1e-8)
     @test maximum(abs.(sd .- ad)) < 1e-6
     local (_, early, _) = _bothWaysOf(delays, "DelayedDecay", ["y"]; tspan = (0.0, 0.2))
     @test early == [1.0]
@@ -3351,6 +3351,17 @@ end DivideInLoop;
     local steps::Vector{Tuple{Float64, Float64, Float64}} =
       [(sol.t[i], y[i - 1], y[i]) for i in 2:length(sol.t) if sol.t[i] == sol.t[i - 1] && sol.t[i] > 0]
     @test [(round(t; digits = 6), l, r) for (t, l, r) in steps] == [(0.3, 0.0, 10.0), (0.6, 10.0, 2.0)]
+  end
+
+  @testset "A delay shorter than the solver's steps" begin
+    #= y = (mu - delay(mu, 0.1)) / 0.1, mu = t^3 / 3: 6 steps over 10 s, each longer than the delay, and y(10) was
+       37.8 for 99.003 (Buildings CDL MovingAverage: EnableAndModeControl's loads 35% off). The steps now at most an
+       output interval, 0.02 s =#
+    local name = _arrayPathTranslate("ArrayPath.DelayedMovingAverage"; scalarized = false)
+    @test _arrayPathTaken(name)
+    local sol = OMBackend.simulate(name; tspan = (0.0, 10.0))
+    @test maximum(diff(sol.t)) <= 0.02 * (1 + 1e-9)
+    @test isapprox(_values(sol, ["y"])[1], (1000 - 9.9^3) / 0.3; rtol = 1e-3)
   end
 
   @testset "A table made at each start from a parameter the start time gives" begin

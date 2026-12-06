@@ -91,7 +91,7 @@ import ...SimCode.Domains: DomainSystem, InstanceTable, EqClass, EvFn, Gen, IR, 
   Ref, Rel, SAssert, SAssign, SBreak, SCall, SFor, SIf, SPreStart, SWhen, SWhile, Slot, Stmt, TimeIR, TornBlock, VarInfo,
   WhenClass,
   AlgClass, DelaySite, ObjectSlot,
-  _affineIn, _unknownVariables, _blockFamilies, _callOfParameters, _condElements, _initAlgAssigned, _parameterAlgorithms, _paramValue!,
+  _affineIn, _evalStatic, _unknownVariables, _blockFamilies, _callOfParameters, _condElements, _initAlgAssigned, _parameterAlgorithms, _paramValue!,
   _parametersOnly, _relationSlots, _relationInstances,
   _isTimeRelation, _timeRelationSlots, _continuous, _assertRows,
   domainSystem, ns, Schedule, causalSchedule!, ParameterBinding, parameterBindings, _bindingDeps, InitialSystem
@@ -164,11 +164,20 @@ the crossing functions checked (RELATION_CHECKS per step) at least as often as O
 OUTPUT_INTERVALS output points (at least 56 steps a solve). The states of a clutch held stuck by a sine torque stay
 constant, and the steps grew to 9 s: the stuck torque's excesses over the breakaway limit (0.31 s each,
 FrictionEvents.Narrow) fell between the checks.
+
+A model whose delay() reads a continuous argument (`continuousDelays`): its history is linear between the steps'
+ends, so the steps at most an output interval, as on the scalarized path (`relationStepKwargs`), and not longer than
+the shortest delay time `minDelay` (`MIN_DELAY_TIME`): within a step longer than the delay time the history has no
+point (Buildings CDL MovingAverage, delta = 300 s: steps of 1555 s over a day, its average 35% off). A piecewise
+constant argument needs neither: its jumps are recorded and due again a delay later (delays.jl).
 """
-function _stepKwargs(kwargs::Base.Pairs, tspan::Tuple{Real, Real}, nRelations::Int)::NamedTuple
+function _stepKwargs(kwargs::Base.Pairs, tspan::Tuple{Real, Real}, nRelations::Int, minDelay::Float64 = Inf,
+                     continuousDelays::Bool = false)::NamedTuple
   local span::Float64 = abs(Float64(tspan[2]) - Float64(tspan[1]))
-  (nRelations == 0 || span == 0.0 || haskey(kwargs, :dtmax)) && return (;)
-  return (; dtmax = (RELATION_CHECKS - 1) * span / OUTPUT_INTERVALS)
+  (span == 0.0 || haskey(kwargs, :dtmax)) && return (;)
+  local dtmax::Float64 = min(nRelations == 0 ? Inf : (RELATION_CHECKS - 1) * span / OUTPUT_INTERVALS,
+                             continuousDelays ? min(span / OUTPUT_INTERVALS, minDelay) : Inf)
+  return isfinite(dtmax) ? (; dtmax) : (;)
 end
 
 """
@@ -3344,6 +3353,24 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       push!(freeStartStmts, :(p.d[$k] = Float64($v); p.dpre[$k] = p.d[$k]))
   end
   local (delayBody::Vector{Any}, nDelays::Int) = _delayRecords(g)
+  #= the delays of continuous arguments, and the shortest of their times the translated parameter values give (not
+     of parameters the initialization or the start computes): the solver's largest step (`_stepKwargs`) =#
+  local minDelay::Float64 = Inf
+  local continuousDelays::Bool = false
+  for site::DelaySite in g.delays
+    _continuous(g, site.value) || continue
+    continuousDelays = true
+    any((r::Ref) -> r.name in g.freeParams || r.name in g.startComputed, SimCode.Domains.accesses!(Ref[], site.time)) &&
+      continue
+    for col::Int in 1:size(site.domain, 2)
+      local delayTime::Any = try
+        _evalStatic(g, site.time, site.domain, col; structural = false)
+      catch
+        nothing   #= no bound from it: a time that reads a variable, or does not evaluate =#
+      end
+      (delayTime isa Real && delayTime > 0) && (minDelay = min(minDelay, Float64(delayTime)))
+    end
+  end
   local usedParams = collect(keys(g.paramSyms))
   #= a model without continuous unknowns (its one state the `\$dummy` it is given to be integrated): its parameters
      are its result, as the scalar route keeps them (`eliminateDeadParameters`): every parameter with a value in the
@@ -3627,6 +3654,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     const USES_HOMOTOPY = $(g.usesHomotopy)
     #= the histories of the delay() calls' instances (`delayNow!`) =#
     const N_DELAYS = $(nDelays)
+    #= the shortest delay time of a continuous argument, and whether one is (`_stepKwargs`) =#
+    const MIN_DELAY_TIME = $(minDelay)
+    const CONTINUOUS_DELAYS = $(continuousDelays)
     #= the sample() instances (their starts and intervals each problem's, set by sampleSchedule! after the initialization) =#
     const N_SAMPLES = $(length(sampleSchedule))
     const N_WHENS = $(nWhenInst)
@@ -4352,7 +4382,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                       kwargs...)
       local (ode, callbacks) = $(Symbol(modelName, "Model"))(tspan; parameters = parameters, starts = starts)
       local prob = $(_problemFor)(ode, solver)
-      local initKw = (; $(_initializeKwargs)(prob, kwargs, abstol)..., $(_stepKwargs)(kwargs, tspan, N_RELATIONS)...,
+      local initKw = (; $(_initializeKwargs)(prob, kwargs, abstol)..., $(_stepKwargs)(kwargs, tspan, N_RELATIONS, MIN_DELAY_TIME, CONTINUOUS_DELAYS)...,
                       $(solverVerbosity)(kwargs)...)
       OMBackend.CodeGeneration._resetRHSError!()
       local sol = $(hasTerminate || hasStructural ?
