@@ -1469,12 +1469,16 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
     local x::IR = toIR(g, args[1], ctx)
     return Op(:if, IR[Op(:>=, IR[x, Lit(0.0)]), Op(:*, IR[x, toIR(g, args[2], ctx)]), Op(:*, IR[x, toIR(g, args[3], ctx)])])
   elseif fname in ("sum", "product") || (fname in ("min", "max") && length(args) == 1)
-    #= of an array literal (a start's `sum({q[1], q[2], q[3]})`): its elements folded; else the lowering's element form
-       wrote out what it could =#
-    local elements::Vector{SC.Exp} = _literalElements!(SC.Exp[], args[1])
-    (args[1] isa SC.ARRAY_EXP && !isempty(elements)) || ns("$(fname) of $(_str(args[1]))")
+    #= of an array literal (a start's `sum({q[1], q[2], q[3]})`): its elements folded; of another array of known size
+       (`sum(Xi_instream .+ {dXiAct})`, Buildings' humidifiers) its elements (`_elementIRx`) folded =#
     local fold::Symbol = fname == "sum" ? :+ : fname == "product" ? :* : Symbol(fname)
-    return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, x, ctx) for x in elements])
+    local elements::Vector{SC.Exp} = _literalElements!(SC.Exp[], args[1])
+    (args[1] isa SC.ARRAY_EXP && !isempty(elements)) &&
+      return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, x, ctx) for x in elements])
+    local dims::Vector{Int} = _knownDims(_expType(args[1]), "$(fname) of $(_str(args[1]))")
+    (0 < prod(dims) <= Passes.MAX_ELEMENT_TERMS) || ns("$(fname) of $(_str(args[1]))")
+    local terms::Vector{IR} = IR[_elementIRx(g, args[1], collect(Int, t), ctx) for t in Iterators.product((1:d for d in dims)...)]
+    return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), terms)
   elseif fname == "String"
     #= String(r, significantDigits, minimumLength, leftJustified), String(r, format), String(i|b|e, minimumLength,
        leftJustified): OpenModelica's formatting (modelica_String) =#

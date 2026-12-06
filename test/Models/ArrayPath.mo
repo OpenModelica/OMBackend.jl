@@ -2973,6 +2973,40 @@ package ArrayPath
     z = replicate(x[1], 3);
   end DiagonalFill;
 
+  record MixState "Buildings.Media.Air's ThermodynamicState, its pressure and mass fractions"
+    Real p;
+    Real X[2];
+  end MixState;
+
+  function mixState "Buildings.Media.Air.setState_pTX: the last mass fraction 1 - sum(X) where X has one fewer"
+    input Real p;
+    input Real X[:];
+    output MixState state;
+  algorithm
+    state := if size(X, 1) == 2 then MixState(p = p, X = X) else MixState(p = p, X = cat(1, X, {1 - sum(X)}));
+    annotation(Inline = true);
+  end mixState;
+
+  function mixEnthalpy
+    input MixState state;
+    output Real h;
+  algorithm
+    h := 1000 * state.X[1] + 2000 * state.X[2];
+    annotation(Inline = true);
+  end mixEnthalpy;
+
+  model SumOfElements "sum() of an array expression, xi .+ {d}, from inlined medium functions (Buildings' humidifiers' Xi_instream + fill(dXiAct, nXi)): h = 1000 (xi + d) + 2000 (1 - xi - d), 1989 at t = 1"
+    Real xi[1];
+    Real d;
+    Real h;
+    Real x(start = 1, fixed = true);
+  equation
+    xi = {0.01 * time};
+    d = 0.001;
+    h = mixEnthalpy(mixState(1e5, xi + fill(d, 1)));
+    der(x) = -h * x / 2000;
+  end SumOfElements;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;

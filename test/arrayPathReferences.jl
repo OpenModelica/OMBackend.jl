@@ -50,6 +50,7 @@ const SCALARIZED_REFERENCES = Dict{String, Vector{Float64}}(
   "ArrayPath.TableDrive | x[1], x[2], z | (0.0, 1.0) | " => [1.0000000000000018, 2.0000000000000036, 1.0000000000000007],
   "ArrayPath.TableDriveVariable | x[1], x[2] | (0.0, 1.0) | " => [0.9999999999999996, 1.9999999999999991],
   "ArrayPath.DiagonalFill | x[1], x[2], z[3] | (0.0, 1.0) | " => [0.13533530567990273, 0.13533530567990273, 0.13533530567990273],
+  "ArrayPath.SumOfElements | h, x | (0.0, 1.0) | " => [1989.0, 0.36898474952995114],
   "ArrayPath.RolledTables | a.x, b.x | (0.0, 1.0) | " => [0.9999999999999996, 1.9999999999999991],
   "GearedInertias | j1.phi, j2.w, j3.phi | (0.0, 1.0) | abstol = 1.0e-8, reltol = 1.0e-8" => [0.012497666159043458, -0.2157355349177035, 0.08500280060914901],
   "ArrayPath.OverflowingProbe | v | (0.0, 1.0) | " => [0.9812326774139152],

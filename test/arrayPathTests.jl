@@ -1048,6 +1048,10 @@ end
     local (sd, ad, _) = _bothWays("ArrayPath.DiagonalFill", ["x[1]", "x[2]", "z[3]"])
     @test isapprox(ad, fill(exp(-2), 3); rtol = 1e-5)
     @test maximum(abs.(sd .- ad)) < 1e-6
+    #= sum() of an array expression that is no literal: it was "sum of xi .+ {d}" =#
+    local (ss, as, _) = _bothWays("ArrayPath.SumOfElements", ["h", "x"])
+    @test as[1] ≈ 1989.0
+    @test maximum(abs.(ss .- as) ./ abs.(as)) < 1e-6
     #= components that hold external objects are not rolled into arrays: rolled, the array form refused the array of
        their objects and the model left the array code =#
     local (sr, ar, _) = _bothWays("ArrayPath.RolledTables", ["a.x", "b.x"])
