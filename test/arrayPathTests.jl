@@ -216,6 +216,12 @@ end
     @test _arrayPathTaken(ns)
     local nsol = @test_logs (:warn, r"Sensor NamedSensors\.b warns") (:warn, r"tag a_b_c") match_mode = :any OMBackend.simulate(ns; tspan = (0.0, 1.0))
     @test _values(nsol, ["a.x", "b.x"]) ≈ [exp(-1), exp(-2)] rtol = 1e-5
+    #= replace as MSL 4.1.0 computes it (the model's stand-in body is not called): from an index, case-insensitive, the
+       first only; an empty search string is left to the run (MSL's loop does not end) =#
+    local msl = (a...) -> OMBackend.SimCode.Domains._mslStringFunction("Modelica_Utilities_Strings_replace", Any[a...])
+    @test msl("xAbA", "a", "_", 2, true, false) == "x_b_"
+    @test msl("a.b.c", ".", "--", 1, false, true) == "a--b.c"
+    @test msl("ab", "", "x", 1, true, true) === nothing
     #= a for-equation in a when-equation: unrolled (it was refused when lowered; Buildings' ZonedBorefields, CDL) =#
     local fw = OMBackend.simulate(_arrayPathTranslate("ArrayPath.ForInWhen"; scalarized = false); tspan = (0.0, 2.5))
     @test [fw(t; idxs = Symbol("k[$i]")) for t in (0.5, 2.5) for i in 1:3] == [0.0, 1.0, 0.0, 1.0, 0.0, 0.0]

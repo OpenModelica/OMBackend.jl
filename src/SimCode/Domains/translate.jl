@@ -496,6 +496,7 @@ function _stringRoot(g::Gen, name::String)::Union{Nothing, Tuple{String, SC.SCON
     local info::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
     (info !== nothing && info.kind == :param && info.vtype == :other) || return nothing
     local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
+    b === nothing && return nothing
     b isa SC.SCONST && return (nm, b)
     if !(b isa SC.EXP_CREF && isempty(b.cref.subs))
       local value::Any = b isa SC.CALL ? _stringCallValue(g, b, seen) : nothing
@@ -547,6 +548,7 @@ function _mslStringFunction(name::String, a::Vector{Any})::Any
   if name == "Modelica_Utilities_Strings_replace" && length(a) == 6
     local (str::String, search::String, by::String, from::Int, replaceAll::Bool, cased::Bool) = (a[1], a[2], a[3], a[4], a[5], a[6])
     local (len::Int, lenSearch::Int) = (ncodeunits(str), ncodeunits(search))
+    lenSearch == 0 && return nothing   #= MSL's loop does not end: left to the run =#
     local result::String = from == 1 ? "" : sub(str, 1, from - 1)
     local i::Int = from
     while i > 0
@@ -966,7 +968,9 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
       if i isa Lit && j isa Lit && i.v isa Integer && j.v isa Integer
         return i.v == j.v ? _elementIRx(g, base.args[1], Int[i.v], ctx) : zero
       end
-      return Op(:if, IR[Op(:(==), IR[i, j]), _subscriptedIRx(g, SC.ASUB(base.args[1], SC.Exp[e.subs[1]]), ctx), zero])
+      local n::Int = _knownDims(_expType(base.args[1]), "an element of $(_str(base))")[1]
+      local diag::IR = Op(:vect, IR[_elementIRx(g, base.args[1], Int[k], ctx) for k in 1:n])
+      return Op(:if, IR[Op(:(==), IR[i, j]), Op(:index, IR[diag, i]), zero])
     end
   end
   #= of a function's array result, a record's array field, a concatenation of vectors (`cat(1, ...)[\$i1]`): the value

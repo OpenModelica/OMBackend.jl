@@ -1322,7 +1322,8 @@ function initialDummyDerivatives(eq::IR.Equation, variables::IR.VariableSet)::IR
     v === nothing && return false
     v.kind isa IR.DUMMY_STATE && return true
     #= a derivative the reduction differentiated (`der(der(x))`, its `der(\$DER.x)`): its dummy derivative =#
-    local d::Union{Nothing, IR.Variable} = get(variables, IR.derivativeCref(IR.withoutSubscripts(a.cref)).name, nothing)
+    local d::Union{Nothing, IR.Variable} = get(variables, IR.derivativeCref(a.cref).name, nothing)
+    d === nothing && (d = get(variables, IR.derivativeCref(IR.withoutSubscripts(a.cref)).name, nothing))
     return v.kind isa IR.ALGEBRAIC_DER && d !== nothing && d.kind isa IR.DUMMY_DER
   end
   IR.anyExp(isDummy, eq) || return eq
