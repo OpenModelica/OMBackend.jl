@@ -181,6 +181,41 @@ end
     @test _arrayPathTaken(sf)
     @test OMBackend.variableValues(OMBackend.simulate(sf; tspan = (0.0, 1.0)), "x")[end] ≈ exp(-1) rtol = 1e-5
     @test_throws ErrorException OMBackend.resimulate(sf; tspan = (0.0, 1.0), parameters = Dict{String, Any}("fileName" => "w.mos"))
+    #= String parameters the translation evaluates in messages: rolled components' names, each its own (Buildings'
+       sensors' instanceName), and a replace() written in MSL (Buildings' plotters' insNam); both were "parameter ... of
+       a type the array path does not pass" =#
+    local named = Modelica"""
+    package Modelica package Utilities package Strings
+      function replace
+        input String string; input String searchString; input String replaceString; input Integer startIndex = 1;
+        input Boolean replaceAll = true; input Boolean caseSensitive = true; output String result;
+      algorithm
+        result := string;
+      end replace;
+    end Strings; end Utilities; end Modelica;
+    model Sensor
+      parameter Boolean warn = false;
+      parameter Real k = 1;
+      Real x(start = 1, fixed = true);
+    protected
+      parameter String instanceName = getInstanceName();
+    initial equation
+      assert(not warn, "Sensor " + instanceName + " warns", level = AssertionLevel.warning);
+    equation
+      der(x) = -k * x;
+    end Sensor;
+    model NamedSensors
+      parameter String tag = Modelica.Utilities.Strings.replace("a.b.c", ".", "_");
+      Sensor a(k = 1);
+      Sensor b(k = 2, warn = true);
+    initial equation
+      assert(false, "tag " + tag, level = AssertionLevel.warning);
+    end NamedSensors;
+    """
+    local ns = _translateProgram(named, "NamedSensors"; scalarized = false)
+    @test _arrayPathTaken(ns)
+    local nsol = @test_logs (:warn, r"Sensor NamedSensors\.b warns") (:warn, r"tag a_b_c") match_mode = :any OMBackend.simulate(ns; tspan = (0.0, 1.0))
+    @test _values(nsol, ["a.x", "b.x"]) ≈ [exp(-1), exp(-2)] rtol = 1e-5
     #= a for-equation in a when-equation: unrolled (it was refused when lowered; Buildings' ZonedBorefields, CDL) =#
     local fw = OMBackend.simulate(_arrayPathTranslate("ArrayPath.ForInWhen"; scalarized = false); tspan = (0.0, 2.5))
     @test [fw(t; idxs = Symbol("k[$i]")) for t in (0.5, 2.5) for i in 1:3] == [0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
@@ -995,6 +1030,18 @@ end
     local (st, at, _) = _bothWays("ArrayPath.TableDrive", ["x[1]", "x[2]", "z"])
     @test isapprox(at, [1.0, 2.0, 1.0]; atol = 1e-6)
     @test maximum(abs.(st .- at)) < 1e-6
+    #= declared without `parameter` (Buildings' plotters and file writers): it was "the algebraic variable tableID,
+       not Real" =#
+    local (sv, av, _) = _bothWays("ArrayPath.TableDriveVariable", ["x[1]", "x[2]"])
+    @test isapprox(av, [1.0, 2.0]; atol = 1e-6)
+    @test maximum(abs.(sv .- av)) < 1e-6
+  end
+
+  @testset "Elements of built-ins: diagonal(v)[i, j], fill(x, n)[i]" begin
+    #= they were "an element of diagonal({1.0, 1.0} * R)", "an element of fill(x[1], 3)" =#
+    local (sd, ad, _) = _bothWays("ArrayPath.DiagonalFill", ["x[1]", "x[2]", "z[3]"])
+    @test isapprox(ad, fill(exp(-2), 3); rtol = 1e-5)
+    @test maximum(abs.(sd .- ad)) < 1e-6
     #= components that hold external objects are not rolled into arrays: rolled, the array form refused the array of
        their objects and the model left the array code =#
     local (sr, ar, _) = _bothWays("ArrayPath.RolledTables", ["a.x", "b.x"])

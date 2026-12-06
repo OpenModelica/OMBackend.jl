@@ -486,7 +486,7 @@ end
 
 """
 The String parameter of a literal binding that `name` is, through its references to others (`s2 = s1`, kept by the
-arrays-kept passes), and its literal; nothing where it has none.
+arrays-kept passes), and its literal; of a binding the translation evaluates, its value; nothing where it has none.
 """
 function _stringRoot(g::Gen, name::String)::Union{Nothing, Tuple{String, SC.SCONST}}
   local seen::Set{String} = Set{String}()
@@ -497,11 +497,17 @@ function _stringRoot(g::Gen, name::String)::Union{Nothing, Tuple{String, SC.SCON
     (info !== nothing && info.kind == :param && info.vtype == :other) || return nothing
     local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
     b isa SC.SCONST && return (nm, b)
-    if b isa SC.CALL
-      local value::Union{Nothing, String} = _stringCallValue(g, b, seen)
-      return value === nothing ? nothing : (nm, SC.SCONST(value))
+    if !(b isa SC.EXP_CREF && isempty(b.cref.subs))
+      local value::Any = b isa SC.CALL ? _stringCallValue(g, b, seen) : nothing
+      #= else what the translation evaluates (`_stringFoldValue`: concatenations, if-expressions, the MSL-written
+         String functions): the parameters it reads are structural =#
+      if value === nothing
+        local reads::Set{String} = Set{String}()
+        value = _stringFoldValue(_simVarLookup(g), b, union(seen, (nm,)), reads)
+        value isa String && union!(g.structural, reads)
+      end
+      return value isa String ? (nm, SC.SCONST(value)) : nothing
     end
-    (b isa SC.EXP_CREF && isempty(b.cref.subs)) || return nothing
     nm = String(b.cref.sym)
   end
   return nothing
@@ -534,11 +540,33 @@ function _stringCallValue(g::Gen, call::SC.CALL, seen::Set{String})::Union{Nothi
   return value isa AbstractString ? String(value) : nothing
 end
 
-"The Modelica.Utilities.Strings functions of an Integer or Boolean result written in MSL (an algorithm), as MSL 4.1.0 has them."
+"The Modelica.Utilities.Strings functions written in MSL (an algorithm), as MSL 4.1.0 has them."
 function _mslStringFunction(name::String, a::Vector{Any})::Any
   local eq(x::String, y::String, cs::Bool)::Bool = cs ? x == y : lowercase(x) == lowercase(y)
   local sub(s::String, i::Int, j::Int)::String = String(codeunits(s)[i:j])
-  if name == "Modelica_Utilities_Strings_isEqual" && length(a) == 3
+  if name == "Modelica_Utilities_Strings_replace" && length(a) == 6
+    local (str::String, search::String, by::String, from::Int, replaceAll::Bool, cased::Bool) = (a[1], a[2], a[3], a[4], a[5], a[6])
+    local (len::Int, lenSearch::Int) = (ncodeunits(str), ncodeunits(search))
+    local result::String = from == 1 ? "" : sub(str, 1, from - 1)
+    local i::Int = from
+    while i > 0
+      local found::Int = _mslStringFunction("Modelica_Utilities_Strings_find", Any[str, search, i, cased])
+      if found > 0
+        result = found == 1 ? by : result * (found - 1 < i ? "" : sub(str, i, found - 1)) * by
+        i = found + lenSearch
+        if i > len
+          i = 0
+        elseif !replaceAll
+          result *= sub(str, i, len)
+          i = 0
+        end
+      else
+        len >= i && (result *= sub(str, i, len))
+        i = 0
+      end
+    end
+    return result
+  elseif name == "Modelica_Utilities_Strings_isEqual" && length(a) == 3
     return eq(a[1], a[2], a[3])
   elseif name == "Modelica_Utilities_Strings_isEmpty" && length(a) == 1
     return all(isspace, a[1]::String)
@@ -574,35 +602,36 @@ random numbers) or written in MSL (`_mslStringFunction`). Nothing for anything e
 parameter is computed at each start then). `seen`: the parameters whose value is being looked up; `reads`: the
 parameters the value was made of (structural: an override of one would not reach it).
 """
-function _stringFoldValue(sc::SC.SIM_CODE, e::SC.Exp, seen::Set{String}, reads::Set{String})::Any
+function _stringFoldValue(lookup::Function, e::SC.Exp, seen::Set{String}, reads::Set{String})::Any
   e isa Union{SC.SCONST, SC.ICONST, SC.BCONST} && return e.value
   if e isa SC.EXP_CREF
     local nm::String = String(e.cref.sym)
-    (isempty(e.cref.subs) && !(nm in seen) && haskey(sc.stringToSimVarHT, nm)) || return nothing
-    local k::SC.SimVarType = sc.stringToSimVarHT[nm][2].varKind
+    local v::Union{Nothing, SC.SIMVAR} = (isempty(e.cref.subs) && !(nm in seen)) ? lookup(nm) : nothing
+    v === nothing && return nothing
+    local k::SC.SimVarType = v.varKind
     k isa Union{SC.PARAMETER, SC.STRING} || return nothing
     local b::Union{Nothing, SC.Exp} = (k isa SC.PARAMETER && k.value isa Union{SC.SCONST, SC.ICONST, SC.BCONST}) ? k.value : k.bindExp
     b === nothing && return nothing
     push!(reads, nm)
-    return _stringFoldValue(sc, b, union(seen, (nm,)), reads)
+    return _stringFoldValue(lookup, b, union(seen, (nm,)), reads)
   elseif e isa SC.IFEXP
-    local c::Any = _stringFoldValue(sc, e.cond, seen, reads)
+    local c::Any = _stringFoldValue(lookup, e.cond, seen, reads)
     c isa Bool || return nothing
-    return _stringFoldValue(sc, c ? e.thenExp : e.elseExp, seen, reads)
+    return _stringFoldValue(lookup, c ? e.thenExp : e.elseExp, seen, reads)
   elseif e isa Union{SC.RELATION, SC.BINARY, SC.LBINARY}
-    local x::Any = _stringFoldValue(sc, e.exp1, seen, reads)
-    local y::Any = _stringFoldValue(sc, e.exp2, seen, reads)
+    local x::Any = _stringFoldValue(lookup, e.exp1, seen, reads)
+    local y::Any = _stringFoldValue(lookup, e.exp2, seen, reads)
     (x === nothing || y === nothing) && return nothing
     local f::Union{Nothing, Function} = (x isa String && e.op == SC.OP_ADD) ? (*) : get(_STRING_FOLD_OPS, e.op, nothing)
     (f === nothing || !(x isa Union{Int, Bool, String} && typeof(x) == typeof(y))) && return nothing
     return try f(x, y) catch; nothing end
   elseif e isa SC.LUNARY && e.op == SC.OP_NOT
-    local u::Any = _stringFoldValue(sc, e.exp, seen, reads)
+    local u::Any = _stringFoldValue(lookup, e.exp, seen, reads)
     return u isa Bool ? !u : nothing
   elseif e isa SC.CALL
     local args::Vector{Any} = Any[]
     for a::SC.Exp in e.args
-      local v::Any = _stringFoldValue(sc, a, seen, reads)
+      local v::Any = _stringFoldValue(lookup, a, seen, reads)
       v === nothing && return nothing
       push!(args, v)
     end
@@ -619,6 +648,33 @@ function _stringFoldValue(sc::SC.SIM_CODE, e::SC.Exp, seen::Set{String}, reads::
     end
   end
   return nothing
+end
+
+_stringFoldValue(sc::SC.SIM_CODE, e::SC.Exp, seen::Set{String}, reads::Set{String})::Any =
+  _stringFoldValue((nm::String) -> (h = get(sc.stringToSimVarHT, nm, nothing); h === nothing ? nothing : h[2]), e, seen, reads)
+
+"The simulation variable of a name of `g` (nothing for none): `_stringFoldValue`'s lookup."
+_simVarLookup(g::Gen)::Function = (nm::String) -> (i = get(g.vars, nm, nothing); i === nothing ? nothing : i.var.simVar)
+
+"""
+The values of the String parameter vector `name` whose binding is an array literal of elements the translation evaluates
+(`_stringFoldValue`: rolled components' `getInstanceName()`, each its own); nothing for another parameter or binding. It
+and the parameters its values read are structural.
+"""
+function _stringElementValues(g::Gen, name::String)::Union{Nothing, Vector{String}}
+  local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
+  (info !== nothing && info.kind == :param && info.vtype == :other && length(info.dims) == 1) || return nothing
+  local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
+  (b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1]) || return nothing
+  local reads::Set{String} = Set{String}((name,))
+  local values::Vector{String} = String[]
+  for x::SC.Exp in b.elements
+    local v::Any = _stringFoldValue(_simVarLookup(g), x, Set{String}((name,)), reads)
+    v isa String || return nothing
+    push!(values, v)
+  end
+  union!(g.structural, reads)
+  return values
 end
 
 """
@@ -869,6 +925,8 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   end
   local subs::Vector{IR} = IR[toIR(g, s, ctx) for s in e.subs]
   if base isa SC.EXP_CREF && isempty(base.cref.subs)
+    local texts::Union{Nothing, Vector{String}} = _stringElementValues(g, String(base.cref.sym))
+    texts === nothing || return Op(:index, IR[Lit(texts); subs])
     local split::Union{Nothing, IR} = _splitElementsIRx(g, base, subs)
     split === nothing || return split
     return _elementRefIR(g, String(base.cref.sym), subs)
@@ -896,6 +954,20 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
      output at its position in the function's result, indexed =#
   if base isa SC.TSUB && base.ty isa SC.TYPE_ARRAY && _isFunctionCall(g, base.exp)
     return Op(:index, IR[Op(:index, IR[_functionCallIRx(g, base.exp::SC.CALL, ctx), Lit(base.index)]); subs])
+  end
+  #= an element of fill(x, n, ...): x; of diagonal(v): v[i] at i == j, else 0 (Buildings' AC lines, `i *
+     diagonal(ones(n) * R)`) =#
+  if base isa SC.CALL && base.kind == SC.CALL_BUILTIN
+    (base.name === :fill && length(base.args) >= 2 && length(e.subs) == length(base.args) - 1) &&
+      return toIR(g, base.args[1], ctx)
+    if base.name === :diagonal && length(base.args) == 1 && length(subs) == 2
+      local (i::IR, j::IR) = (_folded(subs[1]), _folded(subs[2]))
+      local zero::Lit = Lit((base.ty isa SC.TYPE_ARRAY && base.ty.elementType isa SC.TYPE_INTEGER) ? 0 : 0.0)
+      if i isa Lit && j isa Lit && i.v isa Integer && j.v isa Integer
+        return i.v == j.v ? _elementIRx(g, base.args[1], Int[i.v], ctx) : zero
+      end
+      return Op(:if, IR[Op(:(==), IR[i, j]), _subscriptedIRx(g, SC.ASUB(base.args[1], SC.Exp[e.subs[1]]), ctx), zero])
+    end
   end
   #= of a function's array result, a record's array field, a concatenation of vectors (`cat(1, ...)[\$i1]`): the value
      indexed =#
@@ -3147,6 +3219,10 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
     end
     (sv.varKind isa SC.DATA_STRUCTURE && sv.varKind.bindExp isa SC.RECORD) && (g.records[nm] = sv.varKind.bindExp)
     local category::Symbol = SC.irCategory(sv)
+    #= an external object declared without `parameter` (made once by its constructor, MLS 12.9.7): a parameter, as on
+       the scalarized path (`SimCode.simVarKind`) =#
+    (sv.varKind isa SC.DATA_STRUCTURE && sv.elementType isa SC.TYPE_COMPLEX && !sv.elementType.isRecord) &&
+      (category = :known)
     local dims::Vector{Int} = sv.dims
     local n::Int = isempty(dims) ? 1 : prod(dims)
     local elementNames::Vector{String} = isempty(dims) ? String[nm] : get(sc.referenceIndex.elementNames, nm, String[])

@@ -2943,6 +2943,36 @@ package ArrayPath
     der(z) = tmax;
   end TableDrive;
 
+  model TableDriveVariable "an external object declared without parameter (Buildings' Plotters plt, FileWriter filWri): x[i] = i t^2"
+    parameter Real data[2, 2] = [0, 0; 1, 2];
+    TimeTable tableID = TimeTable("NoName", "NoName", data, 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    Real x[2](each start = 0, each fixed = true);
+  equation
+    for i in 1:2 loop
+      der(x[i]) = i * timeTableValue(tableID, 1, time, 1e60, 1e60);
+    end for;
+  end TableDriveVariable;
+
+  function replicate "Buildings.Utilities.Math.Functions.booleanReplicator, of a Real"
+    input Real u;
+    input Integer nout;
+    output Real y[nout];
+  algorithm
+    y := fill(u, nout);
+    annotation(Inline = true);
+  end replicate;
+
+  model DiagonalFill "elements of diagonal(v) (Buildings' AC lines, i * diagonal(ones(n) * R)) and of fill(x, n) (an inlined replicator): x[k] = z[j] = exp(-R t)"
+    parameter Real R = 2;
+    Real x[2](each start = 1, each fixed = true);
+    Real y[2];
+    Real z[3];
+  equation
+    y = x * diagonal({1.0, 1.0} * R);
+    der(x) = -y;
+    z = replicate(x[1], 3);
+  end DiagonalFill;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;
