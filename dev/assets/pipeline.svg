@@ -58,8 +58,8 @@
   <text x="436" y="304" class="sub">simulation code</text>
   <rect x="594" y="256" width="166" height="72" rx="8" class="box"/>
   <text x="610" y="282" class="label">Code generation</text>
-  <text x="610" y="304" class="code">IMTK_MODE</text>
-  <text x="610" y="320" class="sub">or <tspan class="code">MTK_MODE</tspan></text>
+  <text x="610" y="304" class="code">MTK_MODE</text>
+  <text x="610" y="320" class="sub">built at translate</text>
   <path d="M200,292 H222" class="flow"/>
   <path d="M394,292 H416" class="flow"/>
   <path d="M568,292 H590" class="flow"/>
