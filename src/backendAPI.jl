@@ -206,9 +206,9 @@ end
 """
     BackendMode
 
-The keyword `mode` of [`translate`](@ref), [`simulate`](@ref) and [`resimulate`](@ref): how a scalarized model is
-built. Its one value is [`MTK_MODE`](@ref). A model translated with its arrays kept runs its own generated code; the
-mode applies when the model is scalarized.
+The type of the keyword `mode` of [`translate`](@ref), [`simulate`](@ref) and [`resimulate`](@ref). Its one value,
+[`MTK_MODE`](@ref), is how a scalarized model is built; the keyword is kept for existing callers and changes nothing.
+A model translated with its arrays kept runs its own generated code.
 """
 @enum BackendMode begin
   MTK_MODE = 3
