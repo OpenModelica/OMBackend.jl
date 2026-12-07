@@ -634,6 +634,13 @@ function whenTrace(tag::String, t::Real, @nospecialize(value))::Nothing
   return nothing
 end
 
+"""
+A Boolean read from the state vector (0.0/1.0): true above 0.5. An algebraic Boolean the solver computes can be off by
+rounding (4e-17 for false), which `!= 0` read as true.
+"""
+boolValue(x::Bool)::Bool = x
+boolValue(x::Real)::Bool = x > 0.5
+
 const _NO_WHEN_INITIALIZE = (_, _, _) -> nothing
 
 """
@@ -772,11 +779,17 @@ end
 
 """
 Phases 1 and 2 of a sweep (see the top of the file); the first of an
-instant reads pre() from the state before it (instantPre). Whether
+instant reads pre() from the state before it (instantPre), or from `pre0`
+(the state an earlier iteration of the instant settled at). Whether
 anything changed.
 """
-function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
-  local pre = firstSweep ? instantPre(integrator) : copy(integrator.u)
+function _sweep!(e::EventIteration, integrator, firstSweep::Bool; pre0::Union{Nothing, Vector{Float64}} = nothing)
+  local pre = pre0 !== nothing ? copy(pre0) : firstSweep ? instantPre(integrator) : copy(integrator.u)
+  #= The discrete whens' bodies in an iteration that goes on from an earlier one of the instant: pre() from the state
+     before the instant, as in that iteration. A when that fired there and fires again on another element of its
+     condition (`when {occ, sampleTrigger}`, the tick's discrete callback between the two) computes the same values
+     again; from the settled state it counted twice (`nTick = pre(nTick) + 1`). =#
+  local bodyPre = pre0 !== nothing ? copy(instantPre(integrator)) : pre
   local relPre = [copy(c.rel) for c in e.clusters]
   #= The first sweep hides every reinit() of the instant, a later one those of its own bodies. =#
   local since = firstSweep ? 0 : _reinitializedCount(integrator)
@@ -861,13 +874,13 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool)
           single === nothing && (single = _singleWriters(e.discreteWhens))
           single[-item] || continue
           local stale0::AbstractVector = copy(integrator.u)
-          d.affect!(integrator, pre)
+          d.affect!(integrator, bodyPre)
           ranOn[-item] = copy(integrator.u)
           isequal(integrator.u, stale0) || (fired = whenStale = true; moves += 1)
           continue
         end
         local before::AbstractVector = copy(integrator.u)
-        d.affect!(integrator, pre)
+        d.affect!(integrator, bodyPre)
         changed = true
         ranOn[-item] = copy(integrator.u)
         isequal(integrator.u, before) || (fired = whenStale = true; moves += 1)
@@ -1082,17 +1095,33 @@ unknowns follow it first, as after a continuous event.
 """
 _terminated(integrator) = integrator.sol.retcode == ModelingToolkit.SciMLBase.ReturnCode.Terminated
 
+"Per integrator: the time and the state where an iteration that left its instant open settled (`_iterate!`)."
+const _SETTLED_OPEN = WeakKeyDict{Any, Tuple{Float64, Vector{Float64}}}()
+
 function _iterate!(e::EventIteration, integrator, resolve::Bool = false; endInstant::Bool = true)
   #= The left limit, before the algebraic unknowns follow another callback's
      change, with the clusters' members at their held values (`_putBack!`);
-     whether the callbacks before the iteration changed the state. =#
+     whether the callbacks before the iteration changed the state. Where an
+     iteration already settled at this instant (at a time event, before the
+     discrete callbacks), this one goes on from its state: pre() is that state,
+     as in a further iteration of the instant. From the left limit again, a when
+     whose edge the settled state took fired on the left limit's values (MSL
+     StateGraph's `when enableFire then t_start = time` at its own transition:
+     the timer started again and the transition never fired). =#
+  local settled = ismutable(integrator) ? get(_SETTLED_OPEN, integrator, nothing) : nothing
+  local continued::Bool = settled !== nothing && settled[1] == integrator.t
   try
-    local pre = instantPre(integrator)
-    foreach(c -> _putBack!(c, integrator, pre), e.clusters)
-    _iterateInstant!(e, integrator, resolve, !isequal(pre, integrator.u))
+    local pre = continued ? copy(settled[2]) : instantPre(integrator)
+    continued || foreach(c -> _putBack!(c, integrator, pre), e.clusters)
+    _iterateInstant!(e, integrator, resolve, !isequal(pre, integrator.u); from = continued ? pre : nothing)
   finally
     foreach(c -> _hold!(c, integrator), e.clusters)
-    endInstant && _endInstant!(integrator)
+    if endInstant
+      ismutable(integrator) && delete!(_SETTLED_OPEN, integrator)
+      _endInstant!(integrator)
+    elseif ismutable(integrator) && integrator.u isa Vector{Float64}
+      _SETTLED_OPEN[integrator] = (Float64(integrator.t), copy(integrator.u))
+    end
   end
   return nothing
 end
@@ -1100,7 +1129,16 @@ end
 "Whether the step that ended at the integrator's time stopped at a tstop: a time event (a sample()'s tick)."
 _atTimeEvent(integrator)::Bool = hasproperty(integrator, :just_hit_tstop) && integrator.just_hit_tstop
 
-function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected::Bool; retried::Bool = false)
+"What the algebraic unknowns are solved on: the state and the if-relations' buffers."
+_solveInputs(e::EventIteration, integrator)::Tuple{AbstractVector, Vector{Float64}} =
+  (copy(integrator.u), e.ifRelations === nothing ? Float64[] : _bufferValues(e.ifRelations.buffers, integrator))
+
+"Whether the state and the if-relations' buffers are those of `solved` (`_solveInputs`)."
+_sameSolveInputs(solved::Tuple{AbstractVector, Vector{Float64}}, e::EventIteration, integrator)::Bool =
+  integrator.u == solved[1] && (e.ifRelations === nothing || _bufferValues(e.ifRelations.buffers, integrator) == solved[2])
+
+function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected::Bool; retried::Bool = false,
+                          from::Union{Nothing, Vector{Float64}} = nothing)
   #= The selections of the if-relations' literals below only where nothing
      else runs in the iteration: a when or a cluster body fired at every pass
      of a cycle and every repeat of the instant (a when on the comparator's
@@ -1112,7 +1150,11 @@ function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected
      V*sign(i)` has none there, the arc-off `i = Goff*v` has; where the steps land relative to the window moved with
      OrdinaryDiffEqCore 4.19): the return code and the state are put back (`_staleResolve!`) and the sweep reads the
      relations at the located crossing. The event fails if none changes, or if the solve in the new modes fails too. =#
-  local unsolved::Bool = (resolve || _continuousEventFired(integrator)) && !_staleResolve!(integrator, e.reinit)
+  local solving::Bool = resolve || _continuousEventFired(integrator)
+  local unsolved::Bool = solving && !_staleResolve!(integrator, e.reinit)
+  #= The state and the if-relations' buffers the algebraic unknowns were last solved on in this instant =#
+  local solvedOn::Union{Nothing, Tuple{AbstractVector, Vector{Float64}}} =
+    solving && !unsolved ? _solveInputs(e, integrator) : nothing
   #= The same instant again and again (a comparator with positive feedback at
      its fold, MSL SignalGenerator's fifth switch: the linear branch settled
      where it meets the saturated one, and its crossing fired at once): the
@@ -1125,7 +1167,7 @@ function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected
   end
   local forced = 0
   for n in 1:e.limit
-    local changed = _sweep!(e, integrator, n == 1)
+    local changed = _sweep!(e, integrator, n == 1 && from === nothing; pre0 = n == 1 ? from : nothing)
     #= A body ran terminate(): the solve ends at this event (no tstops left to
        restart a step against). =#
     _terminated(integrator) && return nothing
@@ -1151,12 +1193,17 @@ function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected
       foreach(d -> _follow!(d, integrator), e.discreteWhens)
       return nothing
     end
-    #= Phase 3: the branches or the state changed; the algebraic unknowns follow. =#
+    #= Phase 3: the branches or the state changed; the algebraic unknowns follow. Not where only the relations of
+       clusters and whens changed (their bodies kept the state): the unknowns were solved on this state and these
+       branches, and a solve again moves them only within its tolerance, which crosses a relation located on its
+       boundary back (a hysteresis' `u > uHigh` on a controlled u, its crossing function at +1.8e-8 and -5.7e-8 in turn, 351 sweeps). =#
+    solvedOn !== nothing && _sameSolveInputs(solvedOn, e, integrator) && continue
     if !_resolveAlgebraics!(integrator, e.reinit)
       @error "[events] the algebraic variables could not be solved after the event at t = $(integrator.t)"
       return nothing
     end
     unsolved = false
+    solvedOn = _solveInputs(e, integrator)
   end
   #= The if-equation relations may switch back and forth where the loop has
      a solution on another branch (a comparator with positive feedback): one
@@ -1195,6 +1242,7 @@ function _initialize!(e::EventIteration, integrator)
   #= A new solve (a re-simulation reuses the callbacks): no instant repeated yet, no degenerate restart. =#
   e.instant[] = (NaN, 0)
   e.stall[] = (NaN, 0)
+  ismutable(integrator) && delete!(_SETTLED_OPEN, integrator)
   local atInit = copy(integrator.u)
   _initializeRelations!(e, integrator)
   #= A cluster's start run with initial() false (a lifted cluster's: `pre(member)` the values in u) is the first pass

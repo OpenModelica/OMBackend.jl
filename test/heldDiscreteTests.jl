@@ -79,6 +79,15 @@ end
   @test maximum(abs(y[i] - (sol.t[i] - 0.15)) for i in eachindex(sol.t) if sol.t[i] > 0.35) < 1.0e-5
 end
 
+#= spatialDistribution() had no lowering: KeyError :spatialDistribution at the first right-hand side (Buildings
+   PlugFlowPipe and the models with pipes, 16). The saved points read its history up to their time. =#
+@testset "a spatialDistribution's transport (scalar)" begin
+  local sol = heldDiscreteRun("HeldDiscretes.SpatialTransport")
+  local out1 = OMBackend.variableValues(sol, "out1")
+  @test maximum(abs(out1[i] - max(0.0, sol.t[i] - 1.0)) for i in eachindex(sol.t)) < 1.0e-6
+  @test isapprox(OMBackend.variableValues(sol, "w")[end], 0.5; atol = 1.0e-6)
+end
+
 #= omc master: next 0.75, 1.5, 2.25; on true, false, true. The tuple left side was refused ("this assignment in a
    self-scheduling time when": Buildings OccupancySchedule, 9 models); the call runs once per event. pre() of an
    array was refused too (Buildings Wang2005Occupancy's random state, `pre({state[1], ...})`); omc: r 0,

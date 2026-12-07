@@ -77,11 +77,19 @@ function _constantValues(e::SC.Exp)::Vector{Any}
 end
 
 """
-The parameters a variable's binding reads.
+The parameters a variable's binding reads; through a String parameter, those of the call a read of it makes
+(`_stringCallDeps!`).
 """
 function _bindingDeps(g::Gen, v::SimVariable)::Vector{String}
-  #= a parameter of no numeric value (a String, a record or external object field) no dependency: the code holds no value of it =#
+  #= a parameter of no numeric value (a String, a record or external object field) no dependency of its own: the code
+     holds no value of it (a String's call: its reads, `_stringCallDeps!`) =#
   local deps::Vector{String} = String[]
+  #= one the start gives (`_startParameters!`): the parameters its initial equation reads =#
+  local atStart::Union{Nothing, IR} = get(g.startBindings, v.simVar.name, nothing)
+  if atStart !== nothing
+    foreach((r::Ref) -> r.name in deps || push!(deps, r.name), accesses!(Ref[], atStart))
+    return deps
+  end
   local b::Union{Nothing, SC.Exp} = SC.bindingOf(v.simVar.varKind)
   b === nothing && return deps
   SC.foreachExp(b) do x::SC.Exp
@@ -92,10 +100,38 @@ function _bindingDeps(g::Gen, v::SimVariable)::Vector{String}
     if info !== nothing && info.kind == :param && info.vtype == :other
       local root::Union{Nothing, Tuple{String, SC.CALL}} = _objectRoot(g, String(x.cref.sym))
       root === nothing || foreach((d::String) -> d in deps || push!(deps, d), _bindingDeps(g, g.vars[root[1]].var))
+      info.var.simVar.elementType isa SC.TYPE_STRING && _stringCallDeps!(g, deps, String(x.cref.sym), Set{String}())
     end
     nothing
   end
   return deps
+end
+
+"""
+The parameters the calls a read of the String parameter `nm` makes read (`_stringCall`, impure ones too; a vector's
+every element), into `deps`; through the String parameters they read likewise. `seen`: those looked through.
+"""
+function _stringCallDeps!(g::Gen, deps::Vector{String}, nm::String, seen::Set{String})::Nothing
+  nm in seen && return nothing
+  push!(seen, nm)
+  local dims::Vector{Int} = g.vars[nm].dims
+  for k::Int in (isempty(dims) ? (0:0) : length(dims) == 1 ? (1:dims[1]) : (1:0))
+    local call::Union{Nothing, SC.CALL} = _stringCall(g, nm, k; impure = true)
+    call === nothing && continue
+    SC.foreachExp(call) do y::SC.Exp
+      y isa SC.EXP_CREF || return nothing
+      local name::String = String(y.cref.sym)
+      local v::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
+      v === nothing && return nothing
+      if v.vtype != :other
+        name in deps || push!(deps, name)
+      elseif v.var.simVar.elementType isa SC.TYPE_STRING
+        _stringCallDeps!(g, deps, name, seen)
+      end
+      nothing
+    end
+  end
+  return nothing
 end
 
 """
@@ -162,10 +198,18 @@ function _orderParameters!(g::Gen, nm::String, state::Dict{String, Int}, order::
   return nothing
 end
 
+"Whether `b` is a parameter array of the dimensions `dims` as a whole (no subscripts)."
+function _wholeParameter(g::Gen, b::SC.Exp, dims::Vector{Int})::Bool
+  (b isa SC.EXP_CREF && isempty(b.cref.subs)) || return false
+  local v::Union{Nothing, VarInfo} = get(g.vars, String(b.cref.sym), nothing)
+  return v !== nothing && v.kind == :param && v.vtype != :other && v.dims == dims
+end
+
 "The binding of the parameter `nm` (`ParameterBinding`): `:none` where it reads no parameter or does not translate."
 function _parameterBinding(g::Gen, nm::String)::ParameterBinding
   local info::VarInfo = g.vars[nm]
   local deps::Vector{String} = _bindingDeps(g, info.var)
+  haskey(g.startBindings, nm) && return ParameterBinding(nm, deps, :scalar, IR[g.startBindings[nm]])
   (isempty(deps) && !(nm in g.startComputed)) && return ParameterBinding(nm, deps, :none, IR[])
   try
     local b::SC.Exp = SC.bindingOf(info.var.simVar.varKind)::SC.Exp
@@ -181,6 +225,8 @@ function _parameterBinding(g::Gen, nm::String)::ParameterBinding
     #= a binding of each component of a component array, reading its own component's fields (references of fewer
        dimensions than their arrays, `IndexReduction.ComponentValue`): no code, its value the lowering's =#
     _readsComponentFields(g, b) && return ParameterBinding(nm, deps, :none, IR[])
+    #= another parameter array of its dimensions as a whole (`b = a`): its value =#
+    _wholeParameter(g, b, info.dims) && return ParameterBinding(nm, deps, :value, IR[_valueIRx(g, b, ctx)])
     if !(b isa SC.ARRAY_EXP)
       #= one value for every element (`each`); an array binding not written per element has no code =#
       _expType(b) isa SC.TYPE_ARRAY && ns("the array binding of $(nm), not per element")
@@ -470,7 +516,7 @@ end
 
 """
 The String parameter of a literal binding that `name` is, through its references to others (`s2 = s1`, kept by the
-arrays-kept passes), and its literal; nothing where it has none.
+arrays-kept passes), and its literal; of a binding the translation evaluates, its value; nothing where it has none.
 """
 function _stringRoot(g::Gen, name::String)::Union{Nothing, Tuple{String, SC.SCONST}}
   local seen::Set{String} = Set{String}()
@@ -480,12 +526,19 @@ function _stringRoot(g::Gen, name::String)::Union{Nothing, Tuple{String, SC.SCON
     local info::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
     (info !== nothing && info.kind == :param && info.vtype == :other) || return nothing
     local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
+    b === nothing && return nothing
     b isa SC.SCONST && return (nm, b)
-    if b isa SC.CALL
-      local value::Union{Nothing, String} = _stringCallValue(g, b, seen)
-      return value === nothing ? nothing : (nm, SC.SCONST(value))
+    if !(b isa SC.EXP_CREF && isempty(b.cref.subs))
+      local value::Any = b isa SC.CALL ? _stringCallValue(g, b, seen) : nothing
+      #= else what the translation evaluates (`_stringFoldValue`: concatenations, if-expressions, the MSL-written
+         String functions): the parameters it reads are structural =#
+      if value === nothing
+        local reads::Set{String} = Set{String}()
+        value = _stringFoldValue(_simVarLookup(g), b, union(seen, (nm,)), reads)
+        value isa String && union!(g.structural, reads)
+      end
+      return value isa String ? (nm, SC.SCONST(value)) : nothing
     end
-    (b isa SC.EXP_CREF && isempty(b.cref.subs)) || return nothing
     nm = String(b.cref.sym)
   end
   return nothing
@@ -518,11 +571,34 @@ function _stringCallValue(g::Gen, call::SC.CALL, seen::Set{String})::Union{Nothi
   return value isa AbstractString ? String(value) : nothing
 end
 
-"The Modelica.Utilities.Strings functions of an Integer or Boolean result written in MSL (an algorithm), as MSL 4.1.0 has them."
+"The Modelica.Utilities.Strings functions written in MSL (an algorithm), as MSL 4.1.0 has them."
 function _mslStringFunction(name::String, a::Vector{Any})::Any
   local eq(x::String, y::String, cs::Bool)::Bool = cs ? x == y : lowercase(x) == lowercase(y)
   local sub(s::String, i::Int, j::Int)::String = String(codeunits(s)[i:j])
-  if name == "Modelica_Utilities_Strings_isEqual" && length(a) == 3
+  if name == "Modelica_Utilities_Strings_replace" && length(a) == 6
+    local (str::String, search::String, by::String, from::Int, replaceAll::Bool, cased::Bool) = (a[1], a[2], a[3], a[4], a[5], a[6])
+    local (len::Int, lenSearch::Int) = (ncodeunits(str), ncodeunits(search))
+    lenSearch == 0 && return nothing   #= MSL's loop does not end: left to the run =#
+    local result::String = from == 1 ? "" : sub(str, 1, from - 1)
+    local i::Int = from
+    while i > 0
+      local found::Int = _mslStringFunction("Modelica_Utilities_Strings_find", Any[str, search, i, cased])
+      if found > 0
+        result = found == 1 ? by : result * (found - 1 < i ? "" : sub(str, i, found - 1)) * by
+        i = found + lenSearch
+        if i > len
+          i = 0
+        elseif !replaceAll
+          result *= sub(str, i, len)
+          i = 0
+        end
+      else
+        len >= i && (result *= sub(str, i, len))
+        i = 0
+      end
+    end
+    return result
+  elseif name == "Modelica_Utilities_Strings_isEqual" && length(a) == 3
     return eq(a[1], a[2], a[3])
   elseif name == "Modelica_Utilities_Strings_isEmpty" && length(a) == 1
     return all(isspace, a[1]::String)
@@ -558,35 +634,65 @@ random numbers) or written in MSL (`_mslStringFunction`). Nothing for anything e
 parameter is computed at each start then). `seen`: the parameters whose value is being looked up; `reads`: the
 parameters the value was made of (structural: an override of one would not reach it).
 """
-function _stringFoldValue(sc::SC.SIM_CODE, e::SC.Exp, seen::Set{String}, reads::Set{String})::Any
+function _stringFoldValue(lookup::Function, e::SC.Exp, seen::Set{String}, reads::Set{String})::Any
   e isa Union{SC.SCONST, SC.ICONST, SC.BCONST} && return e.value
-  if e isa SC.EXP_CREF
+  #= an Integer value cast to Real stays an Integer here: the caller takes it for a Real =#
+  e isa SC.CAST && return _stringFoldValue(lookup, e.exp, seen, reads)
+  if e isa SC.EXP_CREF && length(e.cref.subs) == 1
+    #= an element of an array parameter whose binding is an array literal (`names[2]`) =#
+    local position::Int = e.cref.subs[1]
+    local array::Union{Nothing, SC.ARRAY_EXP} = _arrayBinding(lookup, String(e.cref.sym), seen, reads)
+    (array !== nothing && 1 <= position <= length(array.elements)) || return nothing
+    return _stringFoldValue(lookup, array.elements[position], union(seen, (String(e.cref.sym),)), reads)
+  elseif e isa SC.EXP_CREF
     local nm::String = String(e.cref.sym)
-    (isempty(e.cref.subs) && !(nm in seen) && haskey(sc.stringToSimVarHT, nm)) || return nothing
-    local k::SC.SimVarType = sc.stringToSimVarHT[nm][2].varKind
+    local v::Union{Nothing, SC.SIMVAR} = (isempty(e.cref.subs) && !(nm in seen)) ? lookup(nm) : nothing
+    v === nothing && return nothing
+    local k::SC.SimVarType = v.varKind
     k isa Union{SC.PARAMETER, SC.STRING} || return nothing
     local b::Union{Nothing, SC.Exp} = (k isa SC.PARAMETER && k.value isa Union{SC.SCONST, SC.ICONST, SC.BCONST}) ? k.value : k.bindExp
     b === nothing && return nothing
     push!(reads, nm)
-    return _stringFoldValue(sc, b, union(seen, (nm,)), reads)
+    return _stringFoldValue(lookup, b, union(seen, (nm,)), reads)
   elseif e isa SC.IFEXP
-    local c::Any = _stringFoldValue(sc, e.cond, seen, reads)
+    local c::Any = _stringFoldValue(lookup, e.cond, seen, reads)
     c isa Bool || return nothing
-    return _stringFoldValue(sc, c ? e.thenExp : e.elseExp, seen, reads)
+    return _stringFoldValue(lookup, c ? e.thenExp : e.elseExp, seen, reads)
   elseif e isa Union{SC.RELATION, SC.BINARY, SC.LBINARY}
-    local x::Any = _stringFoldValue(sc, e.exp1, seen, reads)
-    local y::Any = _stringFoldValue(sc, e.exp2, seen, reads)
+    local x::Any = _stringFoldValue(lookup, e.exp1, seen, reads)
+    local y::Any = _stringFoldValue(lookup, e.exp2, seen, reads)
     (x === nothing || y === nothing) && return nothing
     local f::Union{Nothing, Function} = (x isa String && e.op == SC.OP_ADD) ? (*) : get(_STRING_FOLD_OPS, e.op, nothing)
     (f === nothing || !(x isa Union{Int, Bool, String} && typeof(x) == typeof(y))) && return nothing
     return try f(x, y) catch; nothing end
   elseif e isa SC.LUNARY && e.op == SC.OP_NOT
-    local u::Any = _stringFoldValue(sc, e.exp, seen, reads)
+    local u::Any = _stringFoldValue(lookup, e.exp, seen, reads)
     return u isa Bool ? !u : nothing
+  elseif e isa SC.ASUB && length(e.subs) == 1
+    #= an element of an array literal, of a comprehension `{body for i in a:b}[k]`: the body at i = a + (k - 1) step =#
+    local at::Any = _stringFoldValue(lookup, e.subs[1], seen, reads)
+    (at isa Int && !(at isa Bool)) || return nothing
+    local base::SC.Exp = e.exp isa SC.CAST ? e.exp.exp : e.exp
+    local inner::Set{String} = seen
+    if base isa SC.EXP_CREF && isempty(base.cref.subs)
+      local named::Union{Nothing, SC.ARRAY_EXP} = _arrayBinding(lookup, String(base.cref.sym), seen, reads)
+      named === nothing && return nothing
+      inner = union(seen, (String(base.cref.sym),))
+      base = named
+    end
+    base isa SC.ARRAY_EXP && return (1 <= at <= length(base.elements) ? _stringFoldValue(lookup, base.elements[at], inner, reads) : nothing)
+    (base isa SC.REDUCTION && base.reducer === :array && length(base.iterators) == 1 && base.iterators[1].range isa SC.RANGE) ||
+      return nothing
+    local rng::SC.RANGE = base.iterators[1].range
+    local from::Any = _stringFoldValue(lookup, rng.start, seen, reads)
+    local by::Any = rng.step === nothing ? 1 : _stringFoldValue(lookup, rng.step, seen, reads)
+    local upto::Any = _stringFoldValue(lookup, rng.stop, seen, reads)
+    (from isa Int && by isa Int && upto isa Int && by != 0 && 1 <= at <= length(from:by:upto)) || return nothing
+    return _stringFoldValue(lookup, _withIteratorExp(base.body, base.iterators[1].name, from + (at - 1) * by), inner, reads)
   elseif e isa SC.CALL
     local args::Vector{Any} = Any[]
     for a::SC.Exp in e.args
-      local v::Any = _stringFoldValue(sc, a, seen, reads)
+      local v::Any = _stringFoldValue(lookup, a, seen, reads)
       v === nothing && return nothing
       push!(args, v)
     end
@@ -603,6 +709,122 @@ function _stringFoldValue(sc::SC.SIM_CODE, e::SC.Exp, seen::Set{String}, reads::
     end
   end
   return nothing
+end
+
+"""
+The array literal a parameter `nm` is bound to (its value or its binding), as `_stringFoldValue` reads it; nothing for
+another.
+"""
+function _arrayBinding(lookup::Function, nm::String, seen::Set{String}, reads::Set{String})::Union{Nothing, SC.ARRAY_EXP}
+  nm in seen && return nothing
+  local v::Union{Nothing, SC.SIMVAR} = lookup(nm)
+  (v !== nothing && v.varKind isa Union{SC.PARAMETER, SC.STRING}) || return nothing
+  local k::SC.SimVarType = v.varKind
+  local b::Union{Nothing, SC.Exp} = (k isa SC.PARAMETER && k.value isa SC.ARRAY_EXP) ? k.value : k.bindExp
+  b isa SC.ARRAY_EXP || return nothing
+  push!(reads, nm)
+  return b
+end
+
+_stringFoldValue(sc::SC.SIM_CODE, e::SC.Exp, seen::Set{String}, reads::Set{String})::Any =
+  _stringFoldValue((nm::String) -> (h = get(sc.stringToSimVarHT, nm, nothing); h === nothing ? nothing : h[2]), e, seen, reads)
+
+"""
+The values of the `n` elements of an array literal binding by `_stringFoldValue` (row-major, as nested), of the value
+type `vtype` (an Integer for a Real one); nothing if one does not fold.
+"""
+function _foldedElements(sc::SC.SIM_CODE, binding::SC.ARRAY_EXP, nm::String, n::Int, vtype::Symbol,
+                         reads::Set{String})::Union{Nothing, Vector{Any}}
+  local elements::Vector{SC.Exp} = _literalElements!(SC.Exp[], binding)
+  length(elements) == n || return nothing
+  local values::Vector{Any} = Any[]
+  local own::Set{String} = Set{String}()
+  local text::Bool = any((x::SC.Exp) -> SC.anyExp((y::SC.Exp) -> y isa SC.SCONST, x), elements)
+  for x::SC.Exp in elements
+    local v::Any = _stringFoldValue(sc, x, Set{String}((nm,)), own)
+    if vtype == :real && v isa Union{Int, Bool} && !(v isa Bool)
+      push!(values, Float64(v))
+    elseif (vtype == :int && v isa Int && !(v isa Bool)) || (vtype == :bool && v isa Bool)
+      push!(values, v)
+    else
+      return nothing
+    end
+  end
+  #= one that reads no String is computed at each start (an override of what it reads reaches it) =#
+  text || any((r::String) -> (h = get(sc.stringToSimVarHT, r, nothing); h !== nothing && h[2].elementType isa SC.TYPE_STRING), own) ||
+    return nothing
+  union!(reads, own)
+  return values
+end
+
+"The simulation variable of a name of `g` (nothing for none): `_stringFoldValue`'s lookup."
+_simVarLookup(g::Gen)::Function = (nm::String) -> (i = get(g.vars, nm, nothing); i === nothing ? nothing : i.var.simVar)
+
+"""
+The values of the String parameter vector `name` whose binding is an array literal of elements the translation evaluates
+(`_stringFoldValue`: rolled components' `getInstanceName()`, each its own); nothing for another parameter or binding. It
+and the parameters its values read are structural.
+"""
+function _stringElementValues(g::Gen, name::String)::Union{Nothing, Vector{String}}
+  local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
+  (info !== nothing && info.kind == :param && info.vtype == :other && length(info.dims) == 1) || return nothing
+  local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
+  (b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1]) || return nothing
+  local reads::Set{String} = Set{String}((name,))
+  local values::Vector{String} = String[]
+  for x::SC.Exp in b.elements
+    local v::Any = _stringFoldValue(_simVarLookup(g), x, Set{String}((name,)), reads)
+    v isa String || return nothing
+    push!(values, v)
+  end
+  union!(g.structural, reads)
+  return values
+end
+
+"""
+Impure functions whose result depends on their arguments only: a constructor may call them where it reads a String
+parameter they give (`_stringCall` with `impure`), once per object.
+"""
+const _ARGUMENT_IMPURE = Set{String}(["Modelica_Utilities_Files_fullPathName"])
+
+"""
+The binding of the String parameter `name` (`k` = 0; through references to others) or of element `k` of the String
+parameter vector `name` where it is a call of pure functions (with `impure` also of `_ARGUMENT_IMPURE`) of String and
+numeric parameters (computed where it is read); nothing otherwise.
+"""
+function _stringCall(g::Gen, name::String, k::Int; impure::Bool = false)::Union{Nothing, SC.CALL}
+  local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
+  (info !== nothing && info.kind == :param && info.vtype == :other) || return nothing
+  (k == 0 ? isempty(info.dims) : (k >= 1 && length(info.dims) == 1)) || return nothing
+  info.var.simVar.elementType isa SC.TYPE_STRING || return nothing
+  local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
+  if k > 0
+    (b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1] && k <= length(b.elements)) || return nothing
+    b = b.elements[k]
+  else
+    local seen::Set{String} = Set{String}((name,))
+    while b isa SC.EXP_CREF && isempty(b.cref.subs)
+      local nm::String = String(b.cref.sym)
+      nm in seen && return nothing
+      push!(seen, nm)
+      local v::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
+      (v !== nothing && v.kind == :param && v.vtype == :other && isempty(v.dims) &&
+       v.var.simVar.elementType isa SC.TYPE_STRING) || return nothing
+      b = SC.bindingOf(v.var.simVar.varKind)
+    end
+  end
+  b isa SC.CALL || return nothing
+  SC.anyExp(b) do y::SC.Exp
+    y isa SC.CALL && y.kind == SC.CALL_IMPURE_FUNCTION &&
+      !(impure && replace(String(y.name), "." => "_") in _ARGUMENT_IMPURE)
+  end && return nothing
+  #= its arguments read parameters only, numbers or Strings (a reader's rule has them among its `_bindingDeps`) =#
+  local other::Bool = SC.anyExp(b) do y::SC.Exp
+    y isa SC.EXP_CREF || return false
+    local v::Union{Nothing, VarInfo} = get(g.vars, String(y.cref.sym), nothing)
+    return v === nothing || v.kind != :param || (v.vtype == :other && !(v.var.simVar.elementType isa SC.TYPE_STRING))
+  end
+  return other ? nothing : b
 end
 
 """
@@ -649,23 +871,72 @@ end
 _destructorName(call::SC.CALL)::String = replace(String(call.name), r"_constructor$" => "_destructor")
 
 """
-The parameters the constructor `call` of the external object `name` reads: structural (the object is made from their
-translated values, an override refused), their values translated. NotSupported for a call without code.
+The parameters the constructor `call` of the external object `name` reads (`Gen.objectReads`; structural unless the
+object is made at each start, `_objectStructure!`), their values translated. NotSupported for a call without code.
 """
 function _objectDependencies!(g::Gen, name::String, call::SC.CALL)::Nothing
   _isFunctionCall(g, call) || ns("the constructor of the external object $(name): $(_str(call))")
-  for d in _bindingDeps(g, g.vars[name].var)
-    push!(g.structural, d)
-    _paramValue!(g, d)
-  end
+  local deps::Vector{String} = _bindingDeps(g, g.vars[name].var)
+  g.objectReads[name] = deps
+  foreach((d::String) -> _paramValue!(g, d), deps)
+  g.objectsClassified && _classifyObject!(g, name, deps, Dict{String, Bool}())
   return nothing
 end
 
-"The constructor call `call` of the external object `name` as IR; NotSupported where it reads a variable."
+"""
+The external objects made at each start (`Gen.startObjects`): those whose constructors read, through the bindings, a
+parameter the start time gives (`Gen.startBindings`). The parameters the others' constructors read are structural:
+the object is made once, from their translated values. An object found later is classified when it is found.
+"""
+function _objectStructure!(g::Gen)::Nothing
+  local memo::Dict{String, Bool} = Dict{String, Bool}()
+  foreach(((name, deps),) -> _classifyObject!(g, name, deps, memo), g.objectReads)
+  g.objectsClassified = true
+  return nothing
+end
+
+"The external object `name` made at each start, or the parameters `deps` its constructor reads structural."
+function _classifyObject!(g::Gen, name::String, deps::Vector{String}, memo::Dict{String, Bool})::Nothing
+  any((d::String) -> _readsStartGiven(g, d, memo), deps) ? push!(g.startObjects, name) : union!(g.structural, deps)
+  return nothing
+end
+
+"""
+Whether the start time gives the parameter `nm` (`Gen.startBindings`) or its binding reads one it gives, through other
+bindings. Not the other parameters computed at the start: their translated values are placeholders.
+"""
+function _readsStartGiven(g::Gen, nm::String, memo::Dict{String, Bool})::Bool
+  haskey(memo, nm) && return memo[nm]
+  memo[nm] = false   #= a cycle of bindings: none found along it =#
+  local found::Bool = haskey(g.startBindings, nm) ||
+    any((d::String) -> d != nm && _readsStartGiven(g, d, memo), _bindingDeps(g, g.vars[nm].var))
+  memo[nm] = found
+  return found
+end
+
+"""
+The constructor call `call` of the external object `name` as IR; NotSupported where it reads a variable. A String
+parameter it reads that is bound to a call (`_stringCall`, of `_ARGUMENT_IMPURE` too: the constructor runs once per
+object) is that call.
+"""
 function _objectValue(g::Gen, name::String, call::SC.Exp)::IR
-  local value::IR = _functionCallIRx(g, call, Ctx(Dict{String, Int}(), Int[]))
+  local value::IR = _functionCallIRx(g, _stringCallsInlined(g, call, Set{String}()), Ctx(Dict{String, Int}(), Int[]))
   _parametersOnly(g, value) || ns("the constructor of the external object $(name) reads a variable: $(_str(call))")
   return value
+end
+
+"""
+`e` with each String parameter that has no translated value (`_stringRoot`) but is bound to a call (`_stringCall` with
+`impure`) replaced by that call, recursively; `seen`: the parameters being replaced.
+"""
+function _stringCallsInlined(g::Gen, e::SC.Exp, seen::Set{String})::SC.Exp
+  return SC.mapExp(e) do y::SC.Exp
+    (y isa SC.EXP_CREF && isempty(y.cref.subs)) || return y
+    local nm::String = String(y.cref.sym)
+    (nm in seen || _stringRoot(g, nm) !== nothing) && return y
+    local call::Union{Nothing, SC.CALL} = _stringCall(g, nm, 0; impure = true)
+    return call === nothing ? y : _stringCallsInlined(g, call, union(seen, (nm,)))
+  end
 end
 
 """
@@ -764,7 +1035,7 @@ end
 """
 A reference of the simulation code: a for-equation's iterator its slot, `time`, a variable (its element by its literal
 subscripts); a String parameter of a literal binding (an assert's message: CDL Utilities.Assert), through references
-to others, its read (`_stringRead`).
+to others, its read (`_stringRead`); a String parameter bound to a pure call of parameters, that call.
 """
 function _crefIRx(g::Gen, e::SC.EXP_CREF, ctx::Ctx)::IR
   local c::SC.SimCref = e.cref
@@ -774,9 +1045,15 @@ function _crefIRx(g::Gen, e::SC.EXP_CREF, ctx::Ctx)::IR
     (own == "time" && !haskey(g.vars, own)) && return TimeIR()
     local root::Union{Nothing, Tuple{String, SC.SCONST}} = _stringRoot(g, own)
     root === nothing || return _stringRead(g, root[1], root[2].value)
+    local valueCall::Union{Nothing, SC.Exp} = _stringCall(g, own, 0)
+    valueCall === nothing || return toIR(g, valueCall, ctx)
   else
     local text::Union{Nothing, IR} = _stringElementRead(g, own)
     text === nothing || return text
+    local texts::Union{Nothing, Vector{String}} = length(c.subs) == 1 ? _stringElementValues(g, own) : nothing
+    (texts === nothing || !(1 <= c.subs[1] <= length(texts))) || return Lit(texts[c.subs[1]])
+    local call::Union{Nothing, SC.Exp} = length(c.subs) == 1 ? _stringCall(g, own, c.subs[1]) : nothing
+    call === nothing || return toIR(g, call, ctx)
   end
   (haskey(g.vars, own) || haskey(g.derOf, own)) || ns("unknown variable $(own)")
   return _elementRefIR(g, own, IR[Lit(k) for k in c.subs])
@@ -805,10 +1082,11 @@ record's array field the value indexed.
 function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   any((s::SC.Exp) -> s isa SC.WHOLE_DIMENSION || s isa SC.RANGE, e.subs) && ns("a slice of $(_str(e))")
   local base::SC.Exp = e.exp
-  #= an element of an element (`{{1.0, 2.0}, {3.0, 4.0}}[\$i1][\$i2]`, a matrix modifier over a component array): the
-     element at both subscripts =#
-  if base isa SC.ASUB && !any((s::SC.Exp) -> s isa SC.WHOLE_DIMENSION || s isa SC.RANGE, base.subs)
-    return _subscriptedIRx(g, SC.ASUB(base.exp, SC.Exp[base.subs; e.subs]), ctx)
+  #= an element of an element (`{{1.0, 2.0}, {3.0, 4.0}}[\$i1][\$i2]`, a matrix modifier over a component array) or of a
+     selection (`u[{1, 3}][\$i1]`, `u[2:3][\$i1]`): the element at the subscripts composed =#
+  if base isa SC.ASUB
+    local composed::Union{Nothing, Vector{SC.Exp}} = _composedSubscripts(base.subs, e.subs)
+    composed === nothing || return _subscriptedIRx(g, SC.ASUB(base.exp, composed), ctx)
   end
   #= an array literal at a literal first subscript: that element, at the subscripts left (`{X[1], X[2]}[1][2]`, the
      rows of a matrix variable written out: MSL Fluid's `mediums.state.X`, "partial subscripts on ...") =#
@@ -821,7 +1099,17 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
     text === nothing || return text
   end
   local subs::Vector{IR} = IR[toIR(g, s, ctx) for s in e.subs]
-  base isa SC.EXP_CREF && isempty(base.cref.subs) && return _elementRefIR(g, String(base.cref.sym), subs)
+  if base isa SC.EXP_CREF && isempty(base.cref.subs)
+    local texts::Union{Nothing, Vector{String}} = _stringElementValues(g, String(base.cref.sym))
+    texts === nothing || return Op(:index, IR[Lit(texts); subs])
+    if length(subs) == 1 && subs[1] isa Lit && subs[1].v isa Int
+      local call::Union{Nothing, SC.Exp} = _stringCall(g, String(base.cref.sym), subs[1].v)
+      call === nothing || return toIR(g, call, ctx)
+    end
+    local split::Union{Nothing, IR} = _splitElementsIRx(g, base, subs)
+    split === nothing || return split
+    return _elementRefIR(g, String(base.cref.sym), subs)
+  end
   #= a reference by its leading subscripts (`X[1]`, a row) at the others: the element at all of them =#
   base isa SC.EXP_CREF && return _elementRefIR(g, String(base.cref.sym), IR[IR[Lit(k) for k in base.cref.subs]; subs])
   base isa SC.DER && return _elementRefIR(g, String(base.cref.sym), subs; der = true)
@@ -846,11 +1134,53 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   if base isa SC.TSUB && base.ty isa SC.TYPE_ARRAY && _isFunctionCall(g, base.exp)
     return Op(:index, IR[Op(:index, IR[_functionCallIRx(g, base.exp::SC.CALL, ctx), Lit(base.index)]); subs])
   end
+  #= an element of fill(x, n, ...): x; of diagonal(v): v[i] at i == j, else 0 (Buildings' AC lines, `i *
+     diagonal(ones(n) * R)`) =#
+  if base isa SC.CALL && base.kind == SC.CALL_BUILTIN
+    (base.name === :fill && length(base.args) >= 2 && length(e.subs) == length(base.args) - 1) &&
+      return toIR(g, base.args[1], ctx)
+    if base.name === :diagonal && length(base.args) == 1 && length(subs) == 2
+      local (i::IR, j::IR) = (_folded(subs[1]), _folded(subs[2]))
+      local zero::Lit = Lit((base.ty isa SC.TYPE_ARRAY && base.ty.elementType isa SC.TYPE_INTEGER) ? 0 : 0.0)
+      if i isa Lit && j isa Lit && i.v isa Integer && j.v isa Integer
+        return i.v == j.v ? _elementIRx(g, base.args[1], Int[i.v], ctx) : zero
+      end
+      #= of a vector variable: its element i, read directly =#
+      local v::SC.Exp = base.args[1]
+      (v isa SC.EXP_CREF && isempty(v.cref.subs)) &&
+        return Op(:if, IR[Op(:(==), IR[i, j]), _subscriptedIRx(g, SC.ASUB(v, SC.Exp[e.subs[1]]), ctx), zero])
+      local n::Int = _knownDims(_expType(base.args[1]), "an element of $(_str(base))")[1]
+      local diag::IR = Op(:vect, IR[_elementIRx(g, base.args[1], Int[k], ctx) for k in 1:n])
+      return Op(:if, IR[Op(:(==), IR[i, j]), Op(:index, IR[diag, i]), zero])
+    end
+  end
   #= of a function's array result, a record's array field, a concatenation of vectors (`cat(1, ...)[\$i1]`): the value
      indexed =#
   (_isFunctionCall(g, base) || base isa SC.RSUB ||
    (base isa SC.CALL && base.kind == SC.CALL_BUILTIN && base.name === :cat)) || ns("an element of $(_str(base))")
   return Op(:index, IR[_valueIRx(g, base, ctx); subs])
+end
+
+"Whether `name` is no variable but its element `name[1]` is: an array declared element by element (`_splitElementsIRx`)."
+_isSplitArray(g::Gen, name::String)::Bool =
+  !haskey(g.vars, name) && !haskey(g.derOf, name) && (haskey(g.vars, "$(name)[1]") || haskey(g.derOf, "$(name)[1]"))
+
+"""
+`x[i]` of a vector `x` that is no variable but whose elements `x[1]`, ..., `x[n]` (`n` its size) are: an array declared
+element by element, in an array of components whose elements differ in size. At a literal `i` its element; at another
+the vector of the elements indexed (a for-equation over `i` is unrolled, `_splitReadOver`); `nothing` for another.
+"""
+function _splitElementsIRx(g::Gen, base::SC.EXP_CREF, subs::Vector{IR})::Union{Nothing, IR}
+  local name::String = String(base.cref.sym)
+  (length(subs) == 1 && _isSplitArray(g, name)) || return nothing
+  (base.ty isa SC.TYPE_ARRAY && length(base.ty.dims) == 1 && base.ty.dims[1] > 0) || return nothing
+  local n::Int = base.ty.dims[1]
+  local known::Function = (x::String) -> haskey(g.vars, x) || haskey(g.derOf, x)
+  (all(known, String["$(name)[$(k)]" for k in 1:n]) && !known("$(name)[$(n + 1)]")) || return nothing
+  local i::IR = _folded(subs[1])
+  #= out of range: through the index, as an expression subscript (a branch not taken, `if i == 1 then 0 else c[i-1]`) =#
+  (i isa Lit && i.v isa Integer && 1 <= i.v <= n) && return _elementRefIR(g, "$(name)[$(i.v)]", IR[])
+  return Op(:index, IR[Op(:vect, IR[_elementRefIR(g, "$(name)[$(k)]", IR[]) for k in 1:n]), i])
 end
 
 "The value of an array literal of literals (a vector, a matrix of rows of equal length); `nothing` for another."
@@ -999,6 +1329,32 @@ function _structuralInt(g::Gen, e::SC.Exp, ctx::Ctx)::Int
   local value = _evalStatic(g, x, Matrix{Int}(undef, 0, 0), 0)
   value isa Integer || ns("no Integer value: $(_str(e))")
   return Int(value)
+end
+
+"""
+The subscripts of `x[inner][outer]` as one subscript list: each selecting subscript of `inner` (a vector `{1, 3}`, a
+range `a:b`, `:`) at the next of `outer`, the scalar ones as they are, then the rest of `outer`. Nothing if `outer` has
+fewer subscripts than `inner` selects.
+"""
+function _composedSubscripts(inner::Vector{SC.Exp}, outer::Vector{SC.Exp})::Union{Nothing, Vector{SC.Exp}}
+  local result::Vector{SC.Exp} = SC.Exp[]
+  local j::Int = 0
+  for s in inner
+    if s isa SC.WHOLE_DIMENSION || s isa SC.RANGE || _expType(s) isa SC.TYPE_ARRAY
+      j += 1
+      j > length(outer) && return nothing
+      local t::SC.Exp = outer[j]
+      push!(result, s isa SC.WHOLE_DIMENSION ? t :
+                    s isa SC.RANGE ? SC.BINARY(s.start, SC.OP_ADD,
+                                               SC.BINARY(SC.BINARY(t, SC.OP_SUB, SC.ICONST(1)), SC.OP_MUL,
+                                                         something(s.step, SC.ICONST(1)))) :
+                    SC.ASUB(s, SC.Exp[t]))
+    else
+      push!(result, s)
+    end
+  end
+  append!(result, outer[(j + 1):end])
+  return result
 end
 
 """
@@ -1281,6 +1637,9 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
   elseif builtin && (fname == "sample" || endswith(fname, ".sample"))
     #= in a when-condition (an equation refuses it: ctx.nsam) =#
     length(args) == 2 || ns("sample with $(length(args)) arguments")
+    #= in an initial algorithm (a lifted cluster's initial arm, `y := sample(t0, period)`): false, a tick at the start
+       comes after the initialization (omc) =#
+    ctx.atStart && return Lit(false)
     ctx.nsam[] += 1
     return Op(:sample, IR[toIR(g, args[1], ctx), toIR(g, args[2], ctx), Lit(ctx.nsam[])])
   elseif fname == "pre"
@@ -1317,12 +1676,25 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
     local x::IR = toIR(g, args[1], ctx)
     return Op(:if, IR[Op(:>=, IR[x, Lit(0.0)]), Op(:*, IR[x, toIR(g, args[2], ctx)]), Op(:*, IR[x, toIR(g, args[3], ctx)])])
   elseif fname in ("sum", "product") || (fname in ("min", "max") && length(args) == 1)
-    #= of an array literal (a start's `sum({q[1], q[2], q[3]})`): its elements folded; else the lowering's element form
-       wrote out what it could =#
-    local elements::Vector{SC.Exp} = _literalElements!(SC.Exp[], args[1])
-    (args[1] isa SC.ARRAY_EXP && !isempty(elements)) || ns("$(fname) of $(_str(args[1]))")
+    #= of an array literal (a start's `sum({q[1], q[2], q[3]})`): its elements folded; of another array of known size
+       (`sum(Xi_instream .+ {dXiAct})`, Buildings' humidifiers) its elements (`_elementIRx`) folded =#
     local fold::Symbol = fname == "sum" ? :+ : fname == "product" ? :* : Symbol(fname)
-    return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, x, ctx) for x in elements])
+    local elements::Vector{SC.Exp} = _literalElements!(SC.Exp[], args[1])
+    (args[1] isa SC.ARRAY_EXP && !isempty(elements) && !any((x::SC.Exp) -> _expType(x) isa SC.TYPE_ARRAY, elements)) &&
+      return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, x, ctx) for x in elements])
+    local argType::SC.SType = _expType(args[1])
+    local dims::Vector{Int} = _knownDims(argType, "$(fname) of $(_str(args[1]))")
+    #= of an empty array: sum 0, product 1 (min and max have no value) =#
+    if prod(dims) == 0 && fname in ("sum", "product")
+      local integer::Bool = argType isa SC.TYPE_ARRAY && argType.elementType isa SC.TYPE_INTEGER
+      return Lit(fname == "sum" ? (integer ? 0 : 0.0) : (integer ? 1 : 1.0))
+    end
+    (0 < prod(dims) <= Passes.MAX_ELEMENT_TERMS) || ns("$(fname) of $(_str(args[1]))")
+    #= an element is the argument indexed: an impure call in it would be called once per element =#
+    SC.anyExp((x::SC.Exp) -> x isa SC.CALL && x.kind == SC.CALL_IMPURE_FUNCTION, args[1]) &&
+      ns("$(fname) of an impure call's result: $(_str(args[1]))")
+    local terms::Vector{IR} = IR[_elementIRx(g, args[1], collect(Int, t), ctx) for t in Iterators.product((1:d for d in dims)...)]
+    return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), terms)
   elseif fname == "String"
     #= String(r, significantDigits, minimumLength, leftJustified), String(r, format), String(i|b|e, minimumLength,
        leftJustified): OpenModelica's formatting (modelica_String) =#
@@ -1534,12 +1906,42 @@ Whether an equation of `body` (in nested for- and if-equations too) has a reduct
 """
 function _reductionOver(body::Vector{SC.Equation}, name::Symbol)::Bool
   local readsIt::Function = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)
-  local overIt::Function = (x::SC.Exp) -> x isa SC.REDUCTION && any((it::SC.Iterator) -> SC.anyExp(readsIt, it.range), x.iterators)
+  return _bodyHas(body, (x::SC.Exp) -> x isa SC.REDUCTION &&
+                                       any((it::SC.Iterator) -> SC.anyExp(readsIt, it.range), x.iterators))
+end
+
+"""
+Whether an equation of `body` reads an element of an array declared element by element (`_isSplitArray`) at the
+iterator `name`: unrolled, each its element (`_splitElementsIRx`).
+"""
+_splitReadOver(g::Gen, body::Vector{SC.Equation}, name::Symbol)::Bool = _bodyHas(body, _splitElementAt(g, name))
+
+"Whether `x` is an element of an array declared element by element (`_isSplitArray`) at the iterator `name`."
+function _splitElementAt(g::Gen, name::Symbol)::Function
+  local readsIt::Function = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)
+  return (x::SC.Exp) -> x isa SC.ASUB && x.exp isa SC.EXP_CREF && isempty(x.exp.cref.subs) &&
+                        any((s::SC.Exp) -> SC.anyExp(readsIt, s), x.subs) && _isSplitArray(g, String(x.exp.cref.sym))
+end
+
+"Whether a left-hand side of `body` (in nested for- and if-equations too) has such an element (`_splitElementAt`)."
+function _splitWriteOver(g::Gen, body::Vector{SC.Equation}, name::Symbol)::Bool
+  local found::Function = _splitElementAt(g, name)
   return any(body) do eq::SC.Equation
-    eq isa SC.EQUATION && return SC.anyExp(overIt, eq.lhs) || SC.anyExp(overIt, eq.rhs)
-    eq isa SC.FOR_EQUATION && return SC.anyExp(overIt, eq.iterator.range) || _reductionOver(eq.body, name)
-    eq isa SC.INLINE_IF_EQUATION && return any((c::SC.Exp) -> SC.anyExp(overIt, c), eq.conditions) ||
-      any((b::Vector{SC.Equation}) -> _reductionOver(b, name), eq.branchesTrue) || _reductionOver(eq.branchElse, name)
+    eq isa SC.EQUATION && return SC.anyExp(found, eq.lhs)
+    eq isa SC.FOR_EQUATION && return _splitWriteOver(g, eq.body, name)
+    eq isa SC.INLINE_IF_EQUATION && return any((b::Vector{SC.Equation}) -> _splitWriteOver(g, b, name), eq.branchesTrue) ||
+      _splitWriteOver(g, eq.branchElse, name)
+    return false
+  end
+end
+
+"Whether an expression of an equation of `body` (in nested for- and if-equations too) has a part `found` holds for."
+function _bodyHas(body::Vector{SC.Equation}, found::Function)::Bool
+  return any(body) do eq::SC.Equation
+    eq isa SC.EQUATION && return SC.anyExp(found, eq.lhs) || SC.anyExp(found, eq.rhs)
+    eq isa SC.FOR_EQUATION && return SC.anyExp(found, eq.iterator.range) || _bodyHas(eq.body, found)
+    eq isa SC.INLINE_IF_EQUATION && return any((c::SC.Exp) -> SC.anyExp(found, c), eq.conditions) ||
+      any((b::Vector{SC.Equation}) -> _bodyHas(b, found), eq.branchesTrue) || _bodyHas(eq.branchElse, found)
     return false
   end
 end
@@ -1558,18 +1960,106 @@ expression of parameters (`p = expr`): MSL GlobalSeed's `id_impure = initializeI
 evaluation, a new value each time (ImpureGenerator stalled). Not of free parameters the solve determines (a double
 exponential's `eta = exp(-T/tau1) - exp(-T/tau2)`); those an earlier such assignment gives are known.
 """
-function _initialAssignment(g::Gen, lhs::IR, rhs::IR)::Bool
+function _initialAssignment(g::Gen, lhs::IR, rhs::IR;
+                            elements::Union{Nothing, Dict{String, Union{Nothing, Set{Vector{Int}}}}} = nothing)::Bool
   (lhs isa Ref && !lhs.der) || return false
   #= a scalar, or an element of an array by literal subscripts (an initial array equation, an element at a time) =#
   local dims::Int = length(g.vars[lhs.name].dims)
   (length(lhs.subs) == dims && all(x::IR -> x isa Lit, lhs.subs)) || return false
-  local known::Function = (name::String) -> !(name in g.freeParams) ||
-    any(a::AlgClass -> any(st::Stmt -> st isa SAssign && st.target.name == name, a.body), g.initAlgs)
   local reads::Vector{Ref} = accesses!(Ref[], rhs)
+  #= a parameter with fixed = false read: what an earlier initial algorithm assigns, by element (`elements`: the
+     caller's, kept as it adds them) =#
+  local assigned::Dict{String, Union{Nothing, Set{Vector{Int}}}} =
+    elements !== nothing ? elements :
+    any(r::Ref -> r.name in g.freeParams, reads) ? _initAssignedElements(g, g.initAlgs) : Dict{String, Union{Nothing, Set{Vector{Int}}}}()
+  local known::Function = (r::Ref) -> !(r.name in g.freeParams) || _initAssigned(g, assigned, r)
   g.vars[lhs.name].kind == :discrete &&
-    return all(r::Ref -> r.name != lhs.name && (g.vars[r.name].kind != :param || known(r.name)), reads)
+    return all(r::Ref -> r.name != lhs.name && (g.vars[r.name].kind != :param || known(r)), reads)
   lhs.name in g.freeParams || return false
-  return all(r::Ref -> r.name != lhs.name && g.vars[r.name].kind == :param && known(r.name), reads)
+  #= of its own array an element an earlier assignment gives (a radial grid's `r[5] = r[4] + dr`) =#
+  return all(r::Ref -> g.vars[r.name].kind == :param && (r.name != lhs.name || r.subs != lhs.subs) && known(r), reads)
+end
+
+"""
+Whether the initial algorithms assign the read `r` (`assigned`: `_initAssignedElements`): its element where its subscripts
+are literal, else every element.
+"""
+function _initAssigned(g::Gen, assigned::Dict{String, Union{Nothing, Set{Vector{Int}}}}, r::Ref)::Bool
+  haskey(assigned, r.name) || return false
+  local set::Union{Nothing, Set{Vector{Int}}} = assigned[r.name]
+  set === nothing && return true
+  local dims::Vector{Int} = g.vars[r.name].dims
+  (length(r.subs) == length(dims) && all(x::IR -> x isa Lit, r.subs)) && return Int[(x::Lit).v for x in r.subs] in set
+  return length(set) >= prod(dims)
+end
+
+"""
+The scalar parameters with fixed = false that an initial assignment (`_initialAssignment`) gives from the start time,
+from parameters and from others of them (CDL TimeTable's `t0 = integer(time / period) * period`, a table's
+`startTime = t0`): computed at each start from it, before the initialization (`Gen.startComputed`,
+`Gen.startBindings`), not by the initial algorithms. An external object can read them (`_objectStructure!`).
+"""
+function _startParameters!(g::Gen)::Nothing
+  local changed::Bool = true
+  while changed
+    changed = false
+    for k in eachindex(g.initAlgs)
+      local body::Vector{Stmt} = g.initAlgs[k].body
+      (length(body) == 1 && body[1] isa SAssign) || continue
+      local (target::Ref, value::IR) = (body[1].target, body[1].value)
+      (target.name in g.freeParams && isempty(target.subs) && !target.der && isempty(g.vars[target.name].dims)) || continue
+      (_atStart(g, value) && (_readsIR(value, (x::IR) -> x isa TimeIR) ||
+                              any((r::Ref) -> haskey(g.startBindings, r.name), accesses!(Ref[], value)))) || continue
+      g.startBindings[target.name] = value
+      push!(g.startComputed, target.name)
+      filter!(!=(target.name), g.freeParams)
+      deleteat!(g.initAlgs, k)
+      changed = true
+      break
+    end
+  end
+  return nothing
+end
+
+"""
+Whether `x` has a value before the initialization: the start time, literals, and parameters other than those the
+initialization computes, by operators and functions that read nothing else (not an impure one, not an external object).
+"""
+function _atStart(g::Gen, x::IR)::Bool
+  (x isa Lit || x isa TimeIR) && return true
+  if x isa Ref
+    local info::Union{Nothing, VarInfo} = get(g.vars, x.name, nothing)
+    return !x.der && info !== nothing && info.kind == :param && info.vtype != :other && !(x.name in g.freeParams) &&
+           all((s::IR) -> s isa Lit, x.subs)
+  end
+  x isa Op || return false
+  x.op in (:object, :stringparam, :pre, :sample, :sampleof, :initial, :terminal, :delay, :structural, :terminate,
+           :assertcall, :setlocal, :seq, :homotopy, :probed) && return false
+  (x.op == :fcall && replace(String((x.args[1]::Lit).v), "." => "_") in
+                     Set{String}(replace(f, "." => "_") for f in g.impure)) && return false
+  return all((a::IR) -> _atStart(g, a), x.args)
+end
+
+"Whether `x` or a part of it satisfies `match`."
+_readsIR(x::IR, match::Function)::Bool =
+  match(x) || (x isa Op && any((a::IR) -> _readsIR(a, match), x.args)) ||
+  (x isa Ref && any((s::IR) -> _readsIR(s, match), x.subs)) ||
+  (x isa Rel && (_readsIR(x.lhs, match) || _readsIR(x.rhs, match))) || (x isa EvFn && _readsIR(x.arg, match)) ||
+  (x isa Pre && _readsIR(x.ref, match))
+
+"""
+Whether the assignments of an initial tuple equation `(a, b, ...) = call` give discrete variables their initial values
+(`_initialAssignment` of each): every target a discrete variable's element by literal subscripts, `call` reading none
+of them.
+"""
+function _initialDiscreteTuple(g::Gen, assignments::Vector{Stmt}, call::IR)::Bool
+  #= the call into its local first (`_tupleAssignments`), then the targets =#
+  local targets::Vector{Stmt} = filter((st::Stmt) -> st isa SAssign, assignments)
+  (!isempty(targets) && length(targets) == length(assignments) - 1) || return false
+  all((st::Stmt) -> g.vars[st.target.name].kind == :discrete, targets) || return false
+  local names::Set{String} = Set{String}(st.target.name for st in targets)
+  any((r::Ref) -> r.name in names, accesses!(Ref[], call)) && return false
+  return all((st::Stmt) -> _initialAssignment(g, st.target, call), targets)
 end
 
 """
@@ -1642,6 +2132,7 @@ and one equal to several such, as it is.
 """
 function _throughDefinitions(g::Gen, lhs::IR)::IR
   local discrete::Function = (x::IR) -> x isa Ref && !x.der && isempty(x.subs) && g.vars[x.name].kind == :discrete
+  (lhs isa Ref && !isempty(lhs.subs)) && return _elementThroughDefinitions(g, lhs)
   (discrete(lhs) && !_whenAssigned(g, (lhs::Ref).name)) || return lhs
   local equal::Set{String} = Set{String}([lhs.name])
   local pres::Vector{Pre} = Pre[]
@@ -1672,6 +2163,62 @@ function _throughDefinitions(g::Gen, lhs::IR)::IR
   (length(pres) == 1 && isempty(assigned)) && return pres[1]
   (isempty(pres) && length(assigned) == 1) && return assigned[1]
   return lhs
+end
+
+"""
+`_throughDefinitions` of an element at literal subscripts (an array of MSL StateGraph steps, `sta[2].active = false`):
+through the equations at that element, rolled ones at their instance there (`localActive[\$i1] = active[\$i1]`,
+`localActive[\$i1] = pre(newActive[\$i1])`), pre() of the element they give. Of a variable a when-equation assigns, and
+another left side, as it is.
+"""
+function _elementThroughDefinitions(g::Gen, lhs::Ref)::IR
+  local discrete::Function = (x::IR) -> x isa Ref && !x.der && g.vars[x.name].kind == :discrete
+  (discrete(lhs) && all((s::IR) -> s isa Lit && s.v isa Integer, lhs.subs) && !_whenAssigned(g, lhs.name)) ||
+    return lhs
+  local equal::Set{Tuple{String, Vector{Int}}} = Set([(lhs.name, Int[s.v for s in lhs.subs])])
+  local names::Set{String} = Set{String}([lhs.name])
+  local pres::Vector{Tuple{String, Vector{Int}}} = Tuple{String, Vector{Int}}[]
+  local (at::Vector{Int}, other::Vector{Int}) = (Int[], Int[])
+  local grew::Bool = true
+  while grew
+    grew = false
+    for c::EqClass in g.classes, (a::IR, b::IR) in ((c.lhs, c.rhs), (c.rhs, c.lhs))
+      (discrete(a) && (a::Ref).name in names) || continue
+      local bRef::Union{Nothing, Ref} = b isa Pre ? b.ref : b isa Ref ? b : nothing
+      (bRef !== nothing && discrete(bRef)) || continue
+      for j in 1:size(c.domain, 2)
+        (_instanceSubs!(at, a, c, j) && (a.name, at) in equal) || continue
+        _instanceSubs!(other, bRef, c, j) || continue
+        if b isa Pre
+          (bRef.name, other) in pres || push!(pres, (bRef.name, copy(other)))
+        elseif !((bRef.name, other) in equal)
+          _whenAssigned(g, bRef.name) && return lhs
+          push!(equal, (bRef.name, copy(other))); push!(names, bRef.name)
+          grew = true
+        end
+      end
+    end
+  end
+  length(pres) == 1 || return lhs
+  return Pre(Ref(pres[1][1], IR[Lit(k) for k in pres[1][2]], false))
+end
+
+"""
+The subscripts of the reference `x` at the instance `j` of the class `c`, into `subs`: literals, slots their values
+there; false for another subscript.
+"""
+function _instanceSubs!(subs::Vector{Int}, x::Ref, c::EqClass, j::Int)::Bool
+  empty!(subs)
+  for s::IR in x.subs
+    if s isa Lit && s.v isa Integer
+      push!(subs, s.v)
+    elseif s isa Slot && 1 <= s.k <= c.nslots
+      push!(subs, c.domain[s.k, j])
+    else
+      return false
+    end
+  end
+  return !isempty(subs)
 end
 
 """
@@ -1710,6 +2257,36 @@ function _preNames!(names::Set{String}, x::IR)::Set{String}
 end
 
 """
+The initial equations with each for-equation whose body has a reduction over its iterator (SingleLayer's
+`for i in 2:nSta loop T[i] = ... sum(RNod[k] for k in 1:i - 1)`) written out at its values, where its range is literal
+and its body equations of continuous variables (no parameter, no discrete variable on a left side; no if-equation):
+its equations are then top-level ones (`_addInitialEquations!`).
+"""
+function _unrolledInitial(g::Gen, equations::Vector{SC.Equation})::Vector{SC.Equation}
+  local out::Vector{SC.Equation} = SC.Equation[]
+  for eq in equations
+    if eq isa SC.FOR_EQUATION && _reductionOver(eq.body, eq.iterator.name) &&
+       all((b::SC.Equation) -> b isa SC.EQUATION && _continuousTarget(g, b.lhs), eq.body)
+      local range::Union{Nothing, StepRange{Int, Int}} = _literalRange(eq.iterator.range)
+      if range !== nothing && length(range) * length(eq.body) <= Passes.MAX_ELEMENT_TERMS
+        append!(out, SC.Equation[_withIteratorValue(b, eq.iterator.name, v) for v in range for b in eq.body])
+        continue
+      end
+    end
+    push!(out, eq)
+  end
+  return out
+end
+
+"Whether `lhs` is a reference to (an element of) a variable neither a parameter nor discrete."
+function _continuousTarget(g::Gen, lhs::SC.Exp)::Bool
+  local base::SC.Exp = lhs isa SC.ASUB ? lhs.exp : lhs
+  base isa SC.EXP_CREF || return false
+  local info::Union{Nothing, VarInfo} = get(g.vars, String(base.cref.sym), nothing)
+  return info !== nothing && !(info.kind in (:param, :discrete))
+end
+
+"""
 The initial equations: the assignments among them (a discrete variable's initial value, a parameter with fixed = false
 given its value from parameters: `_initialAssignment`) as initial algorithms, in the order their parameters become
 known (GlobalSeed's `seed`, then `id_impure = initializeImpureRandom(seed)`, whatever the equations' order); the others
@@ -1719,7 +2296,7 @@ does; one that reads pre() of a variable another gives comes after it.
 """
 function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
   local pending::Vector{Tuple{SC.EQUATION, IR, IR, Int}} = Tuple{SC.EQUATION, IR, IR, Int}[]
-  for eq in equations
+  for eq in _unrolledInitial(g, equations)
     if eq isa SC.EQUATION && !(eq.lhs isa SC.TUPLE)
       local ctx::Ctx = Ctx(Dict{String, Int}(), Int[], Base.RefValue(0), true)
       local lhs::IR = toIR(g, eq.lhs, ctx)
@@ -1733,18 +2310,20 @@ function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
     end
   end
   #= two equations that give pre() of one variable: `pre(a) = pre(b)` gives pre(b) where no other does =#
+  #= by element: pre() of two elements of an array (`pre(s.newActive[1])`, `pre(s.newActive[2])`) is not given twice =#
   local given::Dict{String, Int} = Dict{String, Int}()
+  local key::Function = (x::IR) -> irKey(x isa Pre ? x.ref : x)
   for (_, lhs, _, _) in pending
-    local name::Union{Nothing, String} = _initialTarget(lhs)
-    name === nothing || (given[name] = get(given, name, 0) + 1)
+    (lhs isa Pre || (lhs isa Ref && !lhs.der)) && (given[key(lhs)] = get(given, key(lhs), 0) + 1)
   end
   for k in eachindex(pending)
     local (eq::SC.EQUATION, lhs::IR, rhs::IR, nrel::Int) = pending[k]
-    (lhs isa Pre && rhs isa Pre && get(given, lhs.ref.name, 0) > 1 && get(given, rhs.ref.name, 0) == 0) || continue
+    (lhs isa Pre && rhs isa Pre && get(given, key(lhs), 0) > 1 && get(given, key(rhs), 0) == 0) || continue
     pending[k] = (eq, rhs, lhs, nrel)
-    given[lhs.ref.name] -= 1
-    given[rhs.ref.name] = 1
+    given[key(lhs)] -= 1
+    given[key(rhs)] = 1
   end
+  local elements::Dict{String, Union{Nothing, Set{Vector{Int}}}} = _initAssignedElements(g, g.initAlgs)
   local assigned::Bool = true
   #= `ordered`: an equation that reads pre() of a variable another pending one gives waits for it; given up where
      that leaves none to take (a cycle) =#
@@ -1763,11 +2342,12 @@ function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
          One an equation computes is not assigned: the equation gives it, from that pre() (MSL MultiSwitch's
          `pre(y) = y_default`, a hysteresis' `pre(y) = pre_y_start`) =#
       local target::IR = lhs isa Pre ? lhs.ref : lhs
-      _initialAssignment(g, target, rhs) || continue
+      _initialAssignment(g, target, rhs; elements = elements) || continue
       local body::Vector{Stmt} = Stmt[]
       (lhs isa Pre && !_heldWhenAssigned(g, target.name)) || push!(body, SAssign(target::Ref, rhs))
       lhs isa Pre && push!(body, SPreStart(target::Ref, rhs))
       push!(g.initAlgs, AlgClass(body, 0, NO_SLOTS, 0, 0, _eqText(eq)))
+      _addAssignedElements!(elements, g, g.initAlgs[end])
       deleteat!(pending, k)
       assigned = true
       break
@@ -1775,6 +2355,33 @@ function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
   end
   for (eq, lhs, rhs, nrel) in pending
     push!(g.initClasses, EqClass(lhs, rhs, 0, NO_SLOTS, nrel, _eqText(eq)))
+  end
+  return nothing
+end
+
+"""
+The elements the initial algorithms `algs` assign, by variable: the subscripts of an assignment at the top of a body,
+literal or its domain's iterators; `nothing` (all) for any other assignment (of the whole array, in a statement).
+"""
+function _initAssignedElements(g::Gen, algs::Vector{AlgClass})::Dict{String, Union{Nothing, Set{Vector{Int}}}}
+  local out::Dict{String, Union{Nothing, Set{Vector{Int}}}} = Dict{String, Union{Nothing, Set{Vector{Int}}}}()
+  foreach((a::AlgClass) -> _addAssignedElements!(out, g, a), algs)
+  return out
+end
+
+"The elements the initial algorithm `a` assigns, into `out` (`_initAssignedElements`)."
+function _addAssignedElements!(out::Dict{String, Union{Nothing, Set{Vector{Int}}}}, g::Gen, a::AlgClass)::Nothing
+  for st::Stmt in a.body
+    if st isa SAssign && length(st.target.subs) == length(g.vars[st.target.name].dims) &&
+       all(x::IR -> x isa Lit || (x isa Slot && 1 <= x.k <= a.nslots), st.target.subs)
+      local set::Union{Nothing, Set{Vector{Int}}} = get!(out, st.target.name, Set{Vector{Int}}())
+      set === nothing && continue
+      for j in 1:(a.nslots == 0 ? 1 : size(a.domain, 2))
+        push!(set, Int[x isa Lit ? x.v : a.domain[(x::Slot).k, j] for x in st.target.subs])
+      end
+    else
+      foreach((t::Ref) -> (out[t.name] = nothing), _assignedTargets!(Ref[], Stmt[st]))
+    end
   end
   return nothing
 end
@@ -1829,8 +2436,14 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
     #= a reduction whose range reads the iterator (Buildings' MultiLayer, `T[sum(nSta[k] for k in 1:(i - 1)) + j]`;
        SingleLayer's initial `for i in 2:nSta loop T[i] = ... sum(RNod[k] for k in 1:i - 1)`): its terms are written
        out once per class (`_reductionIRx`), so the loop unrolled, the iterator its value; over a range of the outer
-       iterators per group of the outer columns with the same values (`_rangeGroups`) =#
-    if _reductionOver(eq.body, eq.iterator.name)
+       iterators per group of the outer columns with the same values (`_rangeGroups`). So too one that reads an array
+       declared element by element at the iterator: each copy reads its element =#
+    local reduction::Bool = _reductionOver(eq.body, eq.iterator.name)
+    #= a top-level initial one that assigns such elements: not an initial assignment (`_initialElementAssignment`
+       takes a variable's element), its start would stay =#
+    (initial && nIter == 0 && _splitWriteOver(g, eq.body, eq.iterator.name)) &&
+      ns("an initial for-equation assigning an array declared element by element at its iterator")
+    if reduction || (!(initial && nIter == 0) && _splitReadOver(g, eq.body, eq.iterator.name))
       #= a top-level initial one: its equations would miss the initial assignments of `_addInitialEquations!` =#
       (initial && nIter == 0) && ns("an initial for-equation with a reduction over its iterator")
       local groups::Vector{Tuple{StepRange{Int, Int}, Matrix{Int}}} = _rangeGroups(g, eq.iterator.range, iters, idom)
@@ -1859,6 +2472,15 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
     tupleCtx.nsam[] == 0 || ns("sample() in an equation")
     local assignments::Vector{Stmt} =
       _tupleAssignments(g, eq.lhs, tupleCall, _expType(eq.rhs), tupleCtx; free = initialTuple)
+    #= of discrete variables (a when-equation's targets given their start by a call, `(tOcc, tNext) = f(time, ...)`):
+       the initial values, an initial algorithm's assignment as `d = expr` (`_initialAssignment`) =#
+    if initial && !initialTuple && nIter == 0 && _initialDiscreteTuple(g, assignments, tupleCall)
+      local startCtx::Ctx = Ctx(iters, Int[], Base.RefValue(0), true)
+      local startCall::IR = toIR(g, eq.rhs, startCtx)
+      push!(g.initAlgs, AlgClass(_tupleAssignments(g, eq.lhs, startCall, _expType(eq.rhs), startCtx), 0, NO_SLOTS, 0, 0,
+                                 _eqText(eq)))
+      return
+    end
     if initialTuple
       push!(g.initAlgs, AlgClass(assignments, nIter, idom, 0, 0, _eqText(eq)))
     else
@@ -2033,7 +2655,7 @@ function _addWhen!(g::Gen, eq::SC.WHEN_EQUATION, iterNames::Vector{String}, idom
     isempty(triggers) && ns("a when-branch without a condition: $(_str(eq))")
     push!(conds, length(triggers) == 1 ? triggers[1] : Op(:vect, triggers))
     push!(starts, length(body) + 1)
-    _whenStatements!(body, g, branch.body, nothing, ctx, eq)
+    _whenStatements!(body, g, branch.body, nothing, ctx, eq, (starts[end], typemax(Int)))
     branch = branch.elsewhenPart
   end
   local cond::IR = length(conds) == 1 ? conds[1] : Op(:elsewhen, conds)
@@ -2042,14 +2664,16 @@ function _addWhen!(g::Gen, eq::SC.WHEN_EQUATION, iterNames::Vector{String}, idom
 end
 
 """
-    _whenStatements!(body, g, statements, guard, ctx, eq)
+    _whenStatements!(body, g, statements, guard, ctx, eq, before)
 
 A when-branch's statements onto its body (`_addWhen!`), in order. `guard`: `nothing` at the branch's top level; in a
 branch of an if-statement that assigns (`_whenIf!`) the temporary that holds whether that branch is taken: each
-assignment then `x := if taken then value else x`, each effect under it (`_guarded`).
+assignment then `x := if taken then value else x`, each effect under it (`_guarded`). `before`: the entries of `body`
+that run before these statements in every case, (first, last): the branch's from its first, up to the enclosing
+if-statement's (`_selfReads`).
 """
 function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statements::Vector{SC.Statement},
-                          guard::Union{Nothing, Slot}, ctx::Ctx, eq::SC.WHEN_EQUATION)::Nothing
+                          guard::Union{Nothing, Slot}, ctx::Ctx, eq::SC.WHEN_EQUATION, before::Tuple{Int, Int})::Nothing
   local noTarget::Ref = Ref("", IR[], false)
   local entries::Vector{Tuple{Symbol, Ref, IR}} = Tuple{Symbol, Ref, IR}[]
   for st in statements
@@ -2060,7 +2684,7 @@ function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statemen
          the tuple assignments =#
       local branch::SC.Branch = SC.Branch(st.right.cond, SC.Statement[SC.ASSIGN(st.left, st.right.thenExp, st.source)])
       _whenIf!(body, g, SC.IF([branch], SC.Statement[SC.ASSIGN(st.left, st.right.elseExp, st.source)], st.source),
-               guard, ctx, eq)
+               guard, ctx, eq, before)
     elseif st isa SC.ASSIGN && st.left isa SC.TUPLE && st.right isa SC.TUPLE
       append!(entries, _tupleOfPreAssignments(g, st, ctx))
     elseif st isa SC.ASSIGN && st.left isa SC.TUPLE && _isFunctionCall(g, st.right)
@@ -2085,15 +2709,56 @@ function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statemen
       local switch::Bool = ref !== nothing && Passes.IndexReduction.isStateSetRef(ref)
       push!(entries, (switch ? :switch : :reinit, state, toIR(g, st.value, ctx)))
     elseif st isa SC.IF && _assignsIn(st)
-      _whenIf!(body, g, st, guard, ctx, eq)
+      _whenIf!(body, g, st, guard, ctx, eq, before)
     elseif st isa WhenEffect
       push!(entries, (:call, noTarget, _whenEffect(g, st, ctx)))
     else
       ns("a when-statement $(nameof(typeof(st))): $(_str(eq))")
     end
+    eq.attr.everyEvent || _selfReads(body, entries, before)
     foreach(e::Tuple{Symbol, Ref, IR} -> push!(body, _guarded(e, guard)), entries)
   end
   return nothing
+end
+
+"""
+NotSupported for an assignment of a when-equation's statement (`entries`) that reads its own target, in its value or in
+the statement's call it takes an output of (`(s, y) = step(s)`, a temporary), while no entry of `body` in `before`
+(`_whenStatements!`) assigns that element first (for a target `x[k]`: or starts an element from pre()): `x = f(x)` is
+a loop in x (omc: "Failed to solve equation"), not f(pre(x)); the body runs in every pass of the event iteration, and x
+moved in each. An algorithm's body reads pre(x) there or sets x := pre(x) first (`Passes.preStarts`).
+"""
+function _selfReads(body::Vector{Tuple{Symbol, Ref, IR}}, entries::Vector{Tuple{Symbol, Ref, IR}},
+                    before::Tuple{Int, Int})::Nothing
+  local window = view(body, before[1]:min(before[2], length(body)))
+  for (kind::Symbol, target::Ref, value::IR) in entries
+    kind === :assign || continue
+    (_readsRef(value, (r::Ref) -> _sameElement(r, target)) ||
+     any(e::Tuple{Symbol, Ref, IR} -> e[1] === :call && e[3] isa Op && e[3].op === :setlocal &&
+                                      _readsRef(e[3].args[2], (r::Ref) -> r.name == target.name), entries)) || continue
+    #= an element's start from pre() (`x[1] := pre(x[1])`, literal subscripts as `Passes.preStarts` gives them) covers
+       a target through a subscript known at run time (`x[k]`), which may be that element =#
+    local dynamic::Bool = !all(s::IR -> s isa Lit, target.subs)
+    any(e::Tuple{Symbol, Ref, IR} -> e[1] === :assign &&
+                                     (_sameElement(e[2], target) ||
+                                      (dynamic && e[2].name == target.name && e[3] isa Pre &&
+                                       all(s::IR -> s isa Lit, e[2].subs) && _sameElement(e[2], e[3].ref))),
+        window) ||
+      ns("a when-equation reading the variable it assigns: $(target.name)")
+  end
+  return nothing
+end
+
+"Whether `x` and `y` are one variable element: one name, the same subscripts (`irKey`)."
+_sameElement(x::Ref, y::Ref)::Bool = x.name == y.name && x.der == y.der && irKey(x) == irKey(y)
+
+"Whether `x` reads a variable reference `r` with `match(r)`, other than through pre()."
+function _readsRef(x::IR, match::Function)::Bool
+  x isa Ref && return match(x) || any(s::IR -> _readsRef(s, match), x.subs)
+  x isa Op && return any(a::IR -> _readsRef(a, match), x.args)
+  x isa Rel && return _readsRef(x.lhs, match) || _readsRef(x.rhs, match)
+  x isa EvFn && return _readsRef(x.arg, match)
+  return false
 end
 
 """
@@ -2129,7 +2794,7 @@ function _assignsIn(st::SC.IF)::Bool
 end
 
 """
-    _whenIf!(body, g, st, guard, ctx, eq)
+    _whenIf!(body, g, st, guard, ctx, eq, before)
 
 An if-statement that assigns, in a when-branch (MSL SignalExtrema's `if y_min < pre(y_min) then t_min = time; t_max =
 pre(t_max); elseif ... end if` in its when-equation): its conditions evaluated first, at the instant (noEvent, as
@@ -2138,9 +2803,11 @@ the enclosing `guard`); then each branch's statements under its temporary (`_whe
 under none of the conditions holding.
 """
 function _whenIf!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, st::SC.IF, guard::Union{Nothing, Slot}, ctx::Ctx,
-                  eq::SC.WHEN_EQUATION)::Nothing
+                  eq::SC.WHEN_EQUATION, before::Tuple{Int, Int})::Nothing
   local actx::Ctx = _with(ctx; noEvent = true)
   local noTarget::Ref = Ref("", IR[], false)
+  #= what runs before each branch: not another branch's assignments =#
+  local outer::Tuple{Int, Int} = (before[1], min(before[2], length(body)))
   local open::Union{Nothing, Slot} = guard   #= no earlier branch taken (and the guard) =#
   local taken::Vector{Slot} = Slot[]
   for b in st.branches
@@ -2154,9 +2821,9 @@ function _whenIf!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, st::SC.IF, guard
     open = rest
   end
   for (b, slot) in zip(st.branches, taken)
-    _whenStatements!(body, g, b.body, slot, ctx, eq)
+    _whenStatements!(body, g, b.body, slot, ctx, eq, outer)
   end
-  isempty(st.elseBody) || _whenStatements!(body, g, st.elseBody, open, ctx, eq)
+  isempty(st.elseBody) || _whenStatements!(body, g, st.elseBody, open, ctx, eq, outer)
   return nothing
 end
 
@@ -2443,11 +3110,14 @@ function _withAbsProbe(g::Gen, rel::Rel, bounded::IR, ctx::Ctx)::IR
   return Op(:probed, IR[rel, Rel(:>=, only(bounded.args), Lit(0.0), ctx.nrel[])])
 end
 
-"Whether `x` is Boolean-valued in the code: a relation, a logical operation, a Boolean variable or its pre value."
+"""
+Whether `x` is Boolean-valued in the code: a relation (a crossing's or a comparison of values without one), a logical
+operation, a Boolean variable or its pre value.
+"""
 function _isBooleanIR(g::Gen, x::IR)::Bool
   x isa Rel && return true
   x isa Lit && return x.v isa Bool
-  x isa Op && return x.op in (:!, :&&, :||, :initial, :terminal, :probed)
+  x isa Op && return x.op in (:!, :&&, :||, :initial, :terminal, :probed, :<, :<=, :>, :>=, :(==), :!=)
   x isa Ref && return g.vars[x.name].vtype == :bool
   x isa Pre && return _isBooleanIR(g, x.ref)
   return false
@@ -2549,6 +3219,12 @@ function _branchEquations(body::Vector{SC.Equation})::Vector{SC.Equation}
   end
   return out
 end
+
+"The expression `e` with the iterator `name` its value (a reduction of its own iterator of that name kept)."
+_withIteratorExp(e::SC.Exp, name::Symbol, value::Int)::SC.Exp =
+  first(SC.traverseExpTopDown(e, (x::SC.Exp, acc::Nothing) ->
+    (x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)) ? (SC.ICONST(value), false, acc) :
+    (x isa SC.REDUCTION && any(it::SC.Iterator -> it.name === name, x.iterators)) ? (x, false, acc) : (x, true, acc), nothing))
 
 """
 The equation `eq` of a for-equation's body with the iterator `name` its value `value` (`_branchEquations`); a nested
@@ -2888,7 +3564,8 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
                 EqClass[], EqClass[], AlgClass[], Tuple{String, String, Bool}[], WhenClass[], AssertClass[], 0, 0, 0, 0,
                 -1000, false, Dict{Int, Int}(), AlgClass[], String[], AssertClass[], functionOutputs, Dict{String, String}(),
                 Set{String}(), Tuple{String, String}[], ObjectSlot[], false, DelaySite[], false,
-                Dict{String, SC.RECORD}(), Tuple{Symbol, String, Symbol}[], Set{String}(), _functionInverses(sc.functions))
+                Dict{String, SC.RECORD}(), Tuple{Symbol, String, Symbol}[], Set{String}(), _functionInverses(sc.functions),
+                Dict{String, IR}(), Dict{String, Vector{String}}(), Set{String}(), false)
   local stateNamesOrdered::Vector{String} = String[]; local algNamesOrdered::Vector{String} = String[]
   local discreteNamesOrdered::Vector{String} = String[]
   local u0::Vector{Float64} = Float64[]; local d0::Vector{Float64} = Float64[]; local a0::Vector{Float64} = Float64[]
@@ -2908,6 +3585,10 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
     end
     (sv.varKind isa SC.DATA_STRUCTURE && sv.varKind.bindExp isa SC.RECORD) && (g.records[nm] = sv.varKind.bindExp)
     local category::Symbol = SC.irCategory(sv)
+    #= an external object declared without `parameter` (made once by its constructor, MLS 12.9.7): a parameter, as on
+       the scalarized path (`SimCode.simVarKind`) =#
+    (sv.varKind isa SC.DATA_STRUCTURE && sv.elementType isa SC.TYPE_COMPLEX && !sv.elementType.isRecord) &&
+      (category = :known)
     local dims::Vector{Int} = sv.dims
     local n::Int = isempty(dims) ? 1 : prod(dims)
     local elementNames::Vector{String} = isempty(dims) ? String[nm] : get(sc.referenceIndex.elementNames, nm, String[])
@@ -2948,8 +3629,17 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
         local reads::Set{String} = Set{String}()
         local folded::Any = (constant === nothing && isempty(dims) && vtype in (:int, :bool) && sv.varKind isa SC.PARAMETER &&
                              sv.varKind.bindExp !== nothing) ? _stringFoldValue(sc, sv.varKind.bindExp, Set{String}((nm,)), reads) : nothing
+        #= an array of such elements (a trace substance sensor's `s = {if Strings.isEqual(names[i], substanceName) then
+           1 else 0 for i in 1:nC}`) =#
+        local foldedArray::Union{Nothing, Vector{Any}} =
+          (constant === nothing && !isempty(dims) && sv.varKind isa SC.PARAMETER && sv.varKind.bindExp isa SC.ARRAY_EXP) ?
+            _foldedElements(sc, sv.varKind.bindExp, nm, n, vtype, reads) : nothing
         if folded isa (vtype == :int ? Int : Bool)
           value = folded
+          union!(g.structural, reads)
+        elseif foldedArray !== nothing
+          value = length(dims) == 1 ? [x for x in foldedArray] :
+            permutedims(reshape([x for x in foldedArray], reverse(dims)...), length(dims):-1:1)
           union!(g.structural, reads)
         elseif constant === nothing
           #= no value the translation evaluates, but a binding (an impure call: Borefields' TemperatureResponseMatrix):
@@ -3056,6 +3746,8 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
     end
   end
   _addInitialEquations!(g, sc.arrayInitialEquations)
+  _startParameters!(g)
+  _objectStructure!(g)
   #= arrays it keeps: of its own, or (rolled components too) of a model whose index was reduced in array form; the
      components of a model of index 1 are rolled for nothing it keeps (its loops the scalar path's) =#
   local keepsArrays::Bool = sc.indexReduced || any(((_, (_, v)),) -> SC.isOwnArray(v), sc.stringToSimVarHT)
@@ -3065,7 +3757,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
   for nm in SC.requestedNames(sc)
     local info::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
     (info !== nothing && info.kind == :param && info.vtype != :other && info.var.value !== nothing &&
-     !(nm in g.startComputed)) && _paramValue!(g, nm)
+     (!(nm in g.startComputed) || haskey(g.startBindings, nm))) && _paramValue!(g, nm)
   end
   domainPasses!(g)
   return DomainSystem(g, u0, d0, a0, aNominal, fixedMask, stateNamesOrdered, algNamesOrdered, discreteNamesOrdered,

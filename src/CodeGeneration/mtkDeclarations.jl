@@ -166,30 +166,38 @@ function generateIfCondParamAssignments(ifCondParamPairs::Vector{Expr})
 end
 
 """
-  Chunks the @parameters macro call into inner functions to reduce the model
-  function body size. Each inner function calls @parameters with a subset of
-  parameter names and returns the resulting vector. Results are concatenated.
+  Chunks the @parameters macro call into functions of the module (`outer`, placed
+  before the model function; `modelPrefix` keeps the names of two models apart).
+  Each calls @parameters with a subset of parameter names, its own locals, and
+  returns the resulting vector; the model function (`inner`) concatenates them.
+  Inside the model function, with its thousands of locals, they made its lowering
+  slow: assigned there, a chunk's names were the model function's locals and were
+  captured and boxed (Buildings' MixedAirFreeResponse, 6750 parameters: 119 s; 27 s
+  without the capture); as 278 functions of it, 96 s of 104 s (Buildings'
+  OptimalStart, 13900 parameters).
 
   After chunking, parameter symbols are eval'd into module scope so that
-  pars Dict closures and the array parameters' code can reference them by name.
-  `unassigned` (unassignedParameters) are also bound as locals.
+  pars Dict closures and the array parameters' code can reference them by name,
+  and bound as locals of the model function from the chunks' results.
 """
-function decomposeParametersDeclaration(parVariablesSym; unassigned::Set{Symbol}, chunkSize = CHUNK_SIZE[])
+function decomposeParametersDeclaration(parVariablesSym; unassigned::Set{Symbol}, chunkSize = CHUNK_SIZE[],
+                                        modelPrefix::String = "")::Tuple{Expr, Expr}
   if length(parVariablesSym) <= chunkSize
-    return quote
+    return (Expr(:block), quote
       parameters = ModelingToolkit.@parameters begin
         ($(parVariablesSym...))
       end
-    end
+    end)
   end
   local chunks = collect(Iterators.partition(parVariablesSym, chunkSize))
   local exprs = Expr[]
   local constructorNames = Symbol[]
   for (i, chunk) in enumerate(chunks)
-    local fName = Symbol("_createParams_", i - 1)
+    local fName = Symbol(modelPrefix, "createParams_", i - 1)
     local chunkSyms = collect(chunk)
     push!(exprs, quote
       function $(fName)()
+        local $(chunkSyms...)
         ModelingToolkit.@parameters begin
           ($(chunkSyms...))
         end
@@ -198,16 +206,13 @@ function decomposeParametersDeclaration(parVariablesSym; unassigned::Set{Symbol}
     push!(constructorNames, fName)
   end
   local paramNameQuotes = [QuoteNode(s) for s in parVariablesSym]
-  #= A parameter the model function assigns no value (createParameterAssignmentsMTK
-     skips it: a tunable one, or one without a binding such as a free parameter the
-     initialization computes) is referred to by name as the symbolic parameter, by
-     the equations and by other parameters' bindings. Bind it as a local from
-     `parameters`: the global made by the `eval` below is too new for this
-     function's world (UndefVarError: the MSL InitSpringConstant's
-     `spring_spring_c = spring_c`). =#
-  local localBinds = Expr[:($(s) = parameters[$(i)]) for (i, s) in enumerate(parVariablesSym) if s in unassigned]
-  return quote
-    $(exprs...)
+  #= Each parameter bound as a local from `parameters`: the symbolic parameter until the parameter assignments give
+     it its value. One the model function assigns no value (createParameterAssignmentsMTK skips it: a tunable one, or
+     one without a binding such as a free parameter the initialization computes) is referred to by name as the
+     symbolic parameter, by the equations and by other parameters' bindings; the global made by the `eval` below is
+     too new for this function's world (UndefVarError: the MSL InitSpringConstant's `spring_spring_c = spring_c`). =#
+  local localBinds = Expr[:($(s) = parameters[$(i)]) for (i, s) in enumerate(parVariablesSym)]
+  return (Expr(:block, exprs...), quote
     local _allParamChunks = Any[]
     for _fn in [$(constructorNames...)]
       push!(_allParamChunks, Base.invokelatest(_fn))
@@ -220,7 +225,7 @@ function decomposeParametersDeclaration(parVariablesSym; unassigned::Set{Symbol}
     end
     eval(_paramBindBlock)
     $(localBinds...)
-  end
+  end)
 end
 
 """

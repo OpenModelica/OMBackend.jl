@@ -145,3 +145,44 @@ end
   @test (y[1][end], y[2][end]) == (0.0, 1.0)
   @test (y[1][findlast(<(0.9), s.t)], y[2][findlast(<(0.9), s.t)]) == (1.0, 0.0)
 end
+
+#= MLS 8.6: an initial equation `pre(e) = c` gives pre(e) at the initialization. The scalar path's initial passes read
+   pre(e) as e's start (0), and e started at 0 (CDL TrueFalseHold: its entry time 0, the hold kept y false). =#
+@testset "pre() of an initial equation in a when initial() arm ($(scalarized ? "scalar" : "array"))" for scalarized in (true, false)
+  local s = _sampleClusterSolution("SampleClusters.InitialPre", 1.5; scalarized)
+  local e = OMBackend.variableValues(s, "e")
+  @test (e[1], e[findlast(<(1.0), s.t)]) == (-1.0e60, -1.0e60)
+  @test e[end] ≈ 1.0
+end
+
+#= Timers of a component array reaching `u and time >= t + pre(entryTime)` at one instant: as separate continuous
+   callbacks only one of them switched (scalar path; Buildings FanCoils.FourPipe's three fan-proven timers). =#
+@testset "simultaneous elsewhen time thresholds ($(scalarized ? "scalar" : "array"))" for scalarized in (true, false)
+  local s = _sampleClusterSolution("SampleClusters.SimultaneousTimers", 7.0; scalarized)
+  local ts::Vector{Float64} = [1.5, 2.5, 4.5, 5.5, 6.5]
+  for k in 1:2
+    local p = OMBackend.variableValues(s, "tim[$k].passed")
+    @test [p[findlast(<=(t), s.t)] for t in ts] == [0.0, 1.0, 0.0, 0.0, 1.0]
+  end
+  #= `g and time >= thr`: g false again releases the threshold, its next rising edge fires (the scalar path fired once) =#
+  local g = _sampleClusterSolution("SampleClusters.GuardedThreshold", 4.0; scalarized)
+  local n = OMBackend.variableValues(g, "n")
+  @test [n[findlast(<=(t), g.t)] for t in (0.9, 1.5, 2.5, 3.5)] == [0.0, 1.0, 1.0, 2.0]
+end
+
+#= A when's Boolean read from the state vector: 4e-17 is false. An algebraic trigger the solve left at 4e-17 read true
+   (`!= 0`), set the edge latch at the start, and the reset at its real edge was lost (Buildings FanCoils.FourPipe's
+   conFCU3.heaPI at 18000 s). =#
+@testset "when condition: a Boolean off by rounding" begin
+  local s = _sampleClusterSolution("SampleClusters.NoisyTrigger", 2.0)
+  @test s(1.5; idxs = :x) ≈ 0.5
+  local integ = Base.invokelatest(OMBackend.DifferentialEquations.init, s.prob, s.alg)
+  local i = findfirst(==(:b), OMBackend.CodeGeneration.getStatesAsSymbols(integ.f))
+  local generated = Base.invokelatest(getproperty, OMBackend, Symbol(OMBackend.canonicalName("SampleClusters.NoisyTrigger")))
+  #= `when b` and `when change(b)`, from pre(b) = 0 =#
+  for c in (:condition1, :condition2)
+    local condition = Base.invokelatest(getproperty, generated, c)
+    local u = copy(integ.u)
+    @test map((0.0, 4e-17, 1.0)) do v; u[i] = v; Base.invokelatest(condition, u, 0.5, integ, false) end == (false, false, true)
+  end
+end

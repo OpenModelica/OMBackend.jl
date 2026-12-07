@@ -361,6 +361,16 @@ mutable struct Gen
   impure::Set{String}
   #= the functions' inverse annotations (`_functionInverses`): what `_solveFor` solves `y = f(..., u, ...)` for `u` by =#
   inverses::Dict{String, Vector{SC.FunctionInverse}}
+  #= the parameters with fixed = false whose initial equations give them from the start time and parameters: their
+     values at each start (`_startParameters!`, `Gen.startComputed`) =#
+  startBindings::Dict{String, IR}
+  #= the external objects by name, with the parameters their constructors read (`_objectDependencies!`) =#
+  objectReads::Dict{String, Vector{String}}
+  #= the external objects made at each start: their constructors read a parameter the start time gives (`_objectStructure!`) =#
+  startObjects::Set{String}
+  #= the objects found so far are classified (`_objectStructure!`): one found later (a binding's read, at the code's
+     generation) is at once =#
+  objectsClassified::Bool
 end
 
 "A relation of a template by its expression and scope (the iterators' slots, the element-wise dimensions)."
@@ -683,6 +693,13 @@ function _evalInt(g::Gen, x::IR, d::Matrix{Int}, col::Int)::Int
   elseif x isa Slot
     return d[x.k, col]
   elseif x isa Op
+    #= an element of a literal index vector (`u[{1, 3}[\$i1]]`, a selection) =#
+    if x.op == :index && x.args[1] isa Lit && x.args[1].v isa AbstractArray{<:Integer}
+      local values = x.args[1].v
+      local ks::Vector{Int} = Int[_evalInt(g, y, d, col) for y in x.args[2:end]]
+      (length(ks) == ndims(values) && checkbounds(Bool, values, ks...)) || ns("subscript out of range")
+      return Int(values[ks...])
+    end
     local a = [_evalInt(g, y, d, col) for y in x.args]
     x.op == :+ && return a[1] + a[2]
     x.op == :- && return a[1] - a[2]
@@ -936,6 +953,16 @@ function _assignedIn!(names::Set{String}, stmts::Vector{Stmt}, inWhens::Bool)::N
   return nothing
 end
 
+"The targets of the assignments in `stmts` (nested ones too, not in when-statements), into `targets`."
+function _assignedTargets!(targets::Vector{Ref}, stmts::Vector{Stmt})::Vector{Ref}
+  for st::Stmt in stmts
+    st isa SAssign && push!(targets, st.target)
+    st isa SIf && foreach((b::Tuple{IR, Vector{Stmt}}) -> _assignedTargets!(targets, b[2]), st.branches)
+    (st isa SFor || st isa SWhile) && _assignedTargets!(targets, st.body)
+  end
+  return targets
+end
+
 """
     _parameterAlgorithms(g) -> BitVector
 
@@ -964,12 +991,15 @@ function _parameterAlgorithms(g::Gen)::BitVector
   local candidate::BitVector = BitVector([_parameterAlgorithmBody!(reads[k], a.body, g, clusterNames) && all(readable, reads[k])
                                           for (k::Int, a::AlgClass) in enumerate(g.initAlgs)])
   #= a parameter with fixed = false or a discrete value it reads: assigned by such an algorithm (a fixed point, from
-     all candidates) =#
+     all candidates); a parameter with fixed = false by such algorithms only (one assigns `r[1] = s` after the system,
+     another `r[2] = r[1] + 1` would read r[1] before) =#
   early .= candidate
   local changed::Bool = true
   while changed
     local known::Set{String} = _initAlgAssigned(g, early)
-    local given::Function = (r::Ref) -> !(r.name in g.freeParams || isDiscrete(r)) || r.name in known
+    local late::Set{String} = _initAlgAssigned(g, .!early)
+    local given::Function = (r::Ref) -> !(r.name in g.freeParams || isDiscrete(r)) ||
+      (r.name in known && !(r.name in g.freeParams && r.name in late))
     local next::BitVector = BitVector([early[k] && all(given, reads[k]) for k in eachindex(early)])
     changed = next != early
     early .= next
@@ -1623,7 +1653,8 @@ function _evalIntEnv(g::Gen, x::IR, env::Dict{Int, Int}, d::Matrix{Int}, col::In
   x isa Slot && x.k < 0 && return get(env, x.k) do
     ns("subscript with a loop variable outside its loop")
   end
-  x isa Op && return _evalInt(g, Op(x.op, IR[Lit(_evalIntEnv(g, a, env, d, col)) for a in x.args]), d, col)
+  x isa Op && return _evalInt(g, Op(x.op, IR[(a isa Lit && a.v isa AbstractArray) ? a : Lit(_evalIntEnv(g, a, env, d, col))
+                                             for a in x.args]), d, col)
   return _evalInt(g, x, d, col)
 end
 
@@ -2101,7 +2132,7 @@ else -k2`).
 """
 function _nonzeroDivisors(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
-    any(r::Ref -> r.name in g.freeParams, accesses!(Ref[], d)) && return false
+    any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && return false
     local value::Any = try
       _evalStatic(g, d, c.domain, col; structural = false)
     catch err
@@ -2121,7 +2152,7 @@ for any value of the coefficient.
 """
 function _zeroDivisor(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
-    any(r::Ref -> r.name in g.freeParams, accesses!(Ref[], d)) && continue
+    any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && continue
     local value::Any = try
       _evalStatic(g, d, c.domain, col; structural = false)
     catch err

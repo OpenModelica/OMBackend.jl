@@ -1260,8 +1260,13 @@ function liftBodyToWhens!(out::Vector{IR.Equation}, stmts::Vector{IR.Statement},
   runOps = preStarts(runOps)
   local events::Vector{IR.CREF} = hoistEventFunctions!(out, runOps, known, temps.variables, source)
   local direct = readOutsidePre(runOps)
-  local triggers = IR.Expression[c.cref.name in direct ? changeCall(c) : changeCall(builtinCall(:pre, IR.Expression[c], c.ty))
-                                 for c in discreteInputs(runOps, union(Set{Symbol}(runAssigned), assignedNames(runOps)))]
+  #= an input read through a subscript the body computes (`u[i]` in a loop over i) is each element it may read: change(u[i])
+     follows i's last value only (Buildings TrueArrayConditional) =#
+  local triggers = IR.Expression[]
+  for c in discreteInputs(runOps, union(Set{Symbol}(runAssigned), assignedNames(runOps))), e in readElements(c)
+    local t::IR.Expression = c.cref.name in direct ? changeCall(e) : changeCall(builtinCall(:pre, IR.Expression[e], e.ty))
+    t in triggers || push!(triggers, t)
+  end
   local relationsSeen = IR.Expression[]
   for op in runOps
     op isa IR.ASSIGNMENT || continue
@@ -1289,6 +1294,18 @@ function liftBodyToWhens!(out::Vector{IR.Equation}, stmts::Vector{IR.Statement},
                                 IR.DEFAULT_ATTRIBUTES))
   end
   return nothing
+end
+
+"""
+The elements a reference through subscripts that are not literals may read (`u[i]`: `u[1]`, ..., `u[n]`; `a[i].b`:
+`a[1].b`, ...; `targetElements`); the reference itself for another, where a size is not known, or past
+`MAX_ELEMENT_TERMS` elements.
+"""
+function readElements(e::IR.CREF)::Vector{IR.CREF}
+  all(p -> all(IR.isLiteralSubscript, p.subscripts), e.cref.parts) && return IR.CREF[e]
+  local elements::Union{Nothing, Vector{IR.ComponentRef}} = targetElements(e.cref)
+  (elements === nothing || length(elements) > MAX_ELEMENT_TERMS) && return IR.CREF[e]
+  return IR.CREF[IR.CREF(c, e.ty) for c in elements]
 end
 
 """

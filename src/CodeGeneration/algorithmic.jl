@@ -163,6 +163,22 @@ function computeArrayOutputDims(f::SC.ModelicaFunction)::Tuple{Vararg{Int}}
 end
 
 """
+The size of `f`'s one array output as a function of its inputs (`inputs`, their names), where it is not literal
+(`output Real y[n, 2]`); `nothing` for a size it gets by assignment (`[:]`) or a function of several outputs.
+"""
+function _outputSizeFunction(f::SC.ModelicaFunction, inputs::Vector{Symbol})::Union{Nothing, Expr}
+  length(f.outputs) == 1 || return nothing
+  local o::SC.FunctionVariable = only(f.outputs)
+  (o.ty isa SC.TYPE_ARRAY && !isempty(o.dimensions)) || return nothing
+  local dims = Any[_daeDimToJulia(d) for d in o.dimensions]
+  any(d -> d isa Int && d <= 0, dims) && return nothing
+  #= the inputs as the function's body has them (nested vectors as arrays: `size(A, 2)`) =#
+  return Expr(:->, Expr(:tuple, inputs...),
+              Expr(:block, generateArrayConversions(f.inputs)..., generateIntegerInputConversions(f.inputs)...,
+                   Expr(:tuple, dims...)))
+end
+
+"""
 The size of a dimension of a function variable: a literal, or an expression of the inputs;
 `[:]` (0) starts empty and grows as it is assigned (ensureAlgArrayLength!).
 """
@@ -488,6 +504,8 @@ function generateFunctions(functions::Vector{SC.ModelicaFunction};
       #= Store the implementation in the dictionary =#
       OMBackend.CodeGeneration.MODELICA_FUNCTION_IMPLS[$(QuoteNode(Symbol(func.name)))] = $(impl)
       OMBackend.CodeGeneration.MODELICA_FUNCTION_OWNERS[$(QuoteNode(Symbol(func.name)))] = @__MODULE__
+      OMBackend.CodeGeneration._setOutputSize!($(QuoteNode(Symbol(func.name))),
+                                               $(isArrayFunc && isempty(outputDims) ? _outputSizeFunction(func, generateIOL(func.inputs)) : nothing))
       $(_functionDerivativeRuleExpr(func, functions))
     end
     push!(jFuncs, f)
@@ -1252,14 +1270,14 @@ function generateStatement(stmt::SC.FOR)::Expr
 end
 
 """
-  `if ... elseif ... else ... end if`: each condition compared with 0 (a Boolean discrete lives
-  numerically, 0.0/1.0, on the state vector, so a bare `if <float>` throws a TypeError; `!= 0`
-  is idempotent on a Bool).
+  `if ... elseif ... else ... end if`: each condition by `boolValue` (a Boolean discrete lives
+  numerically, 0.0/1.0, on the state vector, so a bare `if <float>` throws a TypeError; true above 1/2,
+  a Bool as it is).
 """
 function generateStatement(stmt::SC.IF)::Expr
   local tail = isempty(stmt.elseBody) ? nothing : Expr(:block, generateStatements(stmt.elseBody)...)
   for (k, b) in Iterators.reverse(enumerate(stmt.branches))
-    local cond = :($(expToJuliaExpAlg(b.condition)) != 0)
+    local cond = :(OMBackend.CodeGeneration.boolValue($(expToJuliaExpAlg(b.condition))))
     local blck = Expr(:block, generateStatements(b.body)...)
     local head = k == 1 ? :if : :elseif
     tail = tail === nothing ? Expr(head, cond, blck) : Expr(head, cond, blck, tail)
@@ -1341,18 +1359,18 @@ function expToJuliaExpAlg(e::SC.BINARY)::Expr
 end
 
 """
-Boolean discretes read back from the state are 0/1 numbers: compared with 0 before `not`.
+Boolean discretes read back from the state are 0/1 numbers: read by `boolValue` before `not`.
 """
-expToJuliaExpAlg(e::SC.LUNARY)::Expr = :($(CodeGeneration.opKindToJuliaOperator(e.op))($(expToJuliaExpAlg(e.exp)) != 0))
+expToJuliaExpAlg(e::SC.LUNARY)::Expr = :($(CodeGeneration.opKindToJuliaOperator(e.op))(OMBackend.CodeGeneration.boolValue($(expToJuliaExpAlg(e.exp)))))
 
 """
-`||` and `&&` are special forms, `Expr(:||, ...)`; their operands compared with 0 (Boolean
+`||` and `&&` are special forms, `Expr(:||, ...)`; their operands read by `boolValue` (Boolean
 discretes read back from the state are 0/1 numbers: a bare `&&` threw a TypeError).
 """
 function expToJuliaExpAlg(e::SC.LBINARY)::Expr
   local (lhs, rhs) = (expToJuliaExpAlg(e.exp1), expToJuliaExpAlg(e.exp2))
-  e.op === SC.OP_OR && return Expr(:||, :($(lhs) != 0), :($(rhs) != 0))
-  e.op === SC.OP_AND && return Expr(:&&, :($(lhs) != 0), :($(rhs) != 0))
+  e.op === SC.OP_OR && return Expr(:||, :(OMBackend.CodeGeneration.boolValue($(lhs))), :(OMBackend.CodeGeneration.boolValue($(rhs))))
+  e.op === SC.OP_AND && return Expr(:&&, :(OMBackend.CodeGeneration.boolValue($(lhs))), :(OMBackend.CodeGeneration.boolValue($(rhs))))
   return :($(CodeGeneration.opKindToJuliaOperator(e.op))($(lhs), $(rhs)))
 end
 
@@ -1360,11 +1378,11 @@ expToJuliaExpAlg(e::SC.RELATION)::Expr =
   :($(CodeGeneration.opKindToJuliaOperator(e.op))($(expToJuliaExpAlg(e.exp1)), $(expToJuliaExpAlg(e.exp2))))
 
 """
-The condition compared with 0: a numerically encoded Boolean discrete made `if <float>`
+The condition by `boolValue`: a numerically encoded Boolean discrete made `if <float>`
 throw a TypeError.
 """
 function expToJuliaExpAlg(e::SC.IFEXP)::Expr
-  local cond = :($(expToJuliaExpAlg(e.cond)) != 0)
+  local cond = :(OMBackend.CodeGeneration.boolValue($(expToJuliaExpAlg(e.cond))))
   local thenExp = expToJuliaExpAlg(e.thenExp)
   local elseExp = expToJuliaExpAlg(e.elseExp)
   quote

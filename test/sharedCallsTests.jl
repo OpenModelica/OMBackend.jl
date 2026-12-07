@@ -127,3 +127,61 @@ end
     OMBackend.forgetModel(name)
   end
 end
+
+@testset "Shared calls of parameter bindings (model function)" begin
+  #= an array parameter bound by a call of a parameter: each element's binding indexed the call, written and evaluated
+     once per element (Buildings' window glass data: a 22 MB model function, 198 s to lower); now one call =#
+  #= an assignment of an argument ends the share (the assignments are not in the order of their dependencies); a call
+     in a branch stays there =#
+  local stmts::Vector{Expr} = Expr[:(p1 = f(p2)[1]), :(p2 = 3.0), :(p3 = f(p2)[2]), :(p4 = f(p2)[1]),
+                                   :(q = if p1 > 0; f(p2)[1] else 0.0 end)]
+  local shared::Vector{Expr} = OMBackend.CodeGeneration._shareIndexedCalls(stmts, "s#")
+  local runStatements = (ss::Vector{Expr}) ->
+    Base.invokelatest(Core.eval(Main, :((f, p2) -> begin $(ss...); (p1, p3, p4, q) end)), x -> [x, 2x], 1.0)
+  @test runStatements(shared) == runStatements(stmts) == (1.0, 6.0, 3.0, 3.0)
+  @test count(s -> s.head === :(=) && startswith(string(s.args[1]), "s#"), shared) == 2
+  local program = OMFrontend.OpenModelicaParser.Modelica"""
+    package SharedParameterCalls
+      function g
+        input Real k;
+        input Integer n;
+        input Real b[:, 2];
+        output Real y[n, 2, 2];
+      algorithm
+        for i in 1:n loop
+          for j in 1:2 loop
+            y[i, j, 1] := k * i + b[j, 1];
+            y[i, j, 2] := k + j * b[j, 2];
+          end for;
+        end for;
+      end g;
+      model M
+        parameter Real k = 2;
+        parameter Real b[2, 2] = [k, 1; 2, k];
+        parameter Real a[3, 2, 2] = g(k, 3, b);
+        Real w(start = 0, fixed = true);
+      equation
+        der(w) = sum(a);
+      end M;
+    end SharedParameterCalls;"""
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("SharedParameterCalls.M", OMFrontend.translateToSCode(program))
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+  local name::String = OMBackend.canonicalName("SharedParameterCalls.M")
+  try
+    #= the calls of g in the assignments of the model function (not in the parameters' start values, `pars`) =#
+    local calls::Base.RefValue{Int} = Base.RefValue{Int}(0)
+    local walk!(x::Any)::Nothing = begin
+      x isa Expr || return nothing
+      (x.head === :(=) && x.args[1] === :pars) && return nothing
+      x.head === :call && endswith(string(x.args[1]), "SharedParameterCalls_g") && (calls[] += 1)
+      foreach(walk!, x.args)
+      return nothing
+    end
+    walk!(OMBackend.getCompiledModel(name))
+    @test calls[] == 1
+    local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test isapprox(OMBackend.variableValues(sol, "w")[end], 63.0; rtol = 1e-9)
+  finally
+    OMBackend.forgetModel(name)
+  end
+end

@@ -33,12 +33,9 @@
 *
 */ =#
 
-#= IMTKGen.jl — in-backend MTK path: reuses generateMTKCode and the generated
-   module's `simulateFromBuild`. Builds + runs structural_simplify in the backend
-   at translate time and caches the raw build tuple; simulate remakes the
-   problem's tspan and delegates the post-build solve to `simulateFromBuild`, so
-   iMTK is "MTK with the build cached" — same correctness, same code path.
-   Selected via IMTK_MODE (see backendAPI.jl). =#
+#= IMTKGen.jl: MTK mode (backendAPI.jl), the one backend mode of a scalar model. generateMTKCode's module is
+   evaluated, its system built and structurally simplified at translate time, and the build cached; simulate remakes
+   the cached problem for its tspan and solves it through the module's `simulate` (`cached_build`). =#
 module IMTKGen
 
 import ..CodeGeneration
@@ -87,6 +84,8 @@ const BUILT_AT_SIMULATE = Set{String}()
 const BUILT_HASH      = Dict{String, UInt64}()
 const REDUCED_SYSTEMS = Dict{String, Any}()
 const DUMP_PATHS      = Dict{String, String}()
+#= The error of a build that failed at translate: the simulate's error, without a second build. =#
+const BUILD_ERRORS    = Dict{String, Any}()
 #= Pristine parameter snapshot per build: event affects mutate the problem's
    shared parameter vector in place, so cached re-solves must restore it. =#
 const PRISTINE_P      = Dict{String, Any}()
@@ -100,14 +99,15 @@ const LAST_MODELCODE  = Ref{Any}(nothing)
 const TUNABLE_SETS    = Dict{String, Set{String}}()
 
 """
-Forget a model's cached build (a failed or skipped build, a translate in
-another mode): an older build must not answer for the current one.
+Forget a model's cached build (a failed or skipped build, its module evaluated again): an older build must not answer
+for the current one. `keepTunable`: the tunable parameters its code was translated with stay, for its next build.
 """
-function forgetBuild(cname::String)
+function forgetBuild(cname::String; keepTunable::Bool = false)
   _forgetReinit(cname)
-  for cache in (BUILT, BUILT_AT_SIMULATE, BUILT_HASH, REDUCED_SYSTEMS, PRISTINE_P, TUNABLE_SETS)
+  for cache in (BUILT, BUILT_AT_SIMULATE, BUILT_HASH, REDUCED_SYSTEMS, PRISTINE_P, BUILD_ERRORS)
     delete!(cache, cname)
   end
+  keepTunable || delete!(TUNABLE_SETS, cname)
   #= and its external objects (tables): kept, every translate of the model left its tables
      allocated for the rest of the session =#
   _OMBackend().CodeGeneration.freeExternalObjects!(cname)
@@ -138,6 +138,7 @@ Build the module via `generateMTKCode`, then construct the System and run
 function generateIMTKCode(simCode::SC.SIM_CODE)
   local (modelName, modelCode) = CodeGeneration.generateMTKCode(simCode)
   local cname = _OMBackend().canonicalName(modelName)
+  delete!(BUILD_ERRORS, cname)
   #= Only the standard PROGRAM_GENERATION path emits `simulateFromBuild` and
      returns the 9-tuple shape iMTK's cache assumes. Structural transitions
      and sub-models use MODEL_GENERATION's simpler simulate; skip _buildAndCache so iMTK falls through cleanly to the module
@@ -160,7 +161,7 @@ function generateIMTKCode(simCode::SC.SIM_CODE)
   else
     forgetBuild(cname)
     push!(BUILT_AT_SIMULATE, cname)
-    @info "[IMTK GEN] structural / sub-model path; build-cache skipped (iMTK delegates to MTK simulate)" model = modelName
+    @info "[IMTK GEN] structural / sub-model path; built at simulate by the module's simulate" model = modelName
   end
   return (modelName, modelCode)
 end
@@ -181,6 +182,8 @@ function _buildAndCache(modelName::String, modelCode::Expr; overwriteCache::Bool
      flip or another start still rebuilds.
      `overwriteCache` bypasses this reuse check to force a fresh rebuild. =#
   local buildHash::UInt64 = _buildHash(OMB, modelCode)
+  #= this build's error, if any, replaces an earlier one =#
+  delete!(BUILD_ERRORS, cname)
   if !overwriteCache && get(BUILT_HASH, cname, UInt64(0)) == buildHash &&
      haskey(BUILT, cname) && OMB._modelDefined(Symbol(cname))
     @info "[IMTK GEN] regenerated code unchanged; reusing compiled module + cached build" model = modelName
@@ -216,10 +219,12 @@ function _buildAndCache(modelName::String, modelCode::Expr; overwriteCache::Bool
     end
     _cacheBuild!(OMB, modelName, cname, buildHash)
   catch e
+    #= an error of ours (or an interrupt) is thrown here; the model's is the simulate's error (simulateIMTK) =#
     OMB._fallback(e, :imtkBuild, impact = :result)
     #= No stale build: a previous build of this model (other tunable
        parameters, an older version of it) must not answer for this one. =#
     forgetBuild(cname)
+    BUILD_ERRORS[cname] = e
     @warn "[IMTK GEN] in-backend build / structural_simplify failed" model = modelName exception = e
   end
   return nothing
@@ -304,7 +309,7 @@ end
 
 Build the evaluated model `cname` again at the start time `t0` and cache that build in place of its cached build at
 another start: a simulation from `t0`, which then reuses it (its module is not evaluated again). `false` when the
-cached build is at `t0` or there is none. A failed build forgets the cached one (`_buildAndCache`).
+cached build is at `t0` or there is none. A failed build forgets the cached one and throws.
 """
 function buildAt!(cname::String, t0::Float64)::Bool
   (haskey(BUILT, cname) && Float64(BUILT[cname][6][1]) != t0) || return false
@@ -313,10 +318,9 @@ function buildAt!(cname::String, t0::Float64)::Bool
     _forgetReinit(cname)
     try
       _cacheBuild!(OMB, cname, cname, _buildHash(OMB, OMB.getCompiledModel(cname)))
-    catch e
-      OMB._fallback(e, :imtkBuild, impact = :result)
-      forgetBuild(cname)
-      @warn "[IMTK GEN] build at start time $(t0) failed" model = cname exception = e
+    catch
+      forgetBuild(cname; keepTunable = true)
+      rethrow()
     end
   end
   return true
@@ -341,100 +345,107 @@ function reducedSystem(modelName::String)
   local OMB = _OMBackend()
   local cname = OMB.canonicalName(modelName)
   haskey(REDUCED_SYSTEMS, cname) && return REDUCED_SYSTEMS[cname]
-  error("No iMTK reduced system for $(modelName); translate with mode = IMTK_MODE first.")
+  error("No reduced system for $(modelName); translate it first.")
 end
 
 """
     simulateIMTK(modelName, tspan, solver; kwargs...)
 
-Reuse the build cached at translate time: remake the cached problem for `tspan`,
-patch it into a rebuilt tuple, and call the model module's `simulateFromBuild`.
-That delegate is the exact same post-build pipeline MTK-mode runs, so behavior
-matches MTK except for skipping the rerun of `<name>Model(tspan)`. Falls back to
-the module's own `simulate` on cache miss / unexpected failure.
+Reuse the build cached at translate time: remake the cached problem for `tspan` and solve it through the model
+module's `simulate` (`cached_build`). A model whose module has no `simulateFromBuild` (structural transitions,
+sub-models) is built by the module's `simulate`. A module evaluated again since its build (a new translate's code,
+`getMTKProblem`) is built here once and cached. A build that failed at translate throws its error (`BUILD_ERRORS`);
+a failed solve throws, after one retry with KLU for a changed sparsity pattern.
 
 `parameters` (name => value pairs) sets tunable parameters
-(`withTunableParameters`) for this run, on top of the pristine values; it
-needs the cached build and never falls back.
+(`withTunableParameters`) for this run, on top of the pristine values.
 """
 function simulateIMTK(modelName::String, tspan, solver; parameters = nothing, kwargs...)
   local OMB = _OMBackend()
   local cname = OMB.canonicalName(modelName)
-  #= Structural/sub-model/flat-model iMTK builds skip _buildAndCache and are not
-     eval'd at translate; eval on the first simulate after the translate (mirrors MTK_MODE):
-     the previous translate's module answered with its code, and its tables were freed. =#
+  haskey(BUILD_ERRORS, cname) && throw(BUILD_ERRORS[cname])
+  #= Structural/sub-model builds skip _buildAndCache and are not eval'd at translate; eval on the first simulate
+     after the translate: the previous translate's module answered with its code, and its tables were freed. =#
   if !OMB._modelDefined(Symbol(cname)) || OMB.modelWasCompiledAgain(cname)
-    forgetBuild(cname)
+    #= the tunable parameters the code was translated with stay (the build at simulate below) =#
+    forgetBuild(cname; keepTunable = true)
     Core.eval(OMB, OMB.getCompiledModel(cname))
     OMB.modelEvaluated!(cname)
   else
     OMB.CodeGeneration.registerModelFunctions!(OMB._modelModule(Symbol(cname)))
+  end
+  local buildsAtSimulate::Bool =
+    !Base.invokelatest(() -> isdefined(getglobal(OMB, Symbol(cname)), :simulateFromBuild))
+  if buildsAtSimulate
+    parameters === nothing ||
+      error("simulating $(modelName) with `parameters`: its module builds at each simulate (structural transitions, sub-models)")
+    #= on a large stack: the module's simulate builds the model (`_onLargeStack`) =#
+    return _onLargeStack() do
+      Base.invokelatest() do
+        getfield(OMB, Symbol(cname)).simulate(tspan, solver; kwargs...)
+      end
+    end
+  end
+  #= a module evaluated since its build: built here, at the run's start, once =#
+  haskey(BUILT, cname) || withBuildStart(tspan[1]) do
+    try
+      _cacheBuild!(OMB, cname, cname, _buildHash(OMB, OMB.getCompiledModel(cname)))
+    catch
+      forgetBuild(cname; keepTunable = true)
+      rethrow()
+    end
   end
   #= The cached build is initialized at the build's start time: another start time
      builds again (a remake only moves tspan, and the simulation started from the initial
      state at 0: Buildings' DerivativeCheck examples from -1), once: the build at that start
      is cached (buildAt!), so the next run from it reuses it and `parameters` apply. =#
   buildAt!(cname, Float64(tspan[1]))
-  if haskey(BUILT, cname)
-    try
-      local cached = BUILT[cname]
-      local prob   = OMB.Runtime.ModelingToolkit.SciMLBase.remake(cached[1]; tspan = tspan)
-      #= Restore the build-time parameter values: a previous run's affects may
-         have mutated the shared vector (ifCond toggles persist otherwise). =#
-      if haskey(PRISTINE_P, cname)
-        prob = OMB.Runtime.ModelingToolkit.SciMLBase.remake(prob; p = deepcopy(PRISTINE_P[cname]))
-      end
-      if parameters !== nothing
-        prob = _setParameterValues(prob, parameters, modelName)
-        #= A DAE's consistent initial state depends on the parameters: solve it
-           again for these values (the build solved it for the compiled ones). =#
-        local reinit = get(OMB.CodeGeneration.DAE_REINIT, prob.f.sys, nothing)
-        #= In the latest world: the re-initialization calls functions of the
-           model's eval (the RHS, the relation literals), which can be newer
-           than a caller that translated in the same call. =#
-        reinit === nothing || (prob = OMB.Runtime.ModelingToolkit.SciMLBase.remake(prob; u0 = Base.invokelatest(reinit, prob.p)))
-      end
-      #= Route through `mod.simulate(...; cached_build = rebuilt)` using the same
-         closure form as the MTK path, so the body executes inside the model module
-         and `global LATEST_REDUCED_SYSTEM = …` / `global LATEST_PROBLEM = …` are
-         visible to subsequent introspection on the module.
-         The callbacks erased HERE (`_eraseCallbackSet`), inside invokelatest (a settled
-         world, the build call having returned), then remake: the FunctionWrappers built
-         around the RGF-backed MTK callbacks now resolve to the live methods (build-time
-         collapse captured a stale world -> wrong events). A model without callbacks too:
-         the prob has the model-independent type whose `solve` compiles once per process.
-         The prob an argument: captured, the reassigned prob is boxed. =#
-      return Base.invokelatest(prob) do p
-        local SB = OMB.Runtime.ModelingToolkit.SciMLBase
-        if OMB.DIRECT_RHS_TYPE_ERASE[]
-          p = SB.remake(p; callback = OMB.CodeGeneration._eraseCallbackSet(get(p.kwargs, :callback, nothing)))
-        end
-        local rebuilt = (p, cached[2], cached[3], cached[4], cached[5],
-                         tspan, cached[7], cached[8], cached[9])
-        getfield(OMB, Symbol(cname)).simulate(tspan, solver; cached_build = rebuilt, kwargs...)
-      end
-    catch e
-      #= A user interrupt or a violated Modelica assert must propagate, not
-         trigger a retry of the same solve; the fallback cannot apply `parameters`. =#
-      (e isa InterruptException || e isa OMB.CodeGeneration.ModelicaAssertionError || parameters !== nothing) && rethrow()
-      #= The default sparse LU refuses a Jacobian whose pattern changed ("snlu! requires the same sparsity
-         pattern", after an event): once more with KLU, which checks the pattern (Buildings' Borefields). =#
-      local klu = _isSparsityPatternError(e) ? _withKLU(solver) : nothing
-      if klu !== nothing
-        @info "[IMTK] the sparse LU refused a changed pattern; solving again with KLU" model = modelName
-        return simulateIMTK(modelName, tspan, klu; parameters, kwargs...)
-      end
-      OMB._fallback(e, :imtkCachedSolve, impact = :result)
-      @warn "[IMTK] cached-build solve failed; falling back to module simulate" model = modelName exception = e
+  try
+    local cached = BUILT[cname]
+    local prob   = OMB.Runtime.ModelingToolkit.SciMLBase.remake(cached[1]; tspan = tspan)
+    #= Restore the build-time parameter values: a previous run's affects may
+       have mutated the shared vector (ifCond toggles persist otherwise). =#
+    if haskey(PRISTINE_P, cname)
+      prob = OMB.Runtime.ModelingToolkit.SciMLBase.remake(prob; p = deepcopy(PRISTINE_P[cname]))
     end
-  end
-  parameters === nothing ||
-    error("simulating $(modelName) with `parameters` needs its cached build (translate it in IMTK mode)")
-  #= on a large stack: the module's simulate builds the model again (`_onLargeStack`) =#
-  return _onLargeStack() do
-    Base.invokelatest() do
-      getfield(OMB, Symbol(cname)).simulate(tspan, solver; kwargs...)
+    if parameters !== nothing
+      prob = _setParameterValues(prob, parameters, modelName)
+      #= A DAE's consistent initial state depends on the parameters: solve it
+         again for these values (the build solved it for the compiled ones). =#
+      local reinit = get(OMB.CodeGeneration.DAE_REINIT, prob.f.sys, nothing)
+      #= In the latest world: the re-initialization calls functions of the
+         model's eval (the RHS, the relation literals), which can be newer
+         than a caller that translated in the same call. =#
+      reinit === nothing || (prob = OMB.Runtime.ModelingToolkit.SciMLBase.remake(prob; u0 = Base.invokelatest(reinit, prob.p)))
     end
+    #= Route through `mod.simulate(...; cached_build = rebuilt)` using the same
+       closure form as the MTK path, so the body executes inside the model module
+       and `global LATEST_REDUCED_SYSTEM = …` / `global LATEST_PROBLEM = …` are
+       visible to subsequent introspection on the module.
+       The callbacks erased HERE (`_eraseCallbackSet`), inside invokelatest (a settled
+       world, the build call having returned), then remake: the FunctionWrappers built
+       around the RGF-backed MTK callbacks now resolve to the live methods (build-time
+       collapse captured a stale world -> wrong events). A model without callbacks too:
+       the prob has the model-independent type whose `solve` compiles once per process.
+       The prob an argument: captured, the reassigned prob is boxed. =#
+    return Base.invokelatest(prob) do p
+      local SB = OMB.Runtime.ModelingToolkit.SciMLBase
+      if OMB.DIRECT_RHS_TYPE_ERASE[]
+        p = SB.remake(p; callback = OMB.CodeGeneration._eraseCallbackSet(get(p.kwargs, :callback, nothing)))
+      end
+      local rebuilt = (p, cached[2], cached[3], cached[4], cached[5],
+                       tspan, cached[7], cached[8], cached[9])
+      getfield(OMB, Symbol(cname)).simulate(tspan, solver; cached_build = rebuilt, kwargs...)
+    end
+  catch e
+    #= The default sparse LU refuses a Jacobian whose pattern changed ("snlu! requires the same sparsity
+       pattern", after an event): once more with KLU, which checks the pattern (Buildings' Borefields). =#
+    local klu = _isSparsityPatternError(e) ? _withKLU(solver) : nothing
+    if klu !== nothing
+      @info "[IMTK] the sparse LU refused a changed pattern; solving again with KLU" model = modelName
+      return simulateIMTK(modelName, tspan, klu; parameters, kwargs...)
+    end
+    rethrow()
   end
 end
 
@@ -447,7 +458,7 @@ _isSparsityPatternError(@nospecialize(e))::Bool =
 function _withKLU(@nospecialize(solver))
   (hasfield(typeof(solver), :linsolve) && solver.linsolve === nothing) || return nothing
   local klu = CodeGeneration.LinearSolve.KLUFactorization(; check_pattern = true)
-  #= a solver Setfield cannot rebuild: no retry, the module simulate's fallback goes on =#
+  #= a solver Setfield cannot rebuild: no retry =#
   return _OMBackend()._tryOr(nothing, :imtkKLUSolver) do
     CodeGeneration.Setfield.set(solver, CodeGeneration.Setfield.PropertyLens{:linsolve}(), klu)
   end

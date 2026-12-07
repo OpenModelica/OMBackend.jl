@@ -1009,8 +1009,10 @@ function ODE_MODE_MTK_PROGRAM_GENERATION(simCode::SC.SIM_CODE, modelName::String
       # Route DAE-native solvers (e.g. Sundials.IDA, DABDF2, DFBDF) through a residual-form DAEProblem rather than the ODEProblem with mass matrix.
       OMBackend.CodeGeneration.setZCHysteresis!($(Symbol("$(MODEL_NAME)Model_problem")), $(QuoteNode(ZC_HYSTERESIS)),
                                                 get(kwargs, :reltol, 1.0e-3))
-      #= The initialization reads the delay() arguments themselves, not a previous solve's history. =#
+      #= The initialization reads the delay() arguments themselves, not a previous solve's history; a
+         spatialDistribution() its initial points. =#
       OMBackend.CodeGeneration.clearDelayHistories!()
+      OMBackend.CodeGeneration.clearSpatialStates!()
       local _problemForSolver = if _solver isa ModelingToolkit.SciMLBase.AbstractDAEAlgorithm
         OMBackend.CodeGeneration.ode_to_dae($(Symbol("$(MODEL_NAME)Model_problem")))
       else
@@ -1029,7 +1031,8 @@ function ODE_MODE_MTK_PROGRAM_GENERATION(simCode::SC.SIM_CODE, modelName::String
       #= the relations' crossings checked as often as the array code checks them, a delay's history as dense as
          OpenModelica's (relationStepKwargs) =#
       _tolKw = (; _tolKw..., OMBackend.CodeGeneration.relationStepKwargs(_problemForSolver, kwargs, tspan;
-                                                                         delays = $(!isempty(MTK_CodeGenerationUtil.DELAY_CALLS)))...)
+                                                                         delays = $(!isempty(MTK_CodeGenerationUtil.DELAY_CALLS) ||
+                                                                                    !isempty(MTK_CodeGenerationUtil.SPATIAL_CALLS)))...)
       OMBackend.CodeGeneration._resetRHSError!()
       #= a terminate() the initial algorithm reached: the solve ends at its start =#
       local _sol = $(_initialTerminates(simCode) ?
@@ -1085,6 +1088,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
                                        earlyInitialAlgorithm::Bool = false)
   RESET_CALLBACKS()
   empty!(MTK_CodeGenerationUtil.DELAY_CALLS)
+  empty!(MTK_CodeGenerationUtil.SPATIAL_CALLS)
   MTK_CodeGenerationUtil.DELAY_MODEL[] = Symbol(modelName)
 
   #= Eval the generated Modelica functions and their @register_symbolic
@@ -1375,6 +1379,8 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
   local modelPrefix = "_" * MODEL_NAME * "_"
   local (varOuterDefs, varInnerRefs) = decomposeVariables(
     stateVariablesSym, algebraicVariablesSym; modelPrefix = modelPrefix)
+  local (parOuterDefs, parInner) = decomposeParametersDeclaration(
+    parVariablesSym; unassigned = unassignedParameters(parameters, simCode), modelPrefix = modelPrefix)
   #= StateSelect priorities of the declared variables only: one dropped since the
      classification has no binding to set metadata on (UndefVarError: MSL Fluid
      TanksWithOverflow's lowerTank_V, stateSelect = never). =#
@@ -1396,6 +1402,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
        to avoid JIT overhead from compiling nested closures.
        Variable constructors only return symbol tuples, so they have no scope dependencies. =#
     $(varOuterDefs)
+    $(parOuterDefs)
     #= The variables' kinds and the asserts at module level too: in the build function, with
        its thousands of locals, Julia's lowering of it took 55 s (MSL LightningSegmentedTransmissionLine). =#
     function $(Symbol(modelPrefix, "simCodeKinds"))()
@@ -1405,7 +1412,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
     function $(Symbol(MODEL_NAME * "Model"))(tspan = (0.0, 1.0))
       ModelingToolkit.@independent_variables t
       D = ModelingToolkit.Differential(t)
-      $(decomposeParametersDeclaration(parVariablesSym; unassigned = unassignedParameters(parameters, simCode)))
+      $(parInner)
       #= Create array parameters with proper dimensions =#
       $(ARRAY_PARAMETERS...)
       #= Declare ifCond variables as discrete time-dependent parameters.
@@ -1520,10 +1527,12 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
       local _ifRelationEntries::Vector{Any} = $(relationRefreshEntries(IF_RELATIONS))
       local _delayArguments::Vector{Any} = Base.invokelatest(() -> Any[$([c[2] for c in MTK_CodeGenerationUtil.DELAY_CALLS]...)])
       local _delayTimes::Vector{Any} = Base.invokelatest(() -> Any[$([c[3] for c in MTK_CodeGenerationUtil.DELAY_CALLS]...)])
+      local _spatialArguments::Vector{Any} =
+        Base.invokelatest(() -> Any[$([:(Any[$(c[2]...)]) for c in MTK_CodeGenerationUtil.SPATIAL_CALLS]...)])
       #= Structural simplification =#
       $(performStructuralSimplify(; observedFilter = simCode.observedFilter, split = !useDirectRHS, indexReduced = simCode.indexReduced,
                                   lateReads = [:_ifInitLiterals, :_initDiscreteClusters, :_discreteClusters, :_ifRelationEntries,
-                                               :_delayArguments, :_delayTimes],
+                                               :_delayArguments, :_delayTimes, :_spatialArguments],
                                   lateReadNames = MTK_CodeGenerationUtil.eventSideReadNames(simCode)))
       #= Inject observed equations post-simplification so they do not interfere
          with AffectSystem tearing during callback compilation. =#
@@ -1576,6 +1585,8 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
       $(emitAssertCallback(simCode, asserts, modelPrefix))
       callbacks = OMBackend.CodeGeneration.withDelayRecords(callbacks, problem, $(QuoteNode(Symbol(MODEL_NAME))),
                                                             _delayArguments, _delayTimes)
+      callbacks = OMBackend.CodeGeneration.withSpatialRecords(callbacks, problem, $(QuoteNode(Symbol(MODEL_NAME))),
+                                                              _spatialArguments)
       #= First among the discrete callbacks: it reads the step as the solver took it. =#
       callbacks = OMBackend.CodeGeneration.withAlgebraicStepControl(callbacks, problem)
       #= The problem carries them all: a solve uses the problem's. =#

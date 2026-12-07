@@ -129,12 +129,36 @@ function domainPasses!(g::Gen)::Gen
   #= Discrete variables not assigned in a when-equation or an initial algorithm (which they keep between events) are
      computed by equations: unknowns of the system, kept in the discrete buffer (they change only at events: their
      relations are fixed between events). =#
-  local assigned::Set{String} = union(Set{String}(t.name for w in g.whens for (kind, t, _) in w.body if kind == :assign),
-                                      _initAlgAssigned(g))
+  #= an element a lifted cluster assigns at literal subscripts (`enableFire[2]` of a rolled component array, in its
+     when-equation and its initial arm): that element alone; the others stay computed by equations. A variable another
+     when assigns (an algorithm's: its whole array is its output, MLS 11.1.2; when-equations are not told apart from
+     them here) is taken whole, also where an initial algorithm assigns it. =#
+  local literal::Function = (t::Ref) -> !isempty(t.subs) && length(t.subs) == length(g.vars[t.name].dims) &&
+                                        all((s::IR) -> s isa Lit && s.v isa Integer, t.subs)
+  local byElement::Set{String} = Set{String}()
+  local byName::Set{String} = Set{String}()
+  for w in g.whens, (kind, t, _) in w.body
+    kind == :assign || continue
+    push!((w.everyEvent && haskey(g.vars, t.name) && literal(t)) ? byElement : byName, t.name)
+  end
+  setdiff!(byElement, byName)
+  local targets::Vector{Ref} = Ref[t for w in g.whens for (kind, t, _) in w.body if kind == :assign]
+  foreach((a::AlgClass) -> _assignedTargets!(targets, a.body), g.initAlgs)
+  local assigned::Set{String} = Set{String}()
+  local assignedElements::Set{Tuple{String, Int}} = Set{Tuple{String, Int}}()
+  for t in targets
+    local info::Union{Nothing, VarInfo} = get(g.vars, t.name, nothing)
+    if info !== nothing && t.name in byElement && literal(t)
+      push!(assignedElements, (t.name, _elementOffset(info, Int[s.v for s in t.subs], t.name) + 1))
+    else
+      push!(assigned, t.name)
+    end
+  end
   local nU::Int = g.nStates + g.nAlg
   for (nm, info) in sort!(collect(g.vars); by = first)
     (info.kind == :discrete && !(nm in assigned)) || continue
     for k in 1:(isempty(info.dims) ? 1 : prod(info.dims))
+      (nm, k) in assignedElements && continue
       g.discUnknown[info.offset + k] = (nU += 1)
     end
   end

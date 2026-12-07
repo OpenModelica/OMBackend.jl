@@ -781,7 +781,7 @@ function inlineCalls(e::IR.Expression, functions::Dict{Symbol, IR.ModelicaFuncti
       local inlined = inlineCalls(body, functions; active, noEvents)
       pop!(active)
       (any(d -> d.order == 1, f.derivatives) && IR.anyExp(y -> opaqueCall(y, functions), inlined)) && return x
-      return noEvents ? withoutEvents(inlined, x.ty) : inlined
+      return noEvents ? withoutEvents(inlined, x.ty, f) : inlined
     elseif x isa IR.SUBSCRIPTED
       return subscriptedReference(foldTree(selectElement(x.exp, x.subscripts, x.ty)))
     elseif x isa IR.RECORD_ELEMENT
@@ -793,19 +793,35 @@ function inlineCalls(e::IR.Expression, functions::Dict{Symbol, IR.ModelicaFuncti
 end
 
 """
-    withoutEvents(e, ty) -> Expression
+    withoutEvents(e, ty, f) -> Expression
 
-The inlined body `e` of a call of the scalar type `ty` as `noEvent(e)` where it holds a relation: the relations of a
-function's body generate no events (MLS 3.7.5, 12.2), and inlined as they are they became the equation's, with events
-(MSL Fluid's `regSquare2(m_flow, m_flow_small, k1, k2)`, `if x >= x_small then k1 * x^2 else ...` in the equation of
-a tank's port pressure: its branch held during the solve of the loop it is in, the loop's residual kinked at zero
-flow; AST_BatchPlant TwoTanks failed where the levels meet). A record or array value stays as it is (its fields and
-elements are picked from the literal).
+The inlined body `e` of a call of `f` of the scalar type `ty` as `noEvent(e)` where `f`'s own body holds a relation or
+an event-generating call (`integer(x)`, `floor(x)`, ...): those of a function's body generate no events (MLS 3.7.5,
+12.2), and inlined as they are they became the equation's, with events (MSL Fluid's `regSquare2(m_flow, m_flow_small,
+k1, k2)`, `if x >= x_small then k1 * x^2 else ...` in the equation of a tank's port pressure: its branch held during
+the solve of the loop it is in, the loop's residual kinked at zero flow; AST_BatchPlant TwoTanks failed where the
+levels meet). A body without them as it is: the caller's arguments keep their events (`f(integer(time))`). A record or
+array value stays as it is (its fields and elements are picked from the literal).
 """
-function withoutEvents(e::IR.Expression, ty::IR.ModelicaType)::IR.Expression
+function withoutEvents(e::IR.Expression, ty::IR.ModelicaType, f::IR.ModelicaFunction)::IR.Expression
   ty isa IR.NumberType || return e
-  (IR.isBuiltinCall(e, :noEvent) || !IR.anyExp((@nospecialize(x::IR.Expression)) -> x isa IR.RELATION, e)) && return e
+  (IR.isBuiltinCall(e, :noEvent) || !IR.anyExp(_generatesEvents, e) || !_bodyGeneratesEvents(f)) && return e
   return builtinCall(:noEvent, IR.Expression[e], ty)
+end
+
+"Whether `x` generates events outside a function: a relation, a call of an event function (`EVENT_FUNCTIONS`)."
+_generatesEvents(@nospecialize(x::IR.Expression))::Bool =
+  x isa IR.RELATION || (x isa IR.CALL && x.attributes.builtin && x.name in EVENT_FUNCTIONS)
+
+"Whether `f`'s statements or its variables' bindings hold an expression that generates events (`_generatesEvents`)."
+function _bodyGeneratesEvents(f::IR.ModelicaFunction)::Bool
+  local found::Base.RefValue{Bool} = Ref(false)
+  local note::Function = (@nospecialize(x::IR.Expression)) -> (found[] |= _generatesEvents(x); x)
+  IR.mapStatements(note, f.body)
+  for v in Iterators.flatten((f.inputs, f.outputs, f.locals))
+    v.binding === nothing || IR.anyExp(_generatesEvents, v.binding) && return true
+  end
+  return found[]
 end
 
 """

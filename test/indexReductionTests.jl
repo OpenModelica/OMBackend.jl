@@ -1556,15 +1556,44 @@ end
       @test isapprox(_irArraySimulate("PendulumsFirstForceLaw", firstLaw, 1.0; kept = true), firstLawScalarized;
                      atol = 1e-8, rtol = 1e-8)
       @test OMBackend.canonicalName("IndexReduction.PendulumsFirstForceLaw") in OMBackend.ARRAY_REDUCED_MODELS
-      #= the array code off: the reduced model scalarized, the same results =#
+      #= the array code off: the reduced model scalarized (OMBACKEND_SCALARIZED_REDUCED_MODEL on), by default the model
+         scalarized by the backend; the same results =#
       local inertia::Vector{String} = ["phi1[1]", "phi2[4]", "w2[3]", "tau[2]"]
       local arrayCode::Vector{Float64} = _irArraySimulate("InertiaArray", inertia, 2.0; kept = true)
+      local inertiaName::String = OMBackend.canonicalName("IndexReduction.InertiaArray")
       OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = false
       try
-        @test isapprox(_irArraySimulate("InertiaArray", inertia, 2.0; kept = true), arrayCode; atol = 1e-8, rtol = 1e-8)
-        @test !(OMBackend.canonicalName("IndexReduction.InertiaArray") in OMBackend.ARRAY_PRESERVE_DE_MODELS)
+        for reducedScalarized in (true, false)
+          local values::Vector{Float64} =
+            withenv(() -> _irArraySimulate("InertiaArray", inertia, 2.0; kept = true),
+                    "OMBACKEND_SCALARIZED_REDUCED_MODEL" => reducedScalarized ? "true" : nothing)
+          @test isapprox(values, arrayCode; atol = 1e-8, rtol = 1e-8)
+          @test !(inertiaName in OMBackend.ARRAY_PRESERVE_DE_MODELS)
+          @test (inertiaName in OMBackend.BACKEND_SCALARIZED_MODELS) == !reducedScalarized
+        end
       finally
         OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = true
+      end
+      #= a hysteresis in a for-equation, the array code off: lifted on the scalarized reduced model (left an equation,
+         its pre() read as itself, it stayed off; OMBACKEND_SCALARIZED_REDUCED_MODEL on), and by default scalarized by
+         the backend; on above sin(t) = 0.9, held down to sin(t) = 0.3 =#
+      local hysName::String = OMBackend.canonicalName("IndexReduction.HysteresisArray")
+      for reducedScalarized in (true, false)
+        OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = false
+        try
+          local (hysFm, hysFunctions) = _irArrayFlat("HysteresisArray")
+          withenv(() -> @test(OMBackend.translate(hysFm; functionList = hysFunctions, scalarize = false) !== nothing),
+                  "OMBACKEND_SCALARIZED_REDUCED_MODEL" => reducedScalarized ? "true" : nothing)
+        finally
+          OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = true
+        end
+        @test (hysName in OMBackend.ARRAY_REDUCED_MODELS) == reducedScalarized
+        @test (hysName in OMBackend.BACKEND_SCALARIZED_MODELS) == !reducedScalarized
+        local hys = OMBackend.simulate(hysName; tspan = (0.0, 3.5))
+        for n in ("on[1]", "on[2]")
+          local on::Vector{Float64} = OMBackend.variableValues(hys, n)
+          @test [on[findlast(<=(t), hys.t)] for t in (1.0, 2.0, 2.5, 3.0, 3.5)] == [0.0, 1.0, 1.0, 0.0, 0.0]
+        end
       end
       #= rigid pairs: phi1[i] = i (t - sin t) / 3 =#
       @test arrayCode[1] ≈ (2.0 - sin(2.0)) / 3 rtol = 1e-8

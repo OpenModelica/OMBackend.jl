@@ -91,7 +91,7 @@ import ...SimCode.Domains: DomainSystem, InstanceTable, EqClass, EvFn, Gen, IR, 
   Ref, Rel, SAssert, SAssign, SBreak, SCall, SFor, SIf, SPreStart, SWhen, SWhile, Slot, Stmt, TimeIR, TornBlock, VarInfo,
   WhenClass,
   AlgClass, DelaySite, ObjectSlot,
-  _affineIn, _unknownVariables, _blockFamilies, _callOfParameters, _condElements, _initAlgAssigned, _parameterAlgorithms, _paramValue!,
+  _affineIn, _evalStatic, _unknownVariables, _blockFamilies, _callOfParameters, _condElements, _initAlgAssigned, _parameterAlgorithms, _paramValue!,
   _parametersOnly, _relationSlots, _relationInstances,
   _isTimeRelation, _timeRelationSlots, _continuous, _assertRows,
   domainSystem, ns, Schedule, causalSchedule!, ParameterBinding, parameterBindings, _bindingDeps, InitialSystem
@@ -164,11 +164,20 @@ the crossing functions checked (RELATION_CHECKS per step) at least as often as O
 OUTPUT_INTERVALS output points (at least 56 steps a solve). The states of a clutch held stuck by a sine torque stay
 constant, and the steps grew to 9 s: the stuck torque's excesses over the breakaway limit (0.31 s each,
 FrictionEvents.Narrow) fell between the checks.
+
+A model whose delay() reads a continuous argument (`continuousDelays`): its history is linear between the steps'
+ends, so the steps at most an output interval, as on the scalarized path (`relationStepKwargs`), and not longer than
+the shortest delay time `minDelay` (`MIN_DELAY_TIME`): within a step longer than the delay time the history has no
+point (Buildings CDL MovingAverage, delta = 300 s: steps of 1555 s over a day, its average 35% off). A piecewise
+constant argument needs neither: its jumps are recorded and due again a delay later (delays.jl).
 """
-function _stepKwargs(kwargs::Base.Pairs, tspan::Tuple{Real, Real}, nRelations::Int)::NamedTuple
+function _stepKwargs(kwargs::Base.Pairs, tspan::Tuple{Real, Real}, nRelations::Int, minDelay::Float64 = Inf,
+                     continuousDelays::Bool = false)::NamedTuple
   local span::Float64 = abs(Float64(tspan[2]) - Float64(tspan[1]))
-  (nRelations == 0 || span == 0.0 || haskey(kwargs, :dtmax)) && return (;)
-  return (; dtmax = (RELATION_CHECKS - 1) * span / OUTPUT_INTERVALS)
+  (span == 0.0 || haskey(kwargs, :dtmax)) && return (;)
+  local dtmax::Float64 = min(nRelations == 0 ? Inf : (RELATION_CHECKS - 1) * span / OUTPUT_INTERVALS,
+                             continuousDelays ? min(span / OUTPUT_INTERVALS, minDelay) : Inf)
+  return isfinite(dtmax) ? (; dtmax) : (;)
 end
 
 """
@@ -186,6 +195,9 @@ not `Any`: `parameterValues` destructures every rule, and over `Any` each closur
 `indexed_iterate` (MSL FullRobot: 930 instances, 1.1 s per build).
 """
 const ParameterRule = Tuple{Symbol, Vector{Symbol}, Union{Nothing, Function}}
+
+"The start time among the parameter values `parameterValues` gives its rules (`Gen.startBindings`)."
+const START_TIME_KEY = Symbol("#time")
 
 """
     _parameterRules(symbols, deps, functions) -> Vector{ParameterRule}
@@ -2056,7 +2068,7 @@ _definedName(def::Expr)::Symbol = def.args[1].args[1]::Symbol
 """
     importParentNames!(m, own)
 
-Imports into the model module's submodule `m` (`ColdCode`) the names its parent defines or imports so far (the
+Imports into the model module's submodule `m` (`ColdCode`, `StartCode`) the names its parent defines or imports so far (the
 generated functions, the constants, the drivers' bindings), except `own`, the functions `m` defines. Called first in
 `m`, so that what `m`'s functions call resolves as in the parent.
 """
@@ -2471,9 +2483,12 @@ function jl(g::Gen, x::IR)
     #= OMJL's structural change k with its new value (`_structuralChange!`) =#
     x.op == :structural && return :($(_structuralChange!)(p, $(args[1]), $(args[2])))
     x.op == :stringparam && return :(p.state.strings[$(x.args[1].v)])
-    #= an external object: the module's constant (`_objectDefinitions`) =#
+    #= an external object: the module's constant (`_objectDefinitions`), its value one made at each start =#
     if x.op == :object
-      length(x.args) == 2 && return Symbol("OBJECT_", x.args[1].v)
+      if length(x.args) == 2
+        local object::Symbol = Symbol("OBJECT_", x.args[1].v)
+        return g.objects[x.args[1].v].param in g.startObjects ? Expr(:ref, object) : object
+      end
       #= an element of an array of them at subscripts of iterators (`_objectElementRead`) =#
       return Expr(:ref, Symbol("OBJECTS_", x.args[1].v), Any[jl(g, s) for s in x.args[4:end]]...)
     end
@@ -2862,7 +2877,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local clusterPre::Vector{Int} = Int[]
   for nm::String in sort!(collect(intersect(clusterNames, initAlgOuts)))
     g.vars[nm].kind == :discrete || continue
-    append!(clusterPre, (g.vars[nm].offset + 1):(g.vars[nm].offset + prod(g.vars[nm].dims; init = 1)))
+    #= not an element equations compute (the cluster assigns another element of the array) =#
+    append!(clusterPre, k for k in (g.vars[nm].offset + 1):(g.vars[nm].offset + prod(g.vars[nm].dims; init = 1))
+                        if !haskey(g.discUnknown, k))
   end
   g.relBase = 0; g.relCount = 0
   #= the initial algorithms in their order: those that compute parameters from parameters before the initial system
@@ -3157,6 +3174,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     if w.nsample > 0
       local samples = Dict{Int, Op}()
       _collectSamples!(samples, w.cond)
+      #= read in the body too (a lifted cluster's `y := sample(t0, period)`) =#
+      foreach(b -> _collectSamples!(samples, b[3]), w.body)
       for j in 1:size(w.domain, 2), id in 1:w.nsample
         local sx = samples[id]
         (_parametersOnly(g, sx.args[1]) && _parametersOnly(g, sx.args[2])) ||
@@ -3336,6 +3355,24 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       push!(freeStartStmts, :(p.d[$k] = Float64($v); p.dpre[$k] = p.d[$k]))
   end
   local (delayBody::Vector{Any}, nDelays::Int) = _delayRecords(g)
+  #= the delays of continuous arguments, and the shortest of their times the translated parameter values give (not
+     of parameters the initialization or the start computes): the solver's largest step (`_stepKwargs`) =#
+  local minDelay::Float64 = Inf
+  local continuousDelays::Bool = false
+  for site::DelaySite in g.delays
+    _continuous(g, site.value) || continue
+    continuousDelays = true
+    any((r::Ref) -> r.name in g.freeParams || r.name in g.startComputed, SimCode.Domains.accesses!(Ref[], site.time)) &&
+      continue
+    for col::Int in 1:size(site.domain, 2)
+      local delayTime::Any = try
+        _evalStatic(g, site.time, site.domain, col; structural = false)
+      catch
+        nothing   #= no bound from it: a time that reads a variable, or does not evaluate =#
+      end
+      (delayTime isa Real && delayTime > 0) && (minDelay = min(minDelay, Float64(delayTime)))
+    end
+  end
   local usedParams = collect(keys(g.paramSyms))
   #= a model without continuous unknowns (its one state the `\$dummy` it is given to be integrated): its parameters
      are its result, as the scalar route keeps them (`eliminateDeadParameters`): every parameter with a value in the
@@ -3347,7 +3384,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
   end
   local (paramOrder, rules, bindingKinds) = _parameterRules(g)
-  local objectDefs::Vector{Any} = _objectDefinitions(g, modelName, owner)
+  local objectDefs::Vector{Any} = _objectDefinitions(g, modelName, owner, Symbol[rule[1]::Symbol for rule in rules])
   #= Layout of the flat parameter vector: (symbol, offset, length, dims), Julia (column-major)
      order inside an array. =#
   local layout = Tuple{Symbol, Int, Int, Vector{Int}}[]
@@ -3460,6 +3497,14 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   #= structural parameters, and the ones a start reads that the array code does not compute =#
   local fixedParams = Symbol[g.paramSyms[nm] for nm in paramOrder
                              if nm in g.structural || nm in startFixed]
+  #= one structural or without a rule that reads, through bindings, a parameter the start time gives: its value could
+     not follow it =#
+  local fromStart::Set{Symbol} = Set{Symbol}(g.paramSyms[nm] for nm in keys(g.startBindings) if haskey(g.paramSyms, nm))
+  for (sym, deps, code) in rules
+    (sym in fromStart || !any(d -> d in fromStart, deps)) && continue
+    push!(fromStart, sym)
+    (code === nothing || sym in fixedParams) && ns("parameter $(sym) reads one the start time gives and cannot follow it")
+  end
   #= the rules as three vectors (`_parameterRules`): the names and reads as values; a binding's code a named function,
      each its own top-level definition (closures in one statement lower in quadratic time: MSL FullRobot's 465) =#
   local ruleSymbols::Vector{Symbol} = Symbol[rule[1]::Symbol for rule in rules]
@@ -3566,7 +3611,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= the ones the translation knew nothing of (a scalar, or a whole call's result): a parameter with a value computed
        without them (an if-branch not taken) =#
     const START_OPAQUE = Set{Symbol}($(Symbol[g.paramSyms[nm] for nm in g.startComputed
-                                              if haskey(g.paramSyms, nm) && get(bindingKinds, nm, :none) in (:scalar, :each, :value, :components)]))
+                                              if haskey(g.paramSyms, nm) && !haskey(g.startBindings, nm) &&
+                                                 get(bindingKinds, nm, :none) in (:scalar, :each, :value, :components)]))
+    #= the ones the start time gives (`Gen.startBindings`): changed for their readers where they differ from the
+       translated values =#
+    const START_GIVEN = Set{Symbol}($(Symbol[g.paramSyms[nm] for nm in keys(g.startBindings) if haskey(g.paramSyms, nm)]))
     const U0 = $(u0)
     #= the large algebraic loops (blockSolve!), in schedule order: their residuals' sparsity in their unknowns, its
        column colors, the unknowns' start values =#
@@ -3607,6 +3656,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     const USES_HOMOTOPY = $(g.usesHomotopy)
     #= the histories of the delay() calls' instances (`delayNow!`) =#
     const N_DELAYS = $(nDelays)
+    #= the shortest delay time of a continuous argument, and whether one is (`_stepKwargs`) =#
+    const MIN_DELAY_TIME = $(minDelay)
+    const CONTINUOUS_DELAYS = $(continuousDelays)
     #= the sample() instances (their starts and intervals each problem's, set by sampleSchedule! after the initialization) =#
     const N_SAMPLES = $(length(sampleSchedule))
     const N_WHENS = $(nWhenInst)
@@ -3623,8 +3675,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
          translated one; one whose changed dependencies are all START_OPAQUE keeps its value without a rule (the
          translation computed it without them);
        - a structural one (FIXED_PARAMETERS) the overrides change is an error: the code holds its translated value. =#
-    function parameterValues(overrides::AbstractDict = Dict{String, Any}())
+    function parameterValues(overrides::AbstractDict = Dict{String, Any}(), time::Float64 = 0.0)
       local vals = Dict{Symbol, Any}(k => copy(v) for (k, v) in PARAMETER_VALUES)
+      vals[$(QuoteNode(START_TIME_KEY))] = time
       local whole = Set{Symbol}()
       local later = Dict{Symbol, Vector{Any}}()
       for (name, v) in overrides
@@ -3654,7 +3707,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
             #= of the translated value's type (a Real array bound to Integers: {m, n}) =#
             vals[sym] = convert(typeof(PARAMETER_VALUES[sym]), rule(vals))
           end
-          (atStart ? depChanged : vals[sym] != PARAMETER_VALUES[sym]) && push!(changed, sym)
+          (atStart ? depChanged || (sym in START_GIVEN && vals[sym] != PARAMETER_VALUES[sym]) :
+                     vals[sym] != PARAMETER_VALUES[sym]) && push!(changed, sym)
         end
         local elems = get(later, sym, nothing)
         if elems !== nothing
@@ -3663,6 +3717,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
           end
           push!(changed, sym)
         end
+        #= the external objects made at each start whose constructors read it last (`startObject!`) =#
+        foreach(k -> startObject!(k, vals), get(START_OBJECTS, sym, ()))
       end
       for sym in FIXED_PARAMETERS
         sym in changed && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions) and changes with the overrides; translate again"))
@@ -3685,7 +3741,26 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
 
     #= The flat parameter vector with the overrides `numeric` (and the parameters computed at the start). =#
-    overriddenParameters(numeric::Dict{String, Any})::Vector{Float64} = flatParameters(parameterValues(numeric))
+    overriddenParameters(numeric::Dict{String, Any}, time::Float64 = 0.0)::Vector{Float64} =
+      flatParameters(parameterValues(numeric, time))
+
+    #= The external objects made at each start (START_OBJECTS) made again from the parameter values of the problem `p`
+       where they differ from those the objects were made of; whether one was =#
+    const START_OBJECT_LAYOUT = filter(e -> e[1] in START_OBJECT_INPUTS, PARAMETER_LAYOUT)
+    function startObjects!(p)
+      isempty(START_OBJECTS) && return false
+      local vals = Dict{Symbol, Any}()
+      for (sym, off, len, dims) in START_OBJECT_LAYOUT
+        local v = PARAMETER_VALUES[sym]
+        vals[sym] = v isa AbstractArray ? convert(typeof(v), reshape(p.values[(off + 1):(off + len)], dims...)) :
+                                          convert(typeof(v), p.values[off + 1])
+      end
+      local made = false
+      for slots in values(START_OBJECTS), k in slots
+        made |= startObject!(k, vals)
+      end
+      return made
+    end
 
     #= The when-bodies' calls that read an external object, made again for a read of the solution (`algebraics`) and
        for a second solve (`_restoreStart!`): an MSL table keeps the event interval of its last `getNextTimeEvent`
@@ -3704,6 +3779,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
        where the objects are (`objectAt`) or, for an earlier time, from the first; each with the variables of
        its time (the state `u` is the read's: the calls' arguments are functions of time) =#
     function replayObjects!(u, p, tau)
+      #= the objects made at each start as `p`'s values make them: another problem's start may have made others =#
+      startObjects!(p) && (p.state.objectAt = 0)
       POSITIONS_OBJECTS || return nothing
       local log = p.state.objectLog
       local m = searchsortedlast(log, (Float64(tau), typemax(Int), typemax(Int)))
@@ -3787,99 +3864,6 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       return nothing
     end
 
-    #= The asserts of the initial equations, once after the initialization. =#
-    function checkInitialAsserts(u, p, t)
-      local du = similar(u); local a = similar(u, $nAlg)
-      equations!(du, a, u, p, t, $(NO_CROSSINGS), false)
-      $(paramLocals...)
-      @inbounds begin
-        $(initAssertBody...)
-      end
-      return nothing
-    end
-
-    #= The initial algorithms that compute parameters from parameters (`_parameterAlgorithms`), once at the start,
-       before the initial system that reads them. =#
-    function parameterAlgorithms!(u, p, t)
-      $(paramLocals...)
-      local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
-      p.checking[1] = true
-      try
-        @inbounds begin
-          $(paramAlgBody...)
-        end
-        $(paramAlgWriteBack...)
-      finally
-        p.checking[1] = false
-      end
-      return nothing
-    end
-
-    #= The initial algorithms, once at the start (asserts checked); the variables they read that the equations
-       compute, from the equations at the initial state, evaluated before the first algorithm that reads one and
-       again where an earlier algorithm's assignments reach them (`_initAlgPlan`). =#
-    function initialAlgorithms!(u, p, t)
-      local dpre0 = p.dpre[$clusterPre]
-      initialAlgorithmsPass!(u, p, t, true) || return nothing
-      #= the second pass from the same pre() as the first (its clusters' pre() set at its end) =#
-      p.dpre[$clusterPre] = dpre0
-      initialAlgorithmsPass!(u, p, t, false)
-      return nothing
-    end
-
-    #= One pass of the initial algorithms; whether an evaluation of the equations before one failed (`guarded`) =#
-    function initialAlgorithmsPass!(u, p, t, guarded::Bool)::Bool
-      $(paramLocals...)
-      #= `a` zeros: the algebraic variables an evaluation of the equations that failed did not reach =#
-      local du = similar(u); local a = zeros(eltype(u), $nAlg)
-      local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
-      local refreshFailed::Bool = false
-      p.checking[1] = true
-      try
-        @inbounds begin
-          $(initAlgCode...)
-        end
-        $(initAlgWriteBack...)
-        #= a lifted cluster's variables: their initialized values are pre() of them from here on (a friction
-           element's mode, Backward by `initial() and w_relfric < 0`; with pre() the start, Unknown, the start's
-           iteration made a clutch at a relative speed of -10 Stuck: MSL Rotational.Examples.Friction) =#
-        for _k in $clusterPre
-          p.dpre[_k] = p.d[_k]
-        end
-      finally
-        p.checking[1] = false
-      end
-      return refreshFailed
-    end
-
-    #= The starts of states and discrete variables that read a parameter, from the parameter values (an override
-       reaches them); the loops' first guesses that are starts of algebraic variables computed at the start. =#
-    function parameterStarts!(u0, p)
-      $(paramLocals...)
-      @inbounds begin
-        $(startStmts...)
-      end
-      return nothing
-    end
-
-    $(isempty(freeStartStmts) ? nothing : quote
-        #= The starts of discrete variables that read a parameter with fixed = false, from its value the
-           initialization and the initial algorithms computed (after them). =#
-        function freeParameterStarts!(p)
-          $(paramLocals...)
-          @inbounds begin
-            $(freeStartStmts...)
-          end
-          return nothing
-        end
-      end)
-
-    #= The sample() starts and intervals from the parameter values (after the initialization). =#
-    function sampleSchedule!(p)
-      $(paramLocals...)
-      $(sampleSchedule...)
-      return nothing
-    end
 
     #= The relations' crossing functions into z (and their values, in mode): only what the relations need, on p.abuf
        (the invariant values from invariants!). A model with when-equations evaluates all (their conditions read what
@@ -3959,6 +3943,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                               copy(p.homotopy),
                               zeros($nAlg), copy(p.aleft), p.tgradAfter, p.tgradBefore, p.edu, p.ebuf, p.blocks, $(_rootsAt)(p, t, right), p.loopWork, p.pass, p.state,
                               p.model, p.code)
+      startObjects!(p) && (p.state.objectAt = 0)
       POSITIONS_OBJECTS && k > 0 && replayObjects!(u, q, times[k])
       local delays::$(DelayState) = p.state.delays
       local limit::$(DelayLimit) = delays.limit
@@ -4036,6 +4021,114 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
     using .ColdCode: equations!, invariants!, assertRows!, whens!
 
+    #= Code run once per simulation at LLVM level 0, after the names it reads: not split in parts, and on long
+       straight-line code LLVM's SLP vectorizer (default level) takes minutes (a parameterAlgorithms! of 40000
+       expression nodes more than 20). The parent's `using .ColdCode` names are not among `names(parent)`. =#
+    module StartCode
+      Base.Experimental.@optlevel 0
+      $(importParentNames!)(@__MODULE__, Symbol[:checkInitialAsserts, :parameterAlgorithms!, :initialAlgorithms!,
+                                                :initialAlgorithmsPass!, :parameterStarts!, :freeParameterStarts!,
+                                                :sampleSchedule!, :equations!, :invariants!, :assertRows!, :whens!])
+      using ..ColdCode: equations!, invariants!, assertRows!, whens!
+
+      #= The asserts of the initial equations, once after the initialization. =#
+      function checkInitialAsserts(u, p, t)
+        local du = similar(u); local a = similar(u, $nAlg)
+        equations!(du, a, u, p, t, $(NO_CROSSINGS), false)
+        $(paramLocals...)
+        @inbounds begin
+          $(initAssertBody...)
+        end
+        return nothing
+      end
+
+      #= The initial algorithms that compute parameters from parameters (`_parameterAlgorithms`), once at the start,
+         before the initial system that reads them. =#
+      function parameterAlgorithms!(u, p, t)
+        $(paramLocals...)
+        local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
+        p.checking[1] = true
+        try
+          @inbounds begin
+            $(paramAlgBody...)
+          end
+          $(paramAlgWriteBack...)
+        finally
+          p.checking[1] = false
+        end
+        return nothing
+      end
+
+      #= The initial algorithms, once at the start (asserts checked); the variables they read that the equations
+         compute, from the equations at the initial state, evaluated before the first algorithm that reads one and
+         again where an earlier algorithm's assignments reach them (`_initAlgPlan`). =#
+      function initialAlgorithms!(u, p, t)
+        local dpre0 = p.dpre[$clusterPre]
+        initialAlgorithmsPass!(u, p, t, true) || return nothing
+        #= the second pass from the same pre() as the first (its clusters' pre() set at its end) =#
+        p.dpre[$clusterPre] = dpre0
+        initialAlgorithmsPass!(u, p, t, false)
+        return nothing
+      end
+
+      #= One pass of the initial algorithms; whether an evaluation of the equations before one failed (`guarded`) =#
+      function initialAlgorithmsPass!(u, p, t, guarded::Bool)::Bool
+        $(paramLocals...)
+        #= `a` zeros: the algebraic variables an evaluation of the equations that failed did not reach =#
+        local du = similar(u); local a = zeros(eltype(u), $nAlg)
+        local z = $(NO_CROSSINGS); local mode = true; local fire = false; local _fired = false
+        local refreshFailed::Bool = false
+        p.checking[1] = true
+        try
+          @inbounds begin
+            $(initAlgCode...)
+          end
+          $(initAlgWriteBack...)
+          #= a lifted cluster's variables: their initialized values are pre() of them from here on (a friction
+             element's mode, Backward by `initial() and w_relfric < 0`; with pre() the start, Unknown, the start's
+             iteration made a clutch at a relative speed of -10 Stuck: MSL Rotational.Examples.Friction) =#
+          for _k in $clusterPre
+            p.dpre[_k] = p.d[_k]
+          end
+        finally
+          p.checking[1] = false
+        end
+        return refreshFailed
+      end
+
+      #= The starts of states and discrete variables that read a parameter, from the parameter values (an override
+         reaches them); the loops' first guesses that are starts of algebraic variables computed at the start. =#
+      function parameterStarts!(u0, p)
+        $(paramLocals...)
+        @inbounds begin
+          $(startStmts...)
+        end
+        return nothing
+      end
+
+      $(isempty(freeStartStmts) ? nothing : quote
+          #= The starts of discrete variables that read a parameter with fixed = false, from its value the
+             initialization and the initial algorithms computed (after them). =#
+          function freeParameterStarts!(p)
+            $(paramLocals...)
+            @inbounds begin
+              $(freeStartStmts...)
+            end
+            return nothing
+          end
+        end)
+
+      #= The sample() starts and intervals from the parameter values (after the initialization). =#
+      function sampleSchedule!(p)
+        $(paramLocals...)
+        $(sampleSchedule...)
+        return nothing
+      end
+    end
+    using .StartCode: checkInitialAsserts, parameterAlgorithms!, initialAlgorithms!, initialAlgorithmsPass!,
+                      parameterStarts!, sampleSchedule!
+    $(isempty(freeStartStmts) ? nothing : :(using .StartCode: freeParameterStarts!))
+
     const CODE = $(ErasedArrayModelCode)(equations!, whens!, crossings!, delayNow!, initialResiduals!, initialAlgorithms!,
                                          checkAsserts, replayObjects!, USES_LEFT, CROSSINGS_ONLY, $(hasTerminate),
                                          $(!isempty(g.structuralChanges)), $(nCross > 0), $(loopsOutsideRhs[]), N_DELAYS,
@@ -4065,7 +4158,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
          does not follow (`Base.inferencebarrier`), so that only a run with overrides compiles it (MSL EngineV6:
          parameterValues and flatParameters 0.27 s) =#
       local values::Vector{Float64} = isempty(numeric) && isempty(START_COMPUTED) ? copy(FLAT_PARAMETERS) :
-                                      Base.inferencebarrier(overriddenParameters)(numeric)::Vector{Float64}
+                                      Base.inferencebarrier(overriddenParameters)(numeric, Float64(tspan[1]))::Vector{Float64}
       return $(paramsType)(values,
                            zeros(Bool, N_RELATIONS), copy(D0), copy(D0), zeros(Bool, N_WHENS),
                            zeros(Bool, N_SAMPLES), [false], [false], copy(U0), copy(U0),
@@ -4291,7 +4384,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                       kwargs...)
       local (ode, callbacks) = $(Symbol(modelName, "Model"))(tspan; parameters = parameters, starts = starts)
       local prob = $(_problemFor)(ode, solver)
-      local initKw = (; $(_initializeKwargs)(prob, kwargs, abstol)..., $(_stepKwargs)(kwargs, tspan, N_RELATIONS)...,
+      local initKw = (; $(_initializeKwargs)(prob, kwargs, abstol)..., $(_stepKwargs)(kwargs, tspan, N_RELATIONS, MIN_DELAY_TIME, CONTINUOUS_DELAYS)...,
                       $(solverVerbosity)(kwargs)...)
       OMBackend.CodeGeneration._resetRHSError!()
       local sol = $(hasTerminate || hasStructural ?
@@ -4760,19 +4853,45 @@ under the model `owner` with its destructor (`CodeGeneration._externalObjectRef`
 before this one are freed first (by the module of the modes for a structural mode's module, `owner` not `modelName`:
 `structuralModesModule`). The elements of an array of them also as the array `OBJECTS_k` (`k` its first element's), of
 the array's dimensions. NotSupported for a constructor call without code.
+
+One made at each start (`Gen.startObjects`: its constructor reads a parameter computed there) is held in a `RefValue`
+(`OBJECT_k[]`), made first from the translated values and again by `parameterValues` when the values its constructor
+reads differ from the last ones (`startObject!`), after the last of them in the rules' order (`ruleOrder`;
+`START_OBJECTS`). The module holds one such object: a problem made at another start replaces it, and a solve or a read
+of another problem's solution makes it again from that problem's values (`startObjects!` in `replayObjects!`).
 """
-function _objectDefinitions(g::Gen, modelName::String, owner::String)::Vector{Any}
-  isempty(g.objects) && return Any[]
+function _objectDefinitions(g::Gen, modelName::String, owner::String, ruleOrder::Vector{Symbol})::Vector{Any}
+  local starts::Dict{Symbol, Vector{Int}} = Dict{Symbol, Vector{Int}}()
+  local cases::Vector{Any} = Any[]
   local model::String = _OMBACKEND.canonicalName(owner)
-  local defs::Vector{Any} = owner == modelName ? Any[:($(_OMBACKEND.CodeGeneration.freeExternalObjects!)($model))] : Any[]
+  local defs::Vector{Any} = (owner == modelName && !isempty(g.objects)) ?
+    Any[:($(_OMBACKEND.CodeGeneration.freeExternalObjects!)($model))] : Any[]
   local arrays::Dict{String, Vector{Int}} = Dict{String, Vector{Int}}()
   local order::Vector{String} = String[]   #= the arrays in the order of their first elements: the same code each time =#
+  local position::Dict{Symbol, Int} = Dict{Symbol, Int}(s => j for (j, s) in enumerate(ruleOrder))
+  local inputSyms::Set{Symbol} = Set{Symbol}()
   for (k::Int, o::ObjectSlot) in enumerate(g.objects)
-    local rule::Any = _bindingCode(g, ParameterBinding(o.param, _bindingDeps(g, g.vars[o.param].var), :scalar, IR[o.value]))
+    local deps::Vector{String} = _bindingDeps(g, g.vars[o.param].var)
+    local rule::Any = _bindingCode(g, ParameterBinding(o.param, deps, :scalar, IR[o.value]))
     rule === nothing && ns("the constructor of the external object $(o.label)")
-    push!(defs, :(const $(Symbol("OBJECT_", k)) =
-                    $(_OMBACKEND.CodeGeneration._externalObjectRef)($(QuoteNode(Symbol(o.label))), ($rule)(PARAMETER_VALUES),
-                                                                    $(QuoteNode(Symbol(o.destructor))), $model)))
+    local made::Expr = :($(_OMBACKEND.CodeGeneration._externalObjectRef)($(QuoteNode(Symbol(o.label))), ($rule)(PARAMETER_VALUES),
+                                                                        $(QuoteNode(Symbol(o.destructor))), $model))
+    if o.param in g.startObjects
+      o.label == o.param || ns("an array of external objects made at each start: $(o.param)")
+      local syms::Vector{Symbol} = Symbol[g.paramSyms[d] for d in deps]
+      local last::Symbol = ruleOrder[maximum(s::Symbol -> position[s], syms)]
+      union!(inputSyms, syms)
+      push!(get!(Vector{Int}, starts, last), k)
+      local (object::Symbol, inputs::Symbol, ruleName::Symbol) =
+        (Symbol("OBJECT_", k), Symbol("OBJECT_INPUTS_", k), Symbol("OBJECT_RULE_", k))
+      push!(defs, :(function $(ruleName)(vals) $(rule.args[2]) end))
+      push!(defs, :(const $(object) = let o = $made; Base.RefValue{typeof(o)}(o) end))
+      push!(defs, :(const $(inputs) = Base.RefValue{Any}(Any[PARAMETER_VALUES[s] for s in $(syms)])))
+      push!(cases, :(k == $k && return $(_startObject!)($object, $inputs, $ruleName, $(syms), $(QuoteNode(Symbol(o.label))),
+                                                          $(QuoteNode(Symbol(o.destructor))), $model, vals)))
+      continue
+    end
+    push!(defs, :(const $(Symbol("OBJECT_", k)) = $made))
     o.label == o.param && continue
     haskey(arrays, o.param) || push!(order, o.param)
     push!(get!(Vector{Int}, arrays, o.param), k)
@@ -4784,7 +4903,25 @@ function _objectDefinitions(g::Gen, modelName::String, owner::String)::Vector{An
     push!(defs, :(const $(Symbol("OBJECTS_", slots[1])) =
                     $(length(dims) == 1 ? vect : :(permutedims(reshape($vect, $(reverse(dims)...)), $(length(dims)):-1:1)))))
   end
+  push!(defs, :(const START_OBJECTS = $(starts)))
+  #= the parameters their constructors read (`startObjects!`) =#
+  push!(defs, :(const START_OBJECT_INPUTS = $(inputSyms)))
+  push!(defs, :(function startObject!(k::Int, vals::Dict{Symbol, Any})::Bool $(cases...); return false end))
   return defs
+end
+
+"""
+The external object made at each start `object` (`_objectDefinitions`) made again by its constructor's `rule` from
+`vals` where the values of the parameters it reads (`deps`) differ from those it was made of (`inputs`); the one
+before freed. Whether it was made again.
+"""
+function _startObject!(object::Base.RefValue, inputs::Base.RefValue{Any}, rule::Function, deps::Vector{Symbol},
+                       name::Symbol, destructor::Symbol, model::String, vals::Dict{Symbol, Any})::Bool
+  local now::Vector{Any} = Any[vals[s] for s in deps]
+  isequal(now, inputs[]) && return false
+  object[] = _OMBACKEND.CodeGeneration._replacedExternalObject(object[], name, rule(vals), destructor, model)
+  inputs[] = now
+  return true
 end
 
 """
@@ -4806,8 +4943,13 @@ function _bindingCode(g::Gen, b::ParameterBinding)
     local whole = (d::String) -> d in perComponent ? Symbol(g.paramSyms[d], "#all") : g.paramSyms[d]
     local locals::Vector{Expr} = Expr[:(local $(whole(d))::$(typeof(_paramValue!(g, d))) = vals[$(QuoteNode(g.paramSyms[d]))])
                                       for d in b.deps]
-    local value::Any = if b.kind in (:scalar, :value)
+    #= one the start gives (`Gen.startBindings`): the start time as `t` =#
+    haskey(g.startBindings, b.name) && push!(locals, :(local t::Float64 = get(vals, $(QuoteNode(START_TIME_KEY)), 0.0)))
+    local value::Any = if b.kind == :scalar
       jl(g, b.values[1])
+    elseif b.kind == :value
+      #= a copy: another parameter's array as a whole (`b = a`) is its own after an element override =#
+      :(copy($(jl(g, b.values[1]))))
     elseif b.kind == :components
       local parts::Vector{Expr} = Expr[:($(g.paramSyms[d]) = OMBackend.CodeGeneration.ArrayPreserveDE._componentOf($(whole(d)), I))
                                        for d in perComponent]

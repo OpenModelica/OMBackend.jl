@@ -89,6 +89,24 @@ at x = 2.9); the acceleration a follows from f. Solved together from the zero gu
   @test solvedInit[2] ≈ u[2] rtol = 1.0e-8
 end
 
+#= A block whose residual rises before it falls (_levenbergMarquardtBlock!): u = [z, m, h, y], z by its own row; a
+   flow m through a valve y (saturated), an outlet h with a heat term flat at m = 0, y from h. The first step opens
+   the flow and the heat term jumps by 1e4; the damped phase rejects every step and the pass ended at that block. =#
+@testset "Initialization: a block by Levenberg-Marquardt" begin
+  local CG = OMBackend.CodeGeneration
+  local SA = CG.Symbolics.SparseArrays
+  local heat = (m::Real) -> 1.0e4 * m^4 / (m^4 + 1.0e-8)
+  local rhs!(du, u, p, t) = (du[1] = u[1] - 1.0; du[2] = u[2] - 6.0 * clamp(u[4], 0.0, 1.0);
+                             du[3] = u[3] - 2.0e4 + heat(u[2]); du[4] = u[4] - 1.0e-3 * u[3] - 2.0; nothing)
+  local reads::Vector{Pair{Int, Vector{Int}}} = [1 => [1], 2 => [2, 4], 3 => [2, 3], 4 => [3, 4]]
+  local sparsity::SA.SparseMatrixCSC{Float64, Int} =
+    SA.sparse(Int[k for (k, cs) in reads for _ in cs], Int[c for (_, cs) in reads for c in cs], zeros(7), 4, 4)
+  local u::Vector{Float64} = [0.0, 0.0, 2.0e4, 22.0]
+  @test CG._solveCausalBlocks!(u, rhs!, Float64[], collect(1:4), zeros(4), nothing, collect(1:4), sparsity;
+                               tol = 1.0e-10, maxiter = 50) == 4
+  @test u ≈ [1.0, 6.0, 1.0e4, 12.0] rtol = 1.0e-8
+end
+
 #= The blocks' incidence probes (initialization equations: by finite differences, at a point near the entry) reach
    y < 0 in sqrt(y) from its start 0: the DomainError ended the initialization, which the phases after solve. =#
 @testset "Initialization: an exception in the blocks' pass" begin
@@ -102,4 +120,32 @@ end
                                                          extra_residuals = (du, u) -> [u[1] - 2.0])
   @test u[1] ≈ 2.0 atol = 1.0e-8
   @test u[2] ≈ 4.0 atol = 1.0e-8
+end
+
+#=
+Phase 2 again from phase 1's endpoint (_solveDAEInitializationErased!): a capacitor started in steady state, its
+surface temperature Tg in a loop with it and far from its start (2e4). Phase 1 (T held) ends near the root; phase 2
+from the entry point does not reach it within the iterations, the same phase from phase 1's endpoint does (Buildings
+OnlyExteriorWallWithWindowInteriorShade: the window capacitors' `der(T) = 0`, phase 2 from the entry stalled on the
+weather counters' rows).
+=#
+@testset "Initialization: phase 2 from phase 1's endpoint" begin
+  local CG = OMBackend.CodeGeneration
+  local q = (Tg::Real) -> 5.67e-8 * 0.84 * (Tg^4 - 280.0^4) + 3.0 * (Tg - 280.0)
+  #= u = [T, m, Tg]: T differential (der(T) = 0 a target), m = time, T - Tg = 0.01 q(Tg) also an initial equation =#
+  local rhs!(du, u, p, t) = begin
+    du[1] = (200.0 - q(u[3])) / 1.0e4
+    du[2] = t - u[2]
+    du[3] = u[1] - u[3] - 0.01 * q(u[3])
+    nothing
+  end
+  local extra = (du, u) -> [u[1] - u[3] - 0.01 * q(u[3])]
+  local mm = zeros(3, 3)
+  mm[1, 1] = 1.0
+  local converged = Ref(true)
+  local u = CG._solveDAEInitialization!([293.15, 0.0, 2.0e4], rhs!, Float64[], mm; derivative_targets = [1 => 0.0],
+                                        extra_residuals = extra, maxiter = 12, converged = converged)
+  @test converged[]
+  @test q(u[3]) ≈ 200.0 rtol = 1.0e-8
+  @test u[1] - u[3] ≈ 2.0 rtol = 1.0e-8
 end

@@ -72,6 +72,16 @@ package HeldDiscretes
     der(mu) = u;
     y = (mu - delay(mu, 0.3))/0.3;
   end MovingAverageRamp;
+  model SpatialTransport "spatialDistribution of the time, x moving at 1: out1 = max(0, time - 1), w(2) = 0.5 (Buildings PlugFlowTransportDelay)"
+    Real v = 1;
+    Real x(start = 0, fixed = true);
+    Real out0, out1;
+    Real w(start = 0, fixed = true);
+  equation
+    der(x) = v;
+    (out0, out1) = spatialDistribution(time, time, x, v >= 0, {0.0, 1.0}, {0.0, 0.0});
+    der(w) = out1;
+  end SpatialTransport;
   function nextSwitch "The switch at or before t, whether it is on, and the next one"
     input Real t;
     input Real per;

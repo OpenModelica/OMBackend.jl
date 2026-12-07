@@ -37,4 +37,10 @@ import OMBackend
     @test_throws ErrorException uri("http://example.org/x")
     @test_throws ErrorException uri("")
   end
+  #= sum and product of an empty array of any element type (Buildings OptimalStart's arrays-kept code: zero(::Any)) =#
+  @testset "sum and product of an empty array" begin
+    local ACG = OMBackend.CodeGeneration.AlgorithmicCodeGeneration
+    @test ACG.modelica_sum(Any[]) == 0 && ACG.modelica_product(Any[]) == 1
+    @test ACG.modelica_sum(Float64[]) === 0.0 && ACG.modelica_sum(Any[1.5, 2]) == 3.5
+  end
 end

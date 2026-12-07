@@ -351,6 +351,26 @@ function _discreteTimeEventThreshold(@nospecialize(cond::SC.Exp), simCode::SC.SI
 end
 
 """
+The threshold and the guard of an elsewhen condition `time >= thr` (`_discreteTimeEventThreshold`) or `g and time >=
+thr` (either order), g discrete and without pre(), edge(), change(), sample(), initial() or terminal(): `(thr,
+nothing)`, `(thr, g)`, or nothing.
+"""
+function _guardedTimeEventThreshold(@nospecialize(cond::SC.Exp), simCode::SC.SIM_CODE)::Union{Nothing, Tuple{SC.Exp, Union{Nothing, SC.Exp}}}
+  local thr::Union{Nothing, SC.Exp} = _discreteTimeEventThreshold(cond, simCode)
+  thr === nothing || return (thr, nothing)
+  (cond isa SC.LBINARY && cond.op == SC.OP_AND) || return nothing
+  for (rel, guard) in ((cond.exp2, cond.exp1), (cond.exp1, cond.exp2))
+    local t::Union{Nothing, SC.Exp} = _discreteTimeEventThreshold(rel, simCode)
+    t === nothing && continue
+    isContinuousCondition(guard, simCode) && continue
+    SC.anyExp(x -> x isa SC.PRE || any(f -> SC.isBuiltin(x, f), (:pre, :edge, :change, :sample, :initial, :terminal)),
+              guard) && continue
+    return (t, guard)
+  end
+  return nothing
+end
+
+"""
 The thresholds of the relations `time >= thr` (`_discreteTimeEventThreshold`) in a when's condition: in its elements,
 the operands of its and/or, and the arguments of its edge()/change(), into `out`.
 """
@@ -447,26 +467,33 @@ DiscreteCallback: ContinuousCallbacks are unsafe here, when several such arms cr
 the same instant the integrator applies only one and the rest never re-fire. `ewRefSym`
 names a Ref shared with the parent when-branch holding the last consumed threshold: the
 parent consumes the threshold when it fires at or past it (elsewhen exclusivity), and this
-callback consumes it on firing so a level-true condition stays edge-only.
+callback consumes it on firing so a level-true condition stays edge-only. `guard`: the discrete `g` of `g and
+time >= thr`, read with the threshold; false, it releases a consumed threshold, so that its next rising edge past
+the threshold fires.
 """
 function _emitElsewhenThresholdTimeWhen(elseArm::SC.WHEN_EQUATION, simCode::SC.SIM_CODE, ewRefSym::Symbol,
-                                        @nospecialize(thr::SC.Exp))::Expr
+                                        @nospecialize(thr::SC.Exp), @nospecialize(guard::Union{Nothing, SC.Exp} = nothing))::Expr
   ADD_CALLBACK()
   local callbacks = COUNT_CALLBACKS()
   local whenStmts = Base.ScopedValues.with(MTK_CodeGenerationUtil.PRE_FROM_SNAPSHOT => true) do
     createWhenStatementsMTK(_elsewhenStmtLst(elseArm), simCode)
   end
   local thrCrefs = SC.allCrefNames(thr)
+  local condCrefs = guard === nothing ? thrCrefs : unique!(vcat(thrCrefs, SC.allCrefNames(guard)))
   local affBindCrefs = vcat(_bodyReads(_elsewhenStmtLst(elseArm)), thrCrefs)
+  local guardValue = guard === nothing ? true :
+    :(OMBackend.CodeGeneration.boolValue($(expToJuliaBoolMTK(guard, simCode))))
   quote
     let _condCache = Ref{Any}(nothing), _affCache = Ref{Any}(nothing)
       global $(Symbol("condition$(callbacks)"))
       #= `_follow` as a discrete when's (no change()/edge() memory here). =#
       $(Symbol("condition$(callbacks)")) = (x, t, integrator, _follow::Bool = true) -> begin
         $(_lookupTables(:_condCache))
-        $(_whenLookupBindings(thrCrefs, simCode)...)
+        $(_whenLookupBindings(condCrefs, simCode)...)
         local _thr = Float64($(expToJuliaExpMTK(thr, simCode)))
-        t >= _thr && _thr != $(ewRefSym)[]
+        local _g::Bool = $(guardValue)
+        $(guard === nothing ? nothing : :(_g || ($(ewRefSym)[] = NaN)))
+        t >= _thr && _thr != $(ewRefSym)[] && _g
       end
       global $(Symbol("affect$(callbacks)!"))
       $(Symbol("affect$(callbacks)!")) = (integrator, $(MTK_CodeGenerationUtil.PRE_SNAPSHOT) = OMBackend.CodeGeneration.instantPre(integrator)) -> begin
@@ -498,8 +525,10 @@ function _emitElsewhenThresholdTimeWhen(elseArm::SC.WHEN_EQUATION, simCode::SC.S
     $(Symbol("cb$(callbacks)")) = OMBackend.CodeGeneration.discreteWhenCallback($(Symbol("condition$(callbacks)")),
                                                                               $(Symbol("affect$(callbacks)!")),
                                                                               $(Symbol("initialize$(callbacks)!"));
-                                                                              reads = String[$(_whenReads(SC.Exp[thr], _elsewhenStmtLst(elseArm))...)],
+                                                                              reads = String[$(_whenReads(guard === nothing ? SC.Exp[thr] : SC.Exp[thr, guard], _elsewhenStmtLst(elseArm))...)],
                                                                               writes = String[$(_whenWrites(_elsewhenStmtLst(elseArm))...)])
+    #= the arms after it, each a callback of its own =#
+    $(elseArm.whenEquation.elsewhenPart === nothing ? nothing : eqToJulia(_elsewhenInner(elseArm.whenEquation.elsewhenPart), simCode))
   end
 end
 
@@ -655,7 +684,7 @@ function _collectIfCondRefresh(writtenLHS::OrderedSet{String}, simCode::SC.SIM_C
       push!(assigns, quote
         let _pidx = get(lookuptableParams, $(QuoteNode(nameSym)), nothing)
           if _pidx !== nothing
-            integrator.p[_pidx] = ($(expToJuliaBoolMTK(branch.condition, simCode)) ? 1.0 : 0.0)
+            integrator.p[_pidx] = (OMBackend.CodeGeneration.boolValue($(expToJuliaBoolMTK(branch.condition, simCode))) ? 1.0 : 0.0)
           end
         end
       end)
@@ -1116,7 +1145,7 @@ function _continuousWhenElseWhen(eq::SC.WHEN_EQUATION, elsePart::SC.WHEN_EQUATIO
           @error "integrator.dt was zero. Aborting."
           fail()
         end
-        if $(expToJuliaBoolMTK(wEq.condition, simCode))
+        if OMBackend.CodeGeneration.boolValue($(expToJuliaBoolMTK(wEq.condition, simCode)))
           $(thenStatements...)
           add_tstop!(integrator, integrator.t + 1E-12) #=TODO: Some small number for now=#
         else
@@ -1387,7 +1416,11 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
     createWhenStatementsMTK(wEq.body, simCode)
   end
   local ewArm = _elsewhenInner(wEq.elsewhenPart)
-  local ewThr = ewArm === nothing ? nothing : _discreteTimeEventThreshold(_elsewhenCondition(ewArm), simCode)
+  #= `g and time >= thr` too (a timer's `elsewhen u and time >= t + pre(entryTime)`): as continuous callbacks, the
+     timers of a component array reaching their thresholds at one instant switched only one of them. =#
+  local ewGuarded = ewArm === nothing ? nothing : _guardedTimeEventThreshold(_elsewhenCondition(ewArm), simCode)
+  local ewThr = ewGuarded === nothing ? nothing : ewGuarded[1]
+  local ewGuard = ewGuarded === nothing ? nothing : ewGuarded[2]
   local ewRefSym = Symbol("ewLastThr$(callbacks)")
   #= The thresholds of the arms after the next (`time >= pre(t_next)` behind another elsewhen): a tstop at each once
      this arm's body ran. CDL TrueDelay's `elsewhen u then t_next = time + delayTime; ... elsewhen not u ... elsewhen
@@ -1438,7 +1471,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
   local condValue = quote
     $(_whenLookupBindings(SC.allCrefNames(cond), simCode)...)
     local _r = $(expToJuliaBoolMTK(condition, simCode; cachedChange = true))
-    _r isa Bool ? _r : (_r != 0)
+    OMBackend.CodeGeneration.boolValue(_r)
   end
   local changeSeedPairs = Expr[]
   for c in condCrefs
@@ -1579,7 +1612,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
                                                                               reads = String[$(_whenReads(SC.Exp[condition, cond], wEq.body)...)],
                                                                               writes = String[$(_whenWrites(wEq.body)...)])
     $(if ewThr !== nothing
-        _emitElsewhenThresholdTimeWhen(ewArm, simCode, ewRefSym, ewThr)
+        _emitElsewhenThresholdTimeWhen(ewArm, simCode, ewRefSym, ewThr, ewGuard)
       elseif wEq.elsewhenPart !== nothing
         eqToJulia(ewArm, simCode)
       end)

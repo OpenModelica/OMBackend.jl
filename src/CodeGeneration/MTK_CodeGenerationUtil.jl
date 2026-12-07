@@ -96,8 +96,9 @@ function expToJuliaBoolMTK(cond::SC.Exp, simCode::SC.SIM_CODE; cachedChange::Boo
          itself, and the hold never ended). =#
       local prev = (!(arg isa SC.EXP_CREF) && "time" in SC.allCrefNames(arg)) ? :(let t = integrator.tprev; $(curr) end) :
                    _preValueLookup(arg, simCode; cachedChange)
-      #= `!= 0`: a Boolean discrete is a Float64 (0.0/1.0) in the state vector =#
-      return cond.name === :change ? :(($(curr)) != ($(prev))) : :((($(curr)) != 0) && !((($(prev)) != 0)))
+      #= a Boolean discrete is a Float64 (0.0/1.0) in the state vector (`boolValue`) =#
+      return cond.name === :change ? _changedExpr(arg, curr, prev) :
+        :(OMBackend.CodeGeneration.boolValue($(curr)) && !OMBackend.CodeGeneration.boolValue($(prev)))
     end
     cond.name in (:initial, :terminal) && return false
   end
@@ -112,7 +113,7 @@ function _boolOperandMTK(e::SC.Exp, simCode::SC.SIM_CODE, cachedChange::Bool)
   local x = expToJuliaBoolMTK(e, simCode; cachedChange)
   local isBool = e isa Union{SC.LogicalExp, SC.BCONST} ||
                  (e isa SC.CALL && e.kind === SC.CALL_BUILTIN && e.name in (:change, :edge, :initial, :terminal))
-  return isBool ? x : :($x != 0)
+  return isBool ? x : :(OMBackend.CodeGeneration.boolValue($x))
 end
 
 """
@@ -233,16 +234,6 @@ function _operandScaleExpr(xs::Vector{Any})
 end
 
 """
-A literal: a constant, its negation, an array of them.
-"""
-function _isLiteralExp(e::SC.Exp)::Bool
-  e isa SC.ScalarLiteral && return true
-  e isa SC.UNARY && return _isLiteralExp(e.exp)
-  e isa SC.ARRAY_EXP && return all(_isLiteralExp, e.elements)
-  return false
-end
-
-"""
 The literal value of a condition (as at the initialization), as a Julia Bool expression
 over `observed.zcK`: each relation from its own crossing function, `<`/`>` strict and
 `<=`/`>=` closed, and/or/not as such. `obsKws` collects the observed crossing functions.
@@ -279,6 +270,12 @@ end
 #= ==================================================================================== =#
 #= State of the lowering                                                                =#
 #= ==================================================================================== =#
+
+#= The spatialDistribution() calls of the model being generated (spatialDistributions.jl), as (key, arguments): its
+   arguments as scalar Julia expressions (in0, in1, x, positiveVelocity as 1.0 or 0.0, the initial points, the
+   initial values). A call's position is the index of its distribution; its two outputs share it. Reset with
+   DELAY_CALLS. =#
+const SPATIAL_CALLS = Tuple{String, Vector{Any}}[]
 
 #= The delay() calls of the model being generated (delays.jl), as (key, argument, delay time)
    with the argument and the delay time as Julia expressions; a call's position is the index
@@ -469,7 +466,7 @@ function expToJuliaExpMTK(e::SC.IFEXP, simCode::SC.SIM_CODE)::Expr
   local c = expToJuliaExpMTK(e.cond, simCode)
   local a = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.thenExp, simCode))
   local b = _guardNonIntegerPowerBasesForEagerBranch(expToJuliaExpMTK(e.elseExp, simCode))
-  (_ifexpBranchIsNonReal(e.thenExp) || _ifexpBranchIsNonReal(e.elseExp)) && return :(ifelse(Bool($(c)), $(a), $(b)))
+  (_ifexpBranchIsNonReal(e.thenExp) || _ifexpBranchIsNonReal(e.elseExp)) && return :(ifelse(OMBackend.CodeGeneration.boolValue($(c)), $(a), $(b)))
   #= not of array branches: Symbolics' ifelse of a Num condition takes scalars =#
   local useIfelse::Bool = !(SC.typeOf(e.thenExp) isa SC.TYPE_ARRAY) && (_dividesByVariable(e.thenExp) || _dividesByVariable(e.elseExp))
   local callsFunction::Bool = (LAZY_CALL_BRANCHES[] || IFELSE_CALL_BRANCHES[]) &&
@@ -525,9 +522,18 @@ is the arithmetic of the logical operators (`a or b` is `a + b - a * b`, `expToJ
 `ifelse` must be a `Bool`": Buildings' `noEvent(if u > 1e-6 or u < -1e-6 then ...)`, 15 models).
 """
 _noEventCondition(c::Bool)::Bool = c
-_noEventCondition(c::Number)::Bool = !iszero(c)
+_noEventCondition(c::Number)::Bool = OMBackend.CodeGeneration.boolValue(c)
 _noEventCondition(c::Symbolics.Num) = _isSymbolicBool(Symbolics.unwrap(c)) ? c : c > 0.5
 _noEventCondition(c::SymbolicUtils.BasicSymbolic) = _isSymbolicBool(c) ? c : c > 0.5
+
+"""
+`change(x)` of the values `curr` and `prev`: of a Boolean by `boolValue` (a Float64 0/1 in the state
+vector, off by rounding when solved), of another by its value.
+"""
+function _changedExpr(@nospecialize(x::SC.Exp), curr, prev)::Expr
+  SC.typeOf(x) isa SC.TYPE_BOOL || return :(($(curr)) != ($(prev)))
+  return :(OMBackend.CodeGeneration.boolValue($(curr)) != OMBackend.CodeGeneration.boolValue($(prev)))
+end
 
 "Whether `x` is a Bool that stays one when rebuilt: a variable or a comparison, a logical operation."
 function _isSymbolicBool(x::SymbolicUtils.BasicSymbolic)::Bool
@@ -563,6 +569,7 @@ Symbolics); of another tuple the element.
 function expToJuliaExpMTK(e::SC.TSUB, simCode::SC.SIM_CODE)::Expr
   e.exp isa SC.CALL || return :($(expToJuliaExpMTK(e.exp, simCode))[$(e.index)])
   local call = e.exp
+  call.name === :spatialDistribution && return _spatialDistributionExpr(call, e.index, simCode)
   local once::Union{Nothing, Symbol} = _whenBodyCall(call)
   once === nothing || return :($once()[$(e.index)])
   local fn = QuoteNode(call.name)
@@ -660,15 +667,30 @@ const MAX_UNROLLED_TERMS = 256
 The value of an Integer expression of literals (`2 - 1`, a for-equation's bound with its iterator's value in: Buildings'
 SingleLayer `sum(RNod[k] for k in 1:i - 1)`); else nothing.
 """
-function _constantInteger(@nospecialize(e::SC.Exp))::Union{Nothing, Int}
+function _constantInteger(@nospecialize(e::SC.Exp), simCode::Union{Nothing, SC.SIM_CODE} = nothing,
+                          depth::Int = 0)::Union{Nothing, Int}
   e isa SC.ICONST && return e.value
   if e isa SC.UNARY && e.op === SC.OP_UMINUS
-    local a = _constantInteger(e.exp)
+    local a = _constantInteger(e.exp, simCode, depth)
     return a === nothing ? nothing : -a
   elseif e isa SC.BINARY && e.op in (SC.OP_ADD, SC.OP_SUB, SC.OP_MUL)
-    local (a, b) = (_constantInteger(e.exp1), _constantInteger(e.exp2))
+    local (a, b) = (_constantInteger(e.exp1, simCode, depth), _constantInteger(e.exp2, simCode, depth))
     (a === nothing || b === nothing) && return nothing
     return e.op === SC.OP_ADD ? a + b : e.op === SC.OP_SUB ? a - b : a * b
+  elseif e isa SC.EXP_CREF && simCode !== nothing && depth < 8
+    #= an Integer parameter of a constant value or binding (a size: `nLay`) =#
+    local name::String = SC.crefName(e.cref)
+    #= a tunable one keeps its parameter: a new value changes the unrolled sum =#
+    OMBackend.isTunableParameter(name) && return nothing
+    local entry = get(simCode.stringToSimVarHT, name, nothing)
+    entry === nothing && return nothing
+    local v::SC.SIMVAR = last(entry)
+    (v.varKind isa SC.PARAMETER && v.elementType isa SC.TYPE_INTEGER && isempty(v.dims)) || return nothing
+    for x in (v.varKind.value, v.varKind.bindExp)
+      x === nothing && continue
+      local c = _constantInteger(x, simCode, depth + 1)
+      c === nothing || return c
+    end
   end
   return nothing
 end
@@ -685,8 +707,8 @@ function _unrolledReduction(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Union{Nothin
   local it::SC.Iterator = only(e.iterators)
   local r = it.range
   r isa SC.RANGE || return nothing
-  local (start, stop) = (_constantInteger(r.start), _constantInteger(r.stop))
-  local step = r.step === nothing ? 1 : _constantInteger(r.step)
+  local (start, stop) = (_constantInteger(r.start, simCode), _constantInteger(r.stop, simCode))
+  local step = r.step === nothing ? 1 : _constantInteger(r.step, simCode)
   (start === nothing || stop === nothing || step === nothing || step == 0) && return nothing
   local values = start:step:stop
   length(values) <= MAX_UNROLLED_TERMS || return nothing
@@ -1099,11 +1121,16 @@ function handleArrayExp(e::SC.ARRAY_EXP, simCode::SC.SIM_CODE)::Expr
   local dims = e.ty isa SC.TYPE_ARRAY ? e.ty.dims : Int[length(e.elements)]
   local steps = first(dims)
   steps >= 0 || OMBackend.unsupported("an array literal of a size not known", e)
+  local constant::Bool = all(_isConstantExp, e.elements)
+  #= A matrix of rows with variables or calls: `hvcat` of the rows' elements, each lowered once (lowering the rows
+     as well doubled the work at each level of a nested literal). =#
+  local hvcatCols::Int = _hvcatColumns(e.elements, dims, steps)
+  (!constant && hvcatCols > 0) && return _hvcatExpr(e.elements, steps, hvcatCols, simCode)
   local elemExprs = Expr[expToJuliaExpMTK(e.elements[i], simCode) for i in 1:steps]
   local values = nothing
-  if all(_isConstantExp, e.elements)
+  if constant
     values = try
-      Any[_evalInCodeGeneration(x) for x in elemExprs]
+      Any[_constantValue(x) for x in elemExprs]
     catch err
       OMBackend._fallback(err, :constantArrayElements; expect = Union{UndefVarError, MethodError})
       nothing
@@ -1123,20 +1150,41 @@ function handleArrayExp(e::SC.ARRAY_EXP, simCode::SC.SIM_CODE)::Expr
     return quote $(arr) end
   end
   length(dims) >= 2 || return quote [$(elemExprs...)] end
-  local rows = e.elements[1:steps]
-  if length(dims) == 2 && all(r -> r isa SC.ARRAY_EXP, rows) && steps > 0
-    local nCols = length(first(rows).elements)
-    if nCols > 0
-      local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in rows for x in r.elements]
-      return quote hvcat($(ntuple(_ -> nCols, steps)), $(scalars...)) end
-    end
-  end
-  return quote
-    let rows = [$(elemExprs...)]
-      ndims(first(rows)) >= 2 ? stack(rows; dims = 1) : Matrix(transpose(stack(rows)))
-    end
-  end
+  hvcatCols > 0 && return _hvcatExpr(e.elements, steps, hvcatCols, simCode)
+  return :(OMBackend.CodeGeneration.MTK_CodeGenerationUtil.stackRows([$(elemExprs...)]))
 end
+
+"`hvcat` of the elements of the first `steps` row literals in `rows`, `cols` each (`handleArrayExp`)."
+function _hvcatExpr(rows::Vector{SC.Exp}, steps::Int, cols::Int, simCode::SC.SIM_CODE)::Expr
+  local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in rows[1:steps] for x in (r::SC.ARRAY_EXP).elements]
+  return quote hvcat($(ntuple(_ -> cols, steps)), $(scalars...)) end
+end
+
+"""
+The value of a lowered constant: a number or array written as a literal (`quote 0.834 end`) as it is, else evaluated.
+"""
+function _constantValue(@nospecialize(x::Any))::Any
+  if x isa Expr && x.head === :block
+    local values = Any[a for a in x.args if !(a isa LineNumberNode)]
+    length(values) == 1 && (only(values) isa Union{Number, AbstractArray}) && return only(values)
+  end
+  return _evalInCodeGeneration(x)
+end
+
+"The columns of a matrix literal built by `hvcat` (`handleArrayExp`): its rows' length; 0 if it is not a matrix of row literals."
+function _hvcatColumns(elements::Vector{SC.Exp}, dims::Vector{Int}, steps::Int)::Int
+  (length(dims) == 2 && steps > 0) || return 0
+  all(i -> elements[i] isa SC.ARRAY_EXP, 1:steps) || return 0
+  return length((elements[1]::SC.ARRAY_EXP).elements)
+end
+
+"""
+    stackRows(rows)
+
+The rows of an array literal (`handleArrayExp`) stacked along the first dimension; vectors as the rows of a matrix. A
+call, not a `let` in the generated code: a scope per literal made the lowering of a large model function slow.
+"""
+stackRows(rows::AbstractVector) = ndims(first(rows)) >= 2 ? stack(rows; dims = 1) : Matrix(transpose(stack(rows)))
 
 #= ==================================================================================== =#
 #= Calls                                                                                =#
@@ -1181,7 +1229,8 @@ function _builtinCallMTK(e::SC.CALL, simCode::SC.SIM_CODE)::Expr
   elseif name in (:edge, :change) && PRE_FROM_SNAPSHOT[] && length(e.args) == 1
     local now = lower(e.args[1])
     local before::Expr = _preExpr(e.args[1], simCode)
-    return name === :edge ? :((($now) != 0) && !(($before) != 0)) : :(($now) != ($before))
+    return name === :edge ? :(OMBackend.CodeGeneration.boolValue($now) && !OMBackend.CodeGeneration.boolValue($before)) :
+      _changedExpr(e.args[1], now, before)
   elseif name === :String
     #= a String parameter's binding (createStringParameterAssignments): the argument types
        from the expressions, not from the values =#
@@ -1213,6 +1262,34 @@ function _derivativeExpr(arg::SC.Exp, simCode::SC.SIM_CODE)::Expr
   (arg isa SC.UNARY && arg.op === SC.OP_UMINUS) && return :(-($(_derivativeExpr(arg.exp, simCode))))
   arg isa SC.EXP_CREF && return expToJuliaExpMTK(SC.DER(arg.cref), simCode)
   return quote D($(expToJuliaExpMTK(arg, simCode))) end
+end
+
+"""
+Output `k` of `spatialDistribution(in0, in1, x, positiveVelocity, initialPoints, initialValues)`, from the model's
+distribution of the call (spatialDistributions.jl).
+"""
+function _spatialDistributionExpr(call::SC.CALL, k::Int, simCode::SC.SIM_CODE)::Expr
+  local lower = (@nospecialize(x::SC.Exp)) -> expToJuliaExpMTK(x, simCode)
+  local a::Vector{SC.Exp} = call.args
+  local points = _vectorElements(a[5])
+  local values = _vectorElements(a[6])
+  (length(a) == 6 && points !== nothing && values !== nothing && length(points) == length(values) >= 1) ||
+    OMBackend.unsupported("spatialDistribution of initial points of unknown size", call)
+  local args = Any[lower(a[1]), lower(a[2]), lower(a[3]), :(ifelse($(lower(a[4])), 1.0, 0.0)),
+                   map(lower, points)..., map(lower, values)...]
+  local key = string(call)
+  local i = findfirst(c -> first(c) == key, SPATIAL_CALLS)
+  i === nothing && (push!(SPATIAL_CALLS, (key, args)); i = length(SPATIAL_CALLS))
+  return :(OMBackend.CodeGeneration.spatialLookup($(QuoteNode(DELAY_MODEL[])), $i, $k, t, $(args...)))
+end
+
+"The elements of a vector: an array literal's, of a vector of known size its subscripts; `nothing` otherwise."
+function _vectorElements(e::SC.Exp)::Union{Nothing, Vector{SC.Exp}}
+  e isa SC.ARRAY_EXP && return e.elements
+  if e isa SC.EXP_CREF && e.ty isa SC.TYPE_ARRAY && length(e.ty.dims) == 1 && e.ty.dims[1] >= 0
+    return SC.Exp[SC.ASUB(e, SC.Exp[SC.ICONST(i)]) for i in 1:e.ty.dims[1]]
+  end
+  return nothing
 end
 
 """
@@ -1961,6 +2038,48 @@ function _referenceNames(e::SC.Exp)::Vector{String}
 end
 
 """
+The free parameters (scalar, no binding) `e` reads, directly or through the bindings of the parameters it reads, added
+to `names`: those `_substituteBoundParameters` leaves, without building the substituted expression. `memo` keeps a
+bound parameter's free parameters across calls; one whose bindings met a cycle only for this call (`partial`).
+Whether no cycle was met.
+"""
+function _freeParametersRead!(names::OrderedSet{String}, @nospecialize(e::SC.Exp), simCode::SC.SIM_CODE,
+                              memo::Dict{String, OrderedSet{String}},
+                              active::OrderedSet{String} = OrderedSet{String}(),
+                              partial::Dict{String, OrderedSet{String}} = Dict{String, OrderedSet{String}}())::Bool
+  local ht = simCode.stringToSimVarHT
+  local complete = true
+  for key in _referenceNames(e)
+    local entry = get(ht, key, nothing)
+    (entry === nothing || SC.isStateOrAlgebraic(last(entry))) && continue
+    local sv = last(entry)
+    local bindExp = sv.varKind isa SC.PARAMETER ? sv.varKind.bindExp : nothing
+    if bindExp === nothing
+      SC.isScalarParameter(sv) && !SC.hasBindingExp(sv) && push!(names, key)
+      continue
+    end
+    if key in active
+      complete = false
+      continue
+    end
+    local found = get(memo, key, nothing)
+    if found === nothing && haskey(partial, key)
+      found = partial[key]
+      complete = false
+    end
+    if found === nothing
+      found = OrderedSet{String}()
+      push!(active, key)
+      local ok = _freeParametersRead!(found, bindExp, simCode, memo, active, partial)
+      delete!(active, key)
+      ok ? (memo[key] = found) : (complete = false; partial[key] = found)
+    end
+    union!(names, found)
+  end
+  return complete
+end
+
+"""
 Whether `e` reads the variable `name` (of Integer type, with `integer`).
 """
 _readsName(@nospecialize(e::SC.Exp), name::String; integer::Bool = false)::Bool =
@@ -1989,8 +2108,20 @@ function _onlyStringsUnresolved(@nospecialize(subst::SC.Exp), simCode::SC.SIM_CO
     local entry = get(ht, n, nothing)
     entry === nothing && return false
     local sv = last(entry)
-    local externalObject = sv.elementType isa SC.TYPE_COMPLEX && !sv.elementType.isRecord
-    sv.varKind isa SC.STRING || (sv.varKind isa SC.DATA_STRUCTURE && !externalObject)
+    sv.varKind isa SC.STRING || (sv.varKind isa SC.DATA_STRUCTURE && !_isExternalObject(sv))
+  end
+end
+
+"""Whether `sv` is an external object (a class that is not a record): it exists only when the model runs."""
+_isExternalObject(sv::SC.SIMVAR)::Bool = sv.elementType isa SC.TYPE_COMPLEX && !sv.elementType.isRecord
+
+"""Whether `e`, its bound parameters replaced, reads an external object."""
+function _readsExternalObject(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE)::Bool
+  local ht = simCode.stringToSimVarHT
+  local resolved = _substituteBoundParameters(e, simCode; keepTunable = true)
+  return any(SC.allCrefNames(resolved)) do n
+    local entry = get(ht, n, nothing)
+    entry !== nothing && _isExternalObject(last(entry))
   end
 end
 
@@ -2045,7 +2176,7 @@ function solveParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
       if any(side -> _readsTunableParameter(side, simCode), (ieqLhs, ieqRhs))
         local isFree = e::SC.Exp -> e isa SC.EXP_CREF && SC.crefName(e.cref) == freeName
         local other = isFree(ieqLhs) ? ieqRhs : isFree(ieqRhs) ? ieqLhs : nothing
-        if other !== nothing && !_readsName(other, freeName)
+        if other !== nothing && !_readsName(other, freeName) && !_readsExternalObject(other, simCode)
           _bindParameter!(simCode, freeName, other)
           push!(solvedNames, freeName)
           solvedThisPass = true
@@ -2168,69 +2299,144 @@ parameter (its run's value is not known here) or the solve does not converge: th
 unbound, as before.
 """
 function _solveCoupledParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
-  local ht = simCode.stringToSimVarHT
-  local isFreeParam = key::String -> begin
-    local entry = get(ht, key, nothing)
-    entry !== nothing && SC.isScalarParameter(last(entry)) && !SC.hasBindingExp(last(entry))
-  end
-  local sides = Tuple{SC.Exp, SC.Exp}[]
-  local free = OrderedSet{String}()
+  local equations = Tuple{SC.Exp, SC.Exp, OrderedSet{String}}[]
+  local memo = Dict{String, OrderedSet{String}}()
   for ieq in simCode.initialEquations
     isParametricOnlyEquation(ieq, simCode) || continue
     local (lhs, rhs) = map(_timeAtBuildStart, equationSides(ieq))
-    local names = OrderedSet{String}(n for side in (lhs, rhs) for n in _referenceNames(side) if isFreeParam(n))
-    length(names) >= 2 || continue
-    any(side -> _readsTunableParameter(side, simCode), (lhs, rhs)) && return nothing
-    push!(sides, (lhs, rhs)); union!(free, names)
+    #= the free parameters read through bound ones too =#
+    local names = OrderedSet{String}()
+    for side in (lhs, rhs)
+      _freeParametersRead!(names, side, simCode, memo)
+    end
+    isempty(names) || push!(equations, (lhs, rhs, names))
   end
-  (isempty(sides) || length(sides) != length(free)) && return nothing
-  local names = collect(free)
-  local residuals = Any[]
+  for group in _parameterEquationGroups(equations)
+    local free = OrderedSet{String}(n for k in group for n in equations[k][3])
+    if length(group) != length(free)
+      @debug "[SIMCODE: solveParametricInitialEquations] coupled group left: $(length(group)) equations, $(length(free)) free parameters" free
+      continue
+    end
+    any(k -> any(side -> _readsTunableParameter(side, simCode), equations[k][1:2]), group) && continue
+    _solveParameterGroup!(simCode, Tuple{SC.Exp, SC.Exp}[equations[k][1:2] for k in group], collect(free))
+  end
+  return nothing
+end
+
+"""
+The equations of `equations` (each with the free parameters it reads) grouped by shared free parameters: each group
+can be solved on its own.
+"""
+function _parameterEquationGroups(equations::Vector{Tuple{SC.Exp, SC.Exp, OrderedSet{String}}})::Vector{Vector{Int}}
+  local root = collect(1:length(equations))
+  local find = k -> (while root[k] != k; root[k] = root[root[k]]; k = root[k]; end; k)
+  local firstReader = Dict{String, Int}()
+  for (k, eq) in enumerate(equations), n in eq[3]
+    local j = get!(firstReader, n, k)
+    root[find(k)] = find(j)
+  end
+  local groups = Vector{Int}[]
+  local groupOf = Dict{Int, Int}()
+  for k in eachindex(equations)
+    local g = get!(groupOf, find(k)) do
+      push!(groups, Int[])
+      length(groups)
+    end
+    push!(groups[g], k)
+  end
+  return groups
+end
+
+"""
+The equations `sides` solved by Newton's method for the free parameters `names`, as many as the equations; the
+parameters bound to the solution where it converges to a regular root within their min and max (an Integer one to an
+integer), left unbound otherwise.
+"""
+function _solveParameterGroup!(simCode::SC.SIM_CODE, sides::Vector{Tuple{SC.Exp, SC.Exp}}, names::Vector{String})::Nothing
+  local ht = simCode.stringToSimVarHT
+  local free = OrderedSet{String}(names)
+  local lefts = Any[]
+  local rights = Any[]
   for (lhs, rhs) in sides
     local ok = Ref(true)
     local l = _substituteBoundParameters(lhs, simCode; skipNames = free, shouldEval = ok)
     local r = _substituteBoundParameters(rhs, simCode; skipNames = free, shouldEval = ok)
     ok[] || return nothing
-    push!(residuals, :($(expToJuliaExpMTK(l, simCode)) - $(expToJuliaExpMTK(r, simCode))))
+    push!(lefts, expToJuliaExpMTK(l, simCode)); push!(rights, expToJuliaExpMTK(r, simCode))
   end
-  local residualFn = try
-    _evalInCodeGeneration(Expr(:->, Expr(:tuple, Symbol.(names)...), Expr(:vect, residuals...)))
+  local sidesFn = try
+    _evalInCodeGeneration(Expr(:->, Expr(:tuple, Symbol.(names)...),
+                               Expr(:tuple, Expr(:vect, lefts...), Expr(:vect, rights...))))
   catch err
     OMBackend._fallback(err, :coupledParametricInitResidual; expect = Union{UndefVarError, MethodError}, impact = :result)
     return nothing
   end
-  local f = x -> Float64.(Base.invokelatest(residualFn, x...))
+  local sidesAt = x -> ((l, r) = Base.invokelatest(sidesFn, x...); (Float64.(l), Float64.(r)))
+  local f = x -> ((l, r) = sidesAt(x); l .- r)
   local x = Float64[something(_startNumber(last(ht[n]), simCode), 0.0) for n in names]
   local n = length(x)
+  local jacobian = x -> begin
+    local J = Matrix{Float64}(undef, n, n)
+    for k in 1:n
+      local h = max(abs(x[k]) * 1e-7, 1e-9)
+      local xp = copy(x); xp[k] += h
+      local xm = copy(x); xm[k] -= h
+      J[:, k] = (f(xp) .- f(xm)) ./ (2h)
+    end
+    J
+  end
   local converged = false
   try
     for _ in 1:50
-      local fx = f(x)
+      local (l, r) = sidesAt(x)
+      local fx = l .- r
       all(isfinite, fx) || break
-      if maximum(abs, fx) <= 1e-10 * max(1.0, maximum(abs, x))
+      #= each equation to its own sides' scale =#
+      if all(abs.(fx) .<= 1e-10 .* max.(1.0, abs.(l) .+ abs.(r)))
         converged = true
         break
       end
-      local J = Matrix{Float64}(undef, n, n)
-      for k in 1:n
-        local h = max(abs(x[k]) * 1e-7, 1e-9)
-        local xp = copy(x); xp[k] += h
-        local xm = copy(x); xm[k] -= h
-        J[:, k] = (f(xp) .- f(xm)) ./ (2h)
+      local J = jacobian(x)
+      #= singular at the start values: the least-squares step =#
+      local step = try
+        J \ fx
+      catch err
+        err isa LinearAlgebra.SingularException || rethrow()
+        LinearAlgebra.pinv(J) * fx
       end
-      local step = J \ fx
       all(isfinite, step) || break
       x .-= step
     end
+    #= a parameter no equation determines kept its start: not a solution =#
+    converged && (converged = LinearAlgebra.rank(jacobian(x)) == n)
   catch err
     OMBackend._fallback(err, :coupledParametricInitNewton; expect = Union{UndefVarError, MethodError, LinearAlgebra.SingularException}, impact = :result)
     return nothing
   end
   converged || return nothing
-  foreach(((k, name),) -> _bindParameter!(simCode, name, SC.RCONST(x[k])), enumerate(names))
+  local values = SC.Exp[]
+  for (k, name) in enumerate(names)
+    local sv = last(ht[name])
+    local lo = _attributeNumber(sv.attributes.min, simCode)
+    local hi = _attributeNumber(sv.attributes.max, simCode)
+    if (lo !== nothing && x[k] < lo) || (hi !== nothing && x[k] > hi)
+      return nothing
+    end
+    if sv.elementType isa SC.TYPE_INTEGER
+      isapprox(x[k], round(x[k]); atol = 1e-8) || return nothing
+      push!(values, SC.ICONST(Int(round(x[k]))))
+    else
+      push!(values, SC.RCONST(x[k]))
+    end
+  end
+  foreach(((k, name),) -> _bindParameter!(simCode, name, values[k]), enumerate(names))
   @debug "[SIMCODE: solveParametricInitialEquations] solved $(n) coupled free parameters" names x
   return nothing
 end
+
+"""An attribute's value (min, max) as a number, or nothing where it is absent or not a constant."""
+_attributeNumber(e::Union{Nothing, SC.Exp}, simCode::SC.SIM_CODE)::Union{Float64, Nothing} =
+  _isEvaluableConstant(e) ? _t0Number(() -> evalConstant(e, simCode)) : nothing
 
 #= ==================================================================================== =#
 #= If-equations                                                                         =#

@@ -30,6 +30,9 @@ _eipParameters(sc::OMBackend.SimCode.SIM_CODE)::Vector{String} =
   @test x ≈ 12.0
   local (_, y::Float64) = _eipRun("EnumIndexedParameters.Dynamic", "y")
   @test isapprox(y, 2.0; atol = 1e-6)
+  #= a binding substituted into a binding that reads it twice, 16 deep: once per parameter, not 2^16 times =#
+  local (_, z::Float64) = _eipRun("EnumIndexedParameters.BindingChain", "x")
+  @test isapprox(z, 196606.0; rtol = 1e-9)
 end
 
 #= The rule's other half on the simulation code (no translation: a variable subscript reaches SimCode only where the

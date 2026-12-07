@@ -2590,6 +2590,26 @@ package ArrayPath
     SliceSumParameter dis[2](mTot = {6, 4});
   end SliceSumParameters;
 
+  model SliceInAlgorithmLoop "an algorithm of several statements with a for-statement over slices by its iterator (Buildings' window AbsorbedRadiation); w = 86.5 at 1"
+    parameter Integer n = 2;
+    parameter Real c[2, 3, n](each fixed = false);
+    Real r[2, n];
+    Real w(start = 0, fixed = true);
+  initial equation
+    for i in 1:2 loop
+      for j in 1:3 loop
+        c[i, j, 1:n] = (i + 2 * j) * {1, 10};
+      end for;
+    end for;
+  algorithm
+    r[1, 1:n] := zeros(n);
+    for i in 1:2 loop
+      r[i, 1:n] := time * c[i, 3, 1:n] + c[i, 1, 1:n];
+    end for;
+  equation
+    der(w) = r[1, 1] + r[2, 2];
+  end SliceInAlgorithmLoop;
+
   model WhenIfArrayTarget "WhenArrayTarget, the array assigned in the branches of an if: d + 1 at 0.25, doubled at 0.75"
     discrete Real d[2](start = {3, 4}, each fixed = true);
     Real x(start = 0, fixed = true);
@@ -2923,6 +2943,238 @@ package ArrayPath
     der(z) = tmax;
   end TableDrive;
 
+  model TableDriveVariable "an external object declared without parameter (Buildings' Plotters plt, FileWriter filWri): x[i] = i t^2"
+    parameter Real data[2, 2] = [0, 0; 1, 2];
+    TimeTable tableID = TimeTable("NoName", "NoName", data, 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    Real x[2](each start = 0, each fixed = true);
+  equation
+    for i in 1:2 loop
+      der(x[i]) = i * timeTableValue(tableID, 1, time, 1e60, 1e60);
+    end for;
+  end TableDriveVariable;
+
+  model TableDriveFileName "an external object whose constructor reads a String parameter, through another, bound to an impure call (Buildings' Plotters: fileName = plotConfiguration.fileName = fullPathName(...)): the table tab0 of ArrayPathTable.txt, y = t on [0, 1]; x[i] = i t^2 / 2"
+    parameter String file = Modelica.Utilities.Files.fullPathName(Modelica.Utilities.Files.loadResource("modelica://ArrayPath/ArrayPathTable.txt"));
+    parameter String fileName = file;
+    parameter Real data[2, 2] = [0, 0; 1, 2];
+    TimeTable tableID = TimeTable("tab0", fileName, data, 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    Real x[2](each start = 0, each fixed = true);
+  equation
+    for i in 1:2 loop
+      der(x[i]) = i * timeTableValue(tableID, 1, time, 1e60, 1e60);
+    end for;
+  end TableDriveFileName;
+
+  function replicate "Buildings.Utilities.Math.Functions.booleanReplicator, of a Real"
+    input Real u;
+    input Integer nout;
+    output Real y[nout];
+  algorithm
+    y := fill(u, nout);
+    annotation(Inline = true);
+  end replicate;
+
+  model DiagonalFill "elements of diagonal(v) (Buildings' AC lines, i * diagonal(ones(n) * R)) and of fill(x, n) (an inlined replicator): x[k] = z[j] = exp(-R t)"
+    parameter Real R = 2;
+    Real x[2](each start = 1, each fixed = true);
+    Real y[2];
+    Real z[3];
+  equation
+    y = x * diagonal({1.0, 1.0} * R);
+    der(x) = -y;
+    z = replicate(x[1], 3);
+  end DiagonalFill;
+
+  record MixState "Buildings.Media.Air's ThermodynamicState, its pressure and mass fractions"
+    Real p;
+    Real X[2];
+  end MixState;
+
+  function mixState "Buildings.Media.Air.setState_pTX: the last mass fraction 1 - sum(X) where X has one fewer"
+    input Real p;
+    input Real X[:];
+    output MixState state;
+  algorithm
+    state := if size(X, 1) == 2 then MixState(p = p, X = X) else MixState(p = p, X = cat(1, X, {1 - sum(X)}));
+    annotation(Inline = true);
+  end mixState;
+
+  function mixEnthalpy
+    input MixState state;
+    output Real h;
+  algorithm
+    h := 1000 * state.X[1] + 2000 * state.X[2];
+    annotation(Inline = true);
+  end mixEnthalpy;
+
+  model SumOfElements "sum() of an array expression, xi .+ {d}, from inlined medium functions (Buildings' humidifiers' Xi_instream + fill(dXiAct, nXi)): h = 1000 (xi + d) + 2000 (1 - xi - d), 1989 at t = 1"
+    Real xi[1];
+    Real d;
+    Real h;
+    Real x(start = 1, fixed = true);
+  equation
+    xi = {0.01 * time};
+    d = 0.001;
+    h = mixEnthalpy(mixState(1e5, xi + fill(d, 1)));
+    der(x) = -h * x / 2000;
+  end SumOfElements;
+
+  model VectorPick "elements of selections u[{1, 3}] and u[2:3] (Buildings' CDL vector filters, u[mskId]): x = {exp(-t), exp(-3 t)}, v = {exp(-2 t), exp(-3 t)}"
+    parameter Boolean msk[3] = {true, false, true};
+    parameter Integer idx[2] = Modelica.Math.BooleanVectors.index(msk);
+    Real u[3] = {1.0, 2.0, 3.0};
+    Real y[2];
+    Real w[2];
+    Real x[2](each start = 1.0, each fixed = true);
+    Real v[2](each start = 1.0, each fixed = true);
+  equation
+    y = u[idx];
+    w = u[2:3];
+    der(x) = -y .* x;
+    der(v) = -w .* v;
+  end VectorPick;
+
+  model SampledTransition "a state graph whose rolled transitions fire on a sample() and on a time step (Buildings' Battery): the lifted cluster assigns enableFire[2] alone; x = 0.2 (on from 0.1 to 0.3)"
+    Modelica.StateGraph.InitialStep off(nIn = 1, nOut = 1);
+    Modelica.StateGraph.TransitionWithSignal toOn;
+    Modelica.StateGraph.Step on(nIn = 1, nOut = 1);
+    Modelica.StateGraph.TransitionWithSignal toOff;
+    inner Modelica.StateGraph.StateGraphRoot stateGraphRoot;
+    Modelica.Blocks.Sources.SampleTrigger c1(period = 1.0, startTime = 0.1);
+    Modelica.Blocks.Sources.BooleanStep c2(startTime = 0.3);
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = if on.active then 1.0 else 0.0;
+    connect(c1.y, toOn.condition);
+    connect(c2.y, toOff.condition);
+    connect(off.outPort[1], toOn.inPort);
+    connect(toOn.outPort, on.inPort[1]);
+    connect(on.outPort[1], toOff.inPort);
+    connect(toOff.outPort, off.inPort[1]);
+  end SampledTransition;
+
+  model StepArray "an array of state graph steps, `initial equation active = false` per element (Buildings' DHC StageIndex): pre(newActive[k]) = false; x = 0.2 (s[2] active from 0.4 to 0.6)"
+    Modelica.StateGraph.InitialStep s0(nIn = 1, nOut = 1);
+    Modelica.StateGraph.Step s[2](each nIn = 1, each nOut = 1);
+    Modelica.StateGraph.Transition t[3](each enableTimer = true, each waitTime = 0.2);
+    inner Modelica.StateGraph.StateGraphRoot stateGraphRoot;
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = if s[2].active then 1.0 else 0.0;
+    connect(s0.outPort[1], t[1].inPort);
+    connect(t[1].outPort, s[1].inPort[1]);
+    connect(s[1].outPort[1], t[2].inPort);
+    connect(t[2].outPort, s[2].inPort[1]);
+    connect(s[2].outPort[1], t[3].inPort);
+    connect(t[3].outPort, s0.inPort[1]);
+  end StepArray;
+
+  model StringMask "an array parameter of String comparisons (Buildings' trace substance sensors, s = {if Strings.isEqual(names[i], substanceName) then 1 else 0 for i in 1:nC}): its value at the translation; x = {1, exp(-t)}"
+    parameter String names[2] = {"A", "B"};
+    parameter String pick = "b";
+    parameter Real s[2] = {if Modelica.Utilities.Strings.isEqual(names[i], pick, false) then 1 else 0 for i in 1:2};
+    Real x[2](each start = 1.0, each fixed = true);
+  equation
+    der(x) = -s .* x;
+  end StringMask;
+
+  function StringPathOf "the absolute path of a file name"
+    input String name;
+    output String path;
+  algorithm
+    path := Modelica.Utilities.Files.loadResource(name);
+  end StringPathOf;
+
+  impure function StringPathFound "1 for a path that is not empty, else 0 (impure as Buildings' getLongitudeTMY3: the frontend does not evaluate it)"
+    input String path;
+    output Real y;
+  algorithm
+    y := if Modelica.Utilities.Strings.length(path) > 0 then 1.0 else 0.0;
+  end StringPathFound;
+
+  model StringPathPart "a Real parameter computed by a function of a String parameter that a function the frontend does not evaluate computes (Buildings' lon = getLongitudeTMY3(absFilNam), absFilNam = getAbsolutePath(filNam))"
+    parameter String filNam = "";
+    parameter Real c = 1.0;
+    parameter Real found = StringPathFound(absFilNam) annotation(Evaluate = true);
+    Real x(start = 1.0, fixed = true);
+  protected
+    final parameter String absFilNam = StringPathOf(filNam);
+  equation
+    der(x) = -c * found * x;
+  end StringPathPart;
+
+  model StringPath "rolled StringPathPart components; x = {exp(-0.5 t), exp(-0.7 t)}"
+    StringPathPart a(c = 0.5, filNam = Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Utilities/Examples_readRealParameters.txt"));
+    StringPathPart b(c = 0.7, filNam = Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Utilities/Examples_readRealParameters.txt"));
+  end StringPath;
+
+  model StringPathScalar "one StringPathPart: its absFilNam a scalar String parameter computed by a function; x = exp(-0.5 t)"
+    extends StringPathPart(c = 0.5, filNam = Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Utilities/Examples_readRealParameters.txt"));
+  end StringPathScalar;
+
+  function StringOfNumber "the text of a number"
+    input Real x;
+    output String s;
+  algorithm
+    s := String(x);
+  end StringOfNumber;
+
+  impure function NumberOfString "the length of a text (impure: the frontend does not evaluate it)"
+    input String s;
+    output Real y;
+  algorithm
+    y := Modelica.Utilities.Strings.length(s);
+  end NumberOfString;
+
+  impure function TwelveAndAHalf "12.5 (impure: computed at the start)"
+    output Real y;
+  algorithm
+    y := 12.5;
+  end TwelveAndAHalf;
+
+  model StringOfParameter "a String parameter computed from a Real parameter the start gives, read by the initial equation of a parameter and by a binding: c = d = 4 (the length of \"12.5\"), der(x) = -x"
+    parameter Real k = TwelveAndAHalf();
+    parameter String s = StringOfNumber(k);
+    parameter Real c(fixed = false);
+    parameter Real d = NumberOfString(s);
+    Real x(start = 1.0, fixed = true);
+  initial equation
+    c = NumberOfString(s);
+  equation
+    der(x) = -(c + d) / 8 * x;
+  end StringOfParameter;
+
+  model ChangeOfElement "an algorithm summing u[i] over a loop of its own i (Buildings' TrueArrayConditional): its trigger change(u[i]), an Integer expression of i's last value; y = u[1] + u[2], 3 then 5"
+    Integer u[2];
+    Integer i;
+    Integer y;
+    Real x(start = 0.0, fixed = true);
+  equation
+    u[1] = if time < 0.5 then 1 else 3;
+    u[2] = 2;
+    der(x) = y;
+  algorithm
+    y := 0;
+    i := 1;
+    while i <= 2 loop
+      y := y + u[i];
+      i := i + 1;
+    end while;
+  end ChangeOfElement;
+
+  model InitialReductionFor "a top-level initial for-equation with a reduction over its iterator (Buildings' SingleLayer); T(0) = {0, 1, 3}, T = T(0) exp(-t)"
+    parameter Integer n = 3;
+    parameter Real R[n] = {1.0, 2.0, 3.0};
+    Real T[n];
+  initial equation
+    T[1] = 0.0;
+    for i in 2:n loop
+      T[i] = sum(R[k] for k in 1:(i - 1));
+    end for;
+  equation
+    der(T) = -T;
+  end InitialReductionFor;
+
   model TableFreeParameters "free parameters from calls on an array of external tables, and bindings reading them: PInt = {4, 4}, k = 200 / sqrt(6000)"
     parameter TimeTable tab[2] = {TimeTable("NoName", "NoName", [0, 0; 1, 8], 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0) for i in 1:2};
     parameter Real tq = 0.5;
@@ -3141,6 +3393,29 @@ package ArrayPath
       der(x[i]) = i * y;
     end for;
   end TableSegments;
+
+  model DelayedMovingAverage "a moving average by delay() over a window shorter than the solver's steps (Buildings CDL MovingAverage, delta = 300 s over a day): mu = t^3 / 3, y = (mu - delay(mu, 0.1)) / 0.1 = (t^3 - (t - 0.1)^3) / 0.3; y = 99.003 at 10"
+    parameter Real delta = 0.1;
+    Real mu(start = 0, fixed = true);
+    Real y;
+  equation
+    der(mu) = time ^ 2;
+    y = (mu - delay(mu, delta)) / delta;
+  end DelayedMovingAverage;
+
+  model TableStartFromTime "a table whose start time is a parameter with fixed = false that the start time gives (Buildings CDL TimeTable: t0 = integer(time / period) * period, the CombiTimeTable's startTime = shiftTime = t0): linear from 0 to 1 over [t0, t0 + 1] and beyond, y = time - t0; started at 0, x = 0.5 at 1; at 3, t0 = 2 and x = 1.5 at 4"
+    parameter Real period = 2;
+    parameter Real t0(fixed = false);
+    parameter Real startTime = t0;
+    parameter TimeTable tableID = TimeTable("NoName", "NoName", [0, 0; 1, 1], startTime, {2}, 1, 2, startTime, 3, false, ",", 0);
+    Real y;
+    Real x(start = 0, fixed = true);
+  initial equation
+    t0 = integer(time / period) * period;
+  equation
+    y = timeTableValue(tableID, 1, time, 1e60, 1e60);
+    der(x) = y;
+  end TableStartFromTime;
 
   function differences "two outputs, the first an array (MSL Machines' ToSpacePhasor)"
     input Real x[3];
@@ -3853,4 +4128,271 @@ package ArrayPath
     p = if time > 0.5 then f(a) else f(2 * a);
     der(x) = -(p.V[2] + p.k) / 5 * x;
   end RecordCallField;
+  model SplitElements "an array of cells whose elements differ in size (z[m], m = 1, 2: Buildings' conExtWin, its layers): the frontend declares the cells' arrays element by element, c.u[1,1], c.u[1,2], ..., and the connection reads c.u[j,$i1]; c[j].x[i] = u/k (1 - exp(-k t)), k = i, u = j"
+    connector In = input Real;
+    connector Out = output Real;
+    model Cell
+      parameter Integer m;
+      In u[2];
+      Real x[2](each start = 0, each fixed = true);
+      Real z[m](each start = 1, each fixed = true);
+    equation
+      for i in 1:2 loop
+        der(x[i]) = -i * x[i] + u[i];
+      end for;
+      der(z) = -z;
+    end Cell;
+    model Source
+      parameter Real v;
+      Out y[2];
+    equation
+      y = {v, v};
+    end Source;
+    Cell c[2](m = {1, 2});
+    Source src[2](v = {1, 2});
+  equation
+    connect(src.y, c.u);
+  end SplitElements;
+  model ComparisonTrigger "a hysteresis' output as an Integer compared to a threshold (CDL Hysteresis, BooleanToInteger, IntegerGreaterThreshold): the lifted cluster's trigger is the change of a comparison without a crossing of its own, (if ... then 1 else 0) > t; y is true from u > 0.6 (t = 0.0541) to u < 0.4 (t = 0.5541), z = 0.5 at t = 1"
+    parameter Integer t = 0;
+    Real u = 0.5 + 0.3 * sin(2 * 3.141592653589793 * time);
+    Boolean y(start = false, fixed = true);
+    Integer i;
+    Boolean g;
+    Real z(start = 0, fixed = true);
+  equation
+    y = not pre(y) and u > 0.6 or pre(y) and u >= 0.4;
+    i = if y then 1 else 0;
+    g = i > t;
+    der(z) = if g then 1 else 0;
+  end ComparisonTrigger;
+  model WhenEquationReadsTarget "a when-equation reading the variable it assigns, c = mod(c + 1, 24) (OMJL's VariablePowerSource; omc: Failed to solve equation): declined, the scalar route takes c as pre(c); c = 3 at t = 2.5"
+    discrete Real c(start = 0, fixed = true);
+  equation
+    when sample(0.0, 1.0) then
+      c = mod(c + 1, 24);
+    end when;
+  end WhenEquationReadsTarget;
+  model WhenEquationReadsTargetInIf "a when-equation's if-equation, one branch assigning c, the other reading it: the loop of WhenEquationReadsTarget, declined; c = 0, 1, 0 at t = 0, 1, 2 (b alternates)"
+    discrete Real c(start = 0, fixed = true);
+    Boolean b(start = true, fixed = true);
+  equation
+    when sample(0.0, 1.0) then
+      b = not pre(b);
+      if pre(b) then
+        c = 0;
+      else
+        c = c + 1;
+      end if;
+    end when;
+  end WhenEquationReadsTargetInIf;
+  model WhenAlgorithmReadsTarget "the algorithm form of WhenEquationReadsTarget, c := mod(c + 1, 24): c from pre(c) (MLS 11.1.2), on the array path; c = 3 at t = 2.5"
+    discrete Real c(start = 0, fixed = true);
+  algorithm
+    when sample(0.0, 1.0) then
+      c := mod(c + 1, 24);
+    end when;
+  end WhenAlgorithmReadsTarget;
+  model WhenEquationReadsTargetElement "x[1] = pre(x[1]); x[2] = x[2] + 1 in a when-equation: the loop of WhenEquationReadsTarget in x[2] (x[1]'s assignment does not start x[2]), declined; x = {0, 3} at t = 2.5"
+    discrete Real x[2](each start = 0, each fixed = true);
+  equation
+    when sample(0.0, 1.0) then
+      x[1] = pre(x[1]);
+      x[2] = x[2] + 1;
+    end when;
+  end WhenEquationReadsTargetElement;
+  model WhenEquationReadsTargetRolled "WhenEquationReadsTargetElement in a for-equation, x[2*i-1] = pre(x[2*i-1]); x[2*i] = x[2*i] + 1: the start of another element through the iterator does not start x[2*i], declined; x[2] = x[4] = 3 at t = 2.5"
+    parameter Integer n = 2;
+    discrete Real x[2 * n](each start = 0, each fixed = true);
+  equation
+    for i in 1:n loop
+      when sample(0.0, 1.0) then
+        x[2 * i - 1] = pre(x[2 * i - 1]);
+        x[2 * i] = x[2 * i] + 1;
+      end when;
+    end for;
+  end WhenEquationReadsTargetRolled;
+  model WhenEquationTupleReadsTarget "(s, y) = step(s) in a when-equation: the loop of WhenEquationReadsTarget through the call's temporary, declined"
+    function step
+      input Integer s;
+      output Integer next;
+      output Real y;
+    algorithm
+      next := s + 1;
+      y := 10 * s;
+    end step;
+    Integer s(start = 0, fixed = true);
+    discrete Real y(start = -1, fixed = true);
+  equation
+    when sample(0.0, 1.0) then
+      (s, y) = step(s);
+    end when;
+  end WhenEquationTupleReadsTarget;
+  model WhenAlgorithmReadsTargetElement "x[k] := x[k] + 1 in a when algorithm, k discrete: each element starts from pre() (MLS 11.1.2), on the array path; x = {2, 1} at t = 2.5 (k = 1, 2, 1)"
+    discrete Real x[2](each start = 0, each fixed = true);
+    Integer k(start = 2, fixed = true);
+  algorithm
+    when sample(0.0, 1.0) then
+      k := 3 - pre(k);
+      x[k] := x[k] + 1;
+    end when;
+  end WhenAlgorithmReadsTargetElement;
+  model WhenAlgorithmShiftsArray "buf := cat(1, {time + 1}, buf[1:2]) in a when algorithm: buf from pre(buf) (MLS 11.1.2), on the array path; buf = {3, 2, 1} at t = 2.5"
+    discrete Real buf[3](each start = 0, each fixed = true);
+  algorithm
+    when sample(0.0, 1.0) then
+      buf := cat(1, {time + 1}, buf[1:2]);
+    end when;
+  end WhenAlgorithmShiftsArray;
+  model InitialSampleTick "a lifted cluster with sample() (CDL SampleTrigger and an And): its initial arm reads sample() false, the tick at the start comes after the initialization (omc): n = 1, 2, 3 at t = 0, 0.25, 0.5"
+    parameter Real period = 0.25;
+    parameter Real t0(fixed = false);
+    Real u = 1 - time;
+    Boolean g = u > 0.3;
+    Boolean s = sample(t0, period);
+    Boolean a = g and s;
+    Integer n(start = 0, fixed = true);
+  initial equation
+    t0 = integer(time / period) * period;
+  equation
+    when a then
+      n = pre(n) + 1;
+    end when;
+  end InitialSampleTick;
+  model InitialTupleDiscrete "discrete variables a when-equation assigns, given their start by a tuple initial equation of a call (Buildings' OccupancySchedule, `(tOcc, tNonOcc, occupied, tNext) = getOutput(time, ...)`): tNext = 0.3, then 0.6, 0.9, 1.2 at its events; n = 3, tHalf = 1.35 at t = 1"
+    function next
+      input Real t;
+      input Real p;
+      output Real a;
+      output Real b;
+    algorithm
+      a := (integer(t / p) + 1) * p;
+      b := a + p / 2;
+    end next;
+    parameter Real p = 0.3;
+    discrete Real tNext;
+    discrete Real tHalf;
+    Integer n(start = 0, fixed = true);
+  initial equation
+    (tNext, tHalf) = next(time, p);
+  equation
+    when time >= pre(tNext) then
+      (tNext, tHalf) = next(time, p);
+      n = pre(n) + 1;
+    end when;
+  end InitialTupleDiscrete;
+  model SplitDeadBranch "a for-equation reading an array declared element by element (SplitElements' cells) in a branch not taken at an iterator value, c[1].x[i - 1] at i = 1: w[1] = 0, w[2] = c[1].x[1] = 1 - exp(-t)"
+    model Cell
+      parameter Integer m;
+      Real x[2](each start = 0, each fixed = true);
+      Real z[m](each start = 1, each fixed = true);
+    equation
+      for i in 1:2 loop
+        der(x[i]) = -i * x[i] + 1;
+      end for;
+      der(z) = -z;
+    end Cell;
+    Cell c[2](m = {1, 2});
+    Real w[2];
+  equation
+    for i in 1:2 loop
+      w[i] = if i == 1 then 0 else c[1].x[i - 1];
+    end for;
+  end SplitDeadBranch;
+  model SplitInitialAssign "a top-level initial for-equation assigning a discrete array declared element by element (SplitElements' cells): c[1].d = {1, 2} at the start, +1 at t = 0.5"
+    model Cell
+      parameter Integer m;
+      discrete Real d[2];
+      Real z[m](each start = 1, each fixed = true);
+    equation
+      der(z) = -z;
+      when time > 0.5 then
+        d = pre(d) + {1, 1};
+      end when;
+    end Cell;
+    Cell c[2](m = {1, 2});
+  initial equation
+    for i in 1:2 loop
+      c[1].d[i] = i;
+      c[2].d[i] = 0;
+    end for;
+  end SplitInitialAssign;
+  model WholeParameterBinding "a parameter array bound to another as a whole, b = a, where a has no value at the translation (a function the evaluation does not take, a slice assignment; Buildings' window radiation data): both computed at the start; c[j].x = b[1] + b[2] = 3 j at t = 1, c[j].v = a[1] = j"
+    function f
+      input Real k;
+      output Real y[2];
+    protected
+      Real m[2, 1];
+    algorithm
+      m[:, 1] := {k, 2 * k};
+      y := m[:, 1];
+    end f;
+    model C
+      parameter Real k;
+      parameter Real a[2] = f(k);
+      parameter Real b[2] = a;
+      Real x(start = 0, fixed = true);
+      Real v = a[1];
+    equation
+      der(x) = b[1] + b[2];
+    end C;
+    C c[3](k = {1, 2, 3});
+  end WholeParameterBinding;
+  model InlinedIntegerNoEvent "a function's integer(x), inlined into an equation: no event and no crossing function (a function's body generates no events; Buildings' smoothInterpolation, 525 crossing functions of a window's angle tables): v = 2.5 at x = 2.5"
+    function interp
+      input Real y[:];
+      input Real x;
+      output Real v;
+    protected
+      Integer k;
+    algorithm
+      k := integer(x);
+      v := y[k] + (x - k) * (y[k + 1] - y[k]);
+    end interp;
+    Real x(start = 1, fixed = true);
+    Real v;
+  equation
+    der(x) = 1;
+    v = interp({0, 1, 4, 9}, x);
+  end InlinedIntegerNoEvent;
+  model InlinedArgumentEvent "an inlined function without events of its own, called with floor(time): the argument keeps its events (MLS 3.8.4), two crossing functions; x = 0 + 1 + 0.5 * 2 = 2 at t = 2.5"
+    function twice
+      input Real u;
+      output Real y;
+    algorithm
+      y := 2 * u;
+    end twice;
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = twice(floor(time)) / 2;
+  end InlinedArgumentEvent;
+
+  model FreeArrayRecurrence "initial equations of a parameter array with fixed = false that read its earlier elements (a radial grid), rC's before r's; s from a while-loop (its algorithm runs after the initial system, and r[3:6] and rC[2:5] with it): r = {1, 2, 3, 5, 9, 17}, rC = {1.5, 2.5, 4, 7, 13}, der(x[i]) = -x[i] / rC[i]"
+    parameter Integer n = 5;
+    parameter Real ra = 1;
+    parameter Real rb = 17;
+    parameter Real g = 2;
+    parameter Real s(fixed = false);
+    parameter Real r[n + 1](each fixed = false);
+    parameter Real rC[n](each fixed = false);
+    Real x[n](each start = 1, each fixed = true);
+  initial algorithm
+    s := 1;
+    while s < (g ^ (n - 1) - 1) / (g - 1) - 0.5 loop
+      s := g * s + 1;
+    end while;
+  initial equation
+    for i in 1:n loop
+      rC[i] = (r[i] + r[i + 1]) / 2;
+    end for;
+    r[1] = ra;
+    r[2] = ra + 1;
+    for i in 3:n + 1 loop
+      r[i] = r[i - 1] + (rb - r[2]) / s * g ^ (i - 3);
+    end for;
+  equation
+    for i in 1:n loop
+      der(x[i]) = -x[i] / rC[i];
+    end for;
+  end FreeArrayRecurrence;
 end ArrayPath;

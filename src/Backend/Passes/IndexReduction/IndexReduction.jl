@@ -85,7 +85,7 @@ import ..OMJLIR
 import ..builtinCall
 import ..substituteIterators, ..subscriptWithIterators, ..foldSubscripts, ..expressionLargerThan, ..nodesUpTo, ..foldInteger, ..mapRoots, ..rowMajor,
        ..unsubscriptedName, ..variableNameOf, ..allSubscripts, ..recordEquations, ..constantRecord,
-       ..bodyRecordEquations
+       ..bodyRecordEquations, ..EVENT_FUNCTIONS
 import ...envSwitch
 import DataStructures
 import ...LowerUtil: assignedCrefs
@@ -114,5 +114,6 @@ include("arraySolve.jl")
 include("arraySets.jl")
 include("arrayAliases.jl")
 include("explain.jl")
+include("inverseSolve.jl")
 
 end # IndexReduction

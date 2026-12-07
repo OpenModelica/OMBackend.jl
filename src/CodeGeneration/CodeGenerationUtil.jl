@@ -351,12 +351,17 @@ end
 cleared where it reads a variable, a parameter without a binding (a free one an initial
 equation determines), a name the table does not have, a cyclic binding. With `keepTunable`, a
 tunable parameter (withTunableParameters) stays a reference, read at run time.
+
+Each parameter is resolved once per call (`memo`); a constant binding read a second time is
+evaluated to its literal, so a chain of parameters each reading the previous ones several times
+stays linear (_constantLiteral).
 """
 function _substituteBoundParameters(@nospecialize(exp::SC.Exp), simCode::SC.SIM_CODE;
                                     skipNames::OrderedSet{String} = OrderedSet{String}(),
                                     shouldEval::Base.RefValue{Bool} = Ref(true),
                                     seen::OrderedSet{String} = OrderedSet{String}(),
-                                    keepTunable::Bool = false)::SC.Exp
+                                    keepTunable::Bool = false,
+                                    memo::Dict{String, Tuple{SC.Exp, Bool, Bool}} = Dict{String, Tuple{SC.Exp, Bool, Bool}}())::SC.Exp
   local replace = (@nospecialize(e::SC.Exp)) -> begin
     e isa SC.EXP_CREF || return e
     local key = SC.crefName(e.cref)
@@ -376,13 +381,61 @@ function _substituteBoundParameters(@nospecialize(exp::SC.Exp), simCode::SC.SIM_
       shouldEval[] = false
       return e
     end
+    #= (resolved, constant, a literal) =#
+    local hit = get(memo, key, nothing)
+    if hit !== nothing
+      local (prior, constant, literal) = hit
+      constant || (shouldEval[] = false)
+      constant && !literal || return prior
+      local value = something(_constantLiteral(prior, simCode), prior)
+      memo[key] = (value, true, true)
+      return value
+    end
     push!(seen, key)
-    local resolved = _substituteBoundParameters(bindExp, simCode; skipNames, shouldEval, seen, keepTunable)
+    local ok = Ref(true)
+    local resolved = _substituteBoundParameters(bindExp, simCode; skipNames, shouldEval = ok, seen, keepTunable, memo)
     delete!(seen, key)
+    ok[] || (shouldEval[] = false)
+    memo[key] = (resolved, ok[], _isLiteralExp(resolved))
     return resolved
   end
   return SC.mapExp(replace, exp)
 end
+
+"""
+The literal of the constant expression `e` evaluated (expToJuliaExpMTK): a Boolean, an
+integer, a finite real or an array of them; `nothing` for another value or a failed evaluation.
+"""
+function _constantLiteral(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE)::Union{Nothing, SC.Exp}
+  #= the lowering is MTK_CodeGenerationUtil's, a module that uses this one =#
+  local mtk::Module = getfield(parentmodule(@__MODULE__), :MTK_CodeGenerationUtil)
+  local value = try
+    mtk._evalInCodeGeneration(mtk.expToJuliaExpMTK(e, simCode))
+  catch err
+    OMBackend._fallback(err, :constantLiteral; expect = Union{UndefVarError, MethodError})
+    return nothing
+  end
+  _isLiteralValue(value) && return SC.constantOf(value)
+  if value isa AbstractArray && !isempty(value) && all(_isLiteralValue, value)
+    #= row-major, as constantExp takes them =#
+    local vals = Any[x for x in vec(permutedims(value, ndims(value):-1:1))]
+    return SC.constantExp(vals, collect(Int, size(value)))
+  end
+  return nothing
+end
+
+"""
+A literal: a constant, its negation, an array of them.
+"""
+function _isLiteralExp(e::SC.Exp)::Bool
+  e isa SC.ScalarLiteral && return true
+  e isa SC.UNARY && return _isLiteralExp(e.exp)
+  e isa SC.ARRAY_EXP && return all(_isLiteralExp, e.elements)
+  return false
+end
+
+"A value a literal holds: a Boolean, an integer, a finite real."
+_isLiteralValue(@nospecialize(x))::Bool = x isa Union{Bool, Integer} || (x isa Real && isfinite(x))
 
 """
     equationSides(eq) -> Tuple{Exp, Exp}

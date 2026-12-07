@@ -54,4 +54,16 @@ import OMFrontend
     @test isempty(sc.ifEquations)
     @test isempty(sc.irreducibleVariables)
   end
+
+  #= A branch's equation that calls a function read the unknowns the branch defines: after the event at 0.5, q's
+     value before the re-solve (0), and positiveLog(0) failed. The branch's own definitions go into its calls
+     (_branchDefinitionsInCalls). w(1) = integral of log(1 + t) on [0.5, 1]. =#
+  @testset "an if-equation switched by an event" begin
+    local file = joinpath(@__DIR__, "Models", "LazyBranches.mo")
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("LazyBranches.TimeCondition", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+    OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+    local sol = OMBackend.simulate(OMBackend.canonicalName("LazyBranches.TimeCondition"); tspan = (0.0, 1.0), reltol = 1.0e-8)
+    @test OMBackend.variableValues(sol, "y")[end] ≈ log(2.0) rtol = 1.0e-6
+    @test OMBackend.variableValues(sol, "w")[end] ≈ 0.278096698957644 rtol = 1.0e-6
+  end
 end

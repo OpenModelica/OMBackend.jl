@@ -1954,7 +1954,7 @@ function _createWhenStatementsMTK(statements::Vector{SC.Statement}, simCode::SC.
       #= The lowering encodes and/or/not arithmetically: a number, not a Bool. =#
       push!(res, quote
               local _holds = $(expToJuliaExpMTK(wStmt.condition, simCode))
-              if !(_holds isa Bool ? _holds : _holds != 0)
+              if !OMBackend.CodeGeneration.boolValue(_holds)
                 $(violated)
               end
             end)
@@ -1982,7 +1982,7 @@ end
 """
 A condition in a when body as a Julia Bool: and, or and not by short circuit (the arithmetic lowering evaluates both
 operands: `not (d < 0) and sqrt(d) > 0` took the square root of a negative d), another by its value, a number being true
-where it is not zero.
+above 1/2 (`boolValue`).
 """
 function _whenConditionMTK(@nospecialize(c::SC.Exp), simCode::SC.SIM_CODE)::Expr
   if c isa SC.LBINARY
@@ -1992,7 +1992,7 @@ function _whenConditionMTK(@nospecialize(c::SC.Exp), simCode::SC.SIM_CODE)::Expr
   elseif c isa SC.LUNARY
     return :(!$(_whenConditionMTK(c.exp, simCode)))
   end
-  return :(let _c = $(expToJuliaExpMTK(c, simCode)); _c isa Bool ? _c : _c != 0 end)
+  return :(OMBackend.CodeGeneration.boolValue($(expToJuliaExpMTK(c, simCode))))
 end
 
 """

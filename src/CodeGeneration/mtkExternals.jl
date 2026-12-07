@@ -49,6 +49,30 @@ exists (evalGeneratedFunctions!). registerModelFunctions! reads it.
 const MODELICA_FUNCTION_OWNERS = Dict{Symbol, Module}()
 
 """
+The size of an array function's output as a function of its arguments, for an output sized by its inputs
+(`output Real y[n, 2]`): a call with symbolic arguments takes it where the size is known (`_outputSizeAt`).
+"""
+const MODELICA_OUTPUT_SIZES = Dict{Symbol, Function}()
+
+"Register (or, `nothing`, remove) the output size function of `name`."
+_setOutputSize!(name::Symbol, f::Function) = (MODELICA_OUTPUT_SIZES[name] = f; nothing)
+_setOutputSize!(name::Symbol, ::Nothing) = (delete!(MODELICA_OUTPUT_SIZES, name); nothing)
+
+"The size of the output of `funcName` called with `args`, or () where it is not known as integers."
+function _outputSizeAt(funcName::Symbol, args::Vector{Any})::Tuple{Vararg{Int}}
+  local f = get(MODELICA_OUTPUT_SIZES, funcName, nothing)
+  f === nothing && return ()
+  local d = try
+    Base.invokelatest(f, Any[unwrapForSymbolic(a) for a in args]...)
+  catch err
+    #= a size the symbolic arguments do not give (a condition on one: a TypeError) =#
+    OMBackend._fallback(err, :outputSizeAt; expect = Union{_EAGER_SYMBOLIC_FAILURE, TypeError, BoundsError, ArgumentError})
+    return ()
+  end
+  return d isa Tuple && all(x -> x isa Integer && x > 0, d) ? Tuple(Int(x) for x in d) : ()
+end
+
+"""
 A model module's Modelica functions by the module's name: the functions' names and the code that
 registers them, the code its module has (ODE_MODE_MTK_PROGRAM_GENERATION). registerModelFunctions!
 reads it.
@@ -304,6 +328,24 @@ function _externalObjectRef(name::Symbol, @nospecialize(value), destructor::Symb
     push!(get!(Vector{ExternalObjectHandle}, EXTERNAL_OBJECTS, model), handle)
   end
   return ExternalObjectRef(name, value, handle)
+end
+
+"""
+    _replacedExternalObject(old, name, value, destructor, model)
+
+`value` as `_externalObjectRef` makes it, in place of the object `old` of `model`, which is freed (a model's object
+made at each start, made again from other parameter values: `ArrayPreserveDE._startObject!`).
+"""
+function _replacedExternalObject(@nospecialize(old), name::Symbol, @nospecialize(value), destructor::Symbol, model::String)
+  local new = _externalObjectRef(name, value, destructor, model)
+  if old isa ExternalObjectRef
+    lock(EXTERNAL_OBJECTS_LOCK) do
+      local handles = get(EXTERNAL_OBJECTS, model, nothing)
+      handles === nothing || filter!(h -> h !== old.handle, handles)
+    end
+    _freeExternalObject!(old.handle)
+  end
+  return new
 end
 
 """
@@ -751,14 +793,25 @@ built from them as the extractor builds them (a vector literal, a matrix reshape
   for shape in shapes
     local n = prod(shape; init = 1)
     local elements = Expr(:vect, Any[:(flat[$k]) for k in offset:offset + n - 1]...)
-    push!(exprs, shape == () ? :(flat[$offset]) : length(shape) == 1 ? elements : :(reshape($elements, $(shape[1]), $(shape[2]))))
+    push!(exprs, shape == () ? :(flat[$offset]) : length(shape) == 1 ? elements : :(reshape($elements, $(shape...))))
     offset += n
   end
   return Expr(:tuple, exprs...)
 end
 
-"An element of a function's whole result, as getOrCreateElemFunc's extractor reads it."
-_pickElement(result, i::Int) = result[i]
+"""
+An element of a function's whole result, as getOrCreateElemFunc's extractor reads it; `i` a linear index (column-major,
+also for a result of nested vectors).
+"""
+_pickElement(result, i::Int) = _linearNested(result, i)
+
+"The element at the column-major linear index `i` of nested vectors (the first index the fastest), or of an array."
+function _linearNested(r::AbstractVector, i::Int)
+  (isempty(r) || !(first(r) isa AbstractVector)) && return r[i]
+  local n::Int = length(r)
+  return _linearNested(r[(i - 1) % n + 1], (i - 1) ÷ n + 1)
+end
+_linearNested(r, i::Int) = r[i]
 function _pickElement(result, i::Int, j::Int)
   local row = result[i]
   return row isa AbstractVector ? row[j] : result[i, j]
@@ -962,7 +1015,7 @@ function getOrCreateElemFunc(funcName::Symbol, indices::Union{Tuple{Int}, Tuple{
     body = Expr(:->, Expr(:tuple, argNames...), Expr(:block,
       :(impl = MODELICA_FUNCTION_IMPLS[$fnQuote]),
       :(result = $implCall),
-      :(return result[$idx])
+      :(return _pickElement(result, $idx))
     ))
   else
     local i = indices[1]
@@ -984,31 +1037,40 @@ function getOrCreateElemFunc(funcName::Symbol, indices::Union{Tuple{Int}, Tuple{
   return f
 end
 
+"The lengths of nested vectors' levels, the first element's at each level."
+function _nestedDims(a::AbstractVector)::Tuple
+  local dims = Int[]
+  local x = a
+  while x isa AbstractVector && !isempty(x)
+    push!(dims, length(x))
+    x = first(x)
+  end
+  return Tuple(dims)
+end
+
 """
 Flatten array arguments into individual scalar elements.
 Returns (flatArgs, shapes) where shapes is a tuple of () for scalars,
-(n,) for vectors, or (n,m) for matrices. The flat element extractors
-use shapes to reassemble arrays before calling the real implementation.
+(n,) for vectors, or the size of an array of two or more dimensions (its
+elements in column-major order). The flat element extractors use shapes to
+reassemble arrays before calling the real implementation.
 """
 function _flattenSymArgs(uwArgs::Vector{Any})
   flatArgs = Any[]
   shapes = Tuple[]
   for a in uwArgs
-    if a isa AbstractMatrix
+    if a isa AbstractArray && ndims(a) >= 2
       push!(shapes, size(a))
       for el in vec(a)
         push!(flatArgs, el)
       end
     elseif a isa AbstractVector && !isempty(a) && first(a) isa AbstractVector
-      #= Nested vector: Modelica matrix stored as Vector{Vector{T}}.
-         Flatten to individual scalar elements, record as 2D shape. =#
-      local nrows = length(a)
-      local ncols = length(first(a))
-      push!(shapes, (nrows, ncols))
-      for row in a
-        for el in row
-          push!(flatArgs, el)
-        end
+      #= Nested vectors: a Modelica array stored as Vector{Vector{...}}. Its elements in column-major order, as the
+         extractors reshape them (a row-major order transposed a matrix that is not square). =#
+      local dims = _nestedDims(a)
+      push!(shapes, dims)
+      for I in CartesianIndices(dims)
+        push!(flatArgs, foldl((x, i) -> x[i], Tuple(I); init = a))
       end
     elseif a isa AbstractVector
       push!(shapes, (length(a),))
@@ -1053,9 +1115,9 @@ function _getOrCreateFlatElemFunc(funcName::Symbol, indices::Union{Tuple{Int}, T
       local n = shape[1]
       push!(stmts, :($orig = [$(flatArgNames[offset:offset+n-1]...)]))
       offset += n
-    elseif length(shape) == 2
-      local total = shape[1] * shape[2]
-      push!(stmts, :($orig = reshape([$(flatArgNames[offset:offset+total-1]...)], $(shape[1]), $(shape[2]))))
+    else
+      local total = prod(shape)
+      push!(stmts, :($orig = reshape([$(flatArgNames[offset:offset+total-1]...)], $(shape...))))
       offset += total
     end
   end
@@ -1068,7 +1130,7 @@ function _getOrCreateFlatElemFunc(funcName::Symbol, indices::Union{Tuple{Int}, T
      results (RNG state words exceed 2^53) and float-ifies integer exponents,
      so non-float Reals must keep their type. =#
   if length(indices) == 1
-    push!(stmts, :(return result[$(indices[1])]))
+    push!(stmts, :(return _pickElement(result, $(indices[1]))))
   else
     local i = indices[1]
     local j = indices[2]
@@ -1301,9 +1363,9 @@ function _getOrCreateFlatTupleElemFunc(funcName::Symbol, tupleIdx::Int, arrayInd
       local n = shape[1]
       push!(stmts, :($orig = [$(flatArgNames[offset:offset+n-1]...)]))
       offset += n
-    elseif length(shape) == 2
-      local total = shape[1] * shape[2]
-      push!(stmts, :($orig = reshape([$(flatArgNames[offset:offset+total-1]...)], $(shape[1]), $(shape[2]))))
+    else
+      local total = prod(shape)
+      push!(stmts, :($orig = reshape([$(flatArgNames[offset:offset+total-1]...)], $(shape...))))
       offset += total
     end
   end
@@ -1487,9 +1549,9 @@ function _getOrCreateFlatScalarFunc(funcName::Symbol, nFlat::Int, shapes::Tuple)
       local n = shape[1]
       push!(stmts, :($orig = [$(flatArgNames[offset:offset+n-1]...)]))
       offset += n
-    elseif length(shape) == 2
-      local total = shape[1] * shape[2]
-      push!(stmts, :($orig = reshape([$(flatArgNames[offset:offset+total-1]...)], $(shape[1]), $(shape[2]))))
+    else
+      local total = prod(shape)
+      push!(stmts, :($orig = reshape([$(flatArgNames[offset:offset+total-1]...)], $(shape...))))
       offset += total
     end
   end
@@ -1574,7 +1636,7 @@ function createSymbolicArrayCall(funcRef, uwArgs::Vector{Any}, dims::Tuple{Varar
       return [makeSymbolicTerm(_getOrCreateFlatElemFunc(name, (i, j), nFlat, shapes), flatArgs) for i in 1:dims[1], j in 1:dims[2]]
     else
       local totalLen = prod(dims)
-      return [makeSymbolicTerm(_getOrCreateFlatElemFunc(name, (i,), nFlat, shapes), flatArgs) for i in 1:totalLen]
+      return reshape([makeSymbolicTerm(_getOrCreateFlatElemFunc(name, (i,), nFlat, shapes), flatArgs) for i in 1:totalLen], dims)
     end
   else
     local nArgs = length(uwArgs)
@@ -1584,7 +1646,7 @@ function createSymbolicArrayCall(funcRef, uwArgs::Vector{Any}, dims::Tuple{Varar
       return [makeSymbolicTerm(getOrCreateElemFunc(name, (i, j), nArgs), uwArgs) for i in 1:dims[1], j in 1:dims[2]]
     else
       local totalLen = prod(dims)
-      return [makeSymbolicTerm(getOrCreateElemFunc(name, (i,), nArgs), uwArgs) for i in 1:totalLen]
+      return reshape([makeSymbolicTerm(getOrCreateElemFunc(name, (i,), nArgs), uwArgs) for i in 1:totalLen], dims)
     end
   end
 end
@@ -1770,6 +1832,8 @@ if-statement branches on a symbolic value), falls back to opaque RTG Term
 extractors that cannot be differentiated.
 """
 function _symbolicFuncDispatch(funcName::Symbol, origArgs::Vector{Any}, isArray::Bool, dims::Tuple)
+  #= an output sized by the inputs: its size at this call =#
+  (isArray && isempty(dims)) && (dims = _outputSizeAt(funcName, origArgs))
   local expander = get(EAGER_SYMBOLIC_EXPANSIONS, funcName, nothing)
   if expander !== nothing
     local expanded = expander(origArgs...)
@@ -2406,11 +2470,13 @@ end
 function resolveAliasInitialValue(diffState, idx::AliasEqIndex, ivMap::Dict)
   for i in get(idx.byVar, variableName(diffState), Int[])
     #= Rational{Int} arithmetic inside substitute/simplify can overflow the
-       denominator to 0 (DivideError) on pathological candidates; skip them. =#
+       denominator to 0 (DivideError) on pathological candidates; skip them. So is
+       one whose start values give a power of a negative number (`(a - b)^0.3`, a
+       DomainError where the substitution evaluates it). =#
     local resolved = try
       _resolveAliasFromExpr(diffState, idx.exprs[i], idx.varCounts[i], ivMap)
     catch e
-      e isa Union{DivideError, OverflowError, InexactError} || rethrow()
+      e isa Union{DivideError, OverflowError, InexactError, DomainError} || rethrow()
       nothing
     end
     resolved === nothing || return resolved

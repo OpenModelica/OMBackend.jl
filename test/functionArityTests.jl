@@ -76,3 +76,73 @@ end
   @test Alg._integerInput([1.0, 2.5]) == [1.0, 2.5]
   @test Alg._integerInput(3) === 3
 end
+
+#= An opaque call's array arguments flattened to scalars (`_flattenSymArgs`) and rebuilt by its extractor
+   (`_reassembleArgs`): an array of three or more dimensions passed whole as a scalar and makeSymbolicTerm refused it
+   (Buildings window glass data, `getGlassTR(...)` of a 5-D array: 36 models did not build), and a matrix as nested
+   vectors was flattened by rows but rebuilt by columns (transposed). =#
+@testset "An opaque call's array arguments rebuilt as they were" begin
+  local CG = OMBackend.CodeGeneration
+  local a3 = reshape(collect(1.0:8.0), 2, 2, 2)
+  local nested = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  local (flat, shapes) = CG._flattenSymArgs(Any[a3, nested, 7.0])
+  @test shapes == ((2, 2, 2), (2, 3), ())
+  @test length(flat) == 15
+  local back = CG._reassembleArgs(Tuple(flat), Val(shapes))
+  @test back[1] == a3
+  @test back[2] == [1.0 2.0 3.0; 4.0 5.0 6.0]
+  @test back[3] == 7.0
+end
+
+#= A function of a three-dimensional array, with a three-dimensional result, called opaquely (an if-statement on time; `a` parameters; its size an input): its
+   result was a vector of the elements, and `y[1, 2, 1]` of it a BoundsError (Buildings window functions). =#
+@testset "An opaque call with a three-dimensional argument and result" begin
+  import OMFrontend
+  local program = OMFrontend.OpenModelicaParser.Modelica"""
+    model ThreeDimCall
+      function scaled
+        input Integer n;
+        input Real a[n, 2, 2];
+        input Real x;
+        output Real y[n, 2, 2];
+      algorithm
+        for i in 1:n loop
+          for j in 1:2 loop
+            for k in 1:2 loop
+              if x > 0.5 then
+                y[i, j, k] := a[i, j, k] * x;
+              else
+                y[i, j, k] := a[i, j, k];
+              end if;
+            end for;
+          end for;
+        end for;
+      end scaled;
+      parameter Integer n = 2;
+      parameter Real k = 1;
+      parameter Real a[n, 2, 2] = k * {{{1, 5}, {3, 7}}, {{2, 6}, {4, 8}}};
+      Real y[n, 2, 2] = scaled(n, a, time);
+      Real w(start = 0, fixed = true);
+      Real v(start = 0, fixed = true);
+    equation
+      der(w) = y[1, 2, 1];
+      der(v) = y[2, 1, 2];
+    end ThreeDimCall;"""
+  #= the arrays kept by the frontend and scalarized by the backend (the array code off), as the Buildings models =#
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ThreeDimCall", OMFrontend.translateToSCode(program);
+                                                      scalarize = false)
+  local name::String = OMBackend.canonicalName("ThreeDimCall")
+  OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = false
+  try
+    @test OMBackend.translate(fm; scalarize = false, functionList = OMFrontend.cacheToFunctionList(cache)) !== nothing
+    @test name in OMBackend.BACKEND_SCALARIZED_MODELS
+    local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1.0e-8)
+    @test string(sol.retcode) == "Success"
+    #= w: 3 to 0.5, then 3t; v: 6, then 6t =#
+    @test sol(1.0; idxs = :w) ≈ 2.625 rtol = 1.0e-5
+    @test sol(1.0; idxs = :v) ≈ 5.25 rtol = 1.0e-5
+  finally
+    OMBackend.ARRAY_PRESERVE_DE_GENERATION[] = true
+    OMBackend.forgetModel(name)
+  end
+end

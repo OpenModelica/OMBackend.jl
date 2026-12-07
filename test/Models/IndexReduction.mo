@@ -577,6 +577,25 @@ package IndexReduction "Models for OMBackend's index reduction step by step (Pas
     end for;
   end DampedArray;
 
+  model HysteresisArray "rigidly coupled pairs in a for-equation with a hysteresis on w1[i] = i sin(t) / 3 (on above 0.3 i, off below 0.1 i): a discrete definition in a for-equation, lifted where the reduced model is scalarized"
+    parameter Integer N = 2;
+    Real phi1[N](each start = 0, each fixed = true);
+    Real w1[N](each start = 0, each fixed = true);
+    Real phi2[N];
+    Real w2[N];
+    Real tau[N];
+    Boolean on[N](each start = false, each fixed = true);
+  equation
+    for i in 1:N loop
+      der(phi1[i]) = w1[i];
+      der(phi2[i]) = w2[i];
+      der(w1[i]) = i * cos(time) - tau[i];
+      2 * der(w2[i]) = tau[i];
+      phi1[i] = phi2[i];
+      on[i] = not pre(on[i]) and w1[i] > 0.3 * i or pre(on[i]) and w1[i] > 0.1 * i;
+    end for;
+  end HysteresisArray;
+
   model BoundaryArray "the first two elements of x tied: their kinds differ from the third's, which the array form does not take (slicing); the frontend scalarizes"
     parameter Integer N = 3;
     Real x[N](start = {1, 1, 0.5}, fixed = {true, false, true});

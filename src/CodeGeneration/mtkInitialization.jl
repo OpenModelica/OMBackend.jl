@@ -739,15 +739,40 @@ function _initialDerivative(problem, name::Symbol)
 end
 
 """
-pre(v) at the initialization: v's start value (MLS 3.7.3). The runtime pass runs a `when
-initial()` body after the early pass, which set v already: `n = pre(n) + 1` gave 2.
+pre(v) at the initialization: the value an initial equation `pre(v) = e` gives (`given`, `_initialPreValues`), else
+v's start value (MLS 3.7.3). The runtime pass runs a `when initial()` body after the early pass, which set v already:
+`n = pre(n) + 1` gave 2.
 """
-function _preAtInitialization(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE)::SC.Exp
+function _preAtInitialization(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE, given::Dict{String, SC.Exp})::SC.Exp
   return SC.mapExp(e) do @nospecialize(x::SC.Exp)
     local name = _preReadName(x)
-    local entry = name === nothing ? nothing : get(simCode.stringToSimVarHT, name, nothing)
+    name === nothing && return x
+    haskey(given, name) && return given[name]
+    local entry = get(simCode.stringToSimVarHT, name, nothing)
     entry === nothing ? x : SC.RCONST(_readStartAttributeAsLiteral(last(entry)))
   end
+end
+
+"pre(v) where an initial equation `pre(v) = e` gives it (`given`, `_initialPreValues`): that `e`."
+_preGivenAtInitialization(@nospecialize(e::SC.Exp), given::Dict{String, SC.Exp})::SC.Exp =
+  isempty(given) ? e : SC.mapExp((@nospecialize(x::SC.Exp)) -> (local n = _preReadName(x);
+                                                               n !== nothing && haskey(given, n) ? given[n] : x), e)
+
+"""
+The initial equations `pre(v) = e` whose `e`, its parameters folded, reads nothing but time: v => e. A `when initial()`
+body reads pre(v) as that (`pre(t) = -inf`, not t's start).
+"""
+function _initialPreValues(simCode::SC.SIM_CODE)::Dict{String, SC.Exp}
+  local out::Dict{String, SC.Exp} = Dict{String, SC.Exp}()
+  for ieq in simCode.initialEquations
+    ieq isa SC.EQUATION || continue
+    local name::Union{Nothing, String} = _preTargetName(ieq.lhs)
+    name === nothing && continue
+    local value::SC.Exp = _substituteBoundParameters(ieq.rhs, simCode)
+    all(==("time"), SC.allCrefNames(value)) || continue
+    out[name] = value
+  end
+  return out
 end
 
 """
@@ -761,7 +786,8 @@ _initialIsTrue(@nospecialize(e::SC.Exp))::SC.Exp = SC.mapExp((@nospecialize(x::S
 A statement of a runtime initial algorithm (the initial arms of when-equations) as Julia
 for module-top eval inside `__runInitialAlgorithm!`: the parameters folded to their
 bindings (_substituteBoundParameters) and lowered with the algorithmic translator, so no
-Symbolics bindings are needed at the initialization; initial() true and pre(v) v's start.
+Symbolics bindings are needed at the initialization; initial() true and pre(v) the value of an initial equation
+`pre(v) = c`, else v's start.
 
 An assignment to a parameter and a reinit write `LATEST_PROBLEM`; an assignment to another
 variable is collected in `_hard`, which simulate turns into hard start values of the
@@ -773,9 +799,10 @@ signal source was dropped, breaking every model that relies on `initial algorith
 states. An assert of level error stops the simulation, as an equation's does (on the
 initialization's values).
 """
-function _initialWhenOpToJulia(wStmt::SC.Statement, simCode::SC.SIM_CODE, renamedNames::OrderedSet{String} = OrderedSet{String}())
+function _initialWhenOpToJulia(wStmt::SC.Statement, simCode::SC.SIM_CODE,
+                               renamedNames::OrderedSet{String}, given::Dict{String, SC.Exp})
   local sub = (@nospecialize(e::SC.Exp)) ->
-                _substituteBoundParameters(_preAtInitialization(_initialIsTrue(_derAsCall(e)), simCode), simCode)
+                _substituteBoundParameters(_preAtInitialization(_initialIsTrue(_derAsCall(e)), simCode, given), simCode)
   local lowerAlg = (@nospecialize(e::SC.Exp)) -> _initialDerivativeReads(_renameAlgIdentifiers(
     _resolveModelicaCallTargets(AlgorithmicCodeGeneration.inCodeView(() -> AlgorithmicCodeGeneration.expToJuliaExpAlg(sub(e)), simCode)),
     renamedNames, ""))
@@ -810,10 +837,12 @@ function _initialWhenOpToJulia(wStmt::SC.Statement, simCode::SC.SIM_CODE, rename
     #= the solve ends at its start (simulateFromBuild), as OpenModelica's at the initialization =#
     return :(__TERMINATE_AT_START[] === nothing && (__TERMINATE_AT_START[] = string($(lowerAlg(wStmt.message)))); nothing)
   elseif wStmt isa SC.IF
-    local chain::Expr = Expr(:block, Expr[_initialWhenOpToJulia(x, simCode, renamedNames) for x in wStmt.elseBody]..., :nothing)
+    local chain::Expr = Expr(:block, Expr[_initialWhenOpToJulia(x, simCode, renamedNames, given) for x in wStmt.elseBody]...,
+                             :nothing)
     for b in Iterators.reverse(wStmt.branches)
-      local holds::Expr = :(let _c = $(lowerAlg(b.condition)); _c isa Bool ? _c : _c != 0 end)
-      chain = Expr(:if, holds, Expr(:block, Expr[_initialWhenOpToJulia(x, simCode, renamedNames) for x in b.body]..., :nothing), chain)
+      local holds::Expr = :(OMBackend.CodeGeneration.boolValue($(lowerAlg(b.condition))))
+      chain = Expr(:if, holds, Expr(:block, Expr[_initialWhenOpToJulia(x, simCode, renamedNames, given) for x in b.body]...,
+                                    :nothing), chain)
     end
     return chain
   end
@@ -828,8 +857,10 @@ A statement of an initial arm in the procedural body of `__runInitialAlgorithmEa
 Symbolics bindings of the same name.
 """
 function _initialWhenOpToJuliaEarly(wStmt::SC.Statement, simCode::SC.SIM_CODE,
-                                    renamedNames::OrderedSet{String}, seenLHS::OrderedSet{String})::Expr
-  local sub = (@nospecialize(e::SC.Exp)) -> _substituteBoundParameters(_initialIsTrue(e), simCode)
+                                    renamedNames::OrderedSet{String}, seenLHS::OrderedSet{String},
+                                    given::Dict{String, SC.Exp})::Expr
+  local sub = (@nospecialize(e::SC.Exp)) ->
+                _substituteBoundParameters(_preGivenAtInitialization(_initialIsTrue(e), given), simCode)
   local lowerAlg = (@nospecialize(e::SC.Exp)) -> _renameAlgIdentifiers(
     _resolveModelicaCallTargets(AlgorithmicCodeGeneration.inCodeView(() -> AlgorithmicCodeGeneration.expToJuliaExpAlg(sub(e)), simCode)),
     renamedNames)
@@ -1006,13 +1037,14 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
   end
   local stmts = Expr[]
   local seenLHS = copy(lhsNames)
+  local given::Dict{String, SC.Exp} = _initialPreValues(simCode)
   for ia in early
     if ia.section
       for s in AlgorithmicCodeGeneration.inCodeView(() -> AlgorithmicCodeGeneration.generateStatements(ia.statements), simCode)
         push!(stmts, _qualifyInvokedFunctions(_renameAlgIdentifiers(s, renamedNames)))
       end
     else
-      local ops = Expr[_qualifyInvokedFunctions(_initialWhenOpToJuliaEarly(op, simCode, renamedNames, seenLHS))
+      local ops = Expr[_qualifyInvokedFunctions(_initialWhenOpToJuliaEarly(op, simCode, renamedNames, seenLHS, given))
                        for op in ia.statements]
       guardArms ? push!(stmts, :(try
                                    $(ops...)
@@ -1101,7 +1133,8 @@ function generateInitialAlgorithmFunction(simCode::SC.SIM_CODE)::Expr
   end
   local renamedNames = union(lhsNames, rhsNames)
   push!(renamedNames, "time")
-  local stmts = Expr[_initialWhenOpToJulia(op, simCode, renamedNames) for ia in whenAlgorithms for op in ia.statements]
+  local given::Dict{String, SC.Exp} = _initialPreValues(simCode)
+  local stmts = Expr[_initialWhenOpToJulia(op, simCode, renamedNames, given) for ia in whenAlgorithms for op in ia.statements]
   isempty(stmts) && return noRuntimePass
   #= Pre-fetch every non-parameter right-side reference. Names that ALSO appear as left sides
      still need a fetch because Julia compiles `x = if c then v else x end` with `x` as a

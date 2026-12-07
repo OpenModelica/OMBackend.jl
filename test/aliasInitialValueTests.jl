@@ -47,4 +47,10 @@ import OMBackend
   #= a condition without a value keeps its `ifelse` too =#
   @test CG._resolveAliasFromExpr(S.unwrap(x), S.unwrap(ifelse(sqrt(a) < 0.5, x, 2 * x) - 1.0), 2,
                                  Dict(S.unwrap(a) => -1.0)) === nothing
+  #= a candidate whose values give a power of a negative number (a DomainError in the substitution) is skipped, the
+     next one gives the value (Buildings BESTEST Case610's build stopped at it) =#
+  local (b, c) = (variable("b"), variable("c"))
+  local index = CG.buildAliasEqIndex([x ~ (a - b)^c + 1.0, x ~ 2 * a])
+  @test CG.resolveAliasInitialValue(S.unwrap(x), index,
+                                    Dict(S.unwrap(a) => 1.0, S.unwrap(b) => 2.0, S.unwrap(c) => 0.3)) == 2.0
 end
