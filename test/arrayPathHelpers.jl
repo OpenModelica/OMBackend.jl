@@ -1,6 +1,9 @@
 #= Helpers of the array path tests (arrayPathTests.jl, arrayPathRoutesTests.jl): the models of Models/ArrayPath.mo and
    of Modelica texts translated on either route. =#
 const ARRAY_PATH_FILE = joinpath(@__DIR__, "Models", "ArrayPath.mo")
+#= `modelica://ArrayPath/...` (a test's data file) in the directory of ArrayPath.mo, as `OMFrontend.loadLibrary` would
+   register it =#
+OMFrontend.LIBRARY_ROOTS["ArrayPath"] = dirname(ARRAY_PATH_FILE)
 const _ARRAY_PATH_SCODE = Ref{Any}(nothing)
 
 function _arrayPathTranslate(model::String; scalarized::Bool)

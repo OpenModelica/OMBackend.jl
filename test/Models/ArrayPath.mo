@@ -2953,8 +2953,8 @@ package ArrayPath
     end for;
   end TableDriveVariable;
 
-  model TableDriveFileName "an external object whose constructor reads a String parameter, through another, bound to an impure call (Buildings' Plotters: fileName = plotConfiguration.fileName = fullPathName(...)): MSL's test table tab0, y = t on [0, 1]; x[i] = i t^2 / 2"
-    parameter String file = Modelica.Utilities.Files.fullPathName(Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Tables/test.txt"));
+  model TableDriveFileName "an external object whose constructor reads a String parameter, through another, bound to an impure call (Buildings' Plotters: fileName = plotConfiguration.fileName = fullPathName(...)): the table tab0 of ArrayPathTable.txt, y = t on [0, 1]; x[i] = i t^2 / 2"
+    parameter String file = Modelica.Utilities.Files.fullPathName(Modelica.Utilities.Files.loadResource("modelica://ArrayPath/ArrayPathTable.txt"));
     parameter String fileName = file;
     parameter Real data[2, 2] = [0, 0; 1, 2];
     TimeTable tableID = TimeTable("tab0", fileName, data, 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
