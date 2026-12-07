@@ -206,9 +206,9 @@ end
 """
     BackendMode
 
-How a scalar model is built: the keyword `mode` of [`translate`](@ref), [`simulate`](@ref) and [`resimulate`](@ref)
-(`DEFAULT_BACKEND_MODE[]` when not given). One mode, [`MTK_MODE`](@ref). A model the arrays-kept path translated runs
-its own code.
+The keyword `mode` of [`translate`](@ref), [`simulate`](@ref) and [`resimulate`](@ref): how a scalarized model is
+built. Its one value is [`MTK_MODE`](@ref). A model translated with its arrays kept runs its own generated code; the
+mode applies when the model is scalarized.
 """
 @enum BackendMode begin
   MTK_MODE = 3
@@ -217,16 +217,16 @@ end
 """
     MTK_MODE
 
-The [`BackendMode`](@ref): the backend builds the ModelingToolkit system, simplifies it and builds the problem at
-translate time, and caches the build (CodeGeneration/IMTKGen.jl). A simulate remakes the cached problem. Tunable
-parameters: [`withTunableParameters`](@ref), and `parameters` of [`simulate`](@ref) and [`resimulate`](@ref).
+The [`BackendMode`](@ref), the default: the backend builds the ModelingToolkit system, simplifies it and builds the
+problem at translate time, and caches the build (CodeGeneration/IMTKGen.jl). A simulate remakes the cached problem.
+Tunable parameters: [`withTunableParameters`](@ref), and `parameters` of [`simulate`](@ref) and [`resimulate`](@ref).
 """
 MTK_MODE
 
 """
     IMTK_MODE
 
-Deprecated: the same as [`MTK_MODE`](@ref), the one mode.
+Deprecated: use [`MTK_MODE`](@ref). Before 2.1 it selected the cached build, which `MTK_MODE` now does.
 """
 const IMTK_MODE = MTK_MODE
 
@@ -1212,7 +1212,7 @@ Whether `simulate(...; parameters)` of the translated `modelName` can set all `n
 - A model the arrays-kept path translated: every parameter it has, by name or element (`k`, `k[2]`; Modelica's or
   canonical names), except structural ones (array sizes, subscripts, if-equation conditions) and the parameters their
   bindings read.
-- Another: its cached build ([`IMTK_MODE`](@ref)) was compiled with all `names` tunable
+- Another: its cached build ([`MTK_MODE`](@ref)) was compiled with all `names` tunable
   ([`withTunableParameters`](@ref); an array as a whole) and has them as parameters. False without a cached build, or
   after the model was compiled again with other tunable parameters.
 """
@@ -1239,7 +1239,7 @@ The event callbacks of a translated model, as the second element of [`getMTKProb
 - A model the arrays-kept path translated: those of its problem over `(0, 1)` (it has no cached build: the problem,
   with its initialization, is built at each call). They include the run's bookkeeping callbacks (the start state, the
   first step).
-- Another: those of its cached build ([`IMTK_MODE`](@ref)), without building the problem again. The problem carries
+- Another: those of its cached build ([`MTK_MODE`](@ref)), without building the problem again. The problem carries
   them as well (`prob.kwargs[:callback]`, after any events of the MTK system), and a solve uses the problem's.
   `nothing` without a cached build.
 """
@@ -1257,7 +1257,7 @@ The parameter values the simulations of a translated model start from, a copy.
   after its initialization ([`getMTKProblem`](@ref) builds it at each call). Its problems' parameters are more than
   these values (the run state): a new problem is `getMTKProblem` or `simulate(...; parameters)`, not a `remake` with
   them.
-- Another: the parameter vector of its cached build ([`IMTK_MODE`](@ref), cached at translate time). A simulation's
+- Another: the parameter vector of its cached build ([`MTK_MODE`](@ref), cached at translate time). A simulation's
   solved problem (`sol.prob.p`) carries the vector as the event callbacks left it (if-condition switches flipped), so
   solving that problem again must start from this one (`remake(sol.prob; p = pristineParameters(name))`). `nothing`
   without a cached build.
