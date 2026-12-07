@@ -234,7 +234,7 @@ function _translateKept(fm::F.FLAT_MODEL, model::OMJLIR.Model, path::String, sub
     local result::Tuple{String, Expr} =
       _translateScalar(fm, model; functionList, mode, warnMissingStartValues, eliminateNonDynamic, observedFilter,
                        checkSimCode)
-    (mode == IMTK_MODE && !haskey(IMTKGen.BUILT, name) && !(name in IMTKGen.BUILT_AT_SIMULATE)) || return result
+    (!haskey(IMTKGen.BUILT, name) && !(name in IMTKGen.BUILT_AT_SIMULATE)) || return result
     reason = "does not build"
   catch err
     isFatal(err) && rethrow()
