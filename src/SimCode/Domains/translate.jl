@@ -1930,18 +1930,37 @@ expression of parameters (`p = expr`): MSL GlobalSeed's `id_impure = initializeI
 evaluation, a new value each time (ImpureGenerator stalled). Not of free parameters the solve determines (a double
 exponential's `eta = exp(-T/tau1) - exp(-T/tau2)`); those an earlier such assignment gives are known.
 """
-function _initialAssignment(g::Gen, lhs::IR, rhs::IR)::Bool
+function _initialAssignment(g::Gen, lhs::IR, rhs::IR;
+                            elements::Union{Nothing, Dict{String, Union{Nothing, Set{Vector{Int}}}}} = nothing)::Bool
   (lhs isa Ref && !lhs.der) || return false
   #= a scalar, or an element of an array by literal subscripts (an initial array equation, an element at a time) =#
   local dims::Int = length(g.vars[lhs.name].dims)
   (length(lhs.subs) == dims && all(x::IR -> x isa Lit, lhs.subs)) || return false
-  local known::Function = (name::String) -> !(name in g.freeParams) ||
-    any(a::AlgClass -> any(st::Stmt -> st isa SAssign && st.target.name == name, a.body), g.initAlgs)
   local reads::Vector{Ref} = accesses!(Ref[], rhs)
+  #= a parameter with fixed = false read: what an earlier initial algorithm assigns, by element (`elements`: the
+     caller's, kept as it adds them) =#
+  local assigned::Dict{String, Union{Nothing, Set{Vector{Int}}}} =
+    elements !== nothing ? elements :
+    any(r::Ref -> r.name in g.freeParams, reads) ? _initAssignedElements(g, g.initAlgs) : Dict{String, Union{Nothing, Set{Vector{Int}}}}()
+  local known::Function = (r::Ref) -> !(r.name in g.freeParams) || _initAssigned(g, assigned, r)
   g.vars[lhs.name].kind == :discrete &&
-    return all(r::Ref -> r.name != lhs.name && (g.vars[r.name].kind != :param || known(r.name)), reads)
+    return all(r::Ref -> r.name != lhs.name && (g.vars[r.name].kind != :param || known(r)), reads)
   lhs.name in g.freeParams || return false
-  return all(r::Ref -> r.name != lhs.name && g.vars[r.name].kind == :param && known(r.name), reads)
+  #= of its own array an element an earlier assignment gives (a radial grid's `r[5] = r[4] + dr`) =#
+  return all(r::Ref -> g.vars[r.name].kind == :param && (r.name != lhs.name || r.subs != lhs.subs) && known(r), reads)
+end
+
+"""
+Whether the initial algorithms assign the read `r` (`assigned`: `_initAssignedElements`): its element where its subscripts
+are literal, else every element.
+"""
+function _initAssigned(g::Gen, assigned::Dict{String, Union{Nothing, Set{Vector{Int}}}}, r::Ref)::Bool
+  haskey(assigned, r.name) || return false
+  local set::Union{Nothing, Set{Vector{Int}}} = assigned[r.name]
+  set === nothing && return true
+  local dims::Vector{Int} = g.vars[r.name].dims
+  (length(r.subs) == length(dims) && all(x::IR -> x isa Lit, r.subs)) && return Int[(x::Lit).v for x in r.subs] in set
+  return length(set) >= prod(dims)
 end
 
 """
@@ -2274,6 +2293,7 @@ function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
     given[key(lhs)] -= 1
     given[key(rhs)] = 1
   end
+  local elements::Dict{String, Union{Nothing, Set{Vector{Int}}}} = _initAssignedElements(g, g.initAlgs)
   local assigned::Bool = true
   #= `ordered`: an equation that reads pre() of a variable another pending one gives waits for it; given up where
      that leaves none to take (a cycle) =#
@@ -2292,11 +2312,12 @@ function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
          One an equation computes is not assigned: the equation gives it, from that pre() (MSL MultiSwitch's
          `pre(y) = y_default`, a hysteresis' `pre(y) = pre_y_start`) =#
       local target::IR = lhs isa Pre ? lhs.ref : lhs
-      _initialAssignment(g, target, rhs) || continue
+      _initialAssignment(g, target, rhs; elements = elements) || continue
       local body::Vector{Stmt} = Stmt[]
       (lhs isa Pre && !_heldWhenAssigned(g, target.name)) || push!(body, SAssign(target::Ref, rhs))
       lhs isa Pre && push!(body, SPreStart(target::Ref, rhs))
       push!(g.initAlgs, AlgClass(body, 0, NO_SLOTS, 0, 0, _eqText(eq)))
+      _addAssignedElements!(elements, g, g.initAlgs[end])
       deleteat!(pending, k)
       assigned = true
       break
@@ -2304,6 +2325,33 @@ function _addInitialEquations!(g::Gen, equations::Vector{SC.Equation})::Nothing
   end
   for (eq, lhs, rhs, nrel) in pending
     push!(g.initClasses, EqClass(lhs, rhs, 0, NO_SLOTS, nrel, _eqText(eq)))
+  end
+  return nothing
+end
+
+"""
+The elements the initial algorithms `algs` assign, by variable: the subscripts of an assignment at the top of a body,
+literal or its domain's iterators; `nothing` (all) for any other assignment (of the whole array, in a statement).
+"""
+function _initAssignedElements(g::Gen, algs::Vector{AlgClass})::Dict{String, Union{Nothing, Set{Vector{Int}}}}
+  local out::Dict{String, Union{Nothing, Set{Vector{Int}}}} = Dict{String, Union{Nothing, Set{Vector{Int}}}}()
+  foreach((a::AlgClass) -> _addAssignedElements!(out, g, a), algs)
+  return out
+end
+
+"The elements the initial algorithm `a` assigns, into `out` (`_initAssignedElements`)."
+function _addAssignedElements!(out::Dict{String, Union{Nothing, Set{Vector{Int}}}}, g::Gen, a::AlgClass)::Nothing
+  for st::Stmt in a.body
+    if st isa SAssign && length(st.target.subs) == length(g.vars[st.target.name].dims) &&
+       all(x::IR -> x isa Lit || (x isa Slot && 1 <= x.k <= a.nslots), st.target.subs)
+      local set::Union{Nothing, Set{Vector{Int}}} = get!(out, st.target.name, Set{Vector{Int}}())
+      set === nothing && continue
+      for j in 1:(a.nslots == 0 ? 1 : size(a.domain, 2))
+        push!(set, Int[x isa Lit ? x.v : a.domain[(x::Slot).k, j] for x in st.target.subs])
+      end
+    else
+      foreach((t::Ref) -> (out[t.name] = nothing), _assignedTargets!(Ref[], Stmt[st]))
+    end
   end
   return nothing
 end

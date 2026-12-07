@@ -4334,4 +4334,33 @@ package ArrayPath
   equation
     der(x) = twice(floor(time)) / 2;
   end InlinedArgumentEvent;
+
+  model FreeArrayRecurrence "initial equations of a parameter array with fixed = false that read its earlier elements (a radial grid), rC's before r's; s from a while-loop (its algorithm runs after the initial system, and r[3:6] and rC[2:5] with it): r = {1, 2, 3, 5, 9, 17}, rC = {1.5, 2.5, 4, 7, 13}, der(x[i]) = -x[i] / rC[i]"
+    parameter Integer n = 5;
+    parameter Real ra = 1;
+    parameter Real rb = 17;
+    parameter Real g = 2;
+    parameter Real s(fixed = false);
+    parameter Real r[n + 1](each fixed = false);
+    parameter Real rC[n](each fixed = false);
+    Real x[n](each start = 1, each fixed = true);
+  initial algorithm
+    s := 1;
+    while s < (g ^ (n - 1) - 1) / (g - 1) - 0.5 loop
+      s := g * s + 1;
+    end while;
+  initial equation
+    for i in 1:n loop
+      rC[i] = (r[i] + r[i + 1]) / 2;
+    end for;
+    r[1] = ra;
+    r[2] = ra + 1;
+    for i in 3:n + 1 loop
+      r[i] = r[i - 1] + (rb - r[2]) / s * g ^ (i - 3);
+    end for;
+  equation
+    for i in 1:n loop
+      der(x[i]) = -x[i] / rC[i];
+    end for;
+  end FreeArrayRecurrence;
 end ArrayPath;

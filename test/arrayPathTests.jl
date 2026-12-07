@@ -331,6 +331,10 @@ end
     local (s, a, sol) = _bothWays("ArrayPath.ArrayInitialFree", ["q[1]", "q[2]", "d[1]", "d[2]"]; reltol = 1e-9, abstol = 1e-9)
     @test maximum(abs.(a .- [exp(-1), exp(-2), 6, 8])) < 1e-6 && maximum(abs.(s .- a)) < 1e-6
     @test OMBackend.variableValues(sol, "d[2]")[1] == 4
+    #= r[i] = r[i - 1] + ...: each element assigned after the one it reads, rC after the elements of r it reads =#
+    local (rs, ra, _) = _bothWays("ArrayPath.FreeArrayRecurrence", ["x[1]", "x[2]", "x[5]"])
+    @test ra ≈ [exp(-1 / 1.5), exp(-1 / 2.5), exp(-1 / 13)] rtol = 1e-6
+    @test maximum(abs.(rs .- ra)) < 1e-6
   end
 
   @testset "The step after an event, a singular Jacobian at the start values, a coefficient of zero" begin

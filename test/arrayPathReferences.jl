@@ -10,6 +10,7 @@ const SCALARIZED_REFERENCES = Dict{String, Vector{Float64}}(
   "ArrayPath.ArrayInitialCall | q[1], q[2] | (0.0, 1.0) | abstol = 1.0e-9, reltol = 1.0e-9" => [0.36787944117174215, 0.7357588823434843],
   "ArrayPath.ArrayInitialLoopCall | q[1], q[2] | (0.0, 1.0) | abstol = 1.0e-9, reltol = 1.0e-9" => [0.36787944117174215, 0.7357588823434843],
   "ArrayPath.ArrayInitialFree | q[1], q[2], d[1], d[2] | (0.0, 1.0) | abstol = 1.0e-9, reltol = 1.0e-9" => [0.3678794411714985, 0.13533528323801197, 6.0, 8.0],
+  "ArrayPath.FreeArrayRecurrence | x[1], x[2], x[5] | (0.0, 1.0) | " => [0.5134171203906193, 0.6703200460933554, 0.9259610786423164],
   "ArrayPath.SingularStart | v[1], i[1], v[5], x | (0.0, 1.0) | abstol = 1.0e-9, reltol = 1.0e-9" => [1.0476190476190474, 0.9523809523809524, 1.0476190476190543, 0.6020195798359906],
   "ArrayPath.ZeroCoefficient | v[1], v[2], v[3] | (0.0, 1.0) | abstol = 1.0e-9, reltol = 1.0e-9" => [0.606530659712744, 0.606530659712744, 0.7165313105737958],
   "ArrayPath.InitSteady | x, y | (0.0, 1.0) | " => [2.0735758855673154, 0.36787944716539306],

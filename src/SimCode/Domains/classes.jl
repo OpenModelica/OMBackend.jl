@@ -991,12 +991,15 @@ function _parameterAlgorithms(g::Gen)::BitVector
   local candidate::BitVector = BitVector([_parameterAlgorithmBody!(reads[k], a.body, g, clusterNames) && all(readable, reads[k])
                                           for (k::Int, a::AlgClass) in enumerate(g.initAlgs)])
   #= a parameter with fixed = false or a discrete value it reads: assigned by such an algorithm (a fixed point, from
-     all candidates) =#
+     all candidates); a parameter with fixed = false by such algorithms only (one assigns `r[1] = s` after the system,
+     another `r[2] = r[1] + 1` would read r[1] before) =#
   early .= candidate
   local changed::Bool = true
   while changed
     local known::Set{String} = _initAlgAssigned(g, early)
-    local given::Function = (r::Ref) -> !(r.name in g.freeParams || isDiscrete(r)) || r.name in known
+    local late::Set{String} = _initAlgAssigned(g, .!early)
+    local given::Function = (r::Ref) -> !(r.name in g.freeParams || isDiscrete(r)) ||
+      (r.name in known && !(r.name in g.freeParams && r.name in late))
     local next::BitVector = BitVector([early[k] && all(given, reads[k]) for k in eachindex(early)])
     changed = next != early
     early .= next
