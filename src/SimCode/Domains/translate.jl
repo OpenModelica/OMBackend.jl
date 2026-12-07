@@ -77,10 +77,12 @@ function _constantValues(e::SC.Exp)::Vector{Any}
 end
 
 """
-The parameters a variable's binding reads.
+The parameters a variable's binding reads; through a String parameter, those of the call a read of it makes
+(`_stringCallDeps!`).
 """
 function _bindingDeps(g::Gen, v::SimVariable)::Vector{String}
-  #= a parameter of no numeric value (a String, a record or external object field) no dependency: the code holds no value of it =#
+  #= a parameter of no numeric value (a String, a record or external object field) no dependency of its own: the code
+     holds no value of it (a String's call: its reads, `_stringCallDeps!`) =#
   local deps::Vector{String} = String[]
   #= one the start gives (`_startParameters!`): the parameters its initial equation reads =#
   local atStart::Union{Nothing, IR} = get(g.startBindings, v.simVar.name, nothing)
@@ -98,10 +100,38 @@ function _bindingDeps(g::Gen, v::SimVariable)::Vector{String}
     if info !== nothing && info.kind == :param && info.vtype == :other
       local root::Union{Nothing, Tuple{String, SC.CALL}} = _objectRoot(g, String(x.cref.sym))
       root === nothing || foreach((d::String) -> d in deps || push!(deps, d), _bindingDeps(g, g.vars[root[1]].var))
+      info.var.simVar.elementType isa SC.TYPE_STRING && _stringCallDeps!(g, deps, String(x.cref.sym), Set{String}())
     end
     nothing
   end
   return deps
+end
+
+"""
+The parameters the calls a read of the String parameter `nm` makes read (`_stringCall`, impure ones too; a vector's
+every element), into `deps`; through the String parameters they read likewise. `seen`: those looked through.
+"""
+function _stringCallDeps!(g::Gen, deps::Vector{String}, nm::String, seen::Set{String})::Nothing
+  nm in seen && return nothing
+  push!(seen, nm)
+  local dims::Vector{Int} = g.vars[nm].dims
+  for k::Int in (isempty(dims) ? (0:0) : length(dims) == 1 ? (1:dims[1]) : (1:0))
+    local call::Union{Nothing, SC.CALL} = _stringCall(g, nm, k; impure = true)
+    call === nothing && continue
+    SC.foreachExp(call) do y::SC.Exp
+      y isa SC.EXP_CREF || return nothing
+      local name::String = String(y.cref.sym)
+      local v::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
+      v === nothing && return nothing
+      if v.vtype != :other
+        name in deps || push!(deps, name)
+      elseif v.var.simVar.elementType isa SC.TYPE_STRING
+        _stringCallDeps!(g, deps, name, seen)
+      end
+      nothing
+    end
+  end
+  return nothing
 end
 
 """
@@ -759,8 +789,8 @@ const _ARGUMENT_IMPURE = Set{String}(["Modelica_Utilities_Files_fullPathName"])
 
 """
 The binding of the String parameter `name` (`k` = 0; through references to others) or of element `k` of the String
-parameter vector `name` where it is a call of pure functions (with `impure` also of `_ARGUMENT_IMPURE`) of String
-parameters (computed where it is read); nothing otherwise.
+parameter vector `name` where it is a call of pure functions (with `impure` also of `_ARGUMENT_IMPURE`) of String and
+numeric parameters (computed where it is read); nothing otherwise.
 """
 function _stringCall(g::Gen, name::String, k::Int; impure::Bool = false)::Union{Nothing, SC.CALL}
   local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
@@ -788,11 +818,11 @@ function _stringCall(g::Gen, name::String, k::Int; impure::Bool = false)::Union{
     y isa SC.CALL && y.kind == SC.CALL_IMPURE_FUNCTION &&
       !(impure && replace(String(y.name), "." => "_") in _ARGUMENT_IMPURE)
   end && return nothing
-  #= its arguments read String parameters only: the reader's rule knows no other dependency =#
+  #= its arguments read parameters only, numbers or Strings (a reader's rule has them among its `_bindingDeps`) =#
   local other::Bool = SC.anyExp(b) do y::SC.Exp
     y isa SC.EXP_CREF || return false
     local v::Union{Nothing, VarInfo} = get(g.vars, String(y.cref.sym), nothing)
-    return v === nothing || v.kind != :param || !(v.var.simVar.elementType isa SC.TYPE_STRING)
+    return v === nothing || v.kind != :param || (v.vtype == :other && !(v.var.simVar.elementType isa SC.TYPE_STRING))
   end
   return other ? nothing : b
 end
@@ -1005,7 +1035,7 @@ end
 """
 A reference of the simulation code: a for-equation's iterator its slot, `time`, a variable (its element by its literal
 subscripts); a String parameter of a literal binding (an assert's message: CDL Utilities.Assert), through references
-to others, its read (`_stringRead`); a String parameter bound to a pure call of String parameters, that call.
+to others, its read (`_stringRead`); a String parameter bound to a pure call of parameters, that call.
 """
 function _crefIRx(g::Gen, e::SC.EXP_CREF, ctx::Ctx)::IR
   local c::SC.SimCref = e.cref

@@ -1091,6 +1091,10 @@ end
     local (sss, ass, _) = _bothWays("ArrayPath.StringPathScalar", ["x"])
     @test isapprox(ass, [exp(-0.5)]; rtol = 1e-5)
     @test maximum(abs.(sss .- ass)) < 1e-6
+    #= a String parameter computed from a Real one, read by an impure call of an initial equation and of a binding: it
+       was "parameter s of a type the array path does not pass" =#
+    local (sso, aso, _) = _bothWays("ArrayPath.StringOfParameter", ["x"])
+    @test isapprox(aso, [exp(-1)]; rtol = 1e-6)
     #= an algorithm reading u[i] over a loop of its own i: its trigger the change of each element u[i] may read; it was
        "change of if i == 1 then u[1] else u[2]" (i's last value). Against the exact values: the frontend-scalarized
        route gives x = 2, y = 3 =#

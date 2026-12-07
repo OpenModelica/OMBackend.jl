@@ -3112,6 +3112,38 @@ package ArrayPath
     extends StringPathPart(c = 0.5, filNam = Modelica.Utilities.Files.loadResource("modelica://Modelica/Resources/Data/Utilities/Examples_readRealParameters.txt"));
   end StringPathScalar;
 
+  function StringOfNumber "the text of a number"
+    input Real x;
+    output String s;
+  algorithm
+    s := String(x);
+  end StringOfNumber;
+
+  impure function NumberOfString "the length of a text (impure: the frontend does not evaluate it)"
+    input String s;
+    output Real y;
+  algorithm
+    y := Modelica.Utilities.Strings.length(s);
+  end NumberOfString;
+
+  impure function TwelveAndAHalf "12.5 (impure: computed at the start)"
+    output Real y;
+  algorithm
+    y := 12.5;
+  end TwelveAndAHalf;
+
+  model StringOfParameter "a String parameter computed from a Real parameter the start gives, read by the initial equation of a parameter and by a binding: c = d = 4 (the length of \"12.5\"), der(x) = -x"
+    parameter Real k = TwelveAndAHalf();
+    parameter String s = StringOfNumber(k);
+    parameter Real c(fixed = false);
+    parameter Real d = NumberOfString(s);
+    Real x(start = 1.0, fixed = true);
+  initial equation
+    c = NumberOfString(s);
+  equation
+    der(x) = -(c + d) / 8 * x;
+  end StringOfParameter;
+
   model ChangeOfElement "an algorithm summing u[i] over a loop of its own i (Buildings' TrueArrayConditional): its trigger change(u[i]), an Integer expression of i's last value; y = u[1] + u[2], 3 then 5"
     Integer u[2];
     Integer i;
