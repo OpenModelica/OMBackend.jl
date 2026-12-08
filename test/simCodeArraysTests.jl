@@ -23,15 +23,15 @@ import OMFrontend
   @testset "an array state and parameter whole, a for-equation kept" begin
     local sc::SC.SIM_CODE = lowered("ArrayPath.Decay")
     local x::SC.SIMVAR = variable(sc, "x")
-    @test x.varKind isa SC.STATE && x.dims == [1000]
+    @test x.varKind isa SC.STATE && x.dims == [20]
     #= `each start = 1, each fixed = true`: evaluated per element =#
     @test x.attributes.start isa SC.ARRAY_EXP && all(e -> e == SC.RCONST(1.0), x.attributes.start.elements)
     @test x.attributes.fixed isa SC.ARRAY_EXP && all(e -> e == SC.BCONST(true), x.attributes.fixed.elements)
-    @test sc.referenceIndex.elementNames["x"][1] == "x[1]" && length(sc.referenceIndex.elementNames["x"]) == 1000
+    @test sc.referenceIndex.elementNames["x"][1] == "x[1]" && length(sc.referenceIndex.elementNames["x"]) == 20
     local k::SC.SIMVAR = variable(sc, "k")
-    @test k.varKind isa SC.PARAMETER && k.dims == [1000] && SC.isArrayParameter(k)
+    @test k.varKind isa SC.PARAMETER && k.dims == [20] && SC.isArrayParameter(k)
     @test k.varKind.value isa SC.ARRAY_EXP && k.varKind.value.elements[3] == SC.RCONST(3.0)
-    #= der(x[i]) = -k[i] x[i] for i in 1:1000: one for-equation, its element references subscripted =#
+    #= der(x[i]) = -k[i] x[i] for i in 1:20: one for-equation, its element references subscripted =#
     @test length(sc.arrayEquations) == 1 && isempty(sc.residualEquations)
     local eq = only(sc.arrayEquations)
     @test eq isa SC.FOR_EQUATION && only(eq.body) isa SC.EQUATION

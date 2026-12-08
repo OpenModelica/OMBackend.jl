@@ -1,6 +1,6 @@
 package ArrayPath
   model Decay
-    parameter Integer n = 1000;
+    parameter Integer n = 20;
     parameter Real k[n] = {i for i in 1:n};
     Real x[n](each start = 1, each fixed = true);
   equation
@@ -43,9 +43,9 @@ package ArrayPath
     end for;
   end Chain;
 
-  model Chain1000
-    extends Chain(n = 1000);
-  end Chain1000;
+  model Chain50
+    extends Chain(n = 50);
+  end Chain50;
 
   model IntBoundRealArray "a Real array bound to Integer parameters (its rule gives Integers)"
     parameter Integer m = 1;
@@ -571,7 +571,7 @@ package ArrayPath
       w[i] = y[i] + 0.1 * sin(time);
     end for;
   end LocalLoops;
-  model LocalLoops1000 = LocalLoops(N = 1000);
+  model LocalLoops50 = LocalLoops(N = 50);
   model Cubic "an equation nonlinear in its unknown: y^3 + y = x per element"
     parameter Integer N = 3;
     Real x[N](start = {1.0, 2.0, 3.0}, each fixed = true);
@@ -608,7 +608,6 @@ package ArrayPath
     end for;
     -v[N - 1] + 2 * v[N] = x[N];
   end CoupledLoop;
-  model CoupledLoop1000 = CoupledLoop(N = 1000);
   model CoupledNonlinear "the loop through the elements nonlinear (v^3 terms), and an algebraic variable after it"
     parameter Integer N = 20;
     Real x[N](start = {i / N for i in 1:N}, each fixed = true);

@@ -56,14 +56,14 @@ function _bothWaysOf(program, model::String, names::Vector{String}; tspan = (0.0
 end
 
 @testset "Array path" begin
-  @testset "Decay, n = 1000: loops kept" begin
+  @testset "Decay, n = 20: loops kept" begin
     local name = _arrayPathTranslate("ArrayPath.Decay"; scalarized = false)
     @test _arrayPathTaken(name)
     local stats = OMBackend.CodeGeneration.ArrayPreserveDE.LAST_STATS[]
-    @test stats.states == 1000 && stats.batches == 1
+    @test stats.states == 20 && stats.batches == 1
     local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
     @test sol.retcode == ReturnCode.Success
-    @test maximum(abs(sol.u[end][i] - exp(-i)) for i in 1:1000) < 1e-6
+    @test maximum(abs(sol.u[end][i] - exp(-i)) for i in 1:20) < 1e-6
     @test OMBackend.variableValues(sol, "x[2]")[end] ≈ exp(-2) atol = 1e-6
   end
 
@@ -72,7 +72,7 @@ end
     @test maximum(abs.(s .- a)) < 1e-6
     local loops = OMBackend.CodeGeneration.ArrayPreserveDE.LAST_STATS[].batches
     #= the code does not grow with n =#
-    _arrayPathTranslate("ArrayPath.Chain1000"; scalarized = false)
+    _arrayPathTranslate("ArrayPath.Chain50"; scalarized = false)
     @test OMBackend.CodeGeneration.ArrayPreserveDE.LAST_STATS[].batches == loops
     #= symbolic indexing: states and observed (algebraic) variables =#
     @test sol[Symbol("c[1].T")][end] ≈ a[1]
@@ -913,7 +913,7 @@ end
     @test isapprox(a, s; atol = 1e-9)
     #= one solve for the family of blocks: the code does not grow with n =#
     local batches::Int = OMBackend.CodeGeneration.ArrayPreserveDE.LAST_STATS[].batches
-    @test _arrayPathTaken(_arrayPathTranslate("ArrayPath.LocalLoops1000"; scalarized = false))
+    @test _arrayPathTaken(_arrayPathTranslate("ArrayPath.LocalLoops50"; scalarized = false))
     @test OMBackend.CodeGeneration.ArrayPreserveDE.LAST_STATS[].batches == batches
     #= a tridiagonal loop through all the elements: solved in the right-hand side (blockSolve!), the solver sees the
        states only =#

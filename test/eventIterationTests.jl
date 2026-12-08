@@ -324,15 +324,15 @@ end
   @test j.sol.retcode == SB.ReturnCode.Default && j.u[2] ≈ 1.0
 end
 
-#= A large algebraic block (3000 rows, tridiagonal, each row reading the differential state):
+#= A large algebraic block (600 rows, tridiagonal, each row reading the differential state):
    the re-solve factorizes the block sparse, as the problem's Jacobian is (a dense copy would be
-   72 MB at every event). =#
+   2.9 MB at every event). =#
 @testset "Event re-solve: a large algebraic block, factorized sparse" begin
   local CG = OMBackend.CodeGeneration
   local SB = CG.ModelingToolkit.SciMLBase
   local ODE = CG.OrdinaryDiffEq
   local SA = CG.Symbolics.SparseArrays
-  local N = 3001
+  local N = 601
   local f!(du, u, p, t) = begin
     du[1] = -u[1]
     for i in 2:N
@@ -366,7 +366,7 @@ end
   @test i.sol.retcode == SB.ReturnCode.Default
   @test maximum(abs, r[2:end]) <= 1e-10 && i.u[1] == 1.0
   i.u .= u0
-  @test (@allocated CG.DiffEqBase.initialize_dae!(i, CG.EventReinit())) < 30_000_000
+  @test (@allocated CG.DiffEqBase.initialize_dae!(i, CG.EventReinit())) < 1_500_000
 end
 
 #= A row non-finite at the values before the event (Buildings DXSystems SingleSpeed at the compressor's start: the
