@@ -330,12 +330,12 @@ end
 """
     scalarizedFallbackReason(name) -> String
 
-Why no arrays-kept path took the model `name` (canonical): the reasons the arrays-kept paths gave at its last
+Why no arrays-kept path took the model `name` (either name form): the reasons the arrays-kept paths gave at its last
 translate (array index reduction, the array code after it, the backend's scalarization). OM's translate throws them
 (`ARRAY_PRESERVING_CODEGEN_NOT_SUPPORTED`); it no longer flattens a second time with scalarization (JKRT 2026-11-15).
 """
 function scalarizedFallbackReason(name::String)::String
-  local reasons = get(ARRAY_PATH_REASONS, name, Dict{String, String}())
+  local reasons = get(ARRAY_PATH_REASONS, canonicalName(name), Dict{String, String}())
   local parts::Vector{String} = String["$(path): $(reasons[path])" for path in ARRAY_PATHS if haskey(reasons, path)]
   return isempty(parts) ? "no reason recorded" : join(parts, "; ")
 end
@@ -440,7 +440,9 @@ end
 
 The target code of the model `name` of another frontend, as `translate` of OMFrontend's flat model: `lower()` gives
 the model lowered to OMJLIR, before the passes (`OMBackend.Passes.runPasses!`), a new one at each call. It is called
-once for each route that reads the model as lowered (a route that declines it leaves the next one its own).
+for each route that reads the model as lowered, and again where a route starts over: several times with
+`scalarize = false`. The lowered model's name is `name` (either name form): an `ArgumentError` otherwise, the model
+is kept and simulated under it.
 
 `scalarize = true` (the frontend scalarized the arrays): through the passes to the code for `mode`.
 
@@ -450,7 +452,8 @@ the routes with the arrays kept, in order. Its index reduced in array form, to t
 model scalarized; where the array form does not take the model, or what it made does not translate or build, the
 model scalarized by the backend, to the code for `mode`. `nothing` where none of these takes the model;
 [`scalarizedFallbackReason`](@ref) gives the reasons. A model translated in [`withTunableParameters`](@ref) gets no
-array code.
+array code. A variable structure system (structural modes, a recompilation) has no array code of its modes on this
+method: that route is OMFrontend's.
 
 ```julia
 OMBackend.translate(() -> lowerMyModel(m), "M"; scalarize = false)
@@ -464,13 +467,36 @@ function translate(lower::Function, name::String;
                    eliminateNonDynamic::SimCode.EliminationSetting = nothing,
                    observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing,
                    checkSimCode::Bool = true)::Union{Nothing, Tuple{String, Expr}}
+  local cname::String = canonicalName(name)
+  #= the code is generated, built and kept under the lowered model's name: the records here are under `name` =#
+  local otherName::Base.RefValue{Union{Nothing, String}} = Ref{Union{Nothing, String}}(nothing)
+  local mismatch::Function = () ->
+    ArgumentError("translate: lower() gives the model $(otherName[]), not $(name): the model is kept under its lowered name")
+  local named::Function = () -> begin
+    local model::OMJLIR.Model = lower()
+    canonicalName(model.name) == cname || (otherName[] = model.name; throw(mismatch()))
+    model
+  end
   if scalarize
-    return _translateModel(() -> Passes.runPasses!(lower()), name; mode, warnMissingStartValues, eliminateNonDynamic,
+    return _translateModel(() -> throughScalarPasses(named()), name; mode, warnMissingStartValues, eliminateNonDynamic,
                            observedFilter, checkSimCode)
   end
-  local cname::String = canonicalName(name)
   forgetArrayRoutes!(cname)
-  return arraysKeptTargetCode(lower, cname; mode, warnMissingStartValues, eliminateNonDynamic, observedFilter, checkSimCode)
+  local result::Union{Nothing, Tuple{String, Expr}} =
+    arraysKeptTargetCode(named, cname; mode, warnMissingStartValues, eliminateNonDynamic, observedFilter, checkSimCode)
+  #= a route takes an error of the lowering for a model it declines =#
+  otherName[] === nothing || throw(mismatch())
+  return result
+end
+
+"""
+The OMJLIR model `model`, as a frontend lowered its scalarized flat model, through the scalar passes
+(`Passes.runPasses!`); the elements of its structural modes first (a frontend scalarizes the top level, not the
+variables of a structural mode: `Passes.IndexReduction.scalarizeModes`).
+"""
+function throughScalarPasses(model::OMJLIR.Model)::OMJLIR.Model
+  isempty(model.modes) || (model = Passes.IndexReduction.scalarizeModes(model))
+  return Passes.runPasses!(model)
 end
 
 """

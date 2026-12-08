@@ -86,12 +86,25 @@ end
   #= with tunable parameters the array code declines: the backend's scalarization, the reason given =#
   @test OMBackend.withTunableParameters(() -> OMBackend.translate(lower, model; scalarize = false), ["a"])[1] == name
   @test name in OMBackend.BACKEND_SCALARIZED_MODELS && !(name in OMBackend.ARRAY_PRESERVE_DE_MODELS)
-  @test occursin("withTunableParameters", OMBackend.scalarizedFallbackReason(name))
+  #= the reasons by either name form =#
+  @test occursin("withTunableParameters", OMBackend.scalarizedFallbackReason(model))
+  @test OMBackend.scalarizedFallbackReason(model) == OMBackend.scalarizedFallbackReason(name)
   @test OMBackend.isTunable(model, ["a"])
   @test isapprox(endValue(), scalar; rtol = 1e-6)
-  #= the scalar code again: the routes' records of the translation before are gone =#
+  #= the scalar code again: the record of the backend's scalarization is gone, by this method and by translate of
+     the model through its passes =#
   OMBackend.translate(lower, model)
   @test !(name in OMBackend.BACKEND_SCALARIZED_MODELS) && !(name in OMBackend.ARRAY_PRESERVE_DE_MODELS)
+  OMBackend.withTunableParameters(() -> OMBackend.translate(lower, model; scalarize = false), ["a"])
+  @test name in OMBackend.BACKEND_SCALARIZED_MODELS
+  OMBackend.translate(OMBackend.Passes.runPasses!(lower()))
+  @test !(name in OMBackend.BACKEND_SCALARIZED_MODELS)
+  #= the lowered model's name is the name given (the code is kept under the lowered one): an ArgumentError on both
+     routes, not a model translated under another name =#
+  local other::Function = () -> OMBackend._irDecay("FromLowering.Other")
+  @test_throws ArgumentError OMBackend.translate(other, model)
+  @test_throws ArgumentError OMBackend.translate(other, model; scalarize = false)
+  @test !(OMBackend.canonicalName("FromLowering.Other") in OMBackend.availableModels())
   #= no route with the arrays kept (the array form and the backend's scalarization switched off): nothing =#
   local declined = withenv("OMBACKEND_ARRAY_INDEX_REDUCTION" => "false", "OMBACKEND_BACKEND_SCALARIZATION" => "false") do
     OMBackend.translate(lower, model; scalarize = false)

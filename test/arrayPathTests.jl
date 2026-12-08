@@ -2317,6 +2317,16 @@ end DivideInLoop;
     @test evaluation.toArray(evaluation.valueOf(filled, run)) == [1.0 2.0 3.0; 1.0 2.0 3.0]
     @test evaluation.toArray(evaluation.valueOf(
       I.CALL(:fill, I.Expression[I.REAL(4.0), I.INTEGER(2), I.INTEGER(3)], rows, I.BUILTIN_CALL), run)) == fill(4.0, 2, 3)
+    #= of a matrix: fill(M, 2) is 2 x 2 x 2, its element [2, 1, 2] is M[1, 2] =#
+    local square::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2), I.DIM_SIZE(2)])
+    local vec2::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2)])
+    local matrix::I.Expression = I.ARRAY(I.Expression[I.ARRAY(I.Expression[I.REAL(1.0), I.REAL(2.0)], vec2),
+                                                       I.ARRAY(I.Expression[I.REAL(3.0), I.REAL(4.0)], vec2)], square)
+    local cube::I.Expression = I.CALL(:fill, I.Expression[matrix, I.INTEGER(2)],
+      I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2), I.DIM_SIZE(2), I.DIM_SIZE(2)]), I.BUILTIN_CALL)
+    @test evaluation.selectElement(cube, I.Subscript[I.INDEX(I.INTEGER(k)) for k in (2, 1, 2)], I.T_REAL()) === I.REAL(2.0)
+    local cubeValue::Array{Float64} = evaluation.toArray(evaluation.valueOf(cube, run))
+    @test size(cubeValue) == (2, 2, 2) && cubeValue[1, :, :] == [1.0 2.0; 3.0 4.0] && cubeValue[2, :, :] == [1.0 2.0; 3.0 4.0]
     #= as many subscripts as fill has dimensions: the filled value, as before =#
     @test OMBackend.Passes.Evaluation.selectElement(
       I.CALL(:fill, I.Expression[I.REAL(4.0), I.INTEGER(2), I.INTEGER(3)], rows, I.BUILTIN_CALL),

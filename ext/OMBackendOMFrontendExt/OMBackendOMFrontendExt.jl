@@ -55,8 +55,8 @@ import OMBackend
 import MetaModelica
 import OMFrontend
 import OMBackend: OMJLIR, Passes, SimCode, DEFAULT_BACKEND_MODE, ARRAY_PRESERVE_DE_MODELS, ARRAY_PATH_REASONS,
-  canonicalName, debugWrite, logPath, envSwitch,
-  _translateModel, arraysKeptTargetCode, forgetArrayRoutes!, structuralArrayTargetCode, simulate,
+  canonicalName, debugWrite, logPath,
+  _translateModel, arraysKeptTargetCode, forgetArrayRoutes!, throughScalarPasses, structuralArrayTargetCode, simulate,
   defaultSolver, daeFallbackSolver, @BACKEND_PERFLOG, @BACKEND_LOGGING
 import OMBackend: translate, explainIndexReduction, omjlirModel, reducedArrayModel, backendScalarizedModel,
   lowerFlatModel, resolveModelicaURI
