@@ -40,7 +40,9 @@ OMFrontend.jl's flat model through OMBackend, loaded with OMFrontend: the loweri
 the backend's entry points on the FlatModel (`translate`, `omjlirModel`,
 `explainIndexReduction`, ...; translate.jl), the frontend's part of a recompilation at a structural change
 (`Recompilation`), the URI resolution of external functions' include directories, and the translate precompile
-workload. OMBackend alone takes OMJLIR (`translate(::OMJLIR.Model)`), which another frontend lowers its model to.
+workload. OMBackend alone takes OMJLIR (`translate(lower, name)`, `translate(::OMJLIR.Model)`), which another frontend
+lowers its model to; the routes with the arrays kept are its own (`arraysKeptTargetCode`), this extension's part of
+them the variable structure systems.
 """
 module OMBackendOMFrontendExt
 
@@ -52,11 +54,9 @@ module OMBackendOMFrontendExt
 import OMBackend
 import MetaModelica
 import OMFrontend
-import OMBackend: OMJLIR, Passes, SimCode, IMTKGen, DEFAULT_BACKEND_MODE, WARN_MISSING_START_VALUES,
-  MODEL_RUN_DIRS, ARRAY_PRESERVE_DE_MODELS, ARRAY_REDUCED_MODELS, ARRAY_PATH_REASONS, BACKEND_SCALARIZED_MODELS,
-  COMPILED_MODELS_MTK, canonicalName,
-  createLogRunId, resetFallbacks!, withLogRunDir, debugWrite, logPath, envSwitch, isFatal, declineArrayPath!,
-  generateTargetCode, scalarizedReducedModel, generateReducedArrayPreserveDETargetCode, structuralArrayTargetCode, simulate,
+import OMBackend: OMJLIR, Passes, SimCode, DEFAULT_BACKEND_MODE, ARRAY_PRESERVE_DE_MODELS, ARRAY_PATH_REASONS,
+  canonicalName, debugWrite, logPath, envSwitch,
+  _translateModel, arraysKeptTargetCode, forgetArrayRoutes!, structuralArrayTargetCode, simulate,
   defaultSolver, daeFallbackSolver, @BACKEND_PERFLOG, @BACKEND_LOGGING
 import OMBackend: translate, explainIndexReduction, omjlirModel, reducedArrayModel, backendScalarizedModel,
   lowerFlatModel, resolveModelicaURI

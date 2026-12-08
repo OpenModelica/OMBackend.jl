@@ -14,7 +14,9 @@ OMFrontend is loaded: the lowering, `translate(fm)` and the other entry points
 on the frontend's flat model, the frontend's part of a recompilation at a
 structural change, and the translate precompile workload. Without it,
 `OMBackend.translate` takes an `OMJLIR.Model`, which another frontend lowers its
-flat model to.
+flat model to, or the function that lowers it and the model's name
+(`translate(lower, name; scalarize = false)`: the array code first, as for
+OMFrontend's flat model with its arrays kept).
 
 # Requirements
 

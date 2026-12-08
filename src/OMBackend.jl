@@ -65,7 +65,8 @@ include("Export/exportModel.jl")
 using .CodeGeneration: ModelicaAssertionError, isStepControl, isEventCallback
 using .SimCode: EliminationOptions
 #= The public API: these names hold for all of 2.x (docs/src/api.md, test/publicAPITests.jl; 1.3.0 replaced printModel,
-   modelToString and writeModelToFile with exportModel; 2.0.0 removed the names and keywords of 0.x that 1.0 renamed).
+   modelToString and writeModelToFile with exportModel; 2.0.0 removed the names and keywords of 0.x that 1.0 renamed;
+   2.2.0 added translate(lower, name; scalarize) for another frontend).
    Nothing is exported:
    call them as `OMBackend.name`. Every other name is internal and may change in any release. =#
 public translate, BackendMode, IMTK_MODE, MTK_MODE, EliminationOptions, explainIndexReduction,

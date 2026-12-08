@@ -70,7 +70,7 @@ function translate(fm::F.FLAT_MODEL;
                    checkSimCode::Bool = true)::Union{Nothing, Tuple{String, Expr}}
   local options::TranslateOptions = (; functionList, mode, warnMissingStartValues, eliminateNonDynamic, observedFilter,
                                      checkSimCode)
-  return scalarize ? _translateScalar(fm, nothing; options...) : _translateArraysKept(fm; options...)
+  return scalarize ? _translateScalar(fm; options...) : _translateArraysKept(fm; options...)
 end
 
 """
@@ -100,37 +100,27 @@ function translate(fm::OMFrontend.FlatModelica;
 end
 
 """
-`translate` of the scalar flat model `fm`: lowered to OMJLIR and through its passes (`omjlirModel`), or `omjlir`, the
-OMJLIR model a route with the arrays kept made of it, to the code for `mode`.
+`translate` of the scalar flat model `fm`: lowered to OMJLIR and through its passes (`omjlirModel`), to the code for
+`mode` (`OMBackend._translateModel`).
 """
-function _translateScalar(fm::F.FLAT_MODEL, omjlir::Union{Nothing, OMJLIR.Model};
+function _translateScalar(fm::F.FLAT_MODEL;
                           functionList::Union{Nothing, FunctionList},
                           mode::OMBackend.BackendMode,
                           warnMissingStartValues::Union{Nothing, Bool},
                           eliminateNonDynamic::SimCode.EliminationSetting,
                           observedFilter::Union{Nothing, Vector{String}, Vector{Regex}},
                           checkSimCode::Bool)::Tuple{String, Expr}
-  local previousWarnSetting::Bool = WARN_MISSING_START_VALUES[]
-  local modelName::String = string(fm.name)
-  local runId = createLogRunId(modelName)
-  MODEL_RUN_DIRS[canonicalName(modelName)] = runId
-  resetFallbacks!()
-  warnMissingStartValues === nothing || (WARN_MISSING_START_VALUES[] = warnMissingStartValues)
-  try
-    delete!(ARRAY_PRESERVE_DE_MODELS, canonicalName(fm.name))
-    omjlir === nothing && delete!(ARRAY_REDUCED_MODELS, canonicalName(fm.name))
-    omjlir === nothing && delete!(BACKEND_SCALARIZED_MODELS, canonicalName(fm.name))
-    return withLogRunDir(runId) do
-      #= The flat model with its functions as it arrives from the frontend =#
-      @BACKEND_LOGGING debugWrite(logPath("backend/simCode", "frontend_initialModel.log"),
-        replace(F.toFlatString(fm, functionList === nothing ? MetaModelica.nil : functionList), "\\n" => "\n"))
-      local model::OMJLIR.Model = omjlir !== nothing ? omjlir :
-        @BACKEND_PERFLOG "[backendAPI] lower" omjlirModel(fm; functionList)
-      return generateTargetCode(model; mode, eliminateNonDynamic, observedFilter, checkSimCode)
-    end
-  finally
-    WARN_MISSING_START_VALUES[] = previousWarnSetting
+  return _translateModel(string(fm.name); frontendLog = () -> _logFlatModel(fm, functionList), mode, warnMissingStartValues,
+                         eliminateNonDynamic, observedFilter, checkSimCode) do
+    @BACKEND_PERFLOG "[backendAPI] lower" omjlirModel(fm; functionList)
   end
+end
+
+"The flat model with its functions as it arrives from the frontend, in the translation's log run (a debug log)."
+function _logFlatModel(fm::F.FLAT_MODEL, functionList::Union{Nothing, FunctionList})::Nothing
+  @BACKEND_LOGGING debugWrite(logPath("backend/simCode", "frontend_initialModel.log"),
+    replace(F.toFlatString(fm, functionList === nothing ? MetaModelica.nil : functionList), "\\n" => "\n"))
+  return nothing
 end
 
 function explainIndexReduction(fm::F.FLAT_MODEL;
@@ -168,7 +158,11 @@ a recompilation (the frontend keeps the SCode class of such a model, `scodeProgr
 """
 _isStructural(fm::F.FLAT_MODEL)::Bool = !isempty(fm.structuralSubmodels) || fm.scodeProgram !== nothing
 
-"`translate(fm; scalarize = false)`: the routes with the arrays kept, in order; `nothing` where none takes `fm`."
+"""
+`translate(fm; scalarize = false)`: the routes with the arrays kept, in order; `nothing` where none takes `fm`. A
+variable structure system's modes first (`structuralArrayTargetCode`: OMJL's structural modes, the frontend's alone);
+then OMBackend's routes on OMJLIR (`OMBackend.arraysKeptTargetCode`), `fm` lowered by `lowerFlatModel`.
+"""
 function _translateArraysKept(fm::F.FLAT_MODEL;
                               functionList::Union{Nothing, FunctionList},
                               mode::OMBackend.BackendMode,
@@ -177,73 +171,16 @@ function _translateArraysKept(fm::F.FLAT_MODEL;
                               observedFilter::Union{Nothing, Vector{String}, Vector{Regex}},
                               checkSimCode::Bool)::Union{Nothing, Tuple{String, Expr}}
   local name::String = canonicalName(fm.name)
-  delete!(ARRAY_PRESERVE_DE_MODELS, name)
-  delete!(ARRAY_PATH_REASONS, name)
-  delete!(BACKEND_SCALARIZED_MODELS, name)
-  local options::TranslateOptions = (; functionList, mode, warnMissingStartValues, eliminateNonDynamic, observedFilter,
-                                     checkSimCode)
-  local result::Union{Nothing, Tuple{String, Expr}}
-  if _isStructural(fm)
+  forgetArrayRoutes!(name)
+  local lower::Function = () -> lowerFlatModel(fm; functions = something(functionList, MetaModelica.nil))
+  local structural::Bool = _isStructural(fm)
+  if structural
     #= a variable structure system: an array module per mode (OMJL's structural modes, the modes recompilations give)
        or, where the array form does not take a mode, the model scalarized by the backend =#
-    result = @BACKEND_PERFLOG "[backendAPI] structuralArrayTargetCode" structuralArrayTargetCode(name) do
-      lowerFlatModel(fm; functions = something(functionList, MetaModelica.nil))
-    end
+    local result::Union{Nothing, Tuple{String, Expr}} =
+      @BACKEND_PERFLOG "[backendAPI] structuralArrayTargetCode" structuralArrayTargetCode(lower, name)
     result === nothing || return result
   end
-  local reduced::Union{Nothing, OMJLIR.Model} = _isStructural(fm) ? nothing :
-    @BACKEND_PERFLOG "[backendAPI] reducedArrayModel" reducedArrayModel(fm; functionList)
-  if reduced !== nothing
-    result = @BACKEND_PERFLOG "[backendAPI] generateReducedArrayPreserveDECode" generateReducedArrayPreserveDETargetCode(name,
-                                                                                                           reduced; observedFilter)
-    result === nothing || return result
-    #= off (the default): the array code's reason is the decline's; the backend's scalarization next =#
-    local scalarized::Bool = envSwitch("OMBACKEND_SCALARIZED_REDUCED_MODEL")
-    local model::Union{Nothing, OMJLIR.Model} = scalarized ? scalarizedReducedModel(name, reduced) : nothing
-    model === nothing || (result = _translateKept(fm, model, "array index reduction", "the reduced model"; options...))
-    result === nothing || return result
-  end
-  #= the array form does not take the model, or what it made does not translate: the kept arrays scalarized by the
-     backend before the scalar passes, so the frontend does not flatten again =#
-  local scalar::Union{Nothing, OMJLIR.Model} =
-    @BACKEND_PERFLOG "[backendAPI] backendScalarizedModel" backendScalarizedModel(fm; functionList)
-  scalar === nothing && return nothing
-  result = _translateKept(fm, scalar, "backend scalarization", "the model scalarized by the backend"; options...)
-  result === nothing || push!(BACKEND_SCALARIZED_MODELS, name)
-  return result
-end
-
-"""
-`translate` of the flat model `fm` with arrays kept from `model`, the OMJLIR model a route with the arrays kept made
-of it (`path`, one of ARRAY_PATHS; `subject`: what `model` is, for the reason). Taken only where it translates and
-builds: otherwise `nothing`, the reason recorded under `path`, its build forgotten, and the caller goes on with the
-next route. Coverage 21 (the array form's first): a lifted if-expression left a for-equation's iterator free
-(UndefVarError), a build failed (BoundsError) and the tables it had allocated were freed under the problem that read
-them (Rotational Friction, CoupledClutches, Translational Brake).
-"""
-function _translateKept(fm::F.FLAT_MODEL, model::OMJLIR.Model, path::String, subject::String;
-                        functionList::Union{Nothing, FunctionList},
-                        mode::OMBackend.BackendMode,
-                        warnMissingStartValues::Union{Nothing, Bool},
-                        eliminateNonDynamic::SimCode.EliminationSetting,
-                        observedFilter::Union{Nothing, Vector{String}, Vector{Regex}},
-                        checkSimCode::Bool)::Union{Nothing, Tuple{String, Expr}}
-  local name::String = canonicalName(fm.name)
-  local reason::String
-  try
-    local result::Tuple{String, Expr} =
-      _translateScalar(fm, model; functionList, mode, warnMissingStartValues, eliminateNonDynamic, observedFilter,
-                       checkSimCode)
-    (!haskey(IMTKGen.BUILT, name) && !(name in IMTKGen.BUILT_AT_SIMULATE)) || return result
-    reason = "does not build"
-  catch err
-    isFatal(err) && rethrow()
-    reason = "does not translate ($(first(sprint(showerror, err), 200)))"
-  end
-  @info "[index reduction] $(name): arrays kept, $(subject) $(reason)"
-  declineArrayPath!(name, path, "$(subject) $(reason)")
-  IMTKGen.forgetBuild(name)
-  delete!(COMPILED_MODELS_MTK, name)
-  delete!(ARRAY_REDUCED_MODELS, name)
-  return nothing
+  return arraysKeptTargetCode(lower, name; arrayForm = !structural, frontendLog = () -> _logFlatModel(fm, functionList),
+                              mode, warnMissingStartValues, eliminateNonDynamic, observedFilter, checkSimCode)
 end

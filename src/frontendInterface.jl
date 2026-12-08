@@ -35,7 +35,7 @@
 
 #= What OMFrontend.jl's flat model gives the backend: functions OMBackend declares and the extension
    OMBackendOMFrontendExt (loaded with OMFrontend) defines on the frontend's FlatModel and its function list. The core
-   takes OMJLIR (`translate(::OMJLIR.Model)`); without OMFrontend these have no methods. =#
+   takes OMJLIR (`translate(lower, name)`, `translate(::OMJLIR.Model)`); without OMFrontend these have no methods. =#
 
 """
     lowerFlatModel(fm; functions = MetaModelica.nil) -> OMJLIR.Model
