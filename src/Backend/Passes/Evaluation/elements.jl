@@ -233,7 +233,8 @@ end
     builtinElement(e, subscripts, ty) -> Union{Nothing, Expression}
 
 A scalar element of an array built-in of literal subscripts: `identity(n)[i, j]` 1 or 0,
-`promote(a, n)[i, 1]` `a[i]` (the added dimensions of size 1), `fill(x, ...)[...]` x,
+`promote(a, n)[i, 1]` `a[i]` (the added dimensions of size 1), `fill(x, ...)[...]` x (of an array x its element
+at the subscripts after fill's dimensions),
 `vector(a)[i]` `a[1, i, 1]` (along a's one dimension that is not of size 1),
 `cat(d, a, b, ...)` the element of the argument whose span along d holds the index;
 `nothing` for another call.
@@ -247,8 +248,11 @@ function builtinElement(e::IR.CALL, subscripts::Vector{IR.Subscript}, ty::IR.Mod
     local k = length(IR.dimensions(IR.typeOf(e.arguments[1])))
     (k <= length(index) && all(==(1), index[k + 1:end])) || return nothing
     return selectElement(e.arguments[1], subscripts[1:k], ty)
-  elseif e.name === :fill && length(index) == length(e.arguments) - 1
-    return e.arguments[1]
+  elseif e.name === :fill && length(index) >= length(e.arguments) - 1
+    #= the filled value; where it is an array (an each-modifier over a component array, `fill({0, 0, 0}, 2)[1, 3]`),
+       its element at the subscripts after fill's dimensions =#
+    local filled::Int = length(e.arguments) - 1
+    return length(index) == filled ? e.arguments[1] : selectElement(e.arguments[1], subscripts[filled + 1:end], ty)
   elseif e.name === :vector && length(e.arguments) == 1 && length(index) == 1
     #= the element along the one dimension of the argument that is not of size 1 (the first, where all are) =#
     local sizes::Vector{Union{Nothing, Int}} =

@@ -2984,6 +2984,27 @@ package ArrayPath
     z = replicate(x[1], 3);
   end DiagonalFill;
 
+  function replicateRows "fill(v, n) of a vector v: a matrix of n rows v (an each-modifier over a component array, as omc writes it with its arrays kept)"
+    input Real v[3];
+    input Integer n;
+    output Real y[n, 3];
+  algorithm
+    y := fill(v, n);
+    annotation(Inline = true);
+  end replicateRows;
+
+  model FillOfVector "elements of fill(v, n) of a vector v, two subscripts where fill has one dimension: z[i, j] = x[j] = exp(-j t), der(w) = z[1, 2] + z[2, 3]"
+    Real x[3](each start = 1, each fixed = true);
+    Real z[2, 3];
+    Real w(start = 0, fixed = true);
+  equation
+    for j in 1:3 loop
+      der(x[j]) = -j * x[j];
+    end for;
+    z = replicateRows(x, 2);
+    der(w) = z[1, 2] + z[2, 3];
+  end FillOfVector;
+
   record MixState "Buildings.Media.Air's ThermodynamicState, its pressure and mass fractions"
     Real p;
     Real X[2];

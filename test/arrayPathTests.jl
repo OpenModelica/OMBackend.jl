@@ -1057,6 +1057,12 @@ end
     local (sd, ad, _) = _bothWays("ArrayPath.DiagonalFill", ["x[1]", "x[2]", "z[3]"])
     @test isapprox(ad, fill(exp(-2), 3); rtol = 1e-5)
     @test maximum(abs.(sd .- ad)) < 1e-6
+    #= an element of fill(v, n) of a vector v, at more subscripts than fill has dimensions: it was "an element of
+       fill({x[1], x[2], x[3]}, 2)" (MSL MultiBody's World through omc's frontend with its arrays kept, an each-modifier
+       over the two cylinders of an axis label: `fill({0.0, 0.0, 0.0}, 2)`) =#
+    local (sr, ar, _) = _bothWays("ArrayPath.FillOfVector", ["x[3]", "w"])
+    @test isapprox(ar, [exp(-3), (1 - exp(-2)) / 2 + (1 - exp(-3)) / 3]; rtol = 1e-5)
+    @test maximum(abs.(sr .- ar)) < 1e-6
     #= sum() of an array expression that is no literal: it was "sum of xi .+ {d}" =#
     local (ss, as, _) = _bothWays("ArrayPath.SumOfElements", ["h", "x"])
     @test as[1] ≈ 1989.0
@@ -2278,6 +2284,23 @@ end DivideInLoop;
     @test picked isa I.SUBSCRIPTED && picked.exp === table && length(picked.subscripts) == 2
     @test picked.subscripts[1] isa I.INDEX && picked.subscripts[1].exp === ka
     @test picked.subscripts[2] isa I.INDEX && picked.subscripts[2].exp === I.INTEGER(2)
+    #= fill({1, 2, 3}, 2)[2, 3] is 3, the filled vector's element at the subscript after fill's dimension (an
+       each-modifier over a component array as omc's frontend writes it with its arrays kept: the vector itself was
+       picked, and the build subtracted it from a scalar, MethodError -(::Num, ::Vector{Float64}); MSL MultiBody's
+       Pendulum through OMCompiler.jl) =#
+    local vec3::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(3)])
+    local rows::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2), I.DIM_SIZE(3)])
+    local filled::I.Expression =
+      I.CALL(:fill, I.Expression[I.ARRAY(I.Expression[I.REAL(1.0), I.REAL(2.0), I.REAL(3.0)], vec3), I.INTEGER(2)], rows,
+             I.BUILTIN_CALL)
+    local at::Function = (index::Int...) -> OMBackend.Passes.Evaluation.selectElement(
+      filled, I.Subscript[I.INDEX(I.INTEGER(k)) for k in index], I.T_REAL())
+    @test at(2, 3) === I.REAL(3.0)
+    @test at(1, 1) === I.REAL(1.0)
+    #= as many subscripts as fill has dimensions: the filled value, as before =#
+    @test OMBackend.Passes.Evaluation.selectElement(
+      I.CALL(:fill, I.Expression[I.REAL(4.0), I.INTEGER(2), I.INTEGER(3)], rows, I.BUILTIN_CALL),
+      I.Subscript[I.INDEX(I.INTEGER(2)), I.INDEX(I.INTEGER(3))], I.T_REAL()) === I.REAL(4.0)
   end
 
   @testset "a when algorithm reading its target, reinit of elements, enumeration dimensions" begin
