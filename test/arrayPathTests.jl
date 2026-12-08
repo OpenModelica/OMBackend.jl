@@ -1063,6 +1063,20 @@ end
     local (sr, ar, _) = _bothWays("ArrayPath.FillOfVector", ["x[3]", "w"])
     @test isapprox(ar, [exp(-3), (1 - exp(-2)) / 2 + (1 - exp(-3)) / 3]; rtol = 1e-5)
     @test maximum(abs.(sr .- ar)) < 1e-6
+    #= the value of fill(v, n) of a vector v, a matrix of n rows (MLS 10.3.3), in a function that is called: the
+       generated code's fill gave a vector of n vectors, and `y[i, 1] + i` was MethodError +(::Vector{Float64},
+       ::Float64) on every route; the translation's interpreter had no value of it. A parameter's (the interpreter)
+       and the states' (the generated code) =#
+    local (sp, ap, _) = _bothWays("ArrayPath.FillValueParameter", ["x"])
+    @test isapprox(ap, [3 * exp(-5)]; rtol = 1e-5)
+    @test maximum(abs.(sp .- ap)) < 1e-6
+    local (sq, aq, _) = _bothWays("ArrayPath.FillValueStates", ["x[3]", "w"])
+    @test isapprox(aq, [exp(-3), (1 - exp(-2)) / 2 + (1 - exp(-3)) / 3]; rtol = 1e-5)
+    @test maximum(abs.(sq .- aq)) < 1e-6
+    local fillOf::Function = OMBackend.CodeGeneration.AlgorithmicCodeGeneration.modelica_fill
+    @test fillOf([1.0, 2.0, 3.0], 2) == [1.0 2.0 3.0; 1.0 2.0 3.0]
+    @test size(fillOf([1.0 2.0; 3.0 4.0], 3, 2)) == (3, 2, 2, 2) && fillOf([1.0 2.0; 3.0 4.0], 3, 2)[3, 2, :, :] == [1.0 2.0; 3.0 4.0]
+    @test fillOf(4.0, 2, 3.0) == fill(4.0, 2, 3)
     #= sum() of an array expression that is no literal: it was "sum of xi .+ {d}" =#
     local (ss, as, _) = _bothWays("ArrayPath.SumOfElements", ["h", "x"])
     @test as[1] ≈ 1989.0
@@ -2297,6 +2311,12 @@ end DivideInLoop;
       filled, I.Subscript[I.INDEX(I.INTEGER(k)) for k in index], I.T_REAL())
     @test at(2, 3) === I.REAL(3.0)
     @test at(1, 1) === I.REAL(1.0)
+    #= the whole value by the translation's interpreter: 2 x 3; of a scalar as before =#
+    local evaluation::Module = OMBackend.Passes.Evaluation
+    local run = evaluation.Interpretation(evaluation.StartValues(I.VariableSet(), I.ModelicaFunction[]))
+    @test evaluation.toArray(evaluation.valueOf(filled, run)) == [1.0 2.0 3.0; 1.0 2.0 3.0]
+    @test evaluation.toArray(evaluation.valueOf(
+      I.CALL(:fill, I.Expression[I.REAL(4.0), I.INTEGER(2), I.INTEGER(3)], rows, I.BUILTIN_CALL), run)) == fill(4.0, 2, 3)
     #= as many subscripts as fill has dimensions: the filled value, as before =#
     @test OMBackend.Passes.Evaluation.selectElement(
       I.CALL(:fill, I.Expression[I.REAL(4.0), I.INTEGER(2), I.INTEGER(3)], rows, I.BUILTIN_CALL),
