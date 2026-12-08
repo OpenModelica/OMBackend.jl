@@ -2984,6 +2984,59 @@ package ArrayPath
     z = replicate(x[1], 3);
   end DiagonalFill;
 
+  function replicateRows "fill(v, n) of a vector v: a matrix of n rows v (an each-modifier over a component array, as omc writes it with its arrays kept)"
+    input Real v[3];
+    input Integer n;
+    output Real y[n, 3];
+  algorithm
+    y := fill(v, n);
+    annotation(Inline = true);
+  end replicateRows;
+
+  model FillOfVector "elements of fill(v, n) of a vector v, two subscripts where fill has one dimension: z[i, j] = x[j] = exp(-j t), der(w) = z[1, 2] + z[2, 3]"
+    Real x[3](each start = 1, each fixed = true);
+    Real z[2, 3];
+    Real w(start = 0, fixed = true);
+  equation
+    for j in 1:3 loop
+      der(x[j]) = -j * x[j];
+    end for;
+    z = replicateRows(x, 2);
+    der(w) = z[1, 2] + z[2, 3];
+  end FillOfVector;
+
+  function rowsPlusIndex "fill(v, n) of a vector v, a matrix of n rows v (MLS 10.3.3), row i's first element plus i: an algorithm that is no single expression, so the function is called (not inlined)"
+    input Real v[3];
+    input Integer n;
+    output Real y[n, 3];
+  algorithm
+    y := fill(v, n);
+    for i in 1:n loop
+      y[i, 1] := y[i, 1] + i;
+    end for;
+    annotation(Inline = false);
+  end rowsPlusIndex;
+
+  model FillValueParameter "the value of fill(v, n) of a vector at the translation: p = {{2, 2, 3}, {3, 2, 3}}, x(1) = p[2, 3] exp(-(p[1, 2] + p[2, 1])) = 3 exp(-5)"
+    parameter Real a = 1;
+    parameter Real p[2, 3] = rowsPlusIndex({a, 2, 3}, 2);
+    Real x(start = p[2, 3], fixed = true);
+  equation
+    der(x) = -(p[1, 2] + p[2, 1]) * x;
+  end FillValueParameter;
+
+  model FillValueStates "the value of fill(v, n) of a vector at run time: z[i, j] = x[j] = exp(-j t) (plus i for j = 1), der(w) = z[1, 2] + z[2, 3]"
+    Real x[3](each start = 1, each fixed = true);
+    Real z[2, 3];
+    Real w(start = 0, fixed = true);
+  equation
+    for j in 1:3 loop
+      der(x[j]) = -j * x[j];
+    end for;
+    z = rowsPlusIndex(x, 2);
+    der(w) = z[1, 2] + z[2, 3];
+  end FillValueStates;
+
   record MixState "Buildings.Media.Air's ThermodynamicState, its pressure and mass fractions"
     Real p;
     Real X[2];

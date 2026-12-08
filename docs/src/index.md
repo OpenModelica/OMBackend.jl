@@ -28,7 +28,7 @@ The backend does not depend on a frontend. It takes a model in OMJLIR:
 | Frontend | Load | Call |
 |:---|:---|:---|
 | [OMFrontend.jl](https://github.com/OpenModelica/OMFrontend.jl), in Julia | `import OMFrontend`: Julia loads the package extension `OMBackendOMFrontendExt`, which lowers OMFrontend's flat model to OMJLIR | `OMBackend.translate(fm; functionList = ...)`, see [Getting started](getting-started.md) |
-| Another frontend | its own package, which lowers its flat model to OMJLIR | `OMBackend.translate(model::OMJLIR.Model)` |
+| Another frontend | its own package, which lowers its flat model to OMJLIR | `OMBackend.translate(lower, name; scalarize)`, `lower()` the model in OMJLIR: with `scalarize = false` the array code first, as for OMFrontend. Or `OMBackend.translate(model::OMJLIR.Model)`, the model through the passes: the scalar code |
 
 On both routes [`OMBackend.simulate`](@ref) then runs the model by name.
 

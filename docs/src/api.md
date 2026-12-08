@@ -6,7 +6,7 @@ CurrentModule = OMBackend
 
 The names on this page are OMBackend's public API: they are marked `public` and hold for all of 2.x. 1.3.0 replaced
 `printModel`, `modelToString` and `writeModelToFile` with [`exportModel`](@ref); 2.0.0 removed the 0.x names that 1.0
-renamed ([Removed in 2.0](@ref)).
+renamed ([Removed in 2.0](@ref)); 2.2.0 added `translate(lower, name; scalarize)` for another frontend.
 Nothing is exported: call them as `OMBackend.name`. Every other name is internal and may change in any release.
 
 ## Translate

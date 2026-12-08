@@ -1134,11 +1134,15 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   if base isa SC.TSUB && base.ty isa SC.TYPE_ARRAY && _isFunctionCall(g, base.exp)
     return Op(:index, IR[Op(:index, IR[_functionCallIRx(g, base.exp::SC.CALL, ctx), Lit(base.index)]); subs])
   end
-  #= an element of fill(x, n, ...): x; of diagonal(v): v[i] at i == j, else 0 (Buildings' AC lines, `i *
-     diagonal(ones(n) * R)`) =#
+  #= an element of fill(x, n, ...): x, of an array x its element at the subscripts after fill's dimensions (an
+     each-modifier over a component array, `fill({0, 0, 0}, 2)[\$i1, \$i2]`); of diagonal(v): v[i] at i == j, else 0
+     (Buildings' AC lines, `i * diagonal(ones(n) * R)`) =#
   if base isa SC.CALL && base.kind == SC.CALL_BUILTIN
-    (base.name === :fill && length(base.args) >= 2 && length(e.subs) == length(base.args) - 1) &&
-      return toIR(g, base.args[1], ctx)
+    if base.name === :fill && length(base.args) >= 2
+      local filled::Int = length(base.args) - 1
+      length(e.subs) == filled && return toIR(g, base.args[1], ctx)
+      length(e.subs) > filled && return _subscriptedIRx(g, SC.ASUB(base.args[1], e.subs[filled + 1:end]), ctx)
+    end
     if base.name === :diagonal && length(base.args) == 1 && length(subs) == 2
       local (i::IR, j::IR) = (_folded(subs[1]), _folded(subs[2]))
       local zero::Lit = Lit((base.ty isa SC.TYPE_ARRAY && base.ty.elementType isa SC.TYPE_INTEGER) ? 0 : 0.0)

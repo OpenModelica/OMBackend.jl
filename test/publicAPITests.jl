@@ -61,3 +61,54 @@ end
   @test isapprox(OMBackend.variableValues(solCells, "x[3]")[end], exp(-3); rtol = 1e-4)
   @test !(:functionList in Base.kwarg_decl(only(methods(OMBackend.translate, (OMFrontend.FlatModelica,)))))
 end
+
+#= Another frontend: `translate` takes the function that lowers its model to OMJLIR and the model's name, with
+   `scalarize` as of OMFrontend's flat model (2.2.0; OMCompiler.jl, omc's frontend). The model is `_irDecay`'s, OMJLIR
+   built by hand: x' = -a x. =#
+@testset "translate of another frontend's lowering" begin
+  local model::String = "FromLowering.Decay"
+  local name::String = OMBackend.canonicalName(model)
+  local lowerings::Base.RefValue{Int} = Ref(0)
+  local lower::Function = () -> (lowerings[] += 1; OMBackend._irDecay(model))
+  local endValue::Function = () ->
+    OMBackend.variableValues(OMBackend.simulate(model; tspan = (0.0, 1.0), reltol = 1e-8, abstol = 1e-10), "x")[end]
+  #= scalarize = true, the default: the scalar code, as translate of the model through its passes =#
+  @test OMBackend.translate(lower, model)[1] == name
+  @test lowerings[] == 1 && !(name in OMBackend.ARRAY_PRESERVE_DE_MODELS)
+  local scalar::Float64 = endValue()
+  @test_throws "needs the array code" OMBackend.exportModel(joinpath(mktempdir(), "p"), model, OMBackend.Executable())
+  #= scalarize = false: the array code (a scalar model is taken too), an Executable exported from it =#
+  @test OMBackend.translate(lower, model; scalarize = false)[1] == name
+  @test name in OMBackend.ARRAY_PRESERVE_DE_MODELS && !(name in OMBackend.BACKEND_SCALARIZED_MODELS)
+  @test isapprox(endValue(), scalar; rtol = 1e-6)
+  local package::String = joinpath(mktempdir(), "DecayExecutable")
+  @test OMBackend.exportModel(package, model, OMBackend.Executable()) == package
+  #= with tunable parameters the array code declines: the backend's scalarization, the reason given =#
+  @test OMBackend.withTunableParameters(() -> OMBackend.translate(lower, model; scalarize = false), ["a"])[1] == name
+  @test name in OMBackend.BACKEND_SCALARIZED_MODELS && !(name in OMBackend.ARRAY_PRESERVE_DE_MODELS)
+  #= the reasons by either name form =#
+  @test occursin("withTunableParameters", OMBackend.scalarizedFallbackReason(model))
+  @test OMBackend.scalarizedFallbackReason(model) == OMBackend.scalarizedFallbackReason(name)
+  @test OMBackend.isTunable(model, ["a"])
+  @test isapprox(endValue(), scalar; rtol = 1e-6)
+  #= the scalar code again: the record of the backend's scalarization is gone, by this method and by translate of
+     the model through its passes =#
+  OMBackend.translate(lower, model)
+  @test !(name in OMBackend.BACKEND_SCALARIZED_MODELS) && !(name in OMBackend.ARRAY_PRESERVE_DE_MODELS)
+  OMBackend.withTunableParameters(() -> OMBackend.translate(lower, model; scalarize = false), ["a"])
+  @test name in OMBackend.BACKEND_SCALARIZED_MODELS
+  OMBackend.translate(OMBackend.Passes.runPasses!(lower()))
+  @test !(name in OMBackend.BACKEND_SCALARIZED_MODELS)
+  #= the lowered model's name is the name given (the code is kept under the lowered one): an ArgumentError on both
+     routes, not a model translated under another name =#
+  local other::Function = () -> OMBackend._irDecay("FromLowering.Other")
+  @test_throws ArgumentError OMBackend.translate(other, model)
+  @test_throws ArgumentError OMBackend.translate(other, model; scalarize = false)
+  @test !(OMBackend.canonicalName("FromLowering.Other") in OMBackend.availableModels())
+  #= no route with the arrays kept (the array form and the backend's scalarization switched off): nothing =#
+  local declined = withenv("OMBACKEND_ARRAY_INDEX_REDUCTION" => "false", "OMBACKEND_BACKEND_SCALARIZATION" => "false") do
+    OMBackend.translate(lower, model; scalarize = false)
+  end
+  @test declined === nothing
+  @test occursin("switched off", OMBackend.scalarizedFallbackReason(name))
+end

@@ -310,10 +310,19 @@ modelica_ones(dims...) = ones(Float64, dims...)
     modelica_fill(s, dims...)
 
 Modelica: fill(s, n1, n2, ...) returns an array filled with value s.
-Julia: fill(s, dims...) is identical. Dimensions are integers in Modelica;
-coerce numeric dims so Real-typed dimension expressions do not fault.
+Julia: fill(s, dims...) is identical for a scalar s. Of an array s (MLS 10.3.3) the result has the
+dimensions n1, n2, ... and then s's, each element at the leading indices s: `fill({1, 2, 3}, 2)` is
+2 x 3 (Julia's `fill` gives a vector of two vectors, which `y[i, 1] + i` then failed on).
+Dimensions are integers in Modelica; coerce numeric dims so Real-typed dimension expressions do not fault.
 """
-modelica_fill(s, dims...) = fill(s, map(d -> d isa Integer ? d : Int(round(d)), dims)...)
+modelica_fill(s, dims...) = fill(s, _fillDims(dims)...)
+function modelica_fill(s::AbstractArray, dims...)
+  local n = _fillDims(dims)
+  return repeat(reshape(s, ntuple(_ -> 1, length(n))..., size(s)...); outer = (n..., ntuple(_ -> 1, ndims(s))...))
+end
+
+"The dimensions of `modelica_fill` as integers."
+_fillDims(dims::Tuple) = map(d -> d isa Integer ? d : Int(round(d)), dims)
 
 """
     modelica_linspace(x1, x2, n)

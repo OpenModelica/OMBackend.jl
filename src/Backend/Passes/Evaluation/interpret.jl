@@ -706,9 +706,15 @@ function builtinValue(e::IR.CALL, run::Interpretation)::Union{Nothing, FlatValue
     end
     return fromArray(n === :zeros ? zeros(Tuple(dims)) : ones(Tuple(dims)))
   end
-  if n === :fill && length(args) >= 2 && scalars[1] !== nothing
+  if n === :fill && length(args) >= 2
     local dims = sizes()
-    return dims === nothing ? nothing : fromArray(fill(scalars[1], Tuple(dims)))
+    dims === nothing && return nothing
+    scalars[1] !== nothing && return fromArray(fill(scalars[1], Tuple(dims)))
+    #= of an array (MLS 10.3.3): the dimensions given, then the array's (`fill({1, 2, 3}, 2)` is 2 x 3) =#
+    local filled = toArray(args[1])
+    filled === nothing && return nothing
+    return fromArray(repeat(reshape(filled, ntuple(_ -> 1, length(dims))..., size(filled)...);
+                            outer = (dims..., ntuple(_ -> 1, ndims(filled))...)))
   end
   if n === :identity && length(args) == 1 && scalars[1] !== nothing && isinteger(scalars[1])
     local k = Int(scalars[1])

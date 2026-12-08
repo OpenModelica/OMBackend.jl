@@ -1057,6 +1057,26 @@ end
     local (sd, ad, _) = _bothWays("ArrayPath.DiagonalFill", ["x[1]", "x[2]", "z[3]"])
     @test isapprox(ad, fill(exp(-2), 3); rtol = 1e-5)
     @test maximum(abs.(sd .- ad)) < 1e-6
+    #= an element of fill(v, n) of a vector v, at more subscripts than fill has dimensions: it was "an element of
+       fill({x[1], x[2], x[3]}, 2)" (MSL MultiBody's World through omc's frontend with its arrays kept, an each-modifier
+       over the two cylinders of an axis label: `fill({0.0, 0.0, 0.0}, 2)`) =#
+    local (sr, ar, _) = _bothWays("ArrayPath.FillOfVector", ["x[3]", "w"])
+    @test isapprox(ar, [exp(-3), (1 - exp(-2)) / 2 + (1 - exp(-3)) / 3]; rtol = 1e-5)
+    @test maximum(abs.(sr .- ar)) < 1e-6
+    #= the value of fill(v, n) of a vector v, a matrix of n rows (MLS 10.3.3), in a function that is called: the
+       generated code's fill gave a vector of n vectors, and `y[i, 1] + i` was MethodError +(::Vector{Float64},
+       ::Float64) on every route; the translation's interpreter had no value of it. A parameter's (the interpreter)
+       and the states' (the generated code) =#
+    local (sp, ap, _) = _bothWays("ArrayPath.FillValueParameter", ["x"])
+    @test isapprox(ap, [3 * exp(-5)]; rtol = 1e-5)
+    @test maximum(abs.(sp .- ap)) < 1e-6
+    local (sq, aq, _) = _bothWays("ArrayPath.FillValueStates", ["x[3]", "w"])
+    @test isapprox(aq, [exp(-3), (1 - exp(-2)) / 2 + (1 - exp(-3)) / 3]; rtol = 1e-5)
+    @test maximum(abs.(sq .- aq)) < 1e-6
+    local fillOf::Function = OMBackend.CodeGeneration.AlgorithmicCodeGeneration.modelica_fill
+    @test fillOf([1.0, 2.0, 3.0], 2) == [1.0 2.0 3.0; 1.0 2.0 3.0]
+    @test size(fillOf([1.0 2.0; 3.0 4.0], 3, 2)) == (3, 2, 2, 2) && fillOf([1.0 2.0; 3.0 4.0], 3, 2)[3, 2, :, :] == [1.0 2.0; 3.0 4.0]
+    @test fillOf(4.0, 2, 3.0) == fill(4.0, 2, 3)
     #= sum() of an array expression that is no literal: it was "sum of xi .+ {d}" =#
     local (ss, as, _) = _bothWays("ArrayPath.SumOfElements", ["h", "x"])
     @test as[1] ≈ 1989.0
@@ -2278,6 +2298,39 @@ end DivideInLoop;
     @test picked isa I.SUBSCRIPTED && picked.exp === table && length(picked.subscripts) == 2
     @test picked.subscripts[1] isa I.INDEX && picked.subscripts[1].exp === ka
     @test picked.subscripts[2] isa I.INDEX && picked.subscripts[2].exp === I.INTEGER(2)
+    #= fill({1, 2, 3}, 2)[2, 3] is 3, the filled vector's element at the subscript after fill's dimension (an
+       each-modifier over a component array as omc's frontend writes it with its arrays kept: the vector itself was
+       picked, and the build subtracted it from a scalar, MethodError -(::Num, ::Vector{Float64}); MSL MultiBody's
+       Pendulum through OMCompiler.jl) =#
+    local vec3::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(3)])
+    local rows::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2), I.DIM_SIZE(3)])
+    local filled::I.Expression =
+      I.CALL(:fill, I.Expression[I.ARRAY(I.Expression[I.REAL(1.0), I.REAL(2.0), I.REAL(3.0)], vec3), I.INTEGER(2)], rows,
+             I.BUILTIN_CALL)
+    local at::Function = (index::Int...) -> OMBackend.Passes.Evaluation.selectElement(
+      filled, I.Subscript[I.INDEX(I.INTEGER(k)) for k in index], I.T_REAL())
+    @test at(2, 3) === I.REAL(3.0)
+    @test at(1, 1) === I.REAL(1.0)
+    #= the whole value by the translation's interpreter: 2 x 3; of a scalar as before =#
+    local evaluation::Module = OMBackend.Passes.Evaluation
+    local run = evaluation.Interpretation(evaluation.StartValues(I.VariableSet(), I.ModelicaFunction[]))
+    @test evaluation.toArray(evaluation.valueOf(filled, run)) == [1.0 2.0 3.0; 1.0 2.0 3.0]
+    @test evaluation.toArray(evaluation.valueOf(
+      I.CALL(:fill, I.Expression[I.REAL(4.0), I.INTEGER(2), I.INTEGER(3)], rows, I.BUILTIN_CALL), run)) == fill(4.0, 2, 3)
+    #= of a matrix: fill(M, 2) is 2 x 2 x 2, its element [2, 1, 2] is M[1, 2] =#
+    local square::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2), I.DIM_SIZE(2)])
+    local vec2::I.ModelicaType = I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2)])
+    local matrix::I.Expression = I.ARRAY(I.Expression[I.ARRAY(I.Expression[I.REAL(1.0), I.REAL(2.0)], vec2),
+                                                       I.ARRAY(I.Expression[I.REAL(3.0), I.REAL(4.0)], vec2)], square)
+    local cube::I.Expression = I.CALL(:fill, I.Expression[matrix, I.INTEGER(2)],
+      I.T_ARRAY(I.T_REAL(), I.Dimension[I.DIM_SIZE(2), I.DIM_SIZE(2), I.DIM_SIZE(2)]), I.BUILTIN_CALL)
+    @test evaluation.selectElement(cube, I.Subscript[I.INDEX(I.INTEGER(k)) for k in (2, 1, 2)], I.T_REAL()) === I.REAL(2.0)
+    local cubeValue::Array{Float64} = evaluation.toArray(evaluation.valueOf(cube, run))
+    @test size(cubeValue) == (2, 2, 2) && cubeValue[1, :, :] == [1.0 2.0; 3.0 4.0] && cubeValue[2, :, :] == [1.0 2.0; 3.0 4.0]
+    #= as many subscripts as fill has dimensions: the filled value, as before =#
+    @test OMBackend.Passes.Evaluation.selectElement(
+      I.CALL(:fill, I.Expression[I.REAL(4.0), I.INTEGER(2), I.INTEGER(3)], rows, I.BUILTIN_CALL),
+      I.Subscript[I.INDEX(I.INTEGER(2)), I.INDEX(I.INTEGER(3))], I.T_REAL()) === I.REAL(4.0)
   end
 
   @testset "a when algorithm reading its target, reinit of elements, enumeration dimensions" begin
