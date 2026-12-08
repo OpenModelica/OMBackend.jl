@@ -1355,7 +1355,7 @@ function expToJuliaExpAlg(e::SC.BINARY)::Expr
   #= Operands are proper Matrix: function inputs are converted by generateArrayConversions,
      array literals use ensureArray. =#
   e.op in (SC.OP_MATRIX_PRODUCT, SC.OP_MUL_VECTOR_MATRIX, SC.OP_MUL_MATRIX_VECTOR) && return :($(lhs) * $(rhs))
-  return :($(CodeGeneration.opKindToJuliaOperator(e.op))($(lhs), $(rhs)))
+  return :($(CodeGeneration.binaryOperator(e))($(lhs), $(rhs)))
 end
 
 """

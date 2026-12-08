@@ -180,6 +180,16 @@ function opKindToJuliaOperator(k::SC.OpKind)::Union{Symbol, Expr}
 end
 
 """
+    binaryOperator(e)
+
+The Julia operator of the binary operation `e` (`opKindToJuliaOperator`); `*` for a `+` of Strings, Modelica's
+concatenation. Julia has no `+` of two Strings: MetaModelica.jl defines one, so `+` ran where OMFrontend.jl is loaded
+and was a MethodError where it is not (a model of another frontend).
+"""
+binaryOperator(e::SC.BINARY)::Union{Symbol, Expr} = SC.isStringAddition(e) ? :* : opKindToJuliaOperator(e.op)
+binaryOperator(e::SC.RELATION)::Union{Symbol, Expr} = opKindToJuliaOperator(e.op)
+
+"""
     builtinCallToJulia(e, lower)
 
 A call outside the MTK equations (callbacks, the DifferentialEquations code generator) with

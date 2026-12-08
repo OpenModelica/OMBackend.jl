@@ -319,6 +319,7 @@ typeOf(e::IFEXP)::SType = typeOf(e.thenExp)
 typeOf(e::TUPLE)::SType = TYPE_TUPLE(SType[typeOf(x) for x in e.elements])
 
 function typeOf(e::BINARY)::SType
+  isStringAddition(e) && return TYPE_STRING()
   local (t1, t2) = (typeOf(e.exp1), typeOf(e.exp2))
   e.op === OP_SCALAR_PRODUCT && return scalarType(t1)
   local product = productType(e.op, t1, t2)
@@ -330,6 +331,24 @@ function typeOf(e::BINARY)::SType
   array === nothing && return element
   return TYPE_ARRAY(element, array.dims)
 end
+
+"""
+    isStringAddition(e)
+
+Whether the binary operation `e` is a `+` of Strings, Modelica's concatenation (MLS 10.6.2). `BINARY` holds no type:
+the operands of a `+` have one type, so it is the type of one term of the sum. The walk down takes an operand that is
+no sum where there is one: a ladder of N terms, of either nesting, costs one step an operation, not N.
+"""
+function isStringAddition(e::BINARY)::Bool
+  local term::Exp = e
+  while term isa BINARY && term.op === OP_ADD
+    term = (isSum(term.exp2) && !isSum(term.exp1)) ? term.exp1 : term.exp2
+  end
+  #= another operation (`a * b`) is a number's =#
+  return !(term isa BINARY) && typeOf(term) isa TYPE_STRING
+end
+
+isSum(e::Exp)::Bool = e isa BINARY && e.op === OP_ADD
 
 function typeOf(e::ASUB)::SType
   local t = typeOf(e.exp)

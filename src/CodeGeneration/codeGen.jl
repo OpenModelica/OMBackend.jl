@@ -1654,7 +1654,7 @@ function expToJuliaExp(e::Union{SC.UNARY, SC.LUNARY}, simCode::SC.SIM_CODE; varP
 end
 
 function expToJuliaExp(e::Union{SC.BINARY, SC.RELATION}, simCode::SC.SIM_CODE; varPrefix::String = "x", varSuffix::String = "")::Expr
-  local o = opKindToJuliaOperator(e.op)
+  local o = binaryOperator(e)
   return quote $(o)($(expToJuliaExp(e.exp1, simCode; varPrefix, varSuffix)), $(expToJuliaExp(e.exp2, simCode; varPrefix, varSuffix))) end
 end
 
