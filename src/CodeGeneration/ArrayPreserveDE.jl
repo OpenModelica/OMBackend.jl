@@ -2347,17 +2347,21 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
 end
 
 """
-    _loopResidualFunction(f, body, paramLocals) -> Expr
+    _loopResidualFunction(f, body, paramLocals, pure) -> Expr
 
 The residuals of the loop family `f` (`body`, from `_loopFamilyCode`: `_rv[j]` the j-th residual of the member `_m`)
 as the function `LOOPRES_<f>!(_rv, du, a, u, p, t, z, mode, fire, _m)`, with the parameter views it reads (of
-`paramLocals`): not inlined, so compiled once for the places of the family's solve that call it.
+`paramLocals`): not inlined, so compiled once for the places of the family's solve that call it. The calls of the
+pure functions `pure` that the residuals make more than once with the same arguments are made once in an evaluation
+(`_shareCalls`: those at literal subscripts; MSL BatchPlant_StandardWater's `LOOPRES_6!` read an IF97 record's fields
+by 6 to 12 calls in each of a solve's seven evaluations or more).
 """
-function _loopResidualFunction(f::Int, body::Expr, paramLocals::Vector{Any})::Expr
+function _loopResidualFunction(f::Int, body::Expr, paramLocals::Vector{Any}, pure::Set{Symbol})::Expr
+  local stmts::Vector{Any} = _shareCalls(body.args, pure, Base.RefValue{Int}(0))
   return :(@noinline function $(Symbol("LOOPRES_", f, "!"))(_rv, du, a, u, p, t, z, mode, fire, _m)
-             $(_usedLocals(paramLocals, body)...)
+             $(_usedLocals(paramLocals, Expr(:block, stmts...))...)
              @inbounds begin
-               $(body)
+               $(stmts...)
              end
              return nothing
            end)
@@ -3673,7 +3677,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     $(functionDefs...)
     $(loopDefs...)
     $(splitDefs...)
-    $([_loopResidualFunction(f, body, paramLocals) for (f, body) in sort!(collect(loopResiduals); by = first)]...)
+    $([_loopResidualFunction(f, body, paramLocals, pure) for (f, body) in sort!(collect(loopResiduals); by = first)]...)
     $(_loopResidualsFunction(sort!(collect(keys(loopResiduals)))))
     $((erasedResiduals && !isempty(loopResiduals)) ? :(const LOOP_RESIDUAL = $(ErasedLoopResidual)(LOOPRES!)) : nothing)
     $([:(function $(Symbol("BLOCK_", k, "!"))(res, y, du, a, u, p, t, z, mode, fire)

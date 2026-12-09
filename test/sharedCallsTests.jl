@@ -23,7 +23,7 @@ function _runStatements(stmts::Vector{Any})::Tuple{Vector{Float64}, Int}
                                            $(stmts...)
                                            a
                                          end))
-  local a::Vector{Float64} = Base.invokelatest(fn, zeros(6), [1.0, 2.0], (d = [3.0], values = [4.0]), f, g!)
+  local a::Vector{Float64} = Base.invokelatest(fn, zeros(6), [1.0, 2.0], (d = [3.0], values = [4.0], cols = [2, 1]), f, g!)
   return (a, calls[])
 end
 
@@ -105,29 +105,68 @@ end
   @test (plainNestedCalls, sharedNestedCalls) == (18, 16)
 
   #= a loop over a class's columns: the calls at subscripts in the slot it declares (`local s1 = table[1, _c]`) shared
-     in each pass; not those in a slot the body binds again, nor in a slot of a table that is no literal =#
+     in each pass; not those in a slot the body binds again (an assignment, one in a tuple, a loop inside that
+     declares it too), nor in a slot that is no element of a table of integers =#
   local table::Matrix{Int} = [2 1; 2 1]
+  local slot::Expr = Expr(:local, Expr(:(=), :s1, Expr(:ref, table, 1, :_c)))
   local slots::Vector{Any} = Any[
-    Expr(:for, :(_c = 1:2), Expr(:block,
-      Expr(:local, Expr(:(=), :s1, Expr(:ref, table, 1, :_c))),
+    Expr(:for, :(_c = 1:2), Expr(:block, slot,
       :(a[s1] = f(u[s1]) + f(u[s1]) * f(u[s1])),
       :(a[2 + s1] = f(u[s1]) + f(u[3 - s1])))),
-    Expr(:for, :(_c = 1:2), Expr(:block,
-      Expr(:local, Expr(:(=), :s1, Expr(:ref, table, 1, :_c))),
+    Expr(:for, :(_c = 1:2), Expr(:block, copy(slot),
       :(a[4 + s1] = f(u[s1]) + f(u[s1])),
       :(s1 = 3 - s1),
       :(a[4 + s1] += f(u[s1]) + f(u[s1])))),
     :(for _c = 1:2
         local s1 = length(u) + 1 - _c
         a[s1] += f(u[s1]) - f(u[s1])
+      end),
+    Expr(:for, :(_c = 1:2), Expr(:block, copy(slot),
+      :(a[s1] += f(u[s1]) / 4),
+      :((s1, _y) = (3 - s1, 0.0)),
+      :(a[s1] += f(u[s1]) / 8))),
+    Expr(:for, :(_c = 1:2), Expr(:block, copy(slot),
+      :(a[2 + s1] += f(u[s1]) / 16),
+      Expr(:for, :(_d = 1:1), Expr(:block, Expr(:local, Expr(:(=), :s1, Expr(:ref, table, 1, :(3 - _c)))),
+        :(a[2 + s1] += f(u[s1]) / 32))))),
+    :(for _c = 1:2
+        local s1 = p.cols[_c]
+        a[4 + s1] += f(u[s1]) - f(u[s1]) / 2
       end)]
   local sharedSlots::Vector{Any} = APDE._shareCalls(slots, Set{Symbol}([:f]), Base.RefValue{Int}(0))
-  @test sharedSlots[2] == slots[2] && sharedSlots[3] == slots[3]
+  @test all(k::Int -> sharedSlots[k] == slots[k], 2:6)
+  @test APDE._bindings(slots[1], :s1) == 1 && APDE._bindings(slots[2], :s1) == 2 && APDE._bindings(slots[4], :s1) == 2 &&
+        APDE._bindings(slots[5], :s1) == 2
+  @test APDE._bindings(:(g = s1 -> s1 + 1), :s1) == 1 && APDE._bindings(:(local s1), :s1) == 1 &&
+        APDE._bindings(:(s1::Int = 2), :s1) == 1 && APDE._bindings(:(a[s1] = 2.0), :s1) == 0
   local (plainSlotA::Vector{Float64}, plainSlotCalls::Int) = _runStatements(slots)
   local (sharedSlotA::Vector{Float64}, sharedSlotCalls::Int) = _runStatements(sharedSlots)
   @test sharedSlotA == plainSlotA
-  #= 2 x 5 + 2 x 4 + 2 x 2 calls; the first loop's 2 x 2 =#
-  @test (plainSlotCalls, sharedSlotCalls) == (22, 16)
+  #= 2 x (5 + 4 + 2 + 2 + 2 + 2) calls; the first loop's 2 x 2 =#
+  @test (plainSlotCalls, sharedSlotCalls) == (34, 28)
+  #= a run rolled with a table: the calls at subscripts read from it by the counter shared in each pass =#
+  local columns::Vector{Int} = [2, 1]
+  local tabled::Vector{Any} = Any[
+    Expr(:for, :(_run = 0:1), Expr(:block,
+      Expr(:(=), :(a[1 + _run]), Expr(:call, :+, Expr(:call, :f, Expr(:ref, :u, Expr(:ref, columns, :(_run + 1)))),
+                                      Expr(:call, :f, Expr(:ref, :u, Expr(:ref, columns, :(_run + 1))))))))]
+  local sharedTabled::Vector{Any} = APDE._shareCalls(tabled, Set{Symbol}([:f]), Base.RefValue{Int}(0))
+  local (plainTabledA::Vector{Float64}, plainTabledCalls::Int) = _runStatements(tabled)
+  local (sharedTabledA::Vector{Float64}, sharedTabledCalls::Int) = _runStatements(sharedTabled)
+  @test sharedTabledA == plainTabledA
+  @test (plainTabledCalls, sharedTabledCalls) == (4, 2)
+  #= a loop family's residuals (`_loopResidualFunction`): a call at literal subscripts once for its rows, one at an
+     instance's column (`_col`) in each row =#
+  local residuals::Expr = APDE._loopResidualFunction(1, Expr(:block,
+    :(let _col = COLS[1, _m]
+        _rv[1] = f(u[1]) * a[1] - f(u[1]) + f(u[_col])
+      end),
+    :(let _col = COLS[2, _m]
+        _rv[2] = a[2] - f(u[1]) * f(u[_col])
+      end)), Any[], Set{Symbol}([:f]))
+  local residualText::String = string(residuals)
+  @test length(collect(eachmatch(r"f\(u\[1\]\)", residualText))) == 1
+  @test length(collect(eachmatch(r"f\(u\[_col\]\)", residualText))) == 2
 
   #= a model: a record bound by a call, read by its fields, and a function called in several equations =#
   local program = OMFrontend.OpenModelicaParser.Modelica"""

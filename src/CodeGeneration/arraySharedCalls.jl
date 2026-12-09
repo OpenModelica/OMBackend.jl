@@ -41,14 +41,15 @@
    The scalar path calls such a function once per arguments too (`_hoistExtractorCalls!`). =#
 
 """
-A read of a generated function's state by a shared call's argument: the buffer (`:u`, `:a`, `:du`, `:y`, `:res`; `:pd`
+A read of a generated function's state by a shared call's argument: the buffer (`:u`, `:a`, `:du`, `:y`, `:res`, a loop
+family's residuals `:_rv`; `:pd`
 for the discrete values `p.d`, `:pv` for the parameter values `p.values`) and the element (its literal linear index;
 0 for any element). `(:all, 0)`: everything (a write the pass does not resolve).
 """
 const StateRead = Tuple{Symbol, Int}
 
 "The buffers a generated function's statements read and write by name (`StateRead`)."
-const _SHARED_BUFFERS = (:u, :a, :du, :y, :res)
+const _SHARED_BUFFERS = (:u, :a, :du, :y, :res, :_rv)
 
 "Operations allowed around a shared call's argument reads (`_plainArgument!`): no state written, no call of the model."
 const _PLAIN_OPERATIONS = (:round, :Int, :Float64, :Bool, :float, :+, :-, :*, :/, :^, :abs, :!, :(==), :!=, :min, :max)
@@ -72,12 +73,16 @@ const NO_COUNTERS = Symbol[]
 """
     _counterIndex(x, counters) -> Bool
 
-Whether `x` is a subscript of a loop's body in its counters `counters` only: an integer literal, a counter, or `+`,
-`-`, `*` of these (`a[1892 + _k]`, a rolled run's `u[27 + 2 * _run]`).
+Whether `x` is a subscript of a loop's body in its counters `counters` only: an integer literal, a counter, `+`,
+`-`, `*` of these (`a[1892 + _k]`, a rolled run's `u[27 + 2 * _run]`), or an element of a table of integers at such
+subscripts (a run rolled with tables, `u[([10, 12, 14])[_run + 1]]`: `_rollRuns` of the cold functions; MSL
+BatchPlant_StandardWater's `assertRows!`, 40 calls of an IF97 record in a pass of such a loop).
 """
 function _counterIndex(@nospecialize(x::Any), counters::Vector{Symbol})::Bool
   x isa Int && return true
   x isa Symbol && return x in counters
+  (x isa Expr && x.head === :ref && x.args[1] isa Array{Int}) &&
+    return all(a::Any -> _counterIndex(a, counters), @view x.args[2:end])
   (x isa Expr && x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in (:+, :-, :*)) || return false
   return all(a::Any -> _counterIndex(a, counters), @view x.args[2:end])
 end
@@ -384,8 +389,8 @@ The index slots a loop's body declares at its start, each fixed in a pass like t
 table[1, _c]`, an element of a table of integers at subscripts in the counters `counters` (`_counterIndex`; a
 class's loop over its instances' columns, `_loopCode`). Calls at subscripts in them are shared in each pass as those in
 the counter (MSL Media's IF97 record `waterBaseProp_ph(u[s1], u[10 + s1], 0, 0)`, 76 times per volume in
-ScalableTestSuite's SteamPipe). Not a name the body binds again, a counter, or one a shared call's arguments read
-(`_readByShared`).
+ScalableTestSuite's SteamPipe). Not a name the body binds again (`_bindings`), a counter, or one a shared call's
+arguments read (`_readByShared`).
 """
 function _slotLocals(body::Vector{Any}, counters::Vector{Symbol})::Vector{Symbol}
   local slots::Vector{Symbol} = Symbol[]
@@ -404,22 +409,41 @@ function _slotLocals(body::Vector{Any}, counters::Vector{Symbol})::Vector{Symbol
   return Symbol[name for name in slots if sum(st::Any -> _bindings(st, name), body; init = 0) == 1]
 end
 
-"The number of times the code `x` binds the name `name`: an assignment to it (`=`, `+=`, ...), a loop's or a `let` block's variable."
+"""
+    _bindings(x, name) -> Int
+
+The number of times the code `x` binds the name `name`: an assignment to it (`=`, `+=`, ...; alone, typed or in a
+tuple), a loop's or a `let` block's variable, a declaration without a value (`local name`, `global name`), an
+argument of a function or closure.
+"""
 function _bindings(@nospecialize(x::Any), name::Symbol)::Int
   x isa Expr || return 0
-  local n::Int = !isempty(x.args) && x.args[1] === name && endswith(String(x.head), "=") ? 1 : 0
+  local n::Int = 0
+  if !isempty(x.args)
+    local target::Any = x.args[1]
+    if endswith(String(x.head), "=") || x.head === :-> || x.head === :function
+      (target === name || (target isa Expr && target.head !== :ref && target.head !== :. && _names(target, name))) && (n += 1)
+    elseif x.head === :local || x.head === :global
+      any(a::Any -> a === name, x.args) && (n += 1)
+    end
+  end
   for a::Any in x.args
     n += _bindings(a, name)
   end
   return n
 end
 
+"Whether the code `x` names `name`."
+_names(@nospecialize(x::Any), name::Symbol)::Bool =
+  x === name || (x isa Expr && any(a::Any -> _names(a, name), x.args))
+
 "Whether the statement `x` is a loop whose body's calls are shared (`_loopCounter`) and that does not leave early."
 _isSharingLoop(@nospecialize(x::Any))::Bool = x isa Expr && _loopCounter(x) !== :none && !_exitsEarly(x)
 
 """
-The loop `x` (`_isSharingLoop`) with the calls of its body shared in each pass (`_shareCalls` with its counter); `x`
-itself where its counter is that of a loop around it (`counters`) or its body shares nothing.
+The loop `x` (`_isSharingLoop`) with the calls of its body shared in each pass (`_shareCalls` with its counter and
+the index slots its body declares, `_slotLocals`); `x` itself where its counter is that of a loop around it
+(`counters`) or its body shares nothing.
 """
 function _shareLoopCalls(x::Expr, pure::Set{Symbol}, counter::Base.RefValue{Int}, counters::Vector{Symbol})::Expr
   local own::Symbol = _loopCounter(x)
