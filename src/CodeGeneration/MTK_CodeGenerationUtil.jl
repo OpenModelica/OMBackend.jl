@@ -425,7 +425,7 @@ function expToJuliaExpMTK(e::SC.PRE, simCode::SC.SIM_CODE)::Expr
 end
 
 function expToJuliaExpMTK(e::SC.BINARY, simCode::SC.SIM_CODE)::Expr
-  local op = opKindToJuliaOperator(e.op)
+  local op = binaryOperator(e)
   return :($op($(expToJuliaExpMTK(e.exp1, simCode)), $(expToJuliaExpMTK(e.exp2, simCode))))
 end
 

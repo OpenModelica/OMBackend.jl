@@ -434,6 +434,9 @@ TEST_GROUP == "kept" || @testset "OMBackend" begin
   #= ── 20e. Impure calls on the array path ───────────────────────── =#
   include("impureCallTests.jl")
 
+  #= ── 20e2. `+` of Strings in a function: Julia's `*` ───────────── =#
+  include("stringConcatenationTests.jl")
+
   #= ── 20f. A function's arrays of records bound by calls ────────── =#
   include("recordArrayLocalTests.jl")
 
