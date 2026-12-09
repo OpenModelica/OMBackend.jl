@@ -377,6 +377,43 @@ function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefVal
   return out
 end
 
+"""
+    _slotLocals(body, counters) -> Vector{Symbol}
+
+The index slots a loop's body declares at its start, each fixed in a pass like the loop's counter: `local s1 =
+table[1, _c]`, an element of a table of integers at subscripts in the counters `counters` (`_counterIndex`; a
+class's loop over its instances' columns, `_loopCode`). Calls at subscripts in them are shared in each pass as those in
+the counter (MSL Media's IF97 record `waterBaseProp_ph(u[s1], u[10 + s1], 0, 0)`, 76 times per volume in
+ScalableTestSuite's SteamPipe). Not a name the body binds again, a counter, or one a shared call's arguments read
+(`_readByShared`).
+"""
+function _slotLocals(body::Vector{Any}, counters::Vector{Symbol})::Vector{Symbol}
+  local slots::Vector{Symbol} = Symbol[]
+  for st::Any in body
+    st isa LineNumberNode && continue
+    (st isa Expr && st.head === :local && length(st.args) == 1) || break
+    local def::Any = st.args[1]
+    (def isa Expr && def.head === :(=) && def.args[1] isa Symbol) || break
+    local name::Symbol = def.args[1]
+    local value::Any = def.args[2]
+    (value isa Expr && value.head === :ref && value.args[1] isa Array{Int} &&
+     all(i::Any -> _counterIndex(i, counters), @view value.args[2:end])) || break
+    (_readByShared(name) || name in counters || name in slots) && break
+    push!(slots, name)
+  end
+  return Symbol[name for name in slots if sum(st::Any -> _bindings(st, name), body; init = 0) == 1]
+end
+
+"The number of times the code `x` binds the name `name`: an assignment to it (`=`, `+=`, ...), a loop's or a `let` block's variable."
+function _bindings(@nospecialize(x::Any), name::Symbol)::Int
+  x isa Expr || return 0
+  local n::Int = !isempty(x.args) && x.args[1] === name && endswith(String(x.head), "=") ? 1 : 0
+  for a::Any in x.args
+    n += _bindings(a, name)
+  end
+  return n
+end
+
 "Whether the statement `x` is a loop whose body's calls are shared (`_loopCounter`) and that does not leave early."
 _isSharingLoop(@nospecialize(x::Any))::Bool = x isa Expr && _loopCounter(x) !== :none && !_exitsEarly(x)
 
@@ -388,6 +425,7 @@ function _shareLoopCalls(x::Expr, pure::Set{Symbol}, counter::Base.RefValue{Int}
   local own::Symbol = _loopCounter(x)
   own in counters && return x
   local body::Vector{Any} = (x.args[2]::Expr).args
-  local sharedBody::Vector{Any} = _shareCalls(body, pure, counter, vcat(counters, own))
+  local inner::Vector{Symbol} = vcat(counters, own)
+  local sharedBody::Vector{Any} = _shareCalls(body, pure, counter, vcat(inner, _slotLocals(body, inner)))
   return sharedBody === body ? x : Expr(:for, x.args[1], Expr(:block, sharedBody...))
 end

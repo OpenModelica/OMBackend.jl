@@ -104,6 +104,31 @@ end
   @test sharedNestedA == plainNestedA
   @test (plainNestedCalls, sharedNestedCalls) == (18, 16)
 
+  #= a loop over a class's columns: the calls at subscripts in the slot it declares (`local s1 = table[1, _c]`) shared
+     in each pass; not those in a slot the body binds again, nor in a slot of a table that is no literal =#
+  local table::Matrix{Int} = [2 1; 2 1]
+  local slots::Vector{Any} = Any[
+    Expr(:for, :(_c = 1:2), Expr(:block,
+      Expr(:local, Expr(:(=), :s1, Expr(:ref, table, 1, :_c))),
+      :(a[s1] = f(u[s1]) + f(u[s1]) * f(u[s1])),
+      :(a[2 + s1] = f(u[s1]) + f(u[3 - s1])))),
+    Expr(:for, :(_c = 1:2), Expr(:block,
+      Expr(:local, Expr(:(=), :s1, Expr(:ref, table, 1, :_c))),
+      :(a[4 + s1] = f(u[s1]) + f(u[s1])),
+      :(s1 = 3 - s1),
+      :(a[4 + s1] += f(u[s1]) + f(u[s1])))),
+    :(for _c = 1:2
+        local s1 = length(u) + 1 - _c
+        a[s1] += f(u[s1]) - f(u[s1])
+      end)]
+  local sharedSlots::Vector{Any} = APDE._shareCalls(slots, Set{Symbol}([:f]), Base.RefValue{Int}(0))
+  @test sharedSlots[2] == slots[2] && sharedSlots[3] == slots[3]
+  local (plainSlotA::Vector{Float64}, plainSlotCalls::Int) = _runStatements(slots)
+  local (sharedSlotA::Vector{Float64}, sharedSlotCalls::Int) = _runStatements(sharedSlots)
+  @test sharedSlotA == plainSlotA
+  #= 2 x 5 + 2 x 4 + 2 x 2 calls; the first loop's 2 x 2 =#
+  @test (plainSlotCalls, sharedSlotCalls) == (22, 16)
+
   #= a model: a record bound by a call, read by its fields, and a function called in several equations =#
   local program = OMFrontend.OpenModelicaParser.Modelica"""
     package SharedCalls
