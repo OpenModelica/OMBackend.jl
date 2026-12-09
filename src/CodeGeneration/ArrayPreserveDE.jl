@@ -93,7 +93,7 @@ import ...SimCode.Domains: DomainSystem, InstanceTable, EqClass, EvFn, Gen, IR, 
   AlgClass, DelaySite, ObjectSlot,
   _affineIn, _evalStatic, _unknownVariables, _blockFamilies, _callOfParameters, _condElements, _initAlgAssigned, _parameterAlgorithms, _paramValue!,
   _parametersOnly, _relationSlots, _relationInstances,
-  _isTimeRelation, _timeRelationSlots, _continuous, _assertRows,
+  _isTimeRelation, _timeRelationSlots, _continuous, _assertRows, _conditionRows,
   domainSystem, ns, Schedule, causalSchedule!, ParameterBinding, parameterBindings, _bindingDeps, InitialSystem
 
 const SII = ModelingToolkit.SymbolicIndexingInterface
@@ -440,6 +440,9 @@ struct ArrayModelCode{EQ <: Function, WH <: Function, CR <: Function, DN <: Func
   usesLeft::Bool
   #= the relations' crossing functions need no when-condition (crossings!) =#
   crossingsOnly::Bool
+  #= crossings! computes the when-conditions and their crossing functions too, from the rows they and the relations
+     need (`_conditionRows`): the event callback's condition of a model with when-equations (`conditions!`) =#
+  whenCrossings::Bool
   hasTerminate::Bool
   #= OMJL's structural changes in the when bodies (`_structuralChange!`): the run ends at their event =#
   hasStructural::Bool
@@ -2858,7 +2861,12 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local large::BitVector = schedule.large
   local pattern::Union{Nothing, Tuple{Vector{Int}, Vector{Int}}} = schedule.pattern
   local solutions::Dict{Tuple{Int, Int}, Union{Nothing, Tuple{Ref, IR}}} = schedule.solutions
-  local (needed::BitVector, relNeeded::BitVector, invariant::BitVector) = (schedule.needed, schedule.relNeeded, schedule.invariant)
+  local (needed::BitVector, invariant::BitVector) = (schedule.needed, schedule.invariant)
+  #= a model with when-equations: crossings! with the rows the when-conditions need and those conditions
+     (`_conditionRows`), in ColdCode; the kill switch leaves the condition to equations! and whens! =#
+  local whenCrossings::Bool = !isempty(g.whens) && _OMBACKEND.envSwitch("OMBACKEND_WHEN_CONDITION_ROWS")
+  local relNeeded::BitVector = whenCrossings ? _conditionRows(g, el, matchRow, producer, loops, schedule.relNeeded) :
+                                               schedule.relNeeded
   local functionAsserts::Bool = _containsErrorCall(functionDefs)
   local assertNeeded::BitVector = _assertRows(g, el, matchRow, producer, loops, invariant, functionAsserts)
   local (initUnknowns::Vector{Int}, nInit::Int, freeCols::Vector{Tuple{String, Int}}) =
@@ -3538,9 +3546,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local (rhsDefs::Vector{Expr}, rhsStmts::Vector{Any}) =
     _splitStatements(:RHS!, Symbol[:du, :u, :p, :t], Symbol[:a, :z, :mode, :fire], paramLocals,
                      _shareSubexpressions(_rollRuns(rhsBody; tables = false)); fired = true, pure)
+  #= with the when-conditions (`whenCrossings`) a cold function: in parts of the cold functions' size =#
   local (condDefs::Vector{Expr}, condStmts::Vector{Any}) =
     _splitStatements(:crossings!, Symbol[:du, :a, :u, :p, :t, :z, :mode], Symbol[:fire], paramLocals,
-                     _shareSubexpressions(_rollRuns(condBody; tables = false)); fired = true, pure)
+                     _shareSubexpressions(_rollRuns(condBody; tables = false)); fired = true, pure,
+                     limit = whenCrossings ? COLD_CHUNK_NODES[] : CHUNK_NODES[])
   local (invDefs::Vector{Expr}, invStmts::Vector{Any}) =
     _splitStatements(:invariants!, Symbol[:a, :p], Symbol[], paramLocals, _shareSubexpressions(_rollRuns(invariantBody));
                      fired = false, pure, limit = COLD_CHUNK_NODES[])
@@ -3554,10 +3564,27 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                                       _shareSubexpressions(_rollRuns(code.args; tables = false));
                                                       fired = false, pure)
                                      for (k, code) in enumerate(blockBodies)]
-  local splitDefs::Vector{Expr} = vcat(rhsDefs, condDefs, Expr[d for (defs, _) in blockSplits for d in defs])
+  local splitDefs::Vector{Expr} = vcat(rhsDefs, whenCrossings ? Expr[] : condDefs,
+                                       Expr[d for (defs, _) in blockSplits for d in defs])
+  #= The relations' crossing functions into z (and their values, in mode): only what the relations need, on p.abuf
+     (the invariant values from invariants!). A model with when-equations (`whenCrossings`): what its when-conditions
+     and discrete values need too, then the when-conditions (into p.wnew, their crossing functions into z), as whens!
+     evaluates them; the event callback's condition at each of a step's points (`conditions!`), which evaluated all
+     the equations there. =#
+  local crossingsDef::Expr = :(function crossings!(du, a, u, p, t, z, mode::Bool)
+                                 $(paramLocals...)
+                                 local fire::Bool = false; local _fired::Bool = false
+                                 @inbounds begin
+                                   $(condStmts...)
+                                   $((whenCrossings ? Any[copy(c) for c in whenConds] : Any[])...)
+                                 end
+                                 return nothing
+                               end)
   #= equations! and invariants! with their parts: the model module's submodule ColdCode =#
-  local coldDefs::Vector{Expr} = vcat(eqDefs, invDefs, assertRowDefs)
-  local coldNames::Vector{Symbol} = vcat(Symbol[:equations!, :invariants!, :assertRows!, :whens!], Symbol[_definedName(d) for d in coldDefs])
+  local coldDefs::Vector{Expr} = vcat(eqDefs, invDefs, assertRowDefs, whenCrossings ? condDefs : Expr[])
+  local coldNames::Vector{Symbol} = vcat(Symbol[:equations!, :invariants!, :assertRows!, :whens!],
+                                         whenCrossings ? Symbol[:crossings!] : Symbol[],
+                                         Symbol[_definedName(d) for d in coldDefs])
   local code = quote
     using DifferentialEquations
     using OrdinaryDiffEq
@@ -3865,18 +3892,10 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
 
 
-    #= The relations' crossing functions into z (and their values, in mode): only what the relations need, on p.abuf
-       (the invariant values from invariants!). A model with when-equations evaluates all (their conditions read what
-       the equations give). =#
+    #= the relations' crossing functions (`crossingsDef`); a model with when-equations has its in ColdCode.
+       CROSSINGS_ONLY: no when-equations, crossings! is all an evaluation in mode needs too (`relationsChanged`) =#
     const CROSSINGS_ONLY = $(isempty(g.whens))
-    function crossings!(du, a, u, p, t, z, mode::Bool)
-      $(paramLocals...)
-      local fire::Bool = false; local _fired::Bool = false
-      @inbounds begin
-        $(condStmts...)
-      end
-      return nothing
-    end
+    $(whenCrossings ? nothing : crossingsDef)
 
     #= The right-hand side: only what the state derivatives need (relations keep their values; the invariant values
        in p.abuf from invariants!). =#
@@ -3961,9 +3980,12 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     $(_driverBindings()...)
 
     #= equations!, invariants! with their parts and whens! at LLVM level 0: called at the saved points, the events, the
-       initialization, the event callback's condition (with equations!) and, where the model has asserts, once per
-       accepted step (their check), not in the solver's stages (RHS!, the blocks and crossings! are; MSL FullRobot's
-       whens! 0.8 s to compile at the default level). They are most of a large model's code. The module's
+       initialization, once per accepted step (the relations' check, `relationsChanged`; the asserts' rows) and, with
+       the kill switch OMBACKEND_WHEN_CONDITION_ROWS off, in the event callback's condition; not in the solver's stages
+       (RHS!, the blocks and a model without when-equations' crossings! are; MSL FullRobot's
+       whens! 0.8 s to compile at the default level). A model with when-equations has its crossings! here too
+       (`whenCrossings`: the event callback's condition; as fast at level 0, compiled in a third of the time). They are
+       most of a large model's code. The module's
        names so far are imported first (`importParentNames!`). Defined here: after what they call, before CODE. =#
     module ColdCode
       Base.Experimental.@optlevel 0
@@ -4018,8 +4040,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         end
         return _fired
       end
+
+      $(whenCrossings ? crossingsDef : nothing)
     end
     using .ColdCode: equations!, invariants!, assertRows!, whens!
+    $(whenCrossings ? :(using .ColdCode: crossings!) : nothing)
 
     #= Code run once per simulation at LLVM level 0, after the names it reads: not split in parts, and on long
        straight-line code LLVM's SLP vectorizer (default level) takes minutes (a parameterAlgorithms! of 40000
@@ -4130,7 +4155,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     $(isempty(freeStartStmts) ? nothing : :(using .StartCode: freeParameterStarts!))
 
     const CODE = $(ErasedArrayModelCode)(equations!, whens!, crossings!, delayNow!, initialResiduals!, initialAlgorithms!,
-                                         checkAsserts, replayObjects!, USES_LEFT, CROSSINGS_ONLY, $(hasTerminate),
+                                         checkAsserts, replayObjects!, USES_LEFT, CROSSINGS_ONLY, $(whenCrossings), $(hasTerminate),
                                          $(!isempty(g.structuralChanges)), $(nCross > 0), $(loopsOutsideRhs[]), N_DELAYS,
                                          N_SAMPLES, RELATION_SLOT,
                                          TIME_SLOT, RELATION_INSTANCE, INIT_UNKNOWNS, INIT_PARAMS, N_INIT, INIT_ROWS,

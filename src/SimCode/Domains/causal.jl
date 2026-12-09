@@ -340,22 +340,30 @@ end
 """
     _assertReads!(reads, g, a) -> Set{Int}
 
-The unknowns the assert `a` reads in its condition and message, over its instances, into `reads`: algebraic values
-and state derivatives (as `_elements` numbers them); every element of a variable read with a subscript not known here
-(`_knownSubscript`).
+The unknowns the assert `a` reads in its condition and message, over its instances, into `reads` (`_unknownReads!`).
 """
 function _assertReads!(reads::Set{Int}, g::Gen, a::AssertClass)::Set{Int}
-  local acc::Vector{Ref} = accesses!(accesses!(Ref[], a.cond), a.msg)
+  return _unknownReads!(reads, g, accesses!(accesses!(Ref[], a.cond), a.msg), a.domain)
+end
+
+"""
+    _unknownReads!(reads, g, acc, domain) -> Set{Int}
+
+The unknowns the variable accesses `acc` of a class over `domain` read, over its instances, into `reads`: algebraic
+values and state derivatives (as `_elements` numbers them); every element of a variable read with a subscript not known
+here (`_knownSubscript`).
+"""
+function _unknownReads!(reads::Set{Int}, g::Gen, acc::Vector{Ref}, domain::Matrix{Int})::Set{Int}
   local idx::Vector{Int} = Int[]
   for r::Ref in acc
     local info::VarInfo = g.vars[r.name]
     local base::Int = info.kind == :alg ? g.nStates + info.offset : (info.kind == :state && r.der) ? info.offset : -1
     base < 0 && continue
     local n::Int = isempty(info.dims) ? 1 : prod(info.dims)
-    for j in 1:size(a.domain, 2)
+    for j in 1:size(domain, 2)
       empty!(idx)
       for s::IR in r.subs
-        local k::Union{Nothing, Int} = _knownSubscript(s, a.domain, j)
+        local k::Union{Nothing, Int} = _knownSubscript(s, domain, j)
         k === nothing && break
         push!(idx, k)
       end
@@ -367,6 +375,30 @@ function _assertReads!(reads::Set{Int}, g::Gen, a::AssertClass)::Set{Int}
     end
   end
   return reads
+end
+
+"""
+    _conditionRows(g, el, matchRow, producer, loops, relNeeded) -> BitVector
+
+The rows the event callback's condition computes at a point of a step in a model with when-equations (`crossings!`
+with the when-conditions, `conditions!`): the rows the relations need (`relNeeded`), the rows that give what the
+when-conditions read (algebraic values, state derivatives: `_unknownReads!`) and the rows that compute a discrete
+value (an equation solved for a discrete unknown, an algorithm with a discrete output: the equations set them at each
+point, and the when-conditions and the right-hand side read them from the discrete buffer), with the rows they need
+(`_neededRows`). The condition evaluated all the equations at each of its points (`RELATION_CHECKS` per step and the
+root finder's): MSL IMC_YD's 634 algebraic values 40000 times a run for 15 relations and 6 when-conditions (1.6 us
+each, now 0.1 us), BatchPlant_StandardWater's 1895 (172 us, now 30 us).
+"""
+function _conditionRows(g::Gen, el::InstanceTable, matchRow::Vector{Int}, producer::Vector{Int}, loops::LoopBlocks,
+                        relNeeded::BitVector)::BitVector
+  local reads::Set{Int} = Set{Int}()
+  foreach(w::WhenClass -> _unknownReads!(reads, g, accesses!(Ref[], w.cond), w.domain), g.whens)
+  local roots::Vector{Int} = Int[q for q in (producer[u] for u in reads) if q > 0]
+  local nContinuous::Int = g.nStates + g.nAlg
+  for r in eachindex(el.class)
+    (relNeeded[r] || matchRow[r] > nContinuous || any(u::Int -> u > nContinuous, el.outs[r])) && push!(roots, r)
+  end
+  return _neededRows(g, el, matchRow, producer, loops, unique!(roots))
 end
 
 """

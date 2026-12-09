@@ -4,7 +4,9 @@
    (ArrayPreserveDE._shareCalls): a record-valued call is one call per field read. MSL BatchPlant_StandardWater's
    right-hand side made 988 calls of IF97's waterBaseProp_ph with 10 different arguments (solve 2.08 -> 1.40 s,
    rebuild 11.0 -> 7.8 s, results bit-identical). A write of what a call reads, or a mutating call, ends its share;
-   a call in a branch only stays there; an impure function's calls are all kept. =#
+   a call in a branch only stays there; an impure function's calls are all kept. A loop over literal columns shares
+   in its body, each pass on its own (one statement of a two-instance class read 67 fields of one waterBaseProp_ph
+   call: the right-hand side 143 -> 77 us). =#
 using Test
 import OMBackend
 import OMFrontend
@@ -58,6 +60,49 @@ end
   local (sharedMoreA::Vector{Float64}, sharedMoreCalls::Int) = _runStatements(sharedMore)
   @test sharedMoreA == plainMoreA
   @test (plainMoreCalls, sharedMoreCalls) == (12, 9)
+
+  #= loops over literal columns: the calls at subscripts in the loop's counter shared in each pass =#
+  local loops::Vector{Any} = Any[
+    :(for _k = 0:1
+        a[1 + _k] = f(u[1 + _k]) + f(u[1 + _k]) * f(u[1 + _k])   #= one call a pass =#
+        a[3 + _k] = f(u[1 + _k]) + 1.0                            #= the first statement's =#
+      end),
+    :(for _k = 0:1
+        a[5 + _k] = if u[1] > 100.0; f(u[1 + _k]) + f(u[1 + _k]) else f(u[2 - _k]) end   #= in branches only: stay =#
+      end),
+    :(for _k = 0:1
+        u[1 + _k] = f(u[1 + _k]) + f(u[1 + _k])                   #= writes the buffer it reads: none shared =#
+      end),
+    :(for _k = 0:1
+        a[1 + _k] += f(u[1]) + f(u[1]) + f(u[1 + _k])             #= f(u[1]) once a pass; u is the loop's above =#
+      end),
+    :(for _k = 1:length(u)
+        a[_k] += f(u[_k]) + f(u[_k])                              #= a range that is no literal: stays =#
+      end)]
+  local sharedLoops::Vector{Any} = APDE._shareCalls(loops, Set{Symbol}([:f]), Base.RefValue{Int}(0))
+  @test sharedLoops[2] == loops[2] && sharedLoops[3] == loops[3] && sharedLoops[5] == loops[5]
+  local (plainLoopA::Vector{Float64}, plainLoopCalls::Int) = _runStatements(loops)
+  local (sharedLoopA::Vector{Float64}, sharedLoopCalls::Int) = _runStatements(sharedLoops)
+  @test sharedLoopA == plainLoopA
+  #= 8 + 2 + 4 + 6 + 4 calls; shared 2 + 2 + 4 + 4 + 4 =#
+  @test (plainLoopCalls, sharedLoopCalls) == (24, 16)
+  #= a loop inside a loop with the same counter, and a `let` that binds the counter: the outer pass's value is not theirs =#
+  local nested::Vector{Any} = Any[
+    :(for _k = 0:1
+        a[1 + _k] = f(u[1 + _k]) + f(u[1 + _k])
+        for _k = 0:1
+          a[3 + _k] = f(u[1 + _k]) + f(u[2 - _k])
+        end
+        a[5 + _k] = let _k = 1 - _k; f(u[1 + _k]) end
+        for _k = 0:(length(u) - 1)                #= a range that is no literal binds the counter too =#
+          a[5 + _k] += f(u[1 + _k]) / 2
+        end
+      end)]
+  local sharedNested::Vector{Any} = APDE._shareCalls(nested, Set{Symbol}([:f]), Base.RefValue{Int}(0))
+  local (plainNestedA::Vector{Float64}, plainNestedCalls::Int) = _runStatements(nested)
+  local (sharedNestedA::Vector{Float64}, sharedNestedCalls::Int) = _runStatements(sharedNested)
+  @test sharedNestedA == plainNestedA
+  @test (plainNestedCalls, sharedNestedCalls) == (18, 16)
 
   #= a model: a record bound by a call, read by its fields, and a function called in several equations =#
   local program = OMFrontend.OpenModelicaParser.Modelica"""

@@ -289,7 +289,10 @@ end
 function _conditions!(out::AbstractVector, u::AbstractVector, t::Real, p::ArrayModelParameters)::Nothing
   local c::ArrayModelCode = p.code
   local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
-  c.crossingsOnly && (c.crossings!(du, p.abuf, u, p, t, CrossingOut(out), false); return nothing)
+  #= with when-equations (`whenCrossings`) crossings! evaluates their conditions too; not while the event iteration
+     tries a combination of the relations (`forced`: the lifted clusters' bodies run with it, in whens!) =#
+  (c.crossingsOnly || (c.whenCrossings && !p.state.forced)) &&
+    (c.crossings!(du, p.abuf, u, p, t, CrossingOut(out), false); return nothing)
   c.equations!(du, a, u, p, t, CrossingOut(out), false)
   c.whens!(du, a, u, p, t, CrossingOut(out), false, false)
   return nothing
