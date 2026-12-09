@@ -529,6 +529,72 @@ mutable struct ArrayModelParameters{C <: ArrayModelCode}
   const code::C
 end
 
+"The parameters of a translate's module (`ErasedArrayModelCode`): one type for every model."
+const ErasedParameters = ArrayModelParameters{ErasedArrayModelCode}
+
+"The call of a model's `LOOPRES!` on Float64 vectors and a translate's parameters (`ErasedLoopResidual`)."
+const LoopResidualCall = DiffEqBase.FunctionWrapper{Nothing, Tuple{Int, Vector{Float64}, Vector{Float64}, Vector{Float64},
+                                                                   Vector{Float64}, ErasedParameters, Float64,
+                                                                   CrossingOut, Bool, Bool, Int}}
+
+"The call of a model's `BLOCKS!` on Float64 vectors and a translate's parameters (`ErasedBlocks`)."
+const BlocksCall = DiffEqBase.FunctionWrapper{Nothing, Tuple{Int, Vector{Float64}, Vector{Float64}, Vector{Float64},
+                                                             Vector{Float64}, Vector{Float64}, ErasedParameters, Float64,
+                                                             CrossingOut, Bool, Bool}}
+
+"""
+    _erasedCall(du, a, u, p, t) -> Bool
+
+Whether a solve of a loop with these buffers, parameters and time passes its residuals erased (`ErasedLoopResidual`,
+`ErasedBlocks`): a translate's parameters, Float64 vectors and a Float64 time, the signature of their function
+pointers. From the types alone: decided where the call is compiled.
+"""
+@inline _erasedCall(::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::ErasedParameters, ::Float64)::Bool = true
+@inline _erasedCall(@nospecialize(du), @nospecialize(a), @nospecialize(u), @nospecialize(p), @nospecialize(t))::Bool = false
+
+"""
+    ErasedLoopResidual(f)
+
+A model's loop residuals `f` (`LOOPRES!`) with one type for every model: `loopFamilySolve!` is specialized on its
+residual function's type, and with the model's own function it was compiled again for each model (MSL IMC_YD and
+HBridge_DC_Drive: 0.15 s of each first simulate). On Float64 vectors with a translate's parameters, as the right-hand
+side, the events and the initialization call it, through a function pointer of that signature (`LoopResidualCall`:
+no dispatch at run time, no boxed arguments); on other arguments by a dynamic call.
+"""
+struct ErasedLoopResidual <: Function
+  call::LoopResidualCall
+  f::Function
+  ErasedLoopResidual(@nospecialize(f::Function)) = new(LoopResidualCall(f), f)
+end
+
+(e::ErasedLoopResidual)(f::Int, r::Vector{Float64}, du::Vector{Float64}, a::Vector{Float64}, u::Vector{Float64},
+                        p::ErasedParameters, t::Float64, z::CrossingOut, mode::Bool, fire::Bool, m::Int)::Nothing =
+  e.call(f, r, du, a, u, p, t, z, mode, fire, m)
+(e::ErasedLoopResidual)(f::Int, r::AbstractVector, du::AbstractVector, a::AbstractVector, u::AbstractVector, p, t::Real,
+                        z::CrossingOut, mode::Bool, fire::Bool, m::Int)::Nothing =
+  (e.f(f, r, du, a, u, p, t, z, mode, fire, m); nothing)
+
+"""
+    ErasedBlocks(f)
+
+A model's block residuals `f` (`BLOCKS!`, behind a `BlockResidual`) with one type for every model, as
+`ErasedLoopResidual`: `blockSolve!` and `_passBlock!` are specialized on the residual's type (0.25 s of each first
+simulate of a model with a torn block).
+"""
+struct ErasedBlocks <: Function
+  call::BlocksCall
+  f::Function
+  ErasedBlocks(@nospecialize(f::Function)) = new(BlocksCall(f), f)
+end
+
+(e::ErasedBlocks)(k::Int, res::Vector{Float64}, y::Vector{Float64}, du::Vector{Float64}, a::Vector{Float64},
+                  u::Vector{Float64}, p::ErasedParameters, t::Float64, z::CrossingOut, mode::Bool, fire::Bool)::Nothing =
+  e.call(k, res, y, du, a, u, p, t, z, mode, fire)
+(e::ErasedBlocks)(k::Int, res::AbstractVector, y::AbstractVector, du::AbstractVector, a::AbstractVector, u::AbstractVector,
+                  p, t::Real, z::CrossingOut, mode::Bool, fire::Bool)::Nothing =
+  (e.f(k, res, y, du, a, u, p, t, z, mode, fire); nothing)
+
+
 """
 A copy of a problem's parameters (`remake(prob; p = deepcopy(prob.p))`, an ensemble's trajectories): its buffers,
 solvers and run state copied, the model's module and code shared (a module is no value: `deepcopy` refused it).
@@ -2203,7 +2269,7 @@ function _familyAlgorithmOrder(template::Vector{Tuple{Int, Int}}, block::Vector{
 end
 
 """
-    _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases) -> Tuple{Vector{Any}, Expr, Expr}
+    _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases, erasedResiduals) -> Tuple{Vector{Any}, Expr, Expr}
 
 The solve of the loop family `f`: its tables (each member's instance columns and unknowns, the first guess per
 unknown: the start values; a run keeps its last solutions as the next guesses in its parameters, `p.loops`; the
@@ -2217,7 +2283,7 @@ node, is one solve for all, not a torn block per element. Not a discrete unknown
 """
 function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, blocks::Vector{Vector{Int}}, el::InstanceTable,
                          matchRow::Vector{Int}, a0::Vector{Float64}, aNominal::Vector{Float64}, relBases::Vector{Int},
-                         algTables::AlgorithmTables, bases::Vector{Int})::Tuple{Vector{Any}, Expr, Expr}
+                         algTables::AlgorithmTables, bases::Vector{Int}, erasedResiduals::Bool)::Tuple{Vector{Any}, Expr, Expr}
   local unknownPositions::Vector{Int} = _familyUnknownPositions(template)
   local nPos::Int = length(template)
   local k::Int = length(unknownPositions); local M::Int = length(blocks)
@@ -2269,7 +2335,12 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
             " (", join(String[_unknownLabel(g, u) for u in view(ids, :, 1)], ", "), ")",
             join(String["\n[arraycode]   " * first(ci > 0 ? g.classes[ci].text : g.algs[-ci].text, 1200) for (ci, _) in template]))
   local hasAlgorithms::Bool = any(((ci, _),) -> ci < 0, template)
-  local call::Expr = :($(loopFamilySolve!)(LOOPRES!, $f, $I, $G, $N, $B, $nS, $linear, $hasRelations, $hasAlgorithms, du, a,
+  #= a translate's module (its parameters `ErasedParameters`) on Float64 vectors passes the residuals with one type
+     for every model (`LOOP_RESIDUAL`, an `ErasedLoopResidual`; `erasedResiduals`); an executable (`specializedCode`)
+     and a solve on another number type (dual numbers) the model's own function. The types are known where the call
+     is compiled: no test at run time. =#
+  local residual = erasedResiduals ? :($(_erasedCall)(du, a, u, p, t) ? LOOP_RESIDUAL : LOOPRES!) : :LOOPRES!
+  local call::Expr = :($(loopFamilySolve!)($residual, $f, $I, $G, $N, $B, $nS, $linear, $hasRelations, $hasAlgorithms, du, a,
                                            u, p, t, z, mode, fire))
   return (Any[:(const $C = $cols), :(const $I = $ids), :(const $G = $guess), :(const $N = $nominal), :(const $B = $bases)],
           call, residualBody)
@@ -2865,6 +2936,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   #= a model with when-equations: crossings! with the rows the when-conditions need and those conditions
      (`_conditionRows`), in ColdCode; the kill switch leaves the condition to equations! and whens! =#
   local whenCrossings::Bool = !isempty(g.whens) && _OMBACKEND.envSwitch("OMBACKEND_WHEN_CONDITION_ROWS")
+  #= the loops' and blocks' residual functions with one type for every model (`ErasedLoopResidual`, `ErasedBlocks`) =#
+  local erasedResiduals::Bool = _OMBACKEND.envSwitch("OMBACKEND_ERASED_RESIDUALS")
   local relNeeded::BitVector = whenCrossings ? _conditionRows(g, el, matchRow, producer, loops, schedule.relNeeded) :
                                                schedule.relNeeded
   local functionAsserts::Bool = _containsErrorCall(functionDefs)
@@ -3002,7 +3075,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       bases[m] >= 0 && (initPlaces[bases[m] + i] = (f, i, m))
     end
     local (defs::Vector{Any}, code::Expr, residualBody::Expr) =
-      _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases)
+      _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases, erasedResiduals)
     append!(loopDefs, defs)
     push!(loopBodies, code)
     loopResiduals[f] = residualBody
@@ -3016,7 +3089,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                       loopFamily!(f, familyTemplates[f], familyBlocks[f], familyBases[f]),
           eachindex(familyTemplates))
   #= a family's solve for some of its members: its call (`loopFamilySolve!`) with them =#
-  local familyCall::Function = (f::Int, ms::Vector{Int}) -> Expr(:call, (loopBodies[f]::Expr).args..., ms)
+  local familyCall::Function = (f::Int, ms::Vector{Int}) -> Expr(:call, copy(loopBodies[f]::Expr).args..., ms)
   #= whether a loop is solved in the equations and not in the right-hand side (`ArrayModelCode.loopsOutsideRhs`) =#
   local loopsOutsideRhs::Base.RefValue{Bool} = Base.RefValue(false)
   local callFamily!::Function = function (f::Int, members::Vector{Int}, neededMembers::Vector{Int}, crossingMembers::Vector{Int},
@@ -3097,7 +3170,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
     push!(blockBodies, Expr(:block, parts...))
     local kb::Int = length(blockBodies)
-    local residual::Expr = :($(BlockResidual)(BLOCKS!, $kb))
+    #= as the loop families' residuals (`_loopFamilyCode`): `BLOCK_RESIDUALS` in a translate's module =#
+    local residual::Expr = erasedResiduals ? :($(_erasedCall)(du, a, u, p, t) ? BLOCK_RESIDUALS[$kb] : $(BlockResidual)(BLOCKS!, $kb)) :
+                                             :($(BlockResidual)(BLOCKS!, $kb))
     local call::Expr = :($(blockSolve!)(p.blocks[$kb], $residual, du, a, u, p, t, z, mode, fire))
     #= held by the initial solve: its unknowns from it, its residuals to it (`InitialPass`) =#
     local base::Int = initialSystem.blockBase[b]
@@ -3600,6 +3675,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     $(splitDefs...)
     $([_loopResidualFunction(f, body, paramLocals) for (f, body) in sort!(collect(loopResiduals); by = first)]...)
     $(_loopResidualsFunction(sort!(collect(keys(loopResiduals)))))
+    $((erasedResiduals && !isempty(loopResiduals)) ? :(const LOOP_RESIDUAL = $(ErasedLoopResidual)(LOOPRES!)) : nothing)
     $([:(function $(Symbol("BLOCK_", k, "!"))(res, y, du, a, u, p, t, z, mode, fire)
            $(paramLocals...)
            @inbounds begin
@@ -3608,6 +3684,14 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
            return nothing
          end) for (k, (_, stmts)) in enumerate(blockSplits)]...)
     $(_blocksFunction(length(blockSplits)))
+    #= the blocks' residuals of a translate's module: with one type for every model (`ErasedBlocks`) where the blocks
+       are small; a large block's own (MSL EngineV6's 13 blocks, one of 4 parts: its first simulate compiled 0.38 s
+       longer behind the function pointer) =#
+    $((erasedResiduals && !isempty(blockSplits)) ?
+      (sum(_nodeCount, blockBodies; init = 0) < CHUNK_NODES[] ?
+         :(const BLOCK_RESIDUALS = $(BlockResidual){$(ErasedBlocks)}[
+             $(BlockResidual)($(ErasedBlocks)(BLOCKS!), k) for k in 1:$(length(blockSplits))]) :
+         :(const BLOCK_RESIDUALS = [$(BlockResidual)(BLOCKS!, k) for k in 1:$(length(blockSplits))])) : nothing)
     const STATE_NAMES = $(stateNamesOrdered)
     const ALGEBRAIC_NAMES = $(algNamesOrdered)
     const DISCRETE_NAMES = $(discreteNamesOrdered)

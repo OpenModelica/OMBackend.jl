@@ -96,6 +96,7 @@ const ENV_SWITCHES = Dict{String, Tuple{Bool, String}}(
   "OMBACKEND_RELAY_T0_FIXEDPOINT" => (true, "initial if-equation branches by a fixed point with their targets' t0 values"),
   "OMBACKEND_TGRAD" => (true, "exact time derivative (tgrad) for DirectRHS problems"),
   "OMBACKEND_WHEN_STRING_SKIP" => (true, "String variables left out of the when callbacks' index bindings"),
+  "OMBACKEND_ERASED_RESIDUALS" => (true, "the array code (ArrayPreserveDE): the residual functions of a model's algebraic loops, and of its torn blocks where they are small, passed to the loop solvers with one type for every model (a function pointer), so the solvers are compiled once and not for each model (off: the model's own function types; each model's first simulate compiles the solvers again, its solve up to 8 % faster)"),
   "OMBACKEND_WHEN_CONDITION_ROWS" => (true, "the array code (ArrayPreserveDE): the event callback's condition of a model with when-equations computes only the rows its relations, when-conditions and discrete values need (off: all the equations at each point of a step)"),
   "OMBACKEND_IF_READS_IRREDUCIBLE" => (false, "the variables an if-equation of several targets reads (its conditions' and equations' algebraic variables) kept unknowns as its targets are (off: only its targets and the states it differentiates; a condition variable an explicit equation defines stays explicit)"),
   "OMBACKEND_INDEX_REDUCTION" => (true, "OMBackend's own index reduction and state selection on OMJLIR (Passes.IndexReduction; off: MTK's structural_simplify reduces the index)"),
