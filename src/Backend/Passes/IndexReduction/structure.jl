@@ -70,6 +70,13 @@ struct Row
 end
 
 """
+A shape class's partial derivative by one of its references, kept for its equations (`partialDerivative!`): the
+expression; `nothing`, differentiation does not give it (for none of the class); `missing`, not one the others take
+renamed (each equation's is made for it).
+"""
+const ShapePartial = Union{Nothing, Missing, IR.Expression}
+
+"""
     Structure
 
 The continuous-time structure of a partition (Pantelides' bipartite graph with its derivative
@@ -94,6 +101,8 @@ mutable struct Structure
   origin::Vector{Int}
   inlined::Dict{Int, IR.Equation}
   shapes::EquationShapes
+  "The partial derivatives made per shape (`partialDerivative!`): of a class's first equation by its k-th reference."
+  partials::Dict{Tuple{ShapeClass, Int}, ShapePartial}
 end
 
 """
@@ -683,7 +692,8 @@ function Structure(variables::IR.VariableSet, partition::IR.Partition, functions
   local functionsByName = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in functions)
   local discretes = discreteTargets(partition)
   local s::Structure = Structure(Symbol[], IR.ComponentRef[], Dict{Symbol, Int}(), Int[], Int[], Row[], Vector{Int}[], Int[], Int[],
-                                 Dict{Int, IR.Equation}(), shapes)
+                                 Dict{Int, IR.Equation}(), shapes,
+                                 Dict{Tuple{ShapeClass, Int}, ShapePartial}())
   for v in variables
     isContinuousVariable(v, discretes) && addVariable!(s, v.cref)
   end

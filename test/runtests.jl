@@ -453,6 +453,7 @@ TEST_GROUP == "kept" || @testset "OMBackend" begin
   include("sharedCallsTests.jl")
   include("whenConditionRowsTests.jl")
   include("erasedResidualsTests.jl")
+  include("shapePartialsTests.jl")
   include("coincidentCrossingsTests.jl")
 
   #= ── 20i. Underdetermined initialization: states at their start values ── =#

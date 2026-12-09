@@ -248,6 +248,81 @@ function partialDerivative(@nospecialize(eq::IR.Equation), name::Symbol, functio
   end
 end
 
+"""
+    partialDerivative!(s, eq, name, functions) -> Union{Nothing, Expression}
+
+`partialDerivative(eq, name, functions)` by the shape of `eq` (`shapeOf!`): the derivative of its class's first
+equation by the reference at the position of `name`, made once and kept in `s` (`Structure.partials`), with the
+references of `eq` in place; `nothing` as for that one. The choice of dummy derivatives differentiates each row of a
+block by each candidate, at up to four points and for the dynamic sets again, and the blocks of an array of components
+are one another renamed: ScalableTestSuite SteamPipe, one block a volume, whose `der(d) = rho_ph_der(...)` is not
+differentiated by a call's argument (NotHandled, thrown and caught at 0.85 ms each: 8 to 10 a volume, 11 ms of
+index reduction a volume).
+
+Made for `eq` itself where a renamed derivative is not told by the shape (`sharedPartial`): `eq` has no shape or does
+not name `name`; it or its class reads `time` (a reference like any other to a shape, `y = time` is `a = b`;
+differentiation gives it no seed); the class's equation takes a part of a value (a record's field, an array's
+element: a reference differentiation makes from another) or reads a whole array or record; its derivative reads a
+reference the class does not name
+(an inlined function's field of a record argument). And for an if-equation's position (`ifPosition`: a new equation
+at each call, which the shapes would keep).
+"""
+function partialDerivative!(s::Structure, @nospecialize(eq::IR.Equation), name::Symbol,
+                            functions::Dict{Symbol, IR.ModelicaFunction})::Union{Nothing, IR.Expression}
+  eq isa IR.SCALAR_EQUATION || return partialDerivative(eq, name, functions)
+  (eq.lhs isa IR.IF_EXPRESSION && eq.rhs === ZERO) && return partialDerivative(eq, name, functions)
+  local shape::Union{Nothing, EquationShape} = shapeOf!(s.shapes, eq)
+  shape === nothing && return partialDerivative(eq, name, functions)
+  local k::Int = IR.shapePosition(shape.names, name)
+  (k == 0 || IR.shapePosition(shape.names, :time) != 0) && return partialDerivative(eq, name, functions)
+  local class::ShapeClass = shape.class
+  local key::Tuple{ShapeClass, Int} = (class, k)
+  local d::ShapePartial = get!(() -> sharedPartial(class, k, eq, functions), s.partials, key)
+  d === missing && return partialDerivative(eq, name, functions)
+  (d === nothing || shape.names === class.names) && return d
+  #= the references of `eq` by name, the first node of each =#
+  local nodes::Dict{Symbol, IR.CREF} = Dict{Symbol, IR.CREF}()
+  local note::Function = (@nospecialize(x::IR.Expression)) -> begin
+    x isa IR.CREF && !haskey(nodes, x.cref.name) && (nodes[x.cref.name] = x)
+    false
+  end
+  IR.anyExp(note, eq.lhs)
+  IR.anyExp(note, eq.rhs)
+  local missed::Base.RefValue{Bool} = Base.RefValue{Bool}(false)
+  local rename::Function = (@nospecialize(x::IR.Expression)) -> begin
+    x isa IR.CREF || return x
+    local j::Int = IR.shapePosition(class.names, x.cref.name)
+    local own::Union{Nothing, IR.CREF} = j == 0 ? nothing : get(nodes, shape.names[j], nothing)
+    own === nothing && (missed[] = true; return x)
+    return IR.CREF(own.cref, x.ty)
+  end
+  local renamed::IR.Expression = IR.mapExp(rename, d)
+  return missed[] ? partialDerivative(eq, name, functions) : renamed
+end
+
+"""
+    sharedPartial(class, k, eq, functions) -> ShapePartial
+
+The partial derivative of the first equation of `class` by its `k`-th reference (`partialDerivative`; the equation's
+type, source and attributes those of `eq`, one of the class) for the class's equations to take renamed
+(`partialDerivative!`); `missing` where they do not: the class reads `time`, takes a part of a value
+(`IR.SUBSCRIPTED`, `IR.RECORD_ELEMENT`, `IR.TUPLE_ELEMENT`), reads a whole array or record (a shape does not tell
+whether another of its names is an element or field of it: `f(a) + b.T` and `f(r) + r.T` are one shape, their
+derivatives by the field are not one another renamed), or the derivative reads a reference the class does not name.
+"""
+function sharedPartial(class::ShapeClass, k::Int, eq::IR.SCALAR_EQUATION,
+                       functions::Dict{Symbol, IR.ModelicaFunction})::ShapePartial
+  IR.shapePosition(class.names, :time) != 0 && return missing
+  local part::Function = (@nospecialize(x::IR.Expression)) ->
+    x isa Union{IR.SUBSCRIPTED, IR.RECORD_ELEMENT, IR.TUPLE_ELEMENT} || (x isa IR.CREF && x.ty isa Union{IR.T_ARRAY, IR.T_RECORD})
+  (IR.anyExp(part, class.lhs) || IR.anyExp(part, class.rhs)) && return missing
+  local d::Union{Nothing, IR.Expression} =
+    partialDerivative(IR.SCALAR_EQUATION(class.lhs, class.rhs, eq.ty, eq.source, eq.attributes), class.names[k], functions)
+  d === nothing && return nothing
+  local foreign::Function = (@nospecialize(x::IR.Expression)) -> x isa IR.CREF && IR.shapePosition(class.names, x.cref.name) == 0
+  return IR.anyExp(foreign, d) ? missing : d
+end
+
 "Whether `e` reads no continuous variable of `s` (nor `time`): a constant entry of a Jacobian."
 function isConstantEntry(e::IR.Expression, s::Structure)::Bool
   return !IR.anyExp((x::IR.Expression) -> x isa IR.CREF && (x.cref.name === :time || haskey(s.index, x.cref.name)), e)
@@ -323,8 +398,20 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
      fixed stays the state, as OpenModelica), then the later declared =#
   local firstOrder = c -> (s.antiderivative[c] != 0 && s.antiderivative[s.antiderivative[c]] == 0) ? 1 : 0
   local order = sort(columns; by = c -> (classes[c], firstOrder(c), fixedStart(s, variables, c) ? 1 : 0, -baseVariable(s, c), -c))
-  local atStart = numericChoice(s, rows, order, classes, partition, differentiated, functions, values; partial = true)
+  local undifferentiated::Base.RefValue{Bool} = Base.RefValue{Bool}(false)
+  local atStart = numericChoice(s, rows, order, classes, partition, differentiated, functions, values; partial = true,
+                                undifferentiated)
   (atStart !== nothing && length(atStart) == length(rows)) && return atStart
+  #= an entry that differentiation does not give (a derivative function's call by its argument: NotHandled) is
+     missing at every point: no numeric choice, and the points below are not made for it (the carried start values
+     and the generic point of a pipe of 1280 volumes with IF97: 2.5 ms and 3.3 MB a volume, each choice `nothing`).
+     The carried start values are made here as before (`start`: `carriedStarts` reads them, of the structure as it
+     is now) =#
+  if undifferentiated[]
+    start[] === nothing &&
+      (start[] = propagatedValues(s, partition, differentiated, functions, values, natural; generic = false))
+    return structuralChoice(s, rows, order)
+  end
   #= the declared start values alone can make the Jacobian singular: the pivots they give kept, the rest at the start
      values carried through the explicit relations (a variable without a start that an equation gives from those
      with one); a special start (all currents 0) is singular there too: then at a generic point that keeps the
@@ -351,11 +438,13 @@ end
 Gaussian elimination with pivoting, the `forced` columns first, then the columns in the classes'
 order (each class its constant columns first), the largest pivot of a class first; `nothing`
 where an entry does not evaluate, a forced column has no pivot, or the classes give fewer pivots
-than rows (with `partial`, the pivots found).
+than rows (with `partial`, the pivots found). `undifferentiated`: set where the entry reached is one that
+differentiation does not give (`partialDerivative!`: `nothing` at any values).
 """
 function numericChoice(s::Structure, rows::Vector{Int}, order::Vector{Int}, classes::Dict{Int, Int}, partition::IR.Partition,
                        differentiated::Dict{Int, Vector{IR.Equation}}, functions::Dict{Symbol, IR.ModelicaFunction},
-                       values::StartValues; forced::Vector{Int} = Int[], partial::Bool = false)::Union{Nothing, Vector{Int}}
+                       values::StartValues; forced::Vector{Int} = Int[], partial::Bool = false,
+                       undifferentiated::Union{Nothing, Base.RefValue{Bool}} = nothing)::Union{Nothing, Vector{Int}}
   #= the nonzero entries (row, column, value), the rows' incidence read (a block can hold thousands of rows) =#
   local position = Dict{Int, Int}(c => j for (j, c) in enumerate(order))
   local entries = Tuple{Int, Int, Float64}[]
@@ -366,7 +455,8 @@ function numericChoice(s::Structure, rows::Vector{Int}, order::Vector{Int}, clas
     for c in s.incidence[r]
       local j = get(position, c, 0)
       j == 0 && continue
-      local d = partialDerivative(eq, s.variables[c], functions)
+      local d = partialDerivative!(s, eq, s.variables[c], functions)
+      (d === nothing && undifferentiated !== nothing) && (undifferentiated[] = true)
       local x = d === nothing ? nothing : evaluate(d, values)
       x === nothing && return nothing
       x == 0 && continue
@@ -583,7 +673,7 @@ function propagatedValues(s::Structure, partition::IR.Partition, differentiated:
       local r = pop!(queue)
       open[r] == 1 || continue
       local c = s.incidence[r][findfirst(v -> !assigned[v], s.incidence[r])]
-      local value = solveAt(rowEquation(s, r, partition, differentiated, functions), s.variables[c], functions, point)
+      local value = solveAt(s, rowEquation(s, r, partition, differentiated, functions), s.variables[c], functions, point)
       value === nothing && continue
       point.cache[s.variables[c]] = value
       markAssigned!(queue, assigned, open, readers, c)
@@ -618,15 +708,16 @@ function markAssigned!(queue::Vector{Int}, assigned::BitVector, open::Vector{Int
 end
 
 """
-    solveAt(eq, name, functions, point) -> Union{Nothing, Float64}
+    solveAt(s, eq, name, functions, point) -> Union{Nothing, Float64}
 
 The value of `name` that solves the scalar equation `eq`, the other variables at `point`: one
 Newton step from its value there, exact as `eq` is linear in it; `nothing` where it is not, the
 coefficient vanishes or a value is not known.
 """
-function solveAt(eq::IR.Equation, name::Symbol, functions::Dict{Symbol, IR.ModelicaFunction}, point::StartValues)::Union{Nothing, Float64}
+function solveAt(s::Structure, eq::IR.Equation, name::Symbol, functions::Dict{Symbol, IR.ModelicaFunction},
+                 point::StartValues)::Union{Nothing, Float64}
   eq isa IR.SCALAR_EQUATION || return nothing
-  local d = partialDerivative(eq, name, functions)
+  local d = partialDerivative!(s, eq, name, functions)
   (d === nothing || readsVariable(d, name)) && return nothing
   local coefficient = evaluate(d, point)
   (coefficient === nothing || abs(coefficient) < ZERO_PIVOT) && return nothing
@@ -789,7 +880,7 @@ function staticElimination(s::Structure, rows::Vector{Int}, equations::Vector{IR
   local rowsOf::Dict{Int, Vector{Int}} = Dict{Int, Vector{Int}}()
   for (i, r) in enumerate(rows), c in s.incidence[r]
     c in wanted || continue
-    local d = partialDerivative(equations[i], s.variables[c], functions)
+    local d = partialDerivative!(s, equations[i], s.variables[c], functions)
     d === nothing && return nothing
     isZeroExp(d) && continue
     M[i][c] = d
