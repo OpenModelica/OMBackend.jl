@@ -488,6 +488,29 @@ end
     @test a == c
   end
 
+  #= ModelicaTest Math.TestMatrices2 (and 54 more models of ModelicaTest through omc's frontend): `sum(A[i, i] for i
+     in 1:n)` in a function with n = 0, "reducing over an empty collection" =#
+  @testset "A reduction over an empty range" begin
+    local CG::Module = OMBackend.CodeGeneration
+    @test CG.reduceOrEmpty(sum, 0, (x for x in Any[])) == 0
+    @test CG.reduceOrEmpty(sum, 0, (x^2 for x in 1:3)) == 14
+    @test Core.eval(Main, CG._reductionCall(:prod, :product, :(i for i in 1:0))) == 1
+    @test Core.eval(Main, CG._reductionCall(:minimum, :min, :(x for x in Float64[]))) == Inf
+    @test Core.eval(Main, CG._reductionCall(:maximum, :max, :(x for x in [2.0, 3.0]))) == 3.0
+  end
+
+  #= the kept discrete values compared by bit pattern, without a branch per value (EngineV6: 13 % of its solve) =#
+  @testset "The discrete values a block's factors were made at" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local h::Vector{Float64} = [9.0, 1.5, -0.0, NaN, 1.0, 0.0]
+    @test AG._heldMatch(h, 1, [1.5, -0.0, NaN]) == 4
+    @test AG._heldMatch(h, 1, [1.5, 0.0, NaN]) == -1
+    @test AG._heldMatch(h, 1, [1.5, -0.0, 2.0]) == -1
+    @test AG._heldMatch(h, 4, [true, false]) == 6
+    @test AG._heldMatch(h, 4, [true, true]) == -1
+    @test AG._heldMatch(h, 6, Float64[]) == 6
+  end
+
   #= a solve from its own solution returns it: a loop whose residual at the solution is round-off of a term of 300
      (an ulp of 5.7e-14) against a slope of 1e-5, its Newton step 6e-9 of noise. Each solve stepped again, x moved
      between -6e-10 and 5e-9: a relation on it flipped in every pass of an event iteration (MSL

@@ -93,7 +93,7 @@ import ...SimCode.Domains: DomainSystem, InstanceTable, EqClass, EvFn, Gen, IR, 
   AlgClass, DelaySite, ObjectSlot,
   _affineIn, _evalStatic, _unknownVariables, _blockFamilies, _callOfParameters, _condElements, _initAlgAssigned, _parameterAlgorithms, _paramValue!,
   _parametersOnly, _relationSlots, _relationInstances,
-  _isTimeRelation, _timeRelationSlots, _continuous, _assertRows,
+  _isTimeRelation, _timeRelationSlots, _continuous, _assertRows, _conditionRows,
   domainSystem, ns, Schedule, causalSchedule!, ParameterBinding, parameterBindings, _bindingDeps, InitialSystem
 
 const SII = ModelingToolkit.SymbolicIndexingInterface
@@ -440,6 +440,9 @@ struct ArrayModelCode{EQ <: Function, WH <: Function, CR <: Function, DN <: Func
   usesLeft::Bool
   #= the relations' crossing functions need no when-condition (crossings!) =#
   crossingsOnly::Bool
+  #= crossings! computes the when-conditions and their crossing functions too, from the rows they and the relations
+     need (`_conditionRows`): the event callback's condition of a model with when-equations (`conditions!`) =#
+  whenCrossings::Bool
   hasTerminate::Bool
   #= OMJL's structural changes in the when bodies (`_structuralChange!`): the run ends at their event =#
   hasStructural::Bool
@@ -525,6 +528,72 @@ mutable struct ArrayModelParameters{C <: ArrayModelCode}
   const model::Module
   const code::C
 end
+
+"The parameters of a translate's module (`ErasedArrayModelCode`): one type for every model."
+const ErasedParameters = ArrayModelParameters{ErasedArrayModelCode}
+
+"The call of a model's `LOOPRES!` on Float64 vectors and a translate's parameters (`ErasedLoopResidual`)."
+const LoopResidualCall = DiffEqBase.FunctionWrapper{Nothing, Tuple{Int, Vector{Float64}, Vector{Float64}, Vector{Float64},
+                                                                   Vector{Float64}, ErasedParameters, Float64,
+                                                                   CrossingOut, Bool, Bool, Int}}
+
+"The call of a model's `BLOCKS!` on Float64 vectors and a translate's parameters (`ErasedBlocks`)."
+const BlocksCall = DiffEqBase.FunctionWrapper{Nothing, Tuple{Int, Vector{Float64}, Vector{Float64}, Vector{Float64},
+                                                             Vector{Float64}, Vector{Float64}, ErasedParameters, Float64,
+                                                             CrossingOut, Bool, Bool}}
+
+"""
+    _erasedCall(du, a, u, p, t) -> Bool
+
+Whether a solve of a loop with these buffers, parameters and time passes its residuals erased (`ErasedLoopResidual`,
+`ErasedBlocks`): a translate's parameters, Float64 vectors and a Float64 time, the signature of their function
+pointers. From the types alone: decided where the call is compiled.
+"""
+@inline _erasedCall(::Vector{Float64}, ::Vector{Float64}, ::Vector{Float64}, ::ErasedParameters, ::Float64)::Bool = true
+@inline _erasedCall(@nospecialize(du), @nospecialize(a), @nospecialize(u), @nospecialize(p), @nospecialize(t))::Bool = false
+
+"""
+    ErasedLoopResidual(f)
+
+A model's loop residuals `f` (`LOOPRES!`) with one type for every model: `loopFamilySolve!` is specialized on its
+residual function's type, and with the model's own function it was compiled again for each model (MSL IMC_YD and
+HBridge_DC_Drive: 0.15 s of each first simulate). On Float64 vectors with a translate's parameters, as the right-hand
+side, the events and the initialization call it, through a function pointer of that signature (`LoopResidualCall`:
+no dispatch at run time, no boxed arguments); on other arguments by a dynamic call.
+"""
+struct ErasedLoopResidual <: Function
+  call::LoopResidualCall
+  f::Function
+  ErasedLoopResidual(@nospecialize(f::Function)) = new(LoopResidualCall(f), f)
+end
+
+(e::ErasedLoopResidual)(f::Int, r::Vector{Float64}, du::Vector{Float64}, a::Vector{Float64}, u::Vector{Float64},
+                        p::ErasedParameters, t::Float64, z::CrossingOut, mode::Bool, fire::Bool, m::Int)::Nothing =
+  e.call(f, r, du, a, u, p, t, z, mode, fire, m)
+(e::ErasedLoopResidual)(f::Int, r::AbstractVector, du::AbstractVector, a::AbstractVector, u::AbstractVector, p, t::Real,
+                        z::CrossingOut, mode::Bool, fire::Bool, m::Int)::Nothing =
+  (e.f(f, r, du, a, u, p, t, z, mode, fire, m); nothing)
+
+"""
+    ErasedBlocks(f)
+
+A model's block residuals `f` (`BLOCKS!`, behind a `BlockResidual`) with one type for every model, as
+`ErasedLoopResidual`: `blockSolve!` and `_passBlock!` are specialized on the residual's type (0.25 s of each first
+simulate of a model with a torn block).
+"""
+struct ErasedBlocks <: Function
+  call::BlocksCall
+  f::Function
+  ErasedBlocks(@nospecialize(f::Function)) = new(BlocksCall(f), f)
+end
+
+(e::ErasedBlocks)(k::Int, res::Vector{Float64}, y::Vector{Float64}, du::Vector{Float64}, a::Vector{Float64},
+                  u::Vector{Float64}, p::ErasedParameters, t::Float64, z::CrossingOut, mode::Bool, fire::Bool)::Nothing =
+  e.call(k, res, y, du, a, u, p, t, z, mode, fire)
+(e::ErasedBlocks)(k::Int, res::AbstractVector, y::AbstractVector, du::AbstractVector, a::AbstractVector, u::AbstractVector,
+                  p, t::Real, z::CrossingOut, mode::Bool, fire::Bool)::Nothing =
+  (e.f(k, res, y, du, a, u, p, t, z, mode, fire); nothing)
+
 
 """
 A copy of a problem's parameters (`remake(prob; p = deepcopy(prob.p))`, an ensemble's trajectories): its buffers,
@@ -835,13 +904,26 @@ function _sameDiscretes(s::BlockSolver, p::ArrayModelParameters)::Bool
   return _heldMatch(h, k, p.homotopy) >= 0
 end
 
-"The values `v` at `h[k + 1]` on (`_sameDiscretes`): the index of the last, or -1 where one differs."
-function _heldMatch(h::Vector{Float64}, k::Int, v::Vector{T})::Int where {T <: Union{Float64, Bool}}
-  for x::T in v
-    k += 1
-    isequal(h[k], Float64(x)) || return -1
+"""
+The values `v` at `h[k + 1]` on (`_sameDiscretes`): the index of the last, or -1 where one differs. By bit pattern, as
+`isequal` but for NaNs of different payloads (then a matrix factored once more), and without a branch per value: the
+loop vectorizes (EngineV6: 1268 values for each of 7 linear loops in every right-hand side, 560 ns with a branch per
+value, 13 % of the solve). The caller has checked that `h` holds `k + length(v)` values.
+"""
+function _heldMatch(h::Vector{Float64}, k::Int, v::Vector{Float64})::Int
+  local same::Bool = true
+  @inbounds @simd for i in eachindex(v)
+    same &= reinterpret(UInt64, h[k + i]) == reinterpret(UInt64, v[i])
   end
-  return k
+  return same ? k + length(v) : -1
+end
+
+function _heldMatch(h::Vector{Float64}, k::Int, v::Vector{Bool})::Int
+  local same::Bool = true
+  @inbounds @simd for i in eachindex(v)
+    same &= h[k + i] == Float64(v[i])
+  end
+  return same ? k + length(v) : -1
 end
 
 "The state of `p` after its initialization (`ArrayStartState`)."
@@ -2200,7 +2282,7 @@ function _familyAlgorithmOrder(template::Vector{Tuple{Int, Int}}, block::Vector{
 end
 
 """
-    _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases) -> Tuple{Vector{Any}, Expr, Expr}
+    _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases, erasedResiduals) -> Tuple{Vector{Any}, Expr, Expr}
 
 The solve of the loop family `f`: its tables (each member's instance columns and unknowns, the first guess per
 unknown: the start values; a run keeps its last solutions as the next guesses in its parameters, `p.loops`; the
@@ -2214,7 +2296,7 @@ node, is one solve for all, not a torn block per element. Not a discrete unknown
 """
 function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, blocks::Vector{Vector{Int}}, el::InstanceTable,
                          matchRow::Vector{Int}, a0::Vector{Float64}, aNominal::Vector{Float64}, relBases::Vector{Int},
-                         algTables::AlgorithmTables, bases::Vector{Int})::Tuple{Vector{Any}, Expr, Expr}
+                         algTables::AlgorithmTables, bases::Vector{Int}, erasedResiduals::Bool)::Tuple{Vector{Any}, Expr, Expr}
   local unknownPositions::Vector{Int} = _familyUnknownPositions(template)
   local nPos::Int = length(template)
   local k::Int = length(unknownPositions); local M::Int = length(blocks)
@@ -2266,24 +2348,33 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
             " (", join(String[_unknownLabel(g, u) for u in view(ids, :, 1)], ", "), ")",
             join(String["\n[arraycode]   " * first(ci > 0 ? g.classes[ci].text : g.algs[-ci].text, 1200) for (ci, _) in template]))
   local hasAlgorithms::Bool = any(((ci, _),) -> ci < 0, template)
-  local call::Expr = :($(loopFamilySolve!)(LOOPRES!, $f, $I, $G, $N, $B, $nS, $linear, $hasRelations, $hasAlgorithms, du, a,
+  #= a translate's module (its parameters `ErasedParameters`) on Float64 vectors passes the residuals with one type
+     for every model (`LOOP_RESIDUAL`, an `ErasedLoopResidual`; `erasedResiduals`); an executable (`specializedCode`)
+     and a solve on another number type (dual numbers) the model's own function. The types are known where the call
+     is compiled: no test at run time. =#
+  local residual = erasedResiduals ? :($(_erasedCall)(du, a, u, p, t) ? LOOP_RESIDUAL : LOOPRES!) : :LOOPRES!
+  local call::Expr = :($(loopFamilySolve!)($residual, $f, $I, $G, $N, $B, $nS, $linear, $hasRelations, $hasAlgorithms, du, a,
                                            u, p, t, z, mode, fire))
   return (Any[:(const $C = $cols), :(const $I = $ids), :(const $G = $guess), :(const $N = $nominal), :(const $B = $bases)],
           call, residualBody)
 end
 
 """
-    _loopResidualFunction(f, body, paramLocals) -> Expr
+    _loopResidualFunction(f, body, paramLocals, pure) -> Expr
 
 The residuals of the loop family `f` (`body`, from `_loopFamilyCode`: `_rv[j]` the j-th residual of the member `_m`)
 as the function `LOOPRES_<f>!(_rv, du, a, u, p, t, z, mode, fire, _m)`, with the parameter views it reads (of
-`paramLocals`): not inlined, so compiled once for the places of the family's solve that call it.
+`paramLocals`): not inlined, so compiled once for the places of the family's solve that call it. The calls of the
+pure functions `pure` that the residuals make more than once with the same arguments are made once in an evaluation
+(`_shareCalls`: those at literal subscripts; MSL BatchPlant_StandardWater's `LOOPRES_6!` read an IF97 record's fields
+by 6 to 12 calls in each of a solve's seven evaluations or more).
 """
-function _loopResidualFunction(f::Int, body::Expr, paramLocals::Vector{Any})::Expr
+function _loopResidualFunction(f::Int, body::Expr, paramLocals::Vector{Any}, pure::Set{Symbol})::Expr
+  local stmts::Vector{Any} = _shareCalls(body.args, pure, Base.RefValue{Int}(0))
   return :(@noinline function $(Symbol("LOOPRES_", f, "!"))(_rv, du, a, u, p, t, z, mode, fire, _m)
-             $(_usedLocals(paramLocals, body)...)
+             $(_usedLocals(paramLocals, Expr(:block, stmts...))...)
              @inbounds begin
-               $(body)
+               $(stmts...)
              end
              return nothing
            end)
@@ -2858,7 +2949,14 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local large::BitVector = schedule.large
   local pattern::Union{Nothing, Tuple{Vector{Int}, Vector{Int}}} = schedule.pattern
   local solutions::Dict{Tuple{Int, Int}, Union{Nothing, Tuple{Ref, IR}}} = schedule.solutions
-  local (needed::BitVector, relNeeded::BitVector, invariant::BitVector) = (schedule.needed, schedule.relNeeded, schedule.invariant)
+  local (needed::BitVector, invariant::BitVector) = (schedule.needed, schedule.invariant)
+  #= a model with when-equations: crossings! with the rows the when-conditions need and those conditions
+     (`_conditionRows`), in ColdCode; the kill switch leaves the condition to equations! and whens! =#
+  local whenCrossings::Bool = !isempty(g.whens) && _OMBACKEND.envSwitch("OMBACKEND_WHEN_CONDITION_ROWS")
+  #= the loops' and blocks' residual functions with one type for every model (`ErasedLoopResidual`, `ErasedBlocks`) =#
+  local erasedResiduals::Bool = _OMBACKEND.envSwitch("OMBACKEND_ERASED_RESIDUALS")
+  local relNeeded::BitVector = whenCrossings ? _conditionRows(g, el, matchRow, producer, loops, schedule.relNeeded) :
+                                               schedule.relNeeded
   local functionAsserts::Bool = _containsErrorCall(functionDefs)
   local assertNeeded::BitVector = _assertRows(g, el, matchRow, producer, loops, invariant, functionAsserts)
   local (initUnknowns::Vector{Int}, nInit::Int, freeCols::Vector{Tuple{String, Int}}) =
@@ -2994,7 +3092,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       bases[m] >= 0 && (initPlaces[bases[m] + i] = (f, i, m))
     end
     local (defs::Vector{Any}, code::Expr, residualBody::Expr) =
-      _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases)
+      _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases, erasedResiduals)
     append!(loopDefs, defs)
     push!(loopBodies, code)
     loopResiduals[f] = residualBody
@@ -3008,7 +3106,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                       loopFamily!(f, familyTemplates[f], familyBlocks[f], familyBases[f]),
           eachindex(familyTemplates))
   #= a family's solve for some of its members: its call (`loopFamilySolve!`) with them =#
-  local familyCall::Function = (f::Int, ms::Vector{Int}) -> Expr(:call, (loopBodies[f]::Expr).args..., ms)
+  local familyCall::Function = (f::Int, ms::Vector{Int}) -> Expr(:call, copy(loopBodies[f]::Expr).args..., ms)
   #= whether a loop is solved in the equations and not in the right-hand side (`ArrayModelCode.loopsOutsideRhs`) =#
   local loopsOutsideRhs::Base.RefValue{Bool} = Base.RefValue(false)
   local callFamily!::Function = function (f::Int, members::Vector{Int}, neededMembers::Vector{Int}, crossingMembers::Vector{Int},
@@ -3089,7 +3187,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
     push!(blockBodies, Expr(:block, parts...))
     local kb::Int = length(blockBodies)
-    local residual::Expr = :($(BlockResidual)(BLOCKS!, $kb))
+    #= as the loop families' residuals (`_loopFamilyCode`): `BLOCK_RESIDUALS` in a translate's module =#
+    local residual::Expr = erasedResiduals ? :($(_erasedCall)(du, a, u, p, t) ? BLOCK_RESIDUALS[$kb] : $(BlockResidual)(BLOCKS!, $kb)) :
+                                             :($(BlockResidual)(BLOCKS!, $kb))
     local call::Expr = :($(blockSolve!)(p.blocks[$kb], $residual, du, a, u, p, t, z, mode, fire))
     #= held by the initial solve: its unknowns from it, its residuals to it (`InitialPass`) =#
     local base::Int = initialSystem.blockBase[b]
@@ -3538,9 +3638,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local (rhsDefs::Vector{Expr}, rhsStmts::Vector{Any}) =
     _splitStatements(:RHS!, Symbol[:du, :u, :p, :t], Symbol[:a, :z, :mode, :fire], paramLocals,
                      _shareSubexpressions(_rollRuns(rhsBody; tables = false)); fired = true, pure)
+  #= with the when-conditions (`whenCrossings`) a cold function: in parts of the cold functions' size =#
   local (condDefs::Vector{Expr}, condStmts::Vector{Any}) =
     _splitStatements(:crossings!, Symbol[:du, :a, :u, :p, :t, :z, :mode], Symbol[:fire], paramLocals,
-                     _shareSubexpressions(_rollRuns(condBody; tables = false)); fired = true, pure)
+                     _shareSubexpressions(_rollRuns(condBody; tables = false)); fired = true, pure,
+                     limit = whenCrossings ? COLD_CHUNK_NODES[] : CHUNK_NODES[])
   local (invDefs::Vector{Expr}, invStmts::Vector{Any}) =
     _splitStatements(:invariants!, Symbol[:a, :p], Symbol[], paramLocals, _shareSubexpressions(_rollRuns(invariantBody));
                      fired = false, pure, limit = COLD_CHUNK_NODES[])
@@ -3554,10 +3656,27 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                                       _shareSubexpressions(_rollRuns(code.args; tables = false));
                                                       fired = false, pure)
                                      for (k, code) in enumerate(blockBodies)]
-  local splitDefs::Vector{Expr} = vcat(rhsDefs, condDefs, Expr[d for (defs, _) in blockSplits for d in defs])
+  local splitDefs::Vector{Expr} = vcat(rhsDefs, whenCrossings ? Expr[] : condDefs,
+                                       Expr[d for (defs, _) in blockSplits for d in defs])
+  #= The relations' crossing functions into z (and their values, in mode): only what the relations need, on p.abuf
+     (the invariant values from invariants!). A model with when-equations (`whenCrossings`): what its when-conditions
+     and discrete values need too, then the when-conditions (into p.wnew, their crossing functions into z), as whens!
+     evaluates them; the event callback's condition at each of a step's points (`conditions!`), which evaluated all
+     the equations there. =#
+  local crossingsDef::Expr = :(function crossings!(du, a, u, p, t, z, mode::Bool)
+                                 $(paramLocals...)
+                                 local fire::Bool = false; local _fired::Bool = false
+                                 @inbounds begin
+                                   $(condStmts...)
+                                   $((whenCrossings ? Any[copy(c) for c in whenConds] : Any[])...)
+                                 end
+                                 return nothing
+                               end)
   #= equations! and invariants! with their parts: the model module's submodule ColdCode =#
-  local coldDefs::Vector{Expr} = vcat(eqDefs, invDefs, assertRowDefs)
-  local coldNames::Vector{Symbol} = vcat(Symbol[:equations!, :invariants!, :assertRows!, :whens!], Symbol[_definedName(d) for d in coldDefs])
+  local coldDefs::Vector{Expr} = vcat(eqDefs, invDefs, assertRowDefs, whenCrossings ? condDefs : Expr[])
+  local coldNames::Vector{Symbol} = vcat(Symbol[:equations!, :invariants!, :assertRows!, :whens!],
+                                         whenCrossings ? Symbol[:crossings!] : Symbol[],
+                                         Symbol[_definedName(d) for d in coldDefs])
   local code = quote
     using DifferentialEquations
     using OrdinaryDiffEq
@@ -3571,8 +3690,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     $(functionDefs...)
     $(loopDefs...)
     $(splitDefs...)
-    $([_loopResidualFunction(f, body, paramLocals) for (f, body) in sort!(collect(loopResiduals); by = first)]...)
+    $([_loopResidualFunction(f, body, paramLocals, pure) for (f, body) in sort!(collect(loopResiduals); by = first)]...)
     $(_loopResidualsFunction(sort!(collect(keys(loopResiduals)))))
+    $((erasedResiduals && !isempty(loopResiduals)) ? :(const LOOP_RESIDUAL = $(ErasedLoopResidual)(LOOPRES!)) : nothing)
     $([:(function $(Symbol("BLOCK_", k, "!"))(res, y, du, a, u, p, t, z, mode, fire)
            $(paramLocals...)
            @inbounds begin
@@ -3581,6 +3701,14 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
            return nothing
          end) for (k, (_, stmts)) in enumerate(blockSplits)]...)
     $(_blocksFunction(length(blockSplits)))
+    #= the blocks' residuals of a translate's module: with one type for every model (`ErasedBlocks`) where the blocks
+       are small; a large block's own (MSL EngineV6's 13 blocks, one of 4 parts: its first simulate compiled 0.38 s
+       longer behind the function pointer) =#
+    $((erasedResiduals && !isempty(blockSplits)) ?
+      (sum(_nodeCount, blockBodies; init = 0) < CHUNK_NODES[] ?
+         :(const BLOCK_RESIDUALS = $(BlockResidual){$(ErasedBlocks)}[
+             $(BlockResidual)($(ErasedBlocks)(BLOCKS!), k) for k in 1:$(length(blockSplits))]) :
+         :(const BLOCK_RESIDUALS = [$(BlockResidual)(BLOCKS!, k) for k in 1:$(length(blockSplits))])) : nothing)
     const STATE_NAMES = $(stateNamesOrdered)
     const ALGEBRAIC_NAMES = $(algNamesOrdered)
     const DISCRETE_NAMES = $(discreteNamesOrdered)
@@ -3865,18 +3993,10 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
 
 
-    #= The relations' crossing functions into z (and their values, in mode): only what the relations need, on p.abuf
-       (the invariant values from invariants!). A model with when-equations evaluates all (their conditions read what
-       the equations give). =#
+    #= the relations' crossing functions (`crossingsDef`); a model with when-equations has its in ColdCode.
+       CROSSINGS_ONLY: no when-equations, crossings! is all an evaluation in mode needs too (`relationsChanged`) =#
     const CROSSINGS_ONLY = $(isempty(g.whens))
-    function crossings!(du, a, u, p, t, z, mode::Bool)
-      $(paramLocals...)
-      local fire::Bool = false; local _fired::Bool = false
-      @inbounds begin
-        $(condStmts...)
-      end
-      return nothing
-    end
+    $(whenCrossings ? nothing : crossingsDef)
 
     #= The right-hand side: only what the state derivatives need (relations keep their values; the invariant values
        in p.abuf from invariants!). =#
@@ -3961,9 +4081,12 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     $(_driverBindings()...)
 
     #= equations!, invariants! with their parts and whens! at LLVM level 0: called at the saved points, the events, the
-       initialization, the event callback's condition (with equations!) and, where the model has asserts, once per
-       accepted step (their check), not in the solver's stages (RHS!, the blocks and crossings! are; MSL FullRobot's
-       whens! 0.8 s to compile at the default level). They are most of a large model's code. The module's
+       initialization, once per accepted step (the relations' check, `relationsChanged`; the asserts' rows) and, with
+       the kill switch OMBACKEND_WHEN_CONDITION_ROWS off, in the event callback's condition; not in the solver's stages
+       (RHS!, the blocks and a model without when-equations' crossings! are; MSL FullRobot's
+       whens! 0.8 s to compile at the default level). A model with when-equations has its crossings! here too
+       (`whenCrossings`: the event callback's condition; as fast at level 0, compiled in a third of the time). They are
+       most of a large model's code. The module's
        names so far are imported first (`importParentNames!`). Defined here: after what they call, before CODE. =#
     module ColdCode
       Base.Experimental.@optlevel 0
@@ -4018,8 +4141,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         end
         return _fired
       end
+
+      $(whenCrossings ? crossingsDef : nothing)
     end
     using .ColdCode: equations!, invariants!, assertRows!, whens!
+    $(whenCrossings ? :(using .ColdCode: crossings!) : nothing)
 
     #= Code run once per simulation at LLVM level 0, after the names it reads: not split in parts, and on long
        straight-line code LLVM's SLP vectorizer (default level) takes minutes (a parameterAlgorithms! of 40000
@@ -4130,7 +4256,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     $(isempty(freeStartStmts) ? nothing : :(using .StartCode: freeParameterStarts!))
 
     const CODE = $(ErasedArrayModelCode)(equations!, whens!, crossings!, delayNow!, initialResiduals!, initialAlgorithms!,
-                                         checkAsserts, replayObjects!, USES_LEFT, CROSSINGS_ONLY, $(hasTerminate),
+                                         checkAsserts, replayObjects!, USES_LEFT, CROSSINGS_ONLY, $(whenCrossings), $(hasTerminate),
                                          $(!isempty(g.structuralChanges)), $(nCross > 0), $(loopsOutsideRhs[]), N_DELAYS,
                                          N_SAMPLES, RELATION_SLOT,
                                          TIME_SLOT, RELATION_INSTANCE, INIT_UNKNOWNS, INIT_PARAMS, N_INIT, INIT_ROWS,

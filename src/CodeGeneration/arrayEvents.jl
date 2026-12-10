@@ -289,7 +289,10 @@ end
 function _conditions!(out::AbstractVector, u::AbstractVector, t::Real, p::ArrayModelParameters)::Nothing
   local c::ArrayModelCode = p.code
   local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
-  c.crossingsOnly && (c.crossings!(du, p.abuf, u, p, t, CrossingOut(out), false); return nothing)
+  #= with when-equations (`whenCrossings`) crossings! evaluates their conditions too; not while the event iteration
+     tries a combination of the relations (`forced`: the lifted clusters' bodies run with it, in whens!) =#
+  (c.crossingsOnly || (c.whenCrossings && !p.state.forced)) &&
+    (c.crossings!(du, p.abuf, u, p, t, CrossingOut(out), false); return nothing)
   c.equations!(du, a, u, p, t, CrossingOut(out), false)
   c.whens!(du, a, u, p, t, CrossingOut(out), false, false)
   return nothing
@@ -430,6 +433,14 @@ function affectCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVe
     DiffEqBase.derivative_discontinuity!(integrator, false)
     return nothing
   end
+  #= the loops' roots at the event: the event callback's condition of a model with when-equations (`whenCrossings`)
+     solves only the loops its relations and when-conditions need, so the others keep roots that are not those at the
+     event's time; Newton's method from them took another solution at the event
+     (MSL 4.1 IMC_YDarc at reltol 1e-6: the event iteration at t = 2.02 did not settle) =#
+  if c.whenCrossings
+    local (du0::AbstractVector, a0::AbstractVector) = _eventBuffers(integrator.u, p)
+    c.equations!(du0, a0, integrator.u, p, t, NO_CROSSINGS, false)
+  end
   #= the delay() arguments' left limits, before the relations take their new values =#
   c.nDelays == 0 || _delayLeft!(integrator)
   local tl::Float64 = max(integrator.tprev, t - max(1e-10, 2 * p.hyst[1]) * (1 + abs(t)))
@@ -460,7 +471,18 @@ function affectCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVe
     p.hyst[1] = hyst
   end
   _logDiscretes!(p, t)
-  DiffEqBase.derivative_discontinuity!(integrator, true)
+  if p.state.leftLimit[2] == integrator.u
+    #= an event that leaves the states where they were (relations and discrete values only): the derivative is
+       evaluated again for the next step, the point after the event saved, and the solver not told of a change.
+       Told, it computes the finished step's stages again with the new relations (a Jacobian and every stage,
+       `reeval_internals_due_to_modification!`: for interpolating that step with changed states), as it did once
+       already when it moved to the event's time; MSL EngineV6: 161 events, 8 % of its solve =#
+    DiffEqBase.SciMLBase.reeval_internals_due_to_modification!(integrator, false)
+    DiffEqBase.SciMLBase.savevalues!(integrator, true)
+    DiffEqBase.derivative_discontinuity!(integrator, false)
+  else
+    DiffEqBase.derivative_discontinuity!(integrator, true)
+  end
   return nothing
 end
 
