@@ -471,7 +471,18 @@ function affectCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVe
     p.hyst[1] = hyst
   end
   _logDiscretes!(p, t)
-  DiffEqBase.derivative_discontinuity!(integrator, true)
+  if p.state.leftLimit[2] == integrator.u
+    #= an event that leaves the states where they were (relations and discrete values only): the derivative is
+       evaluated again for the next step, the point after the event saved, and the solver not told of a change.
+       Told, it computes the finished step's stages again with the new relations (a Jacobian and every stage,
+       `reeval_internals_due_to_modification!`: for interpolating that step with changed states), as it did once
+       already when it moved to the event's time; MSL EngineV6: 161 events, 8 % of its solve =#
+    DiffEqBase.SciMLBase.reeval_internals_due_to_modification!(integrator, false)
+    DiffEqBase.SciMLBase.savevalues!(integrator, true)
+    DiffEqBase.derivative_discontinuity!(integrator, false)
+  else
+    DiffEqBase.derivative_discontinuity!(integrator, true)
+  end
   return nothing
 end
 
