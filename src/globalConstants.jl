@@ -119,6 +119,7 @@ const ENV_SWITCHES = Dict{String, Tuple{Bool, String}}(
   "OMBACKEND_INIT_TRACE" => (false, "trace the initialization phases"),
   "OMBACKEND_RELAY_T0_TRACE" => (false, "trace the relays' t0 fixed point"),
   "OMBACKEND_NO_PRECOMPILE_WORKLOAD" => (false, "skip the precompile workload"),
+  "OMBACKEND_NO_PRECOMPILE_MODELS" => (false, "the precompile workload without its serialized models (src/precompileModels)"),
   "OMJL_DUMP_IMTK_SRC" => (false, "write the generated iMTK source"),
   "OMJL_STASH_MODELCODE" => (false, "keep the last generated model code in LAST_MODELCODE"))
 

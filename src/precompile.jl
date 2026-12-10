@@ -42,6 +42,7 @@
    model of a route one type, so the solves compiled here are the ones a session's models run; a process's first model
    compiles its own generated code. =#
 using PrecompileTools: @setup_workload, @compile_workload
+import Serialization
 
 #= ---------------------------------------------------------------------------------------------------------------
    The precompile display, as OMFrontend's: a header, one line per workload step (a mark, the step, its time), the
@@ -402,6 +403,52 @@ function _precompileWarmupArrayHelpers()::Nothing
   return nothing
 end
 
+"The directory of the serialized models of the workload (`_precompileWarmupModels`)."
+const PRECOMPILE_MODEL_DIR = joinpath(@__DIR__, "precompileModels")
+
+"The files of the serialized models, in their order."
+precompileModelFiles()::Vector{String} =
+  isdir(PRECOMPILE_MODEL_DIR) ? sort!(filter(endswith(".jls"), readdir(PRECOMPILE_MODEL_DIR; join = true))) : String[]
+
+"""
+A serialized model of the workload translated as a frontend's (`translate(lower, name; scalarize = false)`: the array
+code) and simulated for a short time. The models are chosen to take the array code
+(utilities/harvestPrecompileModels.jl).
+"""
+function _precompileModel(path::String)::Nothing
+  local lower::Function = () -> Serialization.deserialize(path)::OMJLIR.Model
+  local name::String = (lower()::OMJLIR.Model).name
+  translate(lower, name; scalarize = false) === nothing && error("$(name): not translated")
+  canonicalName(name) in ARRAY_PRESERVE_DE_MODELS || error("$(name): not by the array code")
+  simulate(name; tspan = (0.0, 0.01))
+  return nothing
+end
+
+"""
+The workload of real models: each file of `PRECOMPILE_MODEL_DIR`, the OMJLIR model a frontend gave for a Modelica
+Standard Library example (written by utilities/harvestPrecompileModels.jl with omc's frontend), translated and
+simulated (`_precompileModel`), a step of the display on `io`; the registries restored afterwards. No frontend is
+needed for it, so the code it compiles is in OMBackend's image under every frontend: under omc's (OMCompiler.jl) the
+workload of OMBackendOMFrontendExt does not exist, and a first translate compiled what that one covers (MSL
+EngineV6 15.6 s cold against 6.0 s hot). Returns the number of models that failed: a file of another version of
+OMJLIR's types does not read (harvest again).
+"""
+function _precompileWarmupModels(io::IOContext = IOContext(devnull))::Int
+  local files::Vector{String} = precompileModelFiles()
+  local registries::Vector{Pair{Any, Any}} = _registries()
+  local failed::Int = 0
+  try
+    for (i, path) in enumerate(files)
+      local label::String = replace(basename(path)[1:(end - 4)], "Modelica." => "", ".Examples." => " ▸ ")
+      _precompileStep(() -> _precompileModel(path), io, label; prefix = _precompileBar(i, length(files)), quiet = true) ||
+        (failed += 1)
+    end
+  finally
+    _restoreRegistries!(registries)
+  end
+  return failed
+end
+
 @setup_workload begin
   @compile_workload begin
     #= Escape hatch for fast dev precompiles. A workload failure must never break loading, but must be seen
@@ -418,6 +465,11 @@ end
         _precompileWarmupIR(io)
       catch err
         @warn "[OMBackend] precompile workload: the OMJLIR models failed" exception = (err, catch_backtrace())
+      end
+      try
+        envSwitch("OMBACKEND_NO_PRECOMPILE_MODELS") || _precompileWarmupModels(io)
+      catch err
+        @warn "[OMBackend] precompile workload: the serialized models failed" exception = (err, catch_backtrace())
       end
       _precompileDone(io, t0)
     end

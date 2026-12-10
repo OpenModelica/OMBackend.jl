@@ -515,6 +515,9 @@ TEST_GROUP == "kept" || @testset "OMBackend" begin
   #= ── 20v. The model cache within its memory limit ── =#
   include("cacheTests.jl")
 
+  #= ── 20v1. The precompile workload's serialized models read ── =#
+  include("precompileModelsTests.jl")
+
   #= ── 20v2. A simulation from another start than its build's: built there once and cached ── =#
   include("buildStartTests.jl")
 
