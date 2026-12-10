@@ -1487,7 +1487,7 @@ function expToJuliaExpAlg(e::SC.REDUCTION)::Expr
   e.reducer === :array && return Expr(:comprehension, bodyExpr, reverse(iterExprs)...)
   local f = get(REDUCERS, e.reducer, nothing)
   f === nothing && CodeGeneration.unsupported("the reduction $(e.reducer)", e)
-  return :($(f)($(Expr(:generator, bodyExpr, iterExprs...))))
+  return CodeGeneration._reductionCall(f, e.reducer, Expr(:generator, bodyExpr, iterExprs...))
 end
 
 "The Julia functions of Modelica's reductions."

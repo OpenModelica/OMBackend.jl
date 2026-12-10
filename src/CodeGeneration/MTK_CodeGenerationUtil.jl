@@ -655,10 +655,29 @@ function expToJuliaExpMTK(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Expr
   e.reducer === :array && return Expr(:comprehension, body, reverse(iterators)...)
   local f = get(REDUCERS_MTK, e.reducer, nothing)
   f === nothing && OMBackend.unsupported("the reduction $(e.reducer)", e)
-  return :($(f)($(Expr(:generator, body, iterators...))))
+  return _reductionCall(f, e.reducer, Expr(:generator, body, iterators...))
 end
 
 const REDUCERS_MTK = Dict{Symbol, Symbol}(:sum => :sum, :product => :prod, :min => :minimum, :max => :maximum)
+
+"""
+The value of a Modelica reduction over an empty range (MLS 10.3.4.1): `sum` 0, `product` 1, `min` the largest and
+`max` the smallest value.
+"""
+const REDUCTION_EMPTY = Dict{Symbol, Any}(:sum => 0, :product => 1, :min => Inf, :max => -Inf)
+
+"""
+    reduceOrEmpty(f, empty, items)
+
+The reduction `f` of `items`, of none `empty`: Julia's `sum`, `prod`, `minimum` and `maximum` of an empty generator
+whose element type is not known throw ("reducing over an empty collection"; ModelicaTest Math.TestMatrices2:
+`sum(A[i, i] for i in 1:n)` in a function, n = 0).
+"""
+reduceOrEmpty(f::F, empty, items) where {F} = isempty(items) ? empty : f(items)
+
+"The call of a reduction's Julia function `f` on the generator `items`, an empty range giving the reducer's value for it."
+_reductionCall(f::Symbol, reducer::Symbol, items::Expr)::Expr =
+  :(OMBackend.CodeGeneration.reduceOrEmpty($f, $(REDUCTION_EMPTY[reducer]), $items))
 
 "The most terms `_unrolledReduction` writes out."
 const MAX_UNROLLED_TERMS = 256

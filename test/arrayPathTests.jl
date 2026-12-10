@@ -488,6 +488,17 @@ end
     @test a == c
   end
 
+  #= ModelicaTest Math.TestMatrices2 (and 54 more models of ModelicaTest through omc's frontend): `sum(A[i, i] for i
+     in 1:n)` in a function with n = 0, "reducing over an empty collection" =#
+  @testset "A reduction over an empty range" begin
+    local CG::Module = OMBackend.CodeGeneration
+    @test CG.reduceOrEmpty(sum, 0, (x for x in Any[])) == 0
+    @test CG.reduceOrEmpty(sum, 0, (x^2 for x in 1:3)) == 14
+    @test Core.eval(Main, CG._reductionCall(:prod, :product, :(i for i in 1:0))) == 1
+    @test Core.eval(Main, CG._reductionCall(:minimum, :min, :(x for x in Float64[]))) == Inf
+    @test Core.eval(Main, CG._reductionCall(:maximum, :max, :(x for x in [2.0, 3.0]))) == 3.0
+  end
+
   #= the kept discrete values compared by bit pattern, without a branch per value (EngineV6: 13 % of its solve) =#
   @testset "The discrete values a block's factors were made at" begin
     local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
