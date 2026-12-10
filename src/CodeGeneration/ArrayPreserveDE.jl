@@ -904,13 +904,26 @@ function _sameDiscretes(s::BlockSolver, p::ArrayModelParameters)::Bool
   return _heldMatch(h, k, p.homotopy) >= 0
 end
 
-"The values `v` at `h[k + 1]` on (`_sameDiscretes`): the index of the last, or -1 where one differs."
-function _heldMatch(h::Vector{Float64}, k::Int, v::Vector{T})::Int where {T <: Union{Float64, Bool}}
-  for x::T in v
-    k += 1
-    isequal(h[k], Float64(x)) || return -1
+"""
+The values `v` at `h[k + 1]` on (`_sameDiscretes`): the index of the last, or -1 where one differs. By bit pattern, as
+`isequal` but for NaNs of different payloads (then a matrix factored once more), and without a branch per value: the
+loop vectorizes (EngineV6: 1268 values for each of 7 linear loops in every right-hand side, 560 ns with a branch per
+value, 13 % of the solve). The caller has checked that `h` holds `k + length(v)` values.
+"""
+function _heldMatch(h::Vector{Float64}, k::Int, v::Vector{Float64})::Int
+  local same::Bool = true
+  @inbounds @simd for i in eachindex(v)
+    same &= reinterpret(UInt64, h[k + i]) == reinterpret(UInt64, v[i])
   end
-  return k
+  return same ? k + length(v) : -1
+end
+
+function _heldMatch(h::Vector{Float64}, k::Int, v::Vector{Bool})::Int
+  local same::Bool = true
+  @inbounds @simd for i in eachindex(v)
+    same &= h[k + i] == Float64(v[i])
+  end
+  return same ? k + length(v) : -1
 end
 
 "The state of `p` after its initialization (`ArrayStartState`)."

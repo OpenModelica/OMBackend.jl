@@ -488,6 +488,18 @@ end
     @test a == c
   end
 
+  #= the kept discrete values compared by bit pattern, without a branch per value (EngineV6: 13 % of its solve) =#
+  @testset "The discrete values a block's factors were made at" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local h::Vector{Float64} = [9.0, 1.5, -0.0, NaN, 1.0, 0.0]
+    @test AG._heldMatch(h, 1, [1.5, -0.0, NaN]) == 4
+    @test AG._heldMatch(h, 1, [1.5, 0.0, NaN]) == -1
+    @test AG._heldMatch(h, 1, [1.5, -0.0, 2.0]) == -1
+    @test AG._heldMatch(h, 4, [true, false]) == 6
+    @test AG._heldMatch(h, 4, [true, true]) == -1
+    @test AG._heldMatch(h, 6, Float64[]) == 6
+  end
+
   #= a solve from its own solution returns it: a loop whose residual at the solution is round-off of a term of 300
      (an ulp of 5.7e-14) against a slope of 1e-5, its Newton step 6e-9 of noise. Each solve stepped again, x moved
      between -6e-10 and 5e-9: a relation on it flipped in every pass of an event iteration (MSL
