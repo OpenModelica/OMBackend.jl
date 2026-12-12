@@ -216,17 +216,7 @@ function homotopyStart!(u0::AbstractVector, p::ArrayModelParameters, t::Real)::A
   return u
 end
 
-"The names the model's module binds to the functions of this file."
-const _INITIALIZATION_FUNCTIONS = (:loopGuesses, :loopGuesses!, :initialize, :checkRedundantInitial, :initialClusters!,
-                                   :homotopyStart!)
 
-"""
-The model's module's bindings of the functions common to every array model (arrayEvents.jl, arrayAsserts.jl, this
-file): its own code and the callbacks it builds call them by these names.
-"""
-_driverBindings()::Vector{Expr} =
-  Expr[:(const $n = $(getfield(@__MODULE__, n)))
-       for n in (_EVENT_FUNCTIONS..., _ASSERT_FUNCTIONS..., _INITIALIZATION_FUNCTIONS...)]
 
 """
     _enterMode!(u0, p, starts) -> Nothing

@@ -845,11 +845,19 @@ end
     #= the start-only functions in StartCode at level 0 (long straight-line code, LLVM's SLP vectorizer) =#
     local start::Module = getglobal(mod, :StartCode)
     @test ccall(:jl_get_module_optlevel, Cint, (Any,), start) == 0
-    @test parentmodule(getglobal(mod, :initialAlgorithms!)) === start && parentmodule(getglobal(mod, :parameterStarts!)) === start
+    @test parentmodule(getglobal(mod, :initialAlgorithmsPass!)) === start && parentmodule(getglobal(mod, :parameterStarts!)) === start
+    #= the entry code is common to every model: a model's ENTRY has the one erased type (a field of a model's own
+       type would have the common code compiled again per model); an executable's is the model's own, concrete =#
+    local CG = OMBackend.CodeGeneration.ArrayPreserveDE
+    local entry = getglobal(mod, :ENTRY)
+    @test typeof(entry) === CG.ErasedEntry
+    local own = CG.specialized(entry)
+    @test isconcretetype(typeof(own)) && typeof(own) !== CG.ErasedEntry
+    @test all(isconcretetype, fieldtypes(typeof(own.functions)))
   end
 
   @testset "The time derivative's step does not grow with time" begin
-    #= tgrad! by central differences over cbrt(eps) |t|: at t = 29 a step of 1.8e-4 s, 5e-4 off on 50 Hz; a stiff
+    #= the time derivative (SharedTgrad) by central differences over cbrt(eps) |t|: at t = 29 a step of 1.8e-4 s, 5e-4 off on 50 Hz; a stiff
        state driven by it took 5695 steps in the last second against 1905 in the first (MSL Electrical
        SMEE_Generator: 618938 steps for 30 s, now 1910) =#
     local hum = Modelica"""

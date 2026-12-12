@@ -1,0 +1,632 @@
+#= /*
+* This file is part of OpenModelica.
+*
+* Copyright (c) 1998-2026, Open Source Modelica Consortium (OSMC),
+* c/o Linköpings universitet, Department of Computer and Information Science,
+* SE-58183 Linköping, Sweden.
+*
+* All rights reserved.
+*
+* THIS PROGRAM IS PROVIDED UNDER THE TERMS OF AGPL VERSION 3 LICENSE OR
+* THIS OSMC PUBLIC LICENSE (OSMC-PL) VERSION 1.8.
+* ANY USE, REPRODUCTION OR DISTRIBUTION OF THIS PROGRAM CONSTITUTES
+* RECIPIENT'S ACCEPTANCE OF THE OSMC PUBLIC LICENSE OR THE GNU AGPL
+* VERSION 3, ACCORDING TO RECIPIENTS CHOICE.
+*
+* The OpenModelica software and the OSMC (Open Source Modelica Consortium)
+* Public License (OSMC-PL) are obtained from OSMC, either from the above
+* address, from the URLs:
+* http://www.openmodelica.org or
+* https://github.com/OpenModelica/ or
+* http://www.ida.liu.se/projects/OpenModelica,
+* and in the OpenModelica distribution.
+*
+* GNU AGPL version 3 is obtained from:
+* https://www.gnu.org/licenses/licenses.html#GPL
+*
+* This program is distributed WITHOUT ANY WARRANTY; without
+* even the implied warranty of MERCHANTABILITY or FITNESS
+* FOR A PARTICULAR PURPOSE, EXCEPT AS EXPRESSLY SET FORTH
+* IN THE BY RECIPIENT SELECTED SUBSIDIARY LICENSE CONDITIONS OF OSMC-PL.
+*
+* See the full OSMC Public License conditions for more details.
+*
+*/ =#
+
+#= Author: John Tinnerholm
+
+   The entry functions of an array model (ArrayPreserveDE), common to every model, most run once per simulation: its parameters,
+   the problem's parts (the initialization, the event callbacks), the problem and `simulate`. A model's module passes
+   what is its own as data (`ArrayEntry`, its `ENTRY`): they are compiled once, into the package image, not again in
+   each model's module (a quarter of a second per model: the constructors of the problem and its callbacks inferred
+   again). One text for a translate's module, whose functions are held as `Function` (`ErasedEntry`), and for an
+   executable, whose entry holds each function's own type (`specialized`, `entrySpecializedProblem`): every call is
+   resolved at compile time there, as juliac's trimming needs. =#
+
+import ..CodeGeneration: NotAnEvent
+
+"""
+    SharedTgrad{F}(rhs!)
+
+The derivative in time of an array model's right-hand side `rhs!` (Rosenbrock methods), one method for every model:
+central differences of the step the solver's own take away from t = 0 (relative to |t|), near t = 0 a billionth of the
+run: the solver's step 6e-6 there spans all of MSL DifferenceAmplifier's sources (a damped 0.2 GHz sine, ramps of 1 ns),
+and its steps shrank to 1e-25. At most a thousandth of the run times that: a step relative to |t| grew with the run,
+and its truncation error with its square (MSL Machines SMEE_Generator at t = 22 s: a step of 1.3e-4 s, 3e-4 off the
+50 Hz sources' derivative; Rosenbrock's steps shrank from 5e-3 to 1.5e-4 s over the run, 619000 for 30 s). Divided by
+the difference of the two times as represented. An error in the right-hand side is recorded as the step-rejecting
+RHS's (`StepRejectingRHS`).
+"""
+struct SharedTgrad{F <: Function} <: Function
+  rhs!::F
+  SharedTgrad{F}(@nospecialize(rhs!)) where {F <: Function} = new{F}(rhs!)
+end
+
+function (g::SharedTgrad)(dT::AbstractVector, u::AbstractVector, p::ArrayModelParameters, t::Real)::Nothing
+  local tend::Float64 = abs(p.tend[1])
+  local h::Float64 = cbrt(eps(Float64)) * max(min(abs(Float64(t)), 1.0e-3 * tend), 1.0e-9 * tend, floatmin(Float64))
+  local (tAfter::Float64, tBefore::Float64) = (Float64(t) + h, Float64(t) - h)
+  local after::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradAfter : similar(dT)
+  local before::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradBefore : similar(dT)
+  try
+    g.rhs!(after, u, p, tAfter)
+    g.rhs!(before, u, p, tBefore)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    LAST_RHS_ERROR[] = err
+    fill!(dT, NaN)
+    return nothing
+  end
+  dT .= (after .- before) ./ (tAfter - tBefore)
+  return nothing
+end
+
+"""
+    SharedReplayObjects{S, E, O}(startObjects!, equations!, objectCall!, nAlg, positions)
+
+The external objects as the run left them at a time `tau` (`ArrayModelCode.replayObjects!`), one method for every
+model: the logged calls up to it made again in their order, from where the objects are (`objectAt`) or, for an earlier
+time, from the first; each with the variables of its time (the state `u` is the read's: the calls' arguments are
+functions of time). The model's own functions are its fields (`Function` in a translate's module; their own types in
+an executable's, `specialized`).
+"""
+struct SharedReplayObjects{S <: Function, E <: Function, O <: Function} <: Function
+  startObjects!::S
+  equations!::E
+  objectCall!::O
+  nAlg::Int
+  #= a when-body's call reads an external object (POSITIONS_OBJECTS) =#
+  positions::Bool
+  SharedReplayObjects{S, E, O}(@nospecialize(s), @nospecialize(e), @nospecialize(o), nAlg::Int,
+                               positions::Bool) where {S <: Function, E <: Function, O <: Function} =
+    new{S, E, O}(s, e, o, nAlg, positions)
+end
+
+"In the place of `startObjects!` of a model without external objects made at each start: none made again."
+_noStartObjects(p::ArrayModelParameters)::Bool = false
+
+function (r::SharedReplayObjects)(u::AbstractVector, p::ArrayModelParameters, tau::Real)::Nothing
+  #= the objects made at each start as `p`'s values make them: another problem's start may have made others =#
+  r.startObjects!(p)::Bool && (p.state.objectAt = 0)
+  r.positions || return nothing
+  local log::Vector{Tuple{Float64, Int, Int}} = p.state.objectLog
+  local m::Int = searchsortedlast(log, (Float64(tau), typemax(Int), typemax(Int)))
+  local from::Int = m >= p.state.objectAt ? p.state.objectAt + 1 : 1
+  local a::Vector{Float64} = zeros(r.nAlg)
+  local du::AbstractVector = similar(u)
+  for i::Int in from:m
+    local (ti::Float64, id::Int, which::Int) = log[i]
+    r.equations!(du, a, u, p, ti, NO_CROSSINGS, false)
+    r.objectCall!(du, a, u, p, ti, NO_CROSSINGS, false, false, id, which)
+  end
+  p.state.objectAt = m
+  return nothing
+end
+
+"""
+    SharedInitialAlgorithms{P}(pass!)
+
+The initial algorithms once at the start (`ArrayModelCode.initialAlgorithms!`; asserts checked), one method for every
+model: two passes of the model's `initialAlgorithmsPass!`, the second, where an evaluation of the equations in the
+first failed, from the same pre() of the lifted clusters' variables as the first.
+"""
+struct SharedInitialAlgorithms{P <: Function} <: Function
+  pass!::P
+  SharedInitialAlgorithms{P}(@nospecialize(pass!)) where {P <: Function} = new{P}(pass!)
+end
+
+function (i::SharedInitialAlgorithms)(u::AbstractVector, p::ArrayModelParameters, t::Real)::Nothing
+  local cp::Vector{Int} = p.code.clusterPre
+  local dpre0::Vector{Float64} = p.dpre[cp]
+  i.pass!(u, p, t, true)::Bool || return nothing
+  p.dpre[cp] = dpre0
+  i.pass!(u, p, t, false)
+  return nothing
+end
+
+"A function of a model's code with its functions' own types (`specializedCode`): an executable's."
+specialized(@nospecialize(f)) = f
+specialized(r::SharedReplayObjects) =
+  SharedReplayObjects{typeof(r.startObjects!), typeof(r.equations!), typeof(r.objectCall!)}(r.startObjects!, r.equations!,
+                                                                                            r.objectCall!, r.nAlg, r.positions)
+specialized(i::SharedInitialAlgorithms) = SharedInitialAlgorithms{typeof(i.pass!)}(i.pass!)
+
+"""
+    ArrayParameterData(; model, flat, ...)
+
+What the parameter argument of a model's problem is made of (`entryParameters`), the model module's constants: its
+parameter values in their layout, its String parameters, the sizes of its discrete state and buffers, its start values
+and the patterns and first guesses of its algebraic loops. Made by keyword: one of its many fields of a type is not
+taken for another.
+"""
+Base.@kwdef struct ArrayParameterData
+  model::Module
+  flat::Vector{Float64}
+  stringValues::Vector{String}
+  stringParameters::Dict{String, Int}
+  #= the String parameters a binding or the structure reads: no override =#
+  fixedStrings::Set{Int}
+  #= a parameter computed at each start: the values through the model's `overriddenParameters` =#
+  startComputed::Bool
+  nRelations::Int
+  nWhens::Int
+  nSamples::Int
+  nDelays::Int
+  nAlg::Int
+  nInitLoops::Int
+  d0::Vector{Float64}
+  u0::Vector{Float64}
+  blockPatterns::Vector{_SPARSE.SparseMatrixCSC{Float64, Int}}
+  blockColors::Vector{Vector{Int}}
+  blockGuesses::Vector{Vector{Float64}}
+  blockLinear::Vector{Bool}
+  blockNominals::Vector{Vector{Float64}}
+  loopGuesses::Vector{Matrix{Float64}}
+end
+
+"""
+    ArrayEntryFunctions{PS, ...}(parameterStarts!, ...)
+
+The functions of a model's own that the entry functions call (`ArrayEntry.functions`), in the order of the fields
+(the generator passes them by the fields' names: `_emitModule`). In a translate's module each as `Function`
+(`ErasedEntryFunctions`: one type for every model, called dynamically: most once per simulation, the right-hand side
+and the asserts' crossings at the steps that read them through `SharedTgrad` and the callbacks); in an executable's with
+its own type (`specialized`). A function the model does not have is `_noEntryFunction`, never called.
+"""
+struct ArrayEntryFunctions{PS <: Function, PA <: Function, IP <: Function, FP <: Function, SS <: Function, CI <: Function,
+                           IV <: Function, AC <: Function, R <: Function, J <: Function, OP <: Function}
+  parameterStarts!::PS
+  parameterAlgorithms!::PA
+  initialAlgorithmsPass!::IP
+  freeParameterStarts!::FP
+  sampleSchedule!::SS
+  checkInitialAsserts::CI
+  invariants!::IV
+  assertCrossings!::AC
+  rhs!::R
+  jacobianPattern::J
+  overriddenParameters::OP
+  #= one method for every model, not specialized on the model's functions; `new` of a splat does not convert: each
+     argument is a function, of the type its parameter names =#
+  ArrayEntryFunctions{PS, PA, IP, FP, SS, CI, IV, AC, R, J, OP}(@nospecialize(fields...)) where {PS, PA, IP, FP, SS, CI, IV,
+                                                                                               AC, R, J, OP} =
+    new{PS, PA, IP, FP, SS, CI, IV, AC, R, J, OP}(fields...)
+end
+
+"The functions of a translate's module: one type for every model."
+const ErasedEntryFunctions = ArrayEntryFunctions{Function, Function, Function, Function, Function, Function, Function, Function,
+                                                 Function, Function, Function}
+
+"""
+    ArrayEntry(code, functions; parameters, startsAtEachStart, ...)
+
+What the entry functions common to every array model (`entryParameters`, `entryProblemParts`, `entryProblem`,
+`entrySimulate`, `entrySpecializedProblem`) read of a model, its module's `ENTRY`: its code (`CODE`), what its
+parameters are made of (with its module and start values), what the model has and uses, and the functions of its own
+that they call. A translate's module holds an `ErasedEntry`; an executable's the same with its code's and functions'
+own types (`specialized`). What it has and uses by keyword: one flag is not taken for another.
+"""
+struct ArrayEntry{C <: ArrayModelCode, F <: ArrayEntryFunctions}
+  code::C
+  functions::F
+  parameters::ArrayParameterData
+  #= a start value reads a parameter computed at each start: the starts from the parameters at every start =#
+  startsAtEachStart::Bool
+  usesHomotopy::Bool
+  usesInitial::Bool
+  #= a when-condition reads terminal() =#
+  usesTerminal::Bool
+  hasParameterAlgorithms::Bool
+  hasInitialAlgorithms::Bool
+  hasFreeStarts::Bool
+  hasInitialAsserts::Bool
+  #= asserts of the equations or of the functions' bodies =#
+  hasAsserts::Bool
+  nDiscreteUnknowns::Int
+  #= the asserts' relations on continuous values (assertCrossings!) =#
+  nAssertCrossings::Int
+  minDelayTime::Float64
+  continuousDelays::Bool
+end
+
+function ArrayEntry(code::C, functions::F; parameters::ArrayParameterData, startsAtEachStart::Bool, usesHomotopy::Bool,
+                    usesInitial::Bool, usesTerminal::Bool, hasParameterAlgorithms::Bool, hasInitialAlgorithms::Bool,
+                    hasFreeStarts::Bool, hasInitialAsserts::Bool, hasAsserts::Bool, nDiscreteUnknowns::Int,
+                    nAssertCrossings::Int, minDelayTime::Float64,
+                    continuousDelays::Bool)::ArrayEntry{C, F} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
+  return ArrayEntry{C, F}(code, functions, parameters, startsAtEachStart, usesHomotopy, usesInitial, usesTerminal,
+                          hasParameterAlgorithms, hasInitialAlgorithms, hasFreeStarts, hasInitialAsserts, hasAsserts,
+                          nDiscreteUnknowns, nAssertCrossings, minDelayTime, continuousDelays)
+end
+
+"The entry of a translate's module: one type for every model."
+const ErasedEntry = ArrayEntry{ErasedArrayModelCode, ErasedEntryFunctions}
+
+"`fs` with each function's own type."
+function specialized(fs::ArrayEntryFunctions)::ArrayEntryFunctions
+  local own::Vector{Any} = Any[getfield(fs, f) for f in fieldnames(ArrayEntryFunctions)]
+  return ArrayEntryFunctions{map(typeof, own)...}(own...)
+end
+
+"`e` with its code's and its functions' own types: an executable's entry (`entrySpecializedProblem`)."
+function specialized(e::ArrayEntry)::ArrayEntry
+  return ArrayEntry(specializedCode(e.code), specialized(e.functions); parameters = e.parameters,
+                    startsAtEachStart = e.startsAtEachStart, usesHomotopy = e.usesHomotopy, usesInitial = e.usesInitial,
+                    usesTerminal = e.usesTerminal, hasParameterAlgorithms = e.hasParameterAlgorithms,
+                    hasInitialAlgorithms = e.hasInitialAlgorithms, hasFreeStarts = e.hasFreeStarts,
+                    hasInitialAsserts = e.hasInitialAsserts, hasAsserts = e.hasAsserts,
+                    nDiscreteUnknowns = e.nDiscreteUnknowns, nAssertCrossings = e.nAssertCrossings,
+                    minDelayTime = e.minDelayTime, continuousDelays = e.continuousDelays)
+end
+
+"""
+    _endsAtStart(code, p) -> Bool
+
+Whether a terminate() or a structural change at the initialization ended the run of `p` at its start: its problem is
+of zero length then, and its solve the stopped one's (`solveStoppedAtStart`).
+"""
+_endsAtStart(code::ArrayModelCode, p::ArrayModelParameters)::Bool =
+  (code.hasTerminate || code.hasStructural) && !(p.state.terminated === nothing && first(p.state.structural) == 0)
+
+"""
+    entryParameters(e, tspan, parameters) -> ArrayModelParameters
+
+The parameters and discrete state of a simulation over `tspan` (before the initialization) of the model of `e`, with
+its code, and with the overrides `parameters` (name => value).
+"""
+function entryParameters(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real},
+                         parameters::AbstractDict)::ArrayModelParameters{C} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
+  local d::ArrayParameterData = e.parameters
+  #= the overrides of String parameters into the run state's values, the others parameterValues' =#
+  local strings::Vector{String} = copy(d.stringValues)
+  local numeric::Dict{String, Any} = Dict{String, Any}()
+  for (name, v) in parameters
+    local k::Int = get(d.stringParameters, string(name), 0)
+    if k == 0
+      numeric[string(name)] = v
+    else
+      v isa AbstractString ||
+        throw(ArgumentError(string("array model: the override of parameter ", name, ", ", repr(v), ", is not a value of its type String")))
+      k in d.fixedStrings &&
+        error(string("array model: parameter ", name, " is read by a parameter's binding or the structure; translate again"))
+      strings[k] = String(v)
+    end
+  end
+  #= the translated values unless overridden or computed at the start; the overrides' path behind a call inference
+     does not follow (`Base.inferencebarrier`), so that only a run with overrides compiles it (MSL EngineV6:
+     parameterValues and flatParameters 0.27 s) =#
+  local values::Vector{Float64} = isempty(numeric) && !d.startComputed ? copy(d.flat) :
+    Base.inferencebarrier(e.functions.overriddenParameters)(numeric, Float64(tspan[1]))::Vector{Float64}
+  local nU::Int = length(d.u0)
+  return ArrayModelParameters(values,
+                              zeros(Bool, d.nRelations), copy(d.d0), copy(d.d0), zeros(Bool, d.nWhens),
+                              zeros(Bool, d.nSamples), [false], [false], copy(d.u0), copy(d.u0),
+                              zeros(Bool, d.nWhens), Tuple{Float64, Vector{Float64}}[], zeros(d.nRelations), [0.0],
+                              [Float64(tspan[2])],
+                              [1.0], zeros(d.nAlg), zeros(d.nAlg), zeros(nU), zeros(nU),
+                              zeros(nU), zeros(d.nAlg),
+                              BlockSolver[BlockSolver(d.blockPatterns[k], d.blockColors[k], d.blockGuesses[k], d.blockLinear[k];
+                                                      nominal = d.blockNominals[k]) for k in eachindex(d.blockPatterns)],
+                              Matrix{Float64}[copy(G) for G in d.loopGuesses],
+                              LoopWork{Float64}[LoopWork{Float64}(size(G, 1)) for G in d.loopGuesses],
+                              InitialPass(false, zeros(d.nInitLoops), zeros(d.nInitLoops)),
+                              ArrayRuntimeState(d.nSamples, strings, d.nDelays, d.nWhens), d.model, e.code)
+end
+
+"The Jacobian's sparsity pattern a model's `jacobianPattern` gives (`nothing`: dense)."
+const JacobianPattern = Union{Nothing, _SPARSE.SparseMatrixCSC{Float64, Int}}
+
+"In the place of a function a model does not have (`ArrayEntryFunctions`)."
+_noEntryFunction(args...) = error("array model: a function the model does not have was called")
+
+"The start of a run's assert checks (`entryProblemParts`): the discrete state at the step's start, the asserts checked."
+function _assertStart!(::DiffEqBase.SciMLBase.DECallback, u::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegrator)::Nothing
+  integrator.p.state.stepStart = _discreteState(integrator.p)
+  integrator.p.code.checkAsserts(u, integrator.p, t)
+  return nothing
+end
+
+"`_assertStart!` of a model whose asserts have crossings: none pending."
+function _assertCrossingsStart!(c::DiffEqBase.SciMLBase.DECallback, u::AbstractVector, t::Real,
+                                integrator::DiffEqBase.DEIntegrator)::Nothing
+  integrator.p.state.pending = (NaN, Float64[])
+  return _assertStart!(c, u, t, integrator)
+end
+
+"The end of a run's assert checks: a pending assert of the last step raised."
+_assertEnd!(::DiffEqBase.SciMLBase.DECallback, ::AbstractVector, ::Real, integrator::DiffEqBase.DEIntegrator)::Nothing =
+  (_assertPendingAtEnd!(integrator); nothing)
+
+#= The functions of the callbacks of a run's bookkeeping (`entryProblemParts`): named, one type each for every model. =#
+
+"The condition of a callback that only has an initialization or an end: never."
+_never(::AbstractVector, ::Real, integrator::DiffEqBase.DEIntegrator)::Bool = false
+
+"The affect of a callback whose condition does its work."
+_noAffect!(integrator::DiffEqBase.DEIntegrator)::Nothing = nothing
+
+"At each accepted step: the loops' roots of that time logged (`logStepRoots!`)."
+_stepRootsCondition(::AbstractVector, ::Real, integrator::DiffEqBase.DEIntegrator)::Bool = (logStepRoots!(integrator); false)
+
+"Whether a delayed jump is due at `t` (delays.jl)."
+_delayDue(::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegrator)::Bool =
+  delayJumpsDue!(integrator.p.state.delays, Float64(t))
+
+"The step's end as the solver took it into the delays' histories (the left limits)."
+_delayLeftCondition(::AbstractVector, ::Real, integrator::DiffEqBase.DEIntegrator)::Bool = _delayLeft!(integrator)
+
+"The values after the events into the delays' histories."
+_delayJumpsCondition(::AbstractVector, ::Real, integrator::DiffEqBase.DEIntegrator)::Bool = _delayJumps!(integrator)
+
+"Each delay history's first point, at a solve's start."
+_delayStartInit!(::DiffEqBase.SciMLBase.DECallback, ::AbstractVector, ::Real, integrator::DiffEqBase.DEIntegrator)::Nothing =
+  (_delayStart!(integrator); nothing)
+
+"A solve's start from the problem's state after the initialization (`_solveStart!`)."
+_solveStartInit!(::DiffEqBase.SciMLBase.DECallback, ::AbstractVector, ::Real, integrator::DiffEqBase.DEIntegrator)::Nothing =
+  (_solveStart!(integrator); nothing)
+
+"A finite first step, after the other callbacks' initializations (`_finiteFirstStep!`)."
+_finiteFirstStepInit!(::DiffEqBase.SciMLBase.DECallback, ::AbstractVector, ::Real, integrator::DiffEqBase.DEIntegrator)::Nothing =
+  (_finiteFirstStep!(integrator); nothing)
+
+"The terminal event, after a solve's last step (`_terminalEvent!`)."
+_terminalFinalize!(::DiffEqBase.SciMLBase.DECallback, ::AbstractVector, ::Real, integrator::DiffEqBase.DEIntegrator)::Nothing =
+  (_terminalEvent!(integrator); nothing)
+
+"""
+    entryProblemParts(e, tspan, parameters, starts) -> (p, u0, cbs)
+
+The parameters `p` with the model's code, the start values `u0` after the initialization and the event callbacks `cbs`
+of a simulation of the model of `e` over `tspan`: what the problem's two forms share (`entryProblem`,
+`entrySpecializedProblem`). `starts`: the values a mode entered at a structural change starts from (`simulateModes`),
+in the place of its initialization; `nothing` at the simulation's start.
+"""
+function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospecialize(parameters::AbstractDict),
+                           starts::Union{Nothing, AbstractDict{String, Float64}}
+                           )::Tuple{ArrayModelParameters{C}, AbstractVector, Vector{Any}} where {C <: ArrayModelCode,
+                                                                                                F <: ArrayEntryFunctions}
+  local code::C = e.code
+  local fs::F = e.functions
+  local (nRelations::Int, nWhens::Int) = (e.parameters.nRelations, e.parameters.nWhens)
+  local t0::Float64 = Float64(tspan[1])
+  local p::ArrayModelParameters{C} = entryParameters(e, tspan, parameters)
+  #= abstract: the initialization's functions give an AbstractVector (`homotopyStart!`, `initialClusters!`) =#
+  local u0::AbstractVector = copy(e.parameters.u0)
+  local cp::Vector{Int} = code.clusterPre
+  local clusters::Bool = !isempty(cp)
+  #= the starts from the parameters: with overrides, and at each start where one reads a parameter computed there =#
+  if e.startsAtEachStart || !isempty(parameters)
+    fs.parameterStarts!(u0, p)
+    p.upre .= u0; p.ureinit .= u0
+  end
+  e.hasParameterAlgorithms && fs.parameterAlgorithms!(u0, p, t0)
+  #= a mode entered at a structural change starts from the values at the change: the initial equations and
+     algorithms hold at the simulation's start (MLS 8.6), initial() is false =#
+  local entered::Bool = starts !== nothing
+  if entered
+    _enterMode!(u0, p, starts)
+  else
+    e.usesHomotopy && (u0 = homotopyStart!(u0, p, t0))
+    local uStart::AbstractVector = clusters ? copy(u0) : u0
+    local preStart::Vector{Float64} = p.dpre[cp]
+    local used::Vector{Float64} = p.d[cp]
+    local guessStart::Vector{Float64} = clusters ? loopGuesses(p) : Float64[]
+    #= the initialization: initial() true (MLS 3.7.4.2) wherever its equations, algorithms and clusters read it =#
+    e.usesInitial && (p.initPhase[1] = true)
+    #= The solve fails before the initial algorithms have run: run them once, then solve again. =#
+    if length(code.initRows) > 0
+      if !e.hasInitialAlgorithms
+        u0 = initialize(u0, p, t0)
+      else
+        u0 = try
+          initialize(u0, p, t0)
+        catch err
+          err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+          local dpre0::Vector{Float64} = p.dpre[cp]
+          try
+            fs.initialAlgorithmsPass!(u0, p, t0, true)
+          catch err2
+            err2 isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+          end
+          p.dpre[cp] = dpre0
+          initialize(u0, p, t0)
+        end
+      end
+    end
+    isempty(code.initRedundant) || checkRedundantInitial(u0, p, t0)
+    if e.hasInitialAlgorithms
+      local dpreAlg0::Vector{Float64} = p.dpre[cp]
+      local (dAlg0::Vector{Float64}, vAlg0::Vector{Float64}, uAlg0::AbstractVector) = (copy(p.d), copy(p.values), copy(u0))
+      code.initialAlgorithms!(u0, p, t0)
+      #= The initial algorithms changed a value the solve read: solve again with their values and run them again. If
+         that fails, keep the first solution. =#
+      if length(code.initRows) > 0 && !(isequal(p.d, dAlg0) && isequal(p.values, vAlg0) && isequal(u0, uAlg0))
+        local (uFirst::AbstractVector, dFirst::Vector{Float64}, vFirst::Vector{Float64}, preFirst::Vector{Float64}) =
+          (copy(u0), copy(p.d), copy(p.values), p.dpre[cp])
+        try
+          p.dpre[cp] = dpreAlg0
+          u0 = initialize(u0, p, t0)
+          isempty(code.initRedundant) || checkRedundantInitial(u0, p, t0)
+          p.dpre[cp] = dpreAlg0
+          code.initialAlgorithms!(u0, p, t0)
+        catch err
+          (err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || err isa _OMBACKEND.UnsupportedLowering) || rethrow()
+          u0 = uFirst; p.d .= dFirst; p.values .= vFirst; p.dpre[cp] = preFirst
+        end
+      end
+    end
+    clusters && (u0 = initialClusters!(uStart, u0, p, t0, preStart, used, guessStart))
+    p.initPhase[1] = false
+    e.hasFreeStarts && fs.freeParameterStarts!(p)
+  end
+  code.nSamples == 0 || fs.sampleSchedule!(p)
+  if nRelations > 0 || nWhens > 0 || e.nDiscreteUnknowns > 0
+    local dInit::Vector{Float64} = p.d[cp]
+    #= the initialization's solution: pre() is the start values, no when fires on its condition =#
+    startSolution!(u0, p, t0, false) ||
+      error("array model: the relations and discrete values at the start do not settle")
+    if e.usesInitial && !entered
+      #= when initial(): its body runs in the initialization, then initial() is false again =#
+      p.initPhase[1] = true
+      startSolution!(u0, p, t0, true) || error("array model: the initial events do not settle")
+      p.initPhase[1] = false
+      startSolution!(u0, p, t0, false) || error("array model: the initial events do not settle")
+    end
+    #= the event iteration that follows the initialization: pre() takes the initialized values, and a when whose
+       condition that turns true fires =#
+    (clusters && !entered) && latchInitialized!(u0, p, t0, dInit)
+    eventIteration!(u0, p, t0, true) || error("array model: the events at the start do not settle")
+  end
+  _checkBlocksSolved(p)
+  _logDiscretes!(p, t0)
+  _logRoots!(p, t0)
+  e.hasInitialAsserts && fs.checkInitialAsserts(u0, p, t0)
+  fs.invariants!(p.abuf, p)
+  local cbs::Vector{Any} = Any[]
+  #= RightRootFind: the event lands just past the root, where the relation has its new value. The relations were set
+     literally above; from the solve on they have the hysteresis =#
+  nRelations > 0 && push!(cbs, SciMLBase.VectorContinuousCallback(conditions!, affectCrossing!, nRelations;
+                                                                    rootfind = SciMLBase.RightRootFind,
+                                                                    interp_points = RELATION_CHECKS,
+                                                                    initialize = _startHysteresis!),
+                            SciMLBase.DiscreteCallback(relationsChanged, affect!; save_positions = (false, false)))
+  code.nSamples == 0 || push!(cbs, SciMLBase.DiscreteCallback(_sampleDue, affectSample!; initialize = _sampleStart!))
+  if e.hasAsserts
+    if e.nAssertCrossings == 0
+      push!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_assertStep), _noAffect!; initialize = _assertStart!,
+                                            save_positions = (false, false)))
+    else
+      push!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_assertStep), _noAffect!; initialize = _assertCrossingsStart!,
+                                            finalize = _assertEnd!, save_positions = (false, false)))
+      #= the sign at the step ends only (no points within a step: an equations! each); the condition's type is the
+         field's, `NotAnEvent{Function}` in a translate's module: one callback type for every model =#
+      push!(cbs, SciMLBase.VectorContinuousCallback(NotAnEvent{fieldtype(F, :assertCrossings!)}(fs.assertCrossings!), affectAssertCrossing!,
+                                                    e.nAssertCrossings; rootfind = SciMLBase.RightRootFind,
+                                                    interp_points = 0, save_positions = (false, false)))
+    end
+  end
+  #= a solve of the problem starts from its state after the initialization (again, where it is solved again) =#
+  p.state.atStart = _startState(p)
+  #= after the others, its condition at each accepted step: the loops' roots of that time, for the reads after the run =#
+  (isempty(p.loops) && isempty(p.blocks)) ||
+    push!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_stepRootsCondition), _noAffect!; save_positions = (false, false)))
+  if code.nDelays > 0
+    #= delay() (delays.jl): first the step's end as the solver took it (the left limits), then a delayed jump's event;
+       last, after the other callbacks, the values after the events and, at the start, each history's first point =#
+    pushfirst!(cbs, SciMLBase.DiscreteCallback(_delayDue, affectDelay!; save_positions = (false, false)))
+    pushfirst!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_delayLeftCondition), _noAffect!; save_positions = (false, false)))
+    push!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_delayJumpsCondition), _noAffect!; initialize = _delayStartInit!,
+                                          save_positions = (false, false)))
+  end
+  pushfirst!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_never), _noAffect!; initialize = _solveStartInit!,
+                                             save_positions = (false, false)))
+  #= the first step, after the other callbacks' initializations: finite (`_finiteFirstStep!`) =#
+  push!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_never), _noAffect!; initialize = _finiteFirstStepInit!,
+                                        save_positions = (false, false)))
+  #= the terminal event, after the last step (a solve's end: its stop time, a terminate()) =#
+  e.usesTerminal && push!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_never), _noAffect!; finalize = _terminalFinalize!,
+                                                          save_positions = (false, false)))
+  return (p, u0, cbs)
+end
+
+"""
+    entryProblem(e, tspan, parameters, starts) -> (ODEProblem, callbacks)
+
+The problem of the model of `e` over `tspan` and its event callbacks, as getMTKProblem returns them: one type for every
+model (a translate's `Model` function): the right-hand side, its time derivative and the Jacobian's differences
+wrapped, the callbacks erased.
+"""
+function entryProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, parameters::AbstractDict,
+                      starts::Union{Nothing, AbstractDict{String, Float64}}
+                      )::Tuple{SciMLBase.ODEProblem, Any} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
+  local (p::ArrayModelParameters{C}, u0::AbstractVector, cbs::Vector{Any}) = entryProblemParts(e, tspan, parameters, starts)
+  local fs::F = e.functions
+  local t0::Float64 = Float64(tspan[1])
+  local wrap::typeof(DiffEqBase.wrapfun_jac_iip) = DiffEqBase.wrapfun_jac_iip
+  #= the Jacobian in a sparsity pattern by the array code's own differences, a step per state (ColoredJacobian) =#
+  local jacPattern::JacobianPattern = fs.jacobianPattern()
+  #= a domain error or an assert in the right-hand side rejects the step (the solver retries smaller), as in the
+     scalar path (MSL DifferenceAmplifier's x^y of a negative x at a trial point); its type erased =#
+  local rhs::StepRejectingRHS{Function} = StepRejectingRHS{Function}(fs.rhs!)
+  local jac = jacPattern === nothing ? nothing : wrap(ColoredJacobian(rhs, jacPattern), (jacPattern, u0, p, t0))
+  #= with a Jacobian given and no ForwardDiff, DiffEqBase leaves the right-hand side as it is (`promote_f`: its wrap
+     path needs `f.jac === nothing`): the model's own function type in the problem compiled the solver again for each
+     model (3 s each; the package tests 27 min for 15). Wrapped here then, as DiffEqBase wraps it; the time derivative
+     too, one type for every model (`SharedTgrad{Function}`) =#
+  local wrapped = jac === nothing ? rhs : wrap(rhs, (u0, u0, p, t0))
+  local f::SciMLBase.ODEFunction =
+    SciMLBase.ODEFunction(wrapped; jac_prototype = jacPattern, jac = jac,
+                          tgrad = wrap(SharedTgrad{Function}(fs.rhs!), (u0, u0, p, t0)),
+                          sys = ArraySystem(e.parameters.model))
+  #= one callback type for every model (`_erasedCallbacks`): the solver's callback functions compiled once =#
+  local cb = isempty(cbs) ? nothing : _OMBACKEND.CodeGeneration._erasedCallbacks(cbs)
+  #= a terminate() or a structural change at the initialization: the problem ends at its start =#
+  _endsAtStart(e.code, p) && return (SciMLBase.ODEProblem(f, u0, (tspan[1], tspan[1]), p), cb)
+  return (SciMLBase.ODEProblem(f, u0, tspan, p), cb)
+end
+
+"""
+    entrySpecializedProblem(e, tspan, parameters) -> (ODEProblem, callbacks)
+
+The problem of the model of `e` and its event callbacks with each function's own type, an executable's (`e` a
+`specialized` entry: juliac's trimming resolves every call at compile time): the right-hand side not wrapped
+(`FullSpecialize`), the Jacobian's differences and the time derivative over it, the callbacks as they are; no symbolic
+system.
+"""
+function entrySpecializedProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, parameters::AbstractDict
+                                 )::Tuple{SciMLBase.ODEProblem, Any} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
+  local (p::ArrayModelParameters{C}, u0::AbstractVector, cbs::Vector{Any}) = entryProblemParts(e, tspan, parameters, nothing)
+  local fs::F = e.functions
+  local jacPattern::JacobianPattern = fs.jacobianPattern()
+  local rhs = StepRejectingRHS(fs.rhs!)
+  local f = SciMLBase.ODEFunction{true, SciMLBase.FullSpecialize}(
+    rhs; jac_prototype = jacPattern, jac = jacPattern === nothing ? nothing : ColoredJacobian(rhs, jacPattern),
+    tgrad = SharedTgrad{typeof(fs.rhs!)}(fs.rhs!))
+  local cb = isempty(cbs) ? nothing : SciMLBase.CallbackSet(cbs...)
+  #= a terminate() or a structural change at the initialization: the problem ends at its start =#
+  _endsAtStart(e.code, p) && return (SciMLBase.ODEProblem(f, u0, (tspan[1], tspan[1]), p), cb)
+  return (SciMLBase.ODEProblem(f, u0, tspan, p), cb)
+end
+
+"""
+    entrySimulate(e, tspan, solver, parameters, starts, abstol; kwargs...) -> solution
+
+The simulation of the model of `e` over `tspan` with `solver` (a translate's `simulate`).
+"""
+function entrySimulate(e::ArrayEntry, tspan::Tuple{Real, Real}, solver, parameters::AbstractDict,
+                       starts::Union{Nothing, AbstractDict{String, Float64}}, abstol; kwargs...)
+  local (ode, callbacks) = entryProblem(e, tspan, parameters, starts)
+  local prob = _problemFor(ode, solver)
+  local initKw = (; _initializeKwargs(prob, kwargs, abstol)...,
+                  _stepKwargs(kwargs, tspan, e.parameters.nRelations, e.minDelayTime, e.continuousDelays)...,
+                  solverVerbosity(kwargs)...)
+  _resetRHSError!()
+  local stopped::Bool = _endsAtStart(e.code, prob.p)
+  local sol = stopped ?
+    solveStoppedAtStart(prob, solver, prob.p.state.terminated; callback = callbacks, abstol = abstol, initKw..., kwargs...) :
+    DiffEqBase.solve(prob, solver; callback = callbacks, abstol = abstol, initKw..., kwargs...)
+  #= an error that every smaller step met ends the run =#
+  _OMBACKEND.CodeGeneration._rethrowRHSError(sol)
+  return sol
+end
