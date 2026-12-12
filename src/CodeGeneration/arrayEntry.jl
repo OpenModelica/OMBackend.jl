@@ -43,6 +43,100 @@
    compile time), and its `Model` function and `simulate` as generated with OMBACKEND_SHARED_ENTRY off. =#
 
 """
+    SharedTgrad(rhs!)
+
+The time gradient of an array model's right-hand side `rhs!` by a central difference, the generated `tgrad!` of the
+model's module (ArrayPreserveDE.jl, its comment there; kept for `specializedProblem`) as one method for every model.
+"""
+struct SharedTgrad{F <: Function} <: Function
+  rhs!::F
+  SharedTgrad{F}(@nospecialize(rhs!)) where {F <: Function} = new{F}(rhs!)
+end
+
+function (g::SharedTgrad)(dT::AbstractVector, u::AbstractVector, p::ArrayModelParameters, t::Real)::Nothing
+  local tend::Float64 = abs(p.tend[1])
+  local h::Float64 = cbrt(eps(Float64)) * max(min(abs(Float64(t)), 1.0e-3 * tend), 1.0e-9 * tend, floatmin(Float64))
+  local (tAfter::Float64, tBefore::Float64) = (Float64(t) + h, Float64(t) - h)
+  local after::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradAfter : similar(dT)
+  local before::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradBefore : similar(dT)
+  try
+    g.rhs!(after, u, p, tAfter)
+    g.rhs!(before, u, p, tBefore)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    LAST_RHS_ERROR[] = err
+    fill!(dT, NaN)
+    return nothing
+  end
+  dT .= (after .- before) ./ (tAfter - tBefore)
+  return nothing
+end
+
+"""
+    SharedReplayObjects(startObjects!, equations!, objectCall!, nAlg, positions)
+
+The external objects as the run left them at a time, the generated `replayObjects!` of the model's module as one
+method for every model (`ArrayModelCode.replayObjects!`): the model's own functions as its fields (`Function` in a
+translate's module; their own types in an executable's, `specialized`).
+"""
+struct SharedReplayObjects{S <: Function, E <: Function, O <: Function} <: Function
+  startObjects!::S
+  equations!::E
+  objectCall!::O
+  nAlg::Int
+  #= a when-body's call reads an external object (POSITIONS_OBJECTS) =#
+  positions::Bool
+  SharedReplayObjects{S, E, O}(@nospecialize(s), @nospecialize(e), @nospecialize(o), nAlg::Int,
+                               positions::Bool) where {S <: Function, E <: Function, O <: Function} =
+    new{S, E, O}(s, e, o, nAlg, positions)
+end
+
+function (r::SharedReplayObjects)(u::AbstractVector, p::ArrayModelParameters, tau::Real)::Nothing
+  #= the objects made at each start as `p`'s values make them: another problem's start may have made others =#
+  r.startObjects!(p)::Bool && (p.state.objectAt = 0)
+  r.positions || return nothing
+  local log = p.state.objectLog
+  local m::Int = searchsortedlast(log, (Float64(tau), typemax(Int), typemax(Int)))
+  local from::Int = m >= p.state.objectAt ? p.state.objectAt + 1 : 1
+  local a = zeros(r.nAlg); local du = similar(u)
+  for i in from:m
+    local (ti, id, which) = log[i]
+    r.equations!(du, a, u, p, ti, NO_CROSSINGS, false)
+    r.objectCall!(du, a, u, p, ti, NO_CROSSINGS, false, false, id, which)
+  end
+  p.state.objectAt = m
+  return nothing
+end
+
+"""
+    SharedInitialAlgorithms(pass!)
+
+The initial algorithms once at the start, the generated `initialAlgorithms!` of the model's module as one method for
+every model (`ArrayModelCode.initialAlgorithms!`): two passes of the model's `initialAlgorithmsPass!`, the second from
+the same pre() of the lifted clusters' variables as the first.
+"""
+struct SharedInitialAlgorithms{P <: Function} <: Function
+  pass!::P
+  SharedInitialAlgorithms{P}(@nospecialize(pass!)) where {P <: Function} = new{P}(pass!)
+end
+
+function (i::SharedInitialAlgorithms)(u::AbstractVector, p::ArrayModelParameters, t::Real)::Nothing
+  local cp::Vector{Int} = p.code.clusterPre
+  local dpre0::Vector{Float64} = p.dpre[cp]
+  i.pass!(u, p, t, true)::Bool || return nothing
+  p.dpre[cp] = dpre0
+  i.pass!(u, p, t, false)
+  return nothing
+end
+
+"A function of a model's code with its functions' own types (`specializedCode`): an executable's."
+specialized(@nospecialize(f)) = f
+specialized(r::SharedReplayObjects) =
+  SharedReplayObjects{typeof(r.startObjects!), typeof(r.equations!), typeof(r.objectCall!)}(r.startObjects!, r.equations!,
+                                                                                            r.objectCall!, r.nAlg, r.positions)
+specialized(i::SharedInitialAlgorithms) = SharedInitialAlgorithms{typeof(i.pass!)}(i.pass!)
+
+"""
     ArrayParameterData
 
 What the parameter argument of a model's problem is made of (`entryParameters`), the model module's constants: its
@@ -161,7 +255,6 @@ struct ArrayEntry
   invariants!::Function
   assertCrossings!::Function
   rhs!::Function
-  tgrad!::Function
   jacobianPattern::Function
   #= one method for every model: not specialized on the model's functions =#
   ArrayEntry(@nospecialize(fields...)) = new(fields...)
@@ -368,7 +461,7 @@ function entryProblem(e::ArrayEntry, tspan::Tuple{Real, Real}, parameters::Abstr
   local wrapped = jac === nothing ? rhs : wrap(rhs, (u0, u0, p, t0))
   local f::SciMLBase.ODEFunction =
     SciMLBase.ODEFunction(wrapped; jac_prototype = jacPattern, jac = jac,
-                          tgrad = wrap(_OMBACKEND.CodeGeneration._ErasedCall{Nothing}(e.tgrad!), (u0, u0, p, t0)),
+                          tgrad = wrap(SharedTgrad{Function}(e.rhs!), (u0, u0, p, t0)),
                           sys = ArraySystem(e.model))
   local cb = isempty(cbs) ? nothing : _OMBACKEND.CodeGeneration._erasedCallbacks(cbs)
   #= a terminate() or a structural change at the initialization: the problem ends at its start =#

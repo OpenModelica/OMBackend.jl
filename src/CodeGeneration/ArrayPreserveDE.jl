@@ -484,7 +484,7 @@ const ErasedArrayModelCode = ArrayModelCode{Function, Function, Function, Functi
 `code` with its functions' own types as its parameters (an executable's, `ArrayModelCode`).
 """
 specializedCode(code::ArrayModelCode)::ArrayModelCode =
-  ArrayModelCode(Any[getfield(code, f) for f in fieldnames(ArrayModelCode)]...)
+  ArrayModelCode(Any[specialized(getfield(code, f)) for f in fieldnames(ArrayModelCode)]...)
 
 """
 The parameter argument of an array model's problem: the parameter values (one flat vector, laid out by the model's
@@ -4066,7 +4066,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                               zeros($nAlg), copy(p.aleft), p.tgradAfter, p.tgradBefore, p.edu, p.ebuf, p.blocks, $(_rootsAt)(p, t, right), p.loopWork, p.pass, p.state,
                               p.model, p.code)
       startObjects!(p) && (p.state.objectAt = 0)
-      POSITIONS_OBJECTS && k > 0 && replayObjects!(u, q, times[k])
+      POSITIONS_OBJECTS && k > 0 && q.code.replayObjects!(u, q, times[k])
       local delays::$(DelayState) = p.state.delays
       local limit::$(DelayLimit) = delays.limit
       delays.limit = right ? $(DELAY_RIGHT) : $(DELAY_LEFT)
@@ -4257,8 +4257,16 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                       parameterStarts!, sampleSchedule!
     $(isempty(freeStartStmts) ? nothing : :(using .StartCode: freeParameterStarts!))
 
-    const CODE = $(ErasedArrayModelCode)(equations!, whens!, crossings!, delayNow!, initialResiduals!, initialAlgorithms!,
-                                         checkAsserts, replayObjects!, USES_LEFT, CROSSINGS_ONLY, $(whenCrossings), $(hasTerminate),
+    #= with the common entry code (`sharedEntry`) the initial algorithms' two passes and the external objects' replay are
+       its methods too (arrayEntry.jl), not the module's `initialAlgorithms!` and `replayObjects!` =#
+    const CODE = $(ErasedArrayModelCode)(equations!, whens!, crossings!, delayNow!, initialResiduals!,
+                                         $(sharedEntry ? :($(SharedInitialAlgorithms{Function})(initialAlgorithmsPass!)) :
+                                           :initialAlgorithms!),
+                                         checkAsserts,
+                                         $(sharedEntry ? :($(SharedReplayObjects{Function, Function, Function})(
+                                                             startObjects!, equations!, objectCall!, $(nAlg), POSITIONS_OBJECTS)) :
+                                           :replayObjects!),
+                                         USES_LEFT, CROSSINGS_ONLY, $(whenCrossings), $(hasTerminate),
                                          $(!isempty(g.structuralChanges)), $(nCross > 0), $(loopsOutsideRhs[]), N_DELAYS,
                                          N_SAMPLES, RELATION_SLOT,
                                          TIME_SLOT, RELATION_INSTANCE, INIT_UNKNOWNS, INIT_PARAMS, N_INIT, INIT_ROWS,
@@ -4547,7 +4555,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                     initialAlgorithmsPass!,
                                     $(isempty(freeStartStmts) ? _noEntryFunction : :freeParameterStarts!),
                                     sampleSchedule!, checkInitialAsserts, invariants!,
-                                    $(nCross == 0 ? _noEntryFunction : :assertCrossings!), RHS!, tgrad!, jacobianPattern)
+                                    $(nCross == 0 ? _noEntryFunction : :assertCrossings!), RHS!, jacobianPattern)
         $(Symbol(modelName, "Model"))(tspan = (0.0, 1.0); parameters::AbstractDict = Dict{String, Any}(),
                                       starts::Union{Nothing, AbstractDict{String, Float64}} = nothing) =
           $(entryProblem)(ENTRY, tspan, parameters, starts)
