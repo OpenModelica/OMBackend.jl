@@ -829,8 +829,10 @@ function _fortranExternalBody(func::SC.EXTERNAL_MODELICA_FUNCTION)::Expr
   local callStmt = resultVar === nothing ? ccallExpr : :($resultVar = $ccallExpr)
   local outputs = [_varSymbol(v) for v in func.outputs]
   local returnExpr = length(outputs) == 1 ? outputs[1] : Expr(:tuple, outputs...)
-  return Expr(:block, generateArrayConversions(func.inputs)..., generateOutputDefaults(func.outputs)...,
-              generateLocals(func.locals)..., prep..., callStmt, readBack..., returnExpr)
+  #= the outputs and locals in the order of their reads (`_declarationOrder`): dgelsy_vec's output
+     `x[max(nrow, ncol)]` reads the protected `nrow` and `ncol` (ModelicaTest.Math.TestMatrices) =#
+  return Expr(:block, generateArrayConversions(func.inputs)..., _declarations(func.outputs, func.locals)...,
+              prep..., callStmt, readBack..., returnExpr)
 end
 
 #= The routine `name` of Julia's LAPACK: libblastrampoline's ILP64 interface
