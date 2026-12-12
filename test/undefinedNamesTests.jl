@@ -58,4 +58,37 @@ import OMFrontend
       @test err isa OMBackend.UnsupportedLowering && err.what == what
     end
   end
+
+  #= A FORTRAN 77 function's output whose dimension and default read a protected variable declared after it (MSL
+     LAPACK.dgelsy_vec's `x[max(nrow, ncol)]`: ModelicaTest.Math.TestMatrices): the declarations were emitted as
+     declared, the outputs first, an UndefVarError at the call. In the order of their reads, as other functions'. =#
+  @testset "a FORTRAN 77 function's output reads a protected variable declared after it" begin
+    local program::OMFrontend.OpenModelicaParser.Absyn.Program = OMFrontend.OpenModelicaParser.Modelica"""
+      package F77Order
+        function solve
+          input Real A[:, size(A, 1)];
+          input Real b[size(A, 1)];
+          output Real x[n] = cat(1, b, zeros(n - size(b, 1)));
+          output Integer info;
+        protected
+          Integer n = size(A, 1);
+          Real Awork[n, n] = A;
+          Integer ipiv[n];
+          external "FORTRAN 77" dgesv(n, 1, Awork, n, ipiv, x, n, info);
+        end solve;
+        model M
+          Real x[2] = solve([2.0, 0.0; 0.0, 4.0 + s], {2.0, 8.0});
+          Real s(start = 0.0, fixed = true);
+        equation
+          der(s) = x[1];
+        end M;
+      end F77Order;
+      """
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("F77Order.M", OMFrontend.translateToSCode(program); scalarize = true)
+    OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = true)
+    local sol = OMBackend.simulate(OMBackend.canonicalName("F77Order.M"); tspan = (0.0, 1.0))
+    #= x = {1, 8 / (4 + s)}, s = t; a call of constant arguments is evaluated at the translation =#
+    @test OMBackend.variableValues(sol, "s")[end] ≈ 1.0 rtol = 1e-6
+    @test OMBackend.variableValues(sol, "x[2]")[end] ≈ 1.6 rtol = 1e-6
+  end
 end
