@@ -35,7 +35,7 @@
 
 #= Author: John Tinnerholm
 
-   The functions an array model runs once per simulation (ArrayPreserveDE), common to every model: its parameters,
+   The entry functions of an array model (ArrayPreserveDE), common to every model, most run once per simulation: its parameters,
    the problem's parts (the initialization, the event callbacks), the problem and `simulate`. A model's module passes
    what is its own as data (`ArrayEntry`, its `ENTRY`): they are compiled once, into the package image, not again in
    each model's module (a quarter of a second per model: the constructors of the problem and its callbacks inferred
@@ -189,7 +189,8 @@ end
 
 The functions of a model's own that the entry functions call (`ArrayEntry.functions`), in the order of the fields
 (the generator passes them by the fields' names: `_emitModule`). In a translate's module each as `Function`
-(`ErasedEntryFunctions`: one type for every model, called dynamically, once per simulation); in an executable's with
+(`ErasedEntryFunctions`: one type for every model, called dynamically: most once per simulation, the right-hand side
+and the asserts' crossings at the steps that read them through `SharedTgrad` and the callbacks); in an executable's with
 its own type (`specialized`). A function the model does not have is `_noEntryFunction`, never called.
 """
 struct ArrayEntryFunctions{PS <: Function, PA <: Function, IP <: Function, FP <: Function, SS <: Function, CI <: Function,
