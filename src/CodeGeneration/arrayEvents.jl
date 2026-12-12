@@ -682,13 +682,3 @@ function affectDelay!(integrator::DiffEqBase.DEIntegrator)::Nothing
   DiffEqBase.derivative_discontinuity!(integrator, true)
   return nothing
 end
-
-"""
-The names the model's module binds to the functions of this file: its own code and the callbacks it builds call them
-by these names.
-"""
-const _EVENT_FUNCTIONS = (:_settle!, :startSolution!, :latchInitialized!, :eventIteration!, :_terminateReached!, :_eventAt!,
-                          :_terminalEvent!, :conditions!, :_startHysteresis!, :logStepRoots!, :_logDiscretes!,
-                          :_atSampleInstant, :affectCrossing!, :affectSample!, :_sampleTick, :_nextSampleStop,
-                          :_sampleStart!, :_sampleDue, :affect!, :relationsChanged, :_delayLeft!, :_delayJumps!,
-                          :_delayStart!, :affectDelay!)

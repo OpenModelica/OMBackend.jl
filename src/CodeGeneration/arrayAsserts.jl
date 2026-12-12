@@ -164,6 +164,3 @@ function _assertPendingAtEnd!(integrator::DiffEqBase.DEIntegrator)::Nothing
   return nothing
 end
 
-"The names the model's module binds to the functions of this file."
-const _ASSERT_FUNCTIONS = (:_assertFailed, :_violated!, :_assertStep, :_assertPending!, :affectAssertCrossing!,
-                           :_assertPendingAtEnd!)

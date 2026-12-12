@@ -493,7 +493,7 @@ state values before the event), the buffers and run state, the generated module 
 One type for every model of a translate (`ErasedArrayModelCode`: the solver is compiled once); an executable's
 specialized (`specializedCode`).
 Mutable, its fields constant: a reference. Immutable, it was a value of 464 B (CoupledLoopEvents), copied to the heap
-at each dynamic call that passed it (the type-erased right-hand side, `StepRejectingRHS{Function}`; tgrad!, the
+at each dynamic call that passed it (the type-erased right-hand side, `StepRejectingRHS{Function}`; `SharedTgrad`, the
 Jacobian's evaluations).
 """
 mutable struct ArrayModelParameters{C <: ArrayModelCode}
@@ -515,8 +515,8 @@ mutable struct ArrayModelParameters{C <: ArrayModelCode}
   const homotopy::Vector{Float64}    #= [λ] of homotopy(): 1 (actual) but in the continuation (homotopyStart!) =#
   const abuf::Vector{Float64}        #= the algebraic variables of a right-hand side evaluated on Float64 (RHS!): no buffer per call =#
   const aleft::Vector{Float64}       #= the algebraic variables before the event's sweep: pre() of one (its left limit) =#
-  const tgradAfter::Vector{Float64}  #= tgrad!'s right-hand side after t (Float64 states: no buffer per call) =#
-  const tgradBefore::Vector{Float64} #= tgrad!'s right-hand side before t =#
+  const tgradAfter::Vector{Float64}  #= SharedTgrad's right-hand side after t (Float64 states: no buffer per call) =#
+  const tgradBefore::Vector{Float64} #= SharedTgrad's right-hand side before t =#
   const edu::Vector{Float64}         #= the event code's state derivatives on Float64 states (`_eventBuffers`) =#
   const ebuf::Vector{Float64}        #= the event code's algebraic variables on Float64 states (`_eventBuffers`) =#
   const blocks::Vector{BlockSolver}  #= the large algebraic loops' solvers (blockSolve!), in the order of the schedule =#
@@ -1065,7 +1065,7 @@ end
 
 The start of a solve (its first callback's `initialize`): the parameters as after their initialization
 (`_restoreStart!`); where that reached a structural change, the run ends at its start with Success (`_endRun!`). A
-mode's problem is of zero length then (`endsAtStart`); remade to a longer tspan, it ran on in the mode the change had
+mode's problem is of zero length then (`_endsAtStart`); remade to a longer tspan, it ran on in the mode the change had
 left.
 """
 function _solveStart!(integrator::DiffEqBase.DEIntegrator)::Nothing
@@ -1322,7 +1322,7 @@ end
     areTunable(model, names) -> Bool
 
 Whether the generated array model `model` takes overrides of all `names` (`simulate(...; parameters)`, as
-`parameterValues` and `modelParameters` apply them): each the name of a parameter or element it has (Modelica's or
+`parameterValues` and `entryParameters` apply them): each the name of a parameter or element it has (Modelica's or
 canonical), not structural (`FIXED_PARAMETERS`, `FIXED_STRINGS`), and no structural parameter or one without a rule
 (that is not `START_OPAQUE`'s) reads them, also through other parameters' bindings. Each reader counts as changed, as
 for a value that changes it. The array model of a variable structure system: `modesAreTunable`.
@@ -2569,7 +2569,7 @@ function jl(g::Gen, x::IR)
     x.op == :probed && return Expr(:block, args[2], args[1])
     #= a temporary's value (a tuple equation's call) =#
     x.op == :setlocal && return Expr(:(=), args...)
-    x.op == :assertcall && return :(($(args[1])) || _assertFailed(p, $(args[3]), ($(args[3]), _col), t, $(args[2])))
+    x.op == :assertcall && return :(($(args[1])) || $(_assertFailed)(p, $(args[3]), ($(args[3]), _col), t, $(args[2])))
     x.op == :terminate && return :(_terminate!(p, $(args[1])))
     #= OMJL's structural change k with its new value (`_structuralChange!`) =#
     x.op == :structural && return :($(_structuralChange!)(p, $(args[1]), $(args[2])))
@@ -2743,7 +2743,7 @@ function _stmtCode(g::Gen, stmts::Vector{Stmt}, condBase::Int, nwhen::Int; inWhe
       push!(out, :(mode && $(Expr(:block, [:(p.wnew[$k] = $v) for (kk, vv) in zip(ks, cs) for (k, v) in zip(kk, vv)]...))))
     elseif st isa SAssert
       #= checked with the other asserts after each step; in a when body, when the body runs =#
-      local failed = :(!($(jl(g, st.cond))) && _assertFailed(p, $(st.k), ($(st.k), _col), t, $(jl(g, st.msg))))
+      local failed = :(!($(jl(g, st.cond))) && $(_assertFailed)(p, $(st.k), ($(st.k), _col), t, $(jl(g, st.msg))))
       push!(out, inWhen ? failed : :(p.checking[1] && $failed))
     elseif st isa SCall
       push!(out, jl(g, st.call))
@@ -3394,7 +3394,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     push!(assertTexts, (a.condition, a.message, a.warning))
     local base = nAssertInst
     local k = length(assertTexts)
-    local inst = :(($(jl(g, a.cond))) || _assertFailed(p, $k, $base + _col, t, $(jl(g, a.msg))))
+    local inst = :(($(jl(g, a.cond))) || $(_assertFailed)(p, $k, $base + _col, t, $(jl(g, a.msg))))
     push!(assertBody, a.nslots == 0 ? _oneColumn(inst) : _loopCode(a.nslots, a.domain, collect(1:size(a.domain, 2)), inst))
     nAssertInst += size(a.domain, 2)
   end
@@ -3419,7 +3419,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     push!(assertTexts, (a.condition, a.message, a.warning))
     local base = nAssertInst
     local k = length(assertTexts)
-    local inst = :(($(jl(g, a.cond))) || _assertFailed(p, $k, $base + _col, t, $(jl(g, a.msg))))
+    local inst = :(($(jl(g, a.cond))) || $(_assertFailed)(p, $k, $base + _col, t, $(jl(g, a.msg))))
     push!(initAssertBody, a.nslots == 0 ? _oneColumn(inst) : _loopCode(a.nslots, a.domain, collect(1:size(a.domain, 2)), inst))
     nAssertInst += size(a.domain, 2)
   end
@@ -3624,13 +3624,14 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local jacProto::Union{Nothing, Expr} = pattern === nothing ? nothing :
     :(Symbolics.SparseArrays.sparse($(pattern[1]), $(pattern[2]), ones($(length(pattern[1]))), $nStates, $nStates, $(_keepFirst)))
   local paramsType::UnionAll = ArrayModelParameters
-  #= a terminate() or a structural change at the initialization: the problem ends at its start =#
-  local hasStructural::Bool = !isempty(g.structuralChanges)
-  #= the model's `Model` function and `simulate` call the entry functions common to every model (arrayEntry.jl) =#
-  local sharedEntry::Bool = _OMBACKEND.envSwitch("OMBACKEND_SHARED_ENTRY")
-  local endsAtStart::Union{Nothing, Expr} = hasTerminate || hasStructural ?
-    :((p.state.terminated === nothing && first(p.state.structural) == 0) ||
-      return (ODEProblem(f, u0, (tspan[1], tspan[1]), p), cb)) : nothing
+  #= the model's functions the common entry code calls, by the fields of `ArrayEntryFunctions` =#
+  local entryFunctions::Dict{Symbol, Any} = Dict{Symbol, Any}(
+    :parameterStarts! => :parameterStarts!, :parameterAlgorithms! => :parameterAlgorithms!,
+    :initialAlgorithmsPass! => :initialAlgorithmsPass!,
+    :freeParameterStarts! => (isempty(freeStartStmts) ? _noEntryFunction : :freeParameterStarts!),
+    :sampleSchedule! => :sampleSchedule!, :checkInitialAsserts => :checkInitialAsserts, :invariants! => :invariants!,
+    :assertCrossings! => (nCross == 0 ? _noEntryFunction : :assertCrossings!), :rhs! => :RHS!,
+    :jacobianPattern => :jacobianPattern, :overriddenParameters => :overriddenParameters)
   #= the large functions' statements in functions of bounded size (_splitStatements), the calls of the functions not
      called as impure shared in each (`_shareCalls`) =#
   local pure::Set{Symbol} = Set{Symbol}(Symbol(nm) for nm::String in keys(g.functions) if !(nm in g.impure))
@@ -3905,26 +3906,6 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       return nothing
     end
 
-    #= The objects as the run left them at time `tau`: the logged calls up to it made again in their order, from
-       where the objects are (`objectAt`) or, for an earlier time, from the first; each with the variables of
-       its time (the state `u` is the read's: the calls' arguments are functions of time) =#
-    function replayObjects!(u, p, tau)
-      #= the objects made at each start as `p`'s values make them: another problem's start may have made others =#
-      startObjects!(p) && (p.state.objectAt = 0)
-      POSITIONS_OBJECTS || return nothing
-      local log = p.state.objectLog
-      local m = searchsortedlast(log, (Float64(tau), typemax(Int), typemax(Int)))
-      local from = m >= p.state.objectAt ? p.state.objectAt + 1 : 1
-      local a = zeros($nAlg); local du = similar(u)
-      for i in from:m
-        local (ti, id, which) = log[i]
-        equations!(du, a, u, p, ti, $(NO_CROSSINGS), false)
-        objectCall!(du, a, u, p, ti, $(NO_CROSSINGS), false, false, id, which)
-      end
-      p.state.objectAt = m
-      return nothing
-    end
-
     const ASSERTS = $(assertTexts)
     #= OMJL's structural changes of the when bodies, by their number (`_structuralChange!`, `simulateModes`): an explicit
        transition's switch (:transition, mode, :none), a recompilation (:recompilation, component, the type of its value) =#
@@ -4013,33 +3994,6 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       return nothing
     end
 
-    #= The right-hand side's derivative in time (Rosenbrock methods): central differences of the step the solver's own
-       take away from t = 0 (relative to |t|), near t = 0 a billionth of the run: the solver's step 6e-6 there spans all
-       of MSL DifferenceAmplifier's sources (a damped 0.2 GHz sine, ramps of 1 ns), and its steps shrank to 1e-25. At
-       most a thousandth of the run times that: a step relative to |t| grew with the run, and its truncation error
-       with its square (MSL Machines SMEE_Generator at t = 22 s: a step of 1.3e-4 s, 3e-4 off the 50 Hz sources'
-       derivative; Rosenbrock's steps shrank from 5e-3 to 1.5e-4 s over the run, 619000 for 30 s). Divided by the
-       difference of the two times as represented. An error in the right-hand side is recorded as the step-rejecting
-       RHS's (`StepRejectingRHS`). =#
-    function tgrad!(dT, u, p, t)
-      local tend::Float64 = abs(p.tend[1])
-      local h::Float64 = cbrt(eps(Float64)) * max(min(abs(Float64(t)), 1.0e-3 * tend), 1.0e-9 * tend, floatmin(Float64))
-      local (tAfter::Float64, tBefore::Float64) = (Float64(t) + h, Float64(t) - h)
-      local after::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradAfter : similar(dT)
-      local before::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradBefore : similar(dT)
-      try
-        RHS!(after, u, p, tAfter)
-        RHS!(before, u, p, tBefore)
-      catch err
-        err isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || rethrow()
-        OMBackend.CodeGeneration.LAST_RHS_ERROR[] = err
-        fill!(dT, NaN)
-        return nothing
-      end
-      dT .= (after .- before) ./ (tAfter - tBefore)
-      return nothing
-    end
-
     #= The algebraic variables at a point (u, t) of a solution: the discrete, relation and
        event-function values of that time from the event log (after a solve p holds the final
        ones), on a copy of the discrete state; the loops started from the run's roots of that time (_rootsAt).
@@ -4065,7 +4019,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                               copy(p.homotopy),
                               zeros($nAlg), copy(p.aleft), p.tgradAfter, p.tgradBefore, p.edu, p.ebuf, p.blocks, $(_rootsAt)(p, t, right), p.loopWork, p.pass, p.state,
                               p.model, p.code)
-      startObjects!(p) && (p.state.objectAt = 0)
+      $(isempty(g.startObjects) ? nothing : :(startObjects!(p) && (p.state.objectAt = 0)))
       POSITIONS_OBJECTS && k > 0 && q.code.replayObjects!(u, q, times[k])
       local delays::$(DelayState) = p.state.delays
       local limit::$(DelayLimit) = delays.limit
@@ -4077,10 +4031,6 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       end
       return (a, q.d)
     end
-
-    #= the event iteration and callbacks, the asserts during a solve, the initial system: one method for every model
-       (arrayEvents.jl, arrayAsserts.jl, arrayInitialization.jl), over the model's code =#
-    $(_driverBindings()...)
 
     #= equations!, invariants! with their parts and whens! at LLVM level 0: called at the saved points, the events, the
        initialization, once per accepted step (the relations' check, `relationsChanged`; the asserts' rows) and, with
@@ -4154,7 +4104,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
        expression nodes more than 20). The parent's `using .ColdCode` names are not among `names(parent)`. =#
     module StartCode
       Base.Experimental.@optlevel 0
-      $(importParentNames!)(@__MODULE__, Symbol[:checkInitialAsserts, :parameterAlgorithms!, :initialAlgorithms!,
+      $(importParentNames!)(@__MODULE__, Symbol[:checkInitialAsserts, :parameterAlgorithms!,
                                                 :initialAlgorithmsPass!, :parameterStarts!, :freeParameterStarts!,
                                                 :sampleSchedule!, :equations!, :invariants!, :assertRows!, :whens!])
       using ..ColdCode: equations!, invariants!, assertRows!, whens!
@@ -4184,18 +4134,6 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         finally
           p.checking[1] = false
         end
-        return nothing
-      end
-
-      #= The initial algorithms, once at the start (asserts checked); the variables they read that the equations
-         compute, from the equations at the initial state, evaluated before the first algorithm that reads one and
-         again where an earlier algorithm's assignments reach them (`_initAlgPlan`). =#
-      function initialAlgorithms!(u, p, t)
-        local dpre0 = p.dpre[$clusterPre]
-        initialAlgorithmsPass!(u, p, t, true) || return nothing
-        #= the second pass from the same pre() as the first (its clusters' pre() set at its end) =#
-        p.dpre[$clusterPre] = dpre0
-        initialAlgorithmsPass!(u, p, t, false)
         return nothing
       end
 
@@ -4253,20 +4191,18 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         return nothing
       end
     end
-    using .StartCode: checkInitialAsserts, parameterAlgorithms!, initialAlgorithms!, initialAlgorithmsPass!,
+    using .StartCode: checkInitialAsserts, parameterAlgorithms!, initialAlgorithmsPass!,
                       parameterStarts!, sampleSchedule!
     $(isempty(freeStartStmts) ? nothing : :(using .StartCode: freeParameterStarts!))
 
-    #= with the common entry code (`sharedEntry`) the initial algorithms' two passes and the external objects' replay are
-       its methods too (arrayEntry.jl), not the module's `initialAlgorithms!` and `replayObjects!` =#
+    #= the initial algorithms' two passes and the external objects' replay are methods common to every model
+       (arrayEntry.jl), over the model's `initialAlgorithmsPass!`, and its `startObjects!`, `equations!`, `objectCall!` =#
     const CODE = $(ErasedArrayModelCode)(equations!, whens!, crossings!, delayNow!, initialResiduals!,
-                                         $(sharedEntry ? :($(SharedInitialAlgorithms{Function})(initialAlgorithmsPass!)) :
-                                           :initialAlgorithms!),
+                                         $(SharedInitialAlgorithms{Function})(initialAlgorithmsPass!),
                                          checkAsserts,
-                                         $(sharedEntry ? :($(SharedReplayObjects{Function, Function, Function})(
-                                                             isempty(START_OBJECTS) ? $(_noStartObjects) : startObjects!,
-                                                             equations!, objectCall!, $(nAlg), POSITIONS_OBJECTS)) :
-                                           :replayObjects!),
+                                         $(SharedReplayObjects{Function, Function, Function})(
+                                           $(isempty(g.startObjects) ? _noStartObjects : :startObjects!),
+                                           equations!, objectCall!, $(nAlg), POSITIONS_OBJECTS),
                                          USES_LEFT, CROSSINGS_ONLY, $(whenCrossings), $(hasTerminate),
                                          $(!isempty(g.structuralChanges)), $(nCross > 0), $(loopsOutsideRhs[]), N_DELAYS,
                                          N_SAMPLES, RELATION_SLOT,
@@ -4274,296 +4210,46 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                          INIT_REDUNDANT, INIT_REDUNDANT_TEXTS, INIT_LOOP_PLACES, INIT_READS, $(clusterPre),
                                          ASSERTS)
 
-    #= The parameters and discrete state of a simulation over `tspan` (before the initialization). =#
-    function modelParameters(tspan = (0.0, 1.0); parameters::AbstractDict = Dict{String, Any}(), code = CODE)
-      #= the overrides of String parameters into the run state's values, the others parameterValues' =#
-      local strings = copy(STRING_VALUES)
-      local numeric = Dict{String, Any}()
-      for (name, v) in parameters
-        local k = get(STRING_PARAMETERS, string(name), 0)
-        if k == 0
-          numeric[string(name)] = v
-        else
-          v isa AbstractString ||
-            throw(ArgumentError(string("array model: the override of parameter ", name, ", ", repr(v), ", is not a value of its type String")))
-          k in FIXED_STRINGS &&
-            error(string("array model: parameter ", name, " is read by a parameter's binding or the structure; translate again"))
-          strings[k] = String(v)
-        end
-      end
-      #= the translated values unless overridden or computed at the start; the overrides' path behind a call inference
-         does not follow (`Base.inferencebarrier`), so that only a run with overrides compiles it (MSL EngineV6:
-         parameterValues and flatParameters 0.27 s) =#
-      local values::Vector{Float64} = isempty(numeric) && isempty(START_COMPUTED) ? copy(FLAT_PARAMETERS) :
-                                      Base.inferencebarrier(overriddenParameters)(numeric, Float64(tspan[1]))::Vector{Float64}
-      return $(paramsType)(values,
-                           zeros(Bool, N_RELATIONS), copy(D0), copy(D0), zeros(Bool, N_WHENS),
-                           zeros(Bool, N_SAMPLES), [false], [false], copy(U0), copy(U0),
-                           zeros(Bool, N_WHENS), Tuple{Float64, Vector{Float64}}[], zeros(N_RELATIONS), [0.0], [Float64(tspan[2])],
-                           [1.0], zeros($nAlg), zeros($nAlg), zeros(length(U0)), zeros(length(U0)),
-                           zeros(length(U0)), zeros($nAlg),
-                           $(BlockSolver)[$(BlockSolver)(BLOCK_PATTERNS[k], BLOCK_COLORS[k], BLOCK_GUESSES[k], BLOCK_LINEAR[k]; nominal = BLOCK_NOMINALS[k]) for k in eachindex(BLOCK_PATTERNS)],
-                           Matrix{Float64}[copy(G) for G in LOOP_GUESSES],
-                           $(LoopWork){Float64}[$(LoopWork){Float64}(size(G, 1)) for G in LOOP_GUESSES],
-                           $(InitialPass)(false, zeros(N_INIT_LOOPS), zeros(N_INIT_LOOPS)),
-                           $(ArrayRuntimeState)(N_SAMPLES, strings, N_DELAYS, $(nWhenInst)), @__MODULE__, code)
-    end
-
     #= The Jacobian's sparsity pattern (`nothing`: dense), a new one per problem. =#
     jacobianPattern() = $jacProto
 
-    #= What the problem's two forms share (the model's `Model` function, `specializedProblem`): the parameters `p` with
-       the model's code `code`, the start values `u0` after the initialization and the event callbacks `cbs` of a
-       simulation over `tspan`. `starts`: the values a mode entered at a structural change starts from
-       (`simulateModes`, by the mode's names), in the place of its initialization; `nothing` at the simulation's
-       start. =#
-    function problemParts(tspan, parameters::AbstractDict, code, starts::Union{Nothing, AbstractDict{String, Float64}})
-      local p = modelParameters(tspan; parameters = parameters, code = code)
-      local u0 = copy(U0)
-      #= the starts from the parameters: with overrides, and at each start where one reads a parameter computed there =#
-      if $(startsAtEachStart ? true : :(!isempty(parameters)))
-        parameterStarts!(u0, p)
-        p.upre .= u0; p.ureinit .= u0
-      end
-      $(isempty(paramAlgBody) ? nothing : :(parameterAlgorithms!(u0, p, tspan[1])))
-      #= a mode entered at a structural change starts from the values at the change: the initial equations and
-         algorithms hold at the simulation's start (MLS 8.6), initial() is false =#
-      local entered::Bool = starts !== nothing
-      if entered
-        $(_enterMode!)(u0, p, starts)
-      else
-        USES_HOMOTOPY && (u0 = homotopyStart!(u0, p, tspan[1]))
-        $(isempty(clusterPre) ? nothing :
-          :(local (uStart, preStart, used, guessStart) =
-              (copy(u0), p.dpre[$clusterPre], p.d[$clusterPre], loopGuesses(p))))
-        #= the initialization: initial() true (MLS 3.7.4.2) wherever its equations, algorithms and clusters read it
-           (Buildings DisableDedicated's `clr = if initial() then false else edge(u)` read by a latch's initial
-           equation: read false, clr was the edge, true, and the latch started false; omc true) =#
-        USES_INITIAL && (p.initPhase[1] = true)
-        #= The solve fails before the initial algorithms have run: run them once, then solve again. =#
-        if length(INIT_ROWS) > 0
-          $(isempty(initAlgBody) ? :(u0 = initialize(u0, p, tspan[1])) : quote
-              u0 = try
-                initialize(u0, p, tspan[1])
-              catch err
-                err isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || rethrow()
-                local dpre0 = p.dpre[$clusterPre]
-                try
-                  initialAlgorithmsPass!(u0, p, tspan[1], true)
-                catch err2
-                  err2 isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || rethrow()
-                end
-                p.dpre[$clusterPre] = dpre0
-                initialize(u0, p, tspan[1])
-              end
-            end)
-        end
-        isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
-        $(isempty(initAlgBody) ? nothing : quote
-            local dpreAlg0 = p.dpre[$clusterPre]
-            local (dAlg0, vAlg0, uAlg0) = (copy(p.d), copy(p.values), copy(u0))
-            initialAlgorithms!(u0, p, tspan[1])
-            #= The initial algorithms changed a value the solve read: solve again with their values and run them
-               again. If that fails, keep the first solution. =#
-            if length(INIT_ROWS) > 0 && !(isequal(p.d, dAlg0) && isequal(p.values, vAlg0) && isequal(u0, uAlg0))
-              local (uFirst, dFirst, vFirst, preFirst) = (copy(u0), copy(p.d), copy(p.values), p.dpre[$clusterPre])
-              try
-                p.dpre[$clusterPre] = dpreAlg0
-                u0 = initialize(u0, p, tspan[1])
-                isempty(INIT_REDUNDANT) || checkRedundantInitial(u0, p, tspan[1])
-                p.dpre[$clusterPre] = dpreAlg0
-                initialAlgorithms!(u0, p, tspan[1])
-              catch err
-                (err isa OMBackend.CodeGeneration._RHS_STEP_ERRORS || err isa OMBackend.UnsupportedLowering) || rethrow()
-                u0 = uFirst; p.d .= dFirst; p.values .= vFirst; p.dpre[$clusterPre] = preFirst
-              end
-            end
-          end)
-        $(isempty(clusterPre) ? nothing : :(u0 = initialClusters!(uStart, u0, p, tspan[1], preStart, used, guessStart)))
-        p.initPhase[1] = false
-        $(isempty(freeStartStmts) ? nothing : :(freeParameterStarts!(p)))
-      end
-      N_SAMPLES == 0 || sampleSchedule!(p)
-      if N_RELATIONS > 0 || N_WHENS > 0 || N_DISCRETE_UNKNOWNS > 0
-        $(isempty(clusterPre) ? nothing : :(local dInit = p.d[$clusterPre]))
-        #= the initialization's solution: pre() is the start values, no when fires on its condition =#
-        startSolution!(u0, p, tspan[1], false) ||
-          error("array model: the relations and discrete values at the start do not settle")
-        if USES_INITIAL && !entered
-          #= when initial(): its body runs in the initialization, then initial() is false again =#
-          p.initPhase[1] = true
-          startSolution!(u0, p, tspan[1], true) || error("array model: the initial events do not settle")
-          p.initPhase[1] = false
-          startSolution!(u0, p, tspan[1], false) || error("array model: the initial events do not settle")
-        end
-        #= the event iteration that follows the initialization: pre() takes the initialized values, and a when whose
-           condition that turns true fires (MSL Digital's gates: y = pre(auxiliary_n) leaves its start, the delay's
-           change(x) fires and schedules the output, as OpenModelica) =#
-        $(isempty(clusterPre) ? nothing : :(entered || latchInitialized!(u0, p, tspan[1], dInit)))
-        eventIteration!(u0, p, tspan[1], true) || error("array model: the events at the start do not settle")
-      end
-      $(_checkBlocksSolved)(p)
-      _logDiscretes!(p, tspan[1])
-      $(_logRoots!)(p, tspan[1])
-      $(isempty(initAssertBody) ? nothing : :(checkInitialAsserts(u0, p, tspan[1])))
-      invariants!(p.abuf, p)
-      #= RightRootFind: the event lands just past the root, where the relation has its new value. =#
-      local cbs = Any[]
-      #= the relations were set literally above; from the solve on they have the hysteresis =#
-      N_RELATIONS > 0 && push!(cbs, VectorContinuousCallback(conditions!, affectCrossing!, N_RELATIONS;
-                                                             rootfind = DifferentialEquations.SciMLBase.RightRootFind,
-                                                             interp_points = $(RELATION_CHECKS),
-                                                             initialize = _startHysteresis!),
-                                    DiscreteCallback(relationsChanged, affect!; save_positions = (false, false)))
-      N_SAMPLES == 0 || push!(cbs, DiscreteCallback(_sampleDue, affectSample!; initialize = _sampleStart!))
-      if !isempty(ASSERTS) || FUNCTION_ASSERTS
-        $(nCross == 0 ?
-          :(push!(cbs, DiscreteCallback($(_OMBACKEND.CodeGeneration.NotAnEvent)(_assertStep), integrator -> nothing;
-                                        initialize = (c, u, t, integrator) -> (integrator.p.state.stepStart = $(_discreteState)(integrator.p);
-                                                                               checkAsserts(u, integrator.p, t)),
-                                        save_positions = (false, false)))) :
-          quote
-            push!(cbs, DiscreteCallback($(_OMBACKEND.CodeGeneration.NotAnEvent)(_assertStep), integrator -> nothing;
-                                        initialize = (c, u, t, integrator) -> (integrator.p.state.pending = (NaN, Float64[]);
-                                                                               integrator.p.state.stepStart = $(_discreteState)(integrator.p);
-                                                                               checkAsserts(u, integrator.p, t)),
-                                        finalize = (c, u, t, integrator) -> _assertPendingAtEnd!(integrator),
-                                        save_positions = (false, false)))
-            #= the sign at the step ends only (no points within a step: an equations! each) =#
-            push!(cbs, VectorContinuousCallback($(_OMBACKEND.CodeGeneration.NotAnEvent)(assertCrossings!), affectAssertCrossing!, $nCross;
-                                                rootfind = DifferentialEquations.SciMLBase.RightRootFind,
-                                                interp_points = 0, save_positions = (false, false)))
-          end)
-      end
-      #= a solve of the problem starts from its state after the initialization (again, where it is solved again) =#
-      p.state.atStart = $(_startState)(p)
-      #= after the others, its condition at each accepted step: the loops' roots of that time, for the reads after
-         the run =#
-      (isempty(p.loops) && isempty(p.blocks)) ||
-        push!(cbs, DiscreteCallback($(_OMBACKEND.CodeGeneration.NotAnEvent)((u, t, integrator) -> (logStepRoots!(integrator); false)), integrator -> nothing;
-                                    save_positions = (false, false)))
-      if N_DELAYS > 0
-        #= delay() (delays.jl, as the scalarized path's callbacks): first the step's end as the solver took it (the
-           left limits), then a delayed jump's event; last, after the other callbacks, the values after the events (a
-           jump is due again its delay time later) and, at the start, each history's first point =#
-        pushfirst!(cbs, DiscreteCallback((u, t, integrator) -> $(delayJumpsDue!)(integrator.p.state.delays, Float64(t)),
-                                         affectDelay!; save_positions = (false, false)))
-        pushfirst!(cbs, DiscreteCallback($(_OMBACKEND.CodeGeneration.NotAnEvent)((u, t, integrator) -> _delayLeft!(integrator)), integrator -> nothing;
-                                         save_positions = (false, false)))
-        push!(cbs, DiscreteCallback($(_OMBACKEND.CodeGeneration.NotAnEvent)((u, t, integrator) -> _delayJumps!(integrator)), integrator -> nothing;
-                                    initialize = (c, u, t, integrator) -> _delayStart!(integrator),
-                                    save_positions = (false, false)))
-      end
-      pushfirst!(cbs, DiscreteCallback($(_OMBACKEND.CodeGeneration.NotAnEvent)((u, t, integrator) -> false), integrator -> nothing;
-                                       initialize = (c, u, t, integrator) -> $(_solveStart!)(integrator),
-                                       save_positions = (false, false)))
-      #= the first step, after the other callbacks' initializations: finite (`_finiteFirstStep!`) =#
-      push!(cbs, DiscreteCallback($(_OMBACKEND.CodeGeneration.NotAnEvent)((u, t, integrator) -> false), integrator -> nothing;
-                                  initialize = (c, u, t, integrator) -> $(_finiteFirstStep!)(integrator),
-                                  save_positions = (false, false)))
-      #= the terminal event, after the last step (a solve's end: its stop time, a terminate()) =#
-      $(usesTerminal ? :(push!(cbs, DiscreteCallback($(_OMBACKEND.CodeGeneration.NotAnEvent)((u, t, integrator) -> false), integrator -> nothing;
-                                                     finalize = (c, u, t, integrator) -> _terminalEvent!(integrator),
-                                                     save_positions = (false, false)))) : nothing)
-      return (p, u0, cbs)
-    end
+    #= What the entry functions common to every model read of this one (arrayEntry.jl: the problem's parts, the problem,
+       the solve; compiled once, in the package image, not in each model's module): its code, the constants its
+       parameters are made of, what it has and uses, and its own functions as `Function`. =#
+    const ENTRY = $(ArrayEntry)(
+      CODE, $(Expr(:call, ErasedEntryFunctions, Any[entryFunctions[f] for f in fieldnames(ArrayEntryFunctions)]...));
+      parameters = $(ArrayParameterData)(;
+        model = @__MODULE__, flat = FLAT_PARAMETERS, stringValues = STRING_VALUES, stringParameters = STRING_PARAMETERS,
+        fixedStrings = FIXED_STRINGS, startComputed = !isempty(START_COMPUTED), nRelations = N_RELATIONS, nWhens = N_WHENS,
+        nSamples = N_SAMPLES, nDelays = N_DELAYS, nAlg = $(nAlg), nInitLoops = N_INIT_LOOPS, d0 = D0, u0 = U0,
+        blockPatterns = BLOCK_PATTERNS, blockColors = BLOCK_COLORS, blockGuesses = BLOCK_GUESSES,
+        blockLinear = BLOCK_LINEAR, blockNominals = BLOCK_NOMINALS, loopGuesses = LOOP_GUESSES),
+      startsAtEachStart = $(startsAtEachStart), usesHomotopy = USES_HOMOTOPY, usesInitial = USES_INITIAL,
+      usesTerminal = $(usesTerminal), hasParameterAlgorithms = $(!isempty(paramAlgBody)),
+      hasInitialAlgorithms = $(!isempty(initAlgBody)), hasFreeStarts = $(!isempty(freeStartStmts)),
+      hasInitialAsserts = $(!isempty(initAssertBody)), hasAsserts = !isempty(ASSERTS) || FUNCTION_ASSERTS,
+      nDiscreteUnknowns = N_DISCRETE_UNKNOWNS, nAssertCrossings = $(nCross), minDelayTime = Float64(MIN_DELAY_TIME),
+      continuousDelays = CONTINUOUS_DELAYS)
 
     #= The problem and its event callbacks, as getMTKProblem returns them: one type for every model. `starts`: a mode's
-       start values at a structural change (`problemParts`). =#
-    $(sharedEntry ? nothing : quote
+       start values at a structural change (`entryProblemParts`). =#
     function $(Symbol(modelName, "Model"))(tspan = (0.0, 1.0); parameters::AbstractDict = Dict{String, Any}(),
                                            starts::Union{Nothing, AbstractDict{String, Float64}} = nothing)
-      local (p, u0, cbs) = problemParts(tspan, parameters, CODE, starts)
-      #= a domain error or an assert in the right-hand side rejects the step (the solver retries smaller), as in the
-         scalar path (MSL DifferenceAmplifier's x^y of a negative x at a trial point); its type erased
-         (`StepRejectingRHS{Function}`) =#
-      #= tgrad! wrapped to one type for every array model (the right-hand side is, AutoSpecialize): the model's own
-         function type in the problem compiled the solver again for each model; through `_ErasedCall`, so the
-         wrapping (`wrapfun_jac_iip`) is not inferred again for each model either =#
-      #= the Jacobian in a sparsity pattern by the array code's own differences, a step per state (ColoredJacobian) =#
-      local jacPattern = jacobianPattern()
-      local rhs = $(StepRejectingRHS){Function}(RHS!)
-      local jac = jacPattern === nothing ? nothing :
-        OMBackend.CodeGeneration.DiffEqBase.wrapfun_jac_iip($(ColoredJacobian)(rhs, jacPattern),
-                                                            (jacPattern, u0, p, Float64(tspan[1])))
-      #= with a Jacobian given and no ForwardDiff, DiffEqBase leaves the right-hand side as it is (`promote_f`: its
-         wrap path needs `f.jac === nothing`): the model's own function type in the problem compiled the solver again
-         for each model (3 s each; the package tests 27 min for 15). Wrapped here then, as DiffEqBase wraps it =#
-      local wrapped = jac === nothing ? rhs :
-        OMBackend.CodeGeneration.DiffEqBase.wrapfun_jac_iip(rhs, (u0, u0, p, Float64(tspan[1])))
-      local f::ODEFunction = ODEFunction(wrapped; jac_prototype = jacPattern, jac = jac,
-                                         tgrad = OMBackend.CodeGeneration.DiffEqBase.wrapfun_jac_iip(
-                                           $(_OMBACKEND.CodeGeneration._ErasedCall{Nothing})(tgrad!),
-                                           (u0, u0, p, Float64(tspan[1]))),
-                                         sys = $(ArraySystem)(@__MODULE__))
-      #= one callback type for every model (`_erasedCallbacks`): the solver's callback functions compiled once =#
-      local cb = isempty(cbs) ? nothing : OMBackend.CodeGeneration._erasedCallbacks(cbs)
-      $(endsAtStart)
-      return (ODEProblem(f, u0, tspan, p), cb)
+      return $(entryProblem)(ENTRY, (tspan[1], tspan[2]), parameters, starts)
     end
-    end)
 
     #= The problem and its event callbacks with each function's own type, an executable's (juliac's trimming resolves
-       every call at compile time): the model's code specialized (`specializedCode`), the right-hand side too
-       (`FullSpecialize`, not wrapped), its own Jacobian and tgrad!, the callbacks as they are; no symbolic system. =#
+       every call at compile time): the entry and its code specialized (`specialized`), the right-hand side too
+       (`FullSpecialize`, not wrapped), the callbacks as they are; no symbolic system. =#
     function specializedProblem(tspan = (0.0, 1.0); parameters::AbstractDict = Dict{String, Any}())
-      local (p, u0, cbs) = problemParts(tspan, parameters, $(specializedCode)(CODE), nothing)
-      local jacPattern = jacobianPattern()
-      local rhs = $(StepRejectingRHS)(RHS!)
-      local f = ODEFunction{true, DifferentialEquations.SciMLBase.FullSpecialize}(
-        rhs; jac_prototype = jacPattern, jac = jacPattern === nothing ? nothing : $(ColoredJacobian)(rhs, jacPattern),
-        tgrad = tgrad!)
-      local cb = isempty(cbs) ? nothing : DifferentialEquations.CallbackSet(cbs...)
-      $(endsAtStart)
-      return (ODEProblem(f, u0, tspan, p), cb)
+      return $(entrySpecializedProblem)($(specialized)(ENTRY), (tspan[1], tspan[2]), parameters)
     end
 
-    $(sharedEntry ? nothing : quote
     function simulate(tspan = (0.0, 1.0), solver = OMBackend.defaultSolver(); parameters::AbstractDict = Dict{String, Any}(),
                       starts::Union{Nothing, AbstractDict{String, Float64}} = nothing, abstol = $(DEFAULT_ABSTOL),
                       kwargs...)
-      local (ode, callbacks) = $(Symbol(modelName, "Model"))(tspan; parameters = parameters, starts = starts)
-      local prob = $(_problemFor)(ode, solver)
-      local initKw = (; $(_initializeKwargs)(prob, kwargs, abstol)..., $(_stepKwargs)(kwargs, tspan, N_RELATIONS, MIN_DELAY_TIME, CONTINUOUS_DELAYS)...,
-                      $(solverVerbosity)(kwargs)...)
-      OMBackend.CodeGeneration._resetRHSError!()
-      local sol = $(hasTerminate || hasStructural ?
-                    :(prob.p.state.terminated === nothing && first(prob.p.state.structural) == 0 ?
-                        DifferentialEquations.solve(prob, solver; callback = callbacks, abstol = abstol, initKw..., kwargs...) :
-                      $(solveStoppedAtStart)(prob, solver, prob.p.state.terminated; callback = callbacks,
-                                             abstol = abstol, initKw..., kwargs...)) :
-                    :(DifferentialEquations.solve(prob, solver; callback = callbacks, abstol = abstol, initKw..., kwargs...)))
-      #= an error that every smaller step met ends the run =#
-      OMBackend.CodeGeneration._rethrowRHSError(sol)
-      return sol
+      return $(entrySimulate)(ENTRY, tspan, solver, parameters, starts, abstol; kwargs...)
     end
-    end)
-
-    #= The same two by the entry functions common to every model (arrayEntry.jl: compiled once, in the package image,
-       not in each model's module), what is the model's own passed as data. =#
-    $(sharedEntry ? quote
-        const ENTRY = $(ArrayEntry)(@__MODULE__, CODE,
-                                    $(ArrayParameterData)(@__MODULE__, FLAT_PARAMETERS, STRING_VALUES, STRING_PARAMETERS,
-                                                          FIXED_STRINGS, !isempty(START_COMPUTED), overriddenParameters,
-                                                          N_RELATIONS, N_WHENS, N_SAMPLES, N_DELAYS, $(nAlg), N_INIT_LOOPS,
-                                                          D0, U0, BLOCK_PATTERNS, BLOCK_COLORS, BLOCK_GUESSES, BLOCK_LINEAR,
-                                                          BLOCK_NOMINALS, LOOP_GUESSES),
-                                    U0, $(startsAtEachStart), USES_HOMOTOPY, USES_INITIAL, $(usesTerminal),
-                                    $(!isempty(paramAlgBody)), $(!isempty(initAlgBody)), $(!isempty(freeStartStmts)),
-                                    $(!isempty(initAssertBody)), !isempty(ASSERTS) || FUNCTION_ASSERTS,
-                                    N_RELATIONS, N_WHENS, N_DISCRETE_UNKNOWNS, $(nCross), Float64(MIN_DELAY_TIME),
-                                    CONTINUOUS_DELAYS, parameterStarts!, parameterAlgorithms!,
-                                    initialAlgorithmsPass!,
-                                    $(isempty(freeStartStmts) ? _noEntryFunction : :freeParameterStarts!),
-                                    sampleSchedule!, checkInitialAsserts, invariants!,
-                                    $(nCross == 0 ? _noEntryFunction : :assertCrossings!), RHS!, jacobianPattern)
-        $(Symbol(modelName, "Model"))(tspan = (0.0, 1.0); parameters::AbstractDict = Dict{String, Any}(),
-                                      starts::Union{Nothing, AbstractDict{String, Float64}} = nothing) =
-          $(entryProblem)(ENTRY, tspan, parameters, starts)
-        simulate(tspan = (0.0, 1.0), solver = OMBackend.defaultSolver(); parameters::AbstractDict = Dict{String, Any}(),
-                 starts::Union{Nothing, AbstractDict{String, Float64}} = nothing, abstol = $(DEFAULT_ABSTOL), kwargs...) =
-          $(entrySimulate)(ENTRY, tspan, solver, parameters, starts, abstol; kwargs...)
-      end : nothing)
   end
   #= the element copies out of the solver's functions (`_withoutAliasCopies`); the model's functions not scanned.
      Behind OMBACKEND_ARRAY_ALIAS_COPIES, off: wrong reads on MSL Spice3's inverter examples =#
