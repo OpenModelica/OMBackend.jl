@@ -43,16 +43,95 @@
    compile time), and its `Model` function and `simulate` as generated with OMBACKEND_SHARED_ENTRY off. =#
 
 """
+    ArrayParameterData
+
+What the parameter argument of a model's problem is made of (`entryParameters`), the model module's constants: its
+parameter values in their layout, its String parameters, the sizes of its discrete state and buffers, its start values
+and the patterns and first guesses of its algebraic loops.
+"""
+struct ArrayParameterData
+  model::Module
+  flat::Vector{Float64}
+  stringValues::Vector{String}
+  stringParameters::Dict{String, Int}
+  #= the String parameters a binding or the structure reads: no override =#
+  fixedStrings::Set{Int}
+  #= a parameter computed at each start: the values through `overriddenParameters` =#
+  startComputed::Bool
+  overriddenParameters::Function
+  nRelations::Int
+  nWhens::Int
+  nSamples::Int
+  nDelays::Int
+  nAlg::Int
+  nInitLoops::Int
+  d0::Vector{Float64}
+  u0::Vector{Float64}
+  blockPatterns::Vector{_SPARSE.SparseMatrixCSC{Float64, Int}}
+  blockColors::Vector{Vector{Int}}
+  blockGuesses::Vector{Vector{Float64}}
+  blockLinear::Vector{Bool}
+  blockNominals::Vector{Vector{Float64}}
+  loopGuesses::Vector{Matrix{Float64}}
+  #= one method for every model: not specialized on the model's function =#
+  ArrayParameterData(@nospecialize(fields...)) = new(fields...)
+end
+
+"""
+    entryParameters(d, tspan, parameters, code) -> ErasedParameters
+
+The parameters and discrete state of a simulation over `tspan` (before the initialization) of the model of `d`, with
+the overrides `parameters` (name => value): what the generated `modelParameters` of the model's module gives (kept
+there for `specializedProblem`; a change of one is a change of both).
+"""
+function entryParameters(d::ArrayParameterData, tspan::Tuple{Real, Real}, parameters::AbstractDict,
+                         code::ErasedArrayModelCode)::ErasedParameters
+  #= the overrides of String parameters into the run state's values, the others parameterValues' =#
+  local strings::Vector{String} = copy(d.stringValues)
+  local numeric::Dict{String, Any} = Dict{String, Any}()
+  for (name, v) in parameters
+    local k::Int = get(d.stringParameters, string(name), 0)
+    if k == 0
+      numeric[string(name)] = v
+    else
+      v isa AbstractString ||
+        throw(ArgumentError(string("array model: the override of parameter ", name, ", ", repr(v), ", is not a value of its type String")))
+      k in d.fixedStrings &&
+        error(string("array model: parameter ", name, " is read by a parameter's binding or the structure; translate again"))
+      strings[k] = String(v)
+    end
+  end
+  #= the translated values unless overridden or computed at the start =#
+  local values::Vector{Float64} = isempty(numeric) && !d.startComputed ? copy(d.flat) :
+                                  d.overriddenParameters(numeric, Float64(tspan[1]))::Vector{Float64}
+  local nU::Int = length(d.u0)
+  return ArrayModelParameters(values,
+                              zeros(Bool, d.nRelations), copy(d.d0), copy(d.d0), zeros(Bool, d.nWhens),
+                              zeros(Bool, d.nSamples), [false], [false], copy(d.u0), copy(d.u0),
+                              zeros(Bool, d.nWhens), Tuple{Float64, Vector{Float64}}[], zeros(d.nRelations), [0.0],
+                              [Float64(tspan[2])],
+                              [1.0], zeros(d.nAlg), zeros(d.nAlg), zeros(nU), zeros(nU),
+                              zeros(nU), zeros(d.nAlg),
+                              BlockSolver[BlockSolver(d.blockPatterns[k], d.blockColors[k], d.blockGuesses[k], d.blockLinear[k];
+                                                      nominal = d.blockNominals[k]) for k in eachindex(d.blockPatterns)],
+                              Matrix{Float64}[copy(G) for G in d.loopGuesses],
+                              LoopWork{Float64}[LoopWork{Float64}(size(G, 1)) for G in d.loopGuesses],
+                              InitialPass(false, zeros(d.nInitLoops), zeros(d.nInitLoops)),
+                              ArrayRuntimeState(d.nSamples, strings, d.nDelays, d.nWhens), d.model, code)
+end
+
+"""
     ArrayEntry
 
 What the entry functions common to every array model (`entryProblemParts`, `entryProblem`, `entrySimulate`) read of a
-model, its module's `ENTRY`: the module, its code (`CODE`), its start values, what the model has and uses, and the
+model, its module's `ENTRY`: the module, its code (`CODE`), what its parameters are made of, its start values, what the model has and uses, and the
 functions of its own that they call (as `Function`: one type for every model, called dynamically, once per simulation).
 A function the model does not have is `_noEntryFunction`, never called.
 """
 struct ArrayEntry
   model::Module
   code::ErasedArrayModelCode
+  parameters::ArrayParameterData
   u0::Vector{Float64}
   #= a start value reads a parameter computed at each start: the starts from the parameters at every start =#
   startsAtEachStart::Bool
@@ -73,7 +152,6 @@ struct ArrayEntry
   nAssertCrossings::Int
   minDelayTime::Float64
   continuousDelays::Bool
-  modelParameters::Function
   parameterStarts!::Function
   parameterAlgorithms!::Function
   initialAlgorithmsPass!::Function
@@ -85,6 +163,8 @@ struct ArrayEntry
   rhs!::Function
   tgrad!::Function
   jacobianPattern::Function
+  #= one method for every model: not specialized on the model's functions =#
+  ArrayEntry(@nospecialize(fields...)) = new(fields...)
 end
 
 "In the place of a function a model does not have (`ArrayEntry`)."
@@ -132,7 +212,7 @@ function entryProblemParts(e::ArrayEntry, tspan::Tuple{Real, Real}, parameters::
                            starts::Union{Nothing, AbstractDict{String, Float64}})
   local code::ErasedArrayModelCode = e.code
   local t0::Real = tspan[1]
-  local p::ErasedParameters = e.modelParameters(tspan; parameters = parameters, code = code)
+  local p::ErasedParameters = entryParameters(e.parameters, tspan, parameters, code)
   local u0::AbstractVector = copy(e.u0)
   local cp::Vector{Int} = code.clusterPre
   local clusters::Bool = !isempty(cp)
