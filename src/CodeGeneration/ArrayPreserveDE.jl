@@ -3626,6 +3626,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local paramsType::UnionAll = ArrayModelParameters
   #= a terminate() or a structural change at the initialization: the problem ends at its start =#
   local hasStructural::Bool = !isempty(g.structuralChanges)
+  #= the model's `Model` function and `simulate` call the entry functions common to every model (arrayEntry.jl) =#
+  local sharedEntry::Bool = _OMBACKEND.envSwitch("OMBACKEND_SHARED_ENTRY")
   local endsAtStart::Union{Nothing, Expr} = hasTerminate || hasStructural ?
     :((p.state.terminated === nothing && first(p.state.structural) == 0) ||
       return (ODEProblem(f, u0, (tspan[1], tspan[1]), p), cb)) : nothing
@@ -4459,6 +4461,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
 
     #= The problem and its event callbacks, as getMTKProblem returns them: one type for every model. `starts`: a mode's
        start values at a structural change (`problemParts`). =#
+    $(sharedEntry ? nothing : quote
     function $(Symbol(modelName, "Model"))(tspan = (0.0, 1.0); parameters::AbstractDict = Dict{String, Any}(),
                                            starts::Union{Nothing, AbstractDict{String, Float64}} = nothing)
       local (p, u0, cbs) = problemParts(tspan, parameters, CODE, starts)
@@ -4489,6 +4492,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       $(endsAtStart)
       return (ODEProblem(f, u0, tspan, p), cb)
     end
+    end)
 
     #= The problem and its event callbacks with each function's own type, an executable's (juliac's trimming resolves
        every call at compile time): the model's code specialized (`specializedCode`), the right-hand side too
@@ -4505,6 +4509,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       return (ODEProblem(f, u0, tspan, p), cb)
     end
 
+    $(sharedEntry ? nothing : quote
     function simulate(tspan = (0.0, 1.0), solver = OMBackend.defaultSolver(); parameters::AbstractDict = Dict{String, Any}(),
                       starts::Union{Nothing, AbstractDict{String, Float64}} = nothing, abstol = $(DEFAULT_ABSTOL),
                       kwargs...)
@@ -4523,6 +4528,27 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       OMBackend.CodeGeneration._rethrowRHSError(sol)
       return sol
     end
+    end)
+
+    #= The same two by the entry functions common to every model (arrayEntry.jl: compiled once, in the package image,
+       not in each model's module), what is the model's own passed as data. =#
+    $(sharedEntry ? quote
+        const ENTRY = $(ArrayEntry)(@__MODULE__, CODE, U0, $(startsAtEachStart), USES_HOMOTOPY, USES_INITIAL, $(usesTerminal),
+                                    $(!isempty(paramAlgBody)), $(!isempty(initAlgBody)), $(!isempty(freeStartStmts)),
+                                    $(!isempty(initAssertBody)), !isempty(ASSERTS) || FUNCTION_ASSERTS,
+                                    N_RELATIONS, N_WHENS, N_DISCRETE_UNKNOWNS, $(nCross), Float64(MIN_DELAY_TIME),
+                                    CONTINUOUS_DELAYS, modelParameters, parameterStarts!, parameterAlgorithms!,
+                                    initialAlgorithmsPass!,
+                                    $(isempty(freeStartStmts) ? _noEntryFunction : :freeParameterStarts!),
+                                    sampleSchedule!, checkInitialAsserts, invariants!,
+                                    $(nCross == 0 ? _noEntryFunction : :assertCrossings!), RHS!, tgrad!, jacobianPattern)
+        $(Symbol(modelName, "Model"))(tspan = (0.0, 1.0); parameters::AbstractDict = Dict{String, Any}(),
+                                      starts::Union{Nothing, AbstractDict{String, Float64}} = nothing) =
+          $(entryProblem)(ENTRY, tspan, parameters, starts)
+        simulate(tspan = (0.0, 1.0), solver = OMBackend.defaultSolver(); parameters::AbstractDict = Dict{String, Any}(),
+                 starts::Union{Nothing, AbstractDict{String, Float64}} = nothing, abstol = $(DEFAULT_ABSTOL), kwargs...) =
+          $(entrySimulate)(ENTRY, tspan, solver, parameters, starts, abstol; kwargs...)
+      end : nothing)
   end
   #= the element copies out of the solver's functions (`_withoutAliasCopies`); the model's functions not scanned.
      Behind OMBACKEND_ARRAY_ALIAS_COPIES, off: wrong reads on MSL Spice3's inverter examples =#
@@ -5113,6 +5139,7 @@ _componentOf(x::AbstractArray, I::CartesianIndex) =
 include("arrayEvents.jl")
 include("arrayAsserts.jl")
 include("arrayInitialization.jl")
+include("arrayEntry.jl")
 include("arrayModes.jl")
 include("mainGeneration.jl")
 
