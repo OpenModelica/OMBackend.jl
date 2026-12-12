@@ -4264,7 +4264,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                            :initialAlgorithms!),
                                          checkAsserts,
                                          $(sharedEntry ? :($(SharedReplayObjects{Function, Function, Function})(
-                                                             startObjects!, equations!, objectCall!, $(nAlg), POSITIONS_OBJECTS)) :
+                                                             isempty(START_OBJECTS) ? $(_noStartObjects) : startObjects!,
+                                                             equations!, objectCall!, $(nAlg), POSITIONS_OBJECTS)) :
                                            :replayObjects!),
                                          USES_LEFT, CROSSINGS_ONLY, $(whenCrossings), $(hasTerminate),
                                          $(!isempty(g.structuralChanges)), $(nCross > 0), $(loopsOutsideRhs[]), N_DELAYS,

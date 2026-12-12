@@ -91,6 +91,9 @@ struct SharedReplayObjects{S <: Function, E <: Function, O <: Function} <: Funct
     new{S, E, O}(s, e, o, nAlg, positions)
 end
 
+"In the place of `startObjects!` of a model without external objects made at each start: none made again."
+_noStartObjects(p::ArrayModelParameters)::Bool = false
+
 function (r::SharedReplayObjects)(u::AbstractVector, p::ArrayModelParameters, tau::Real)::Nothing
   #= the objects made at each start as `p`'s values make them: another problem's start may have made others =#
   r.startObjects!(p)::Bool && (p.state.objectAt = 0)
