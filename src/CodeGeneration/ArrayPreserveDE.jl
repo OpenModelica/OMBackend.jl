@@ -1759,12 +1759,17 @@ _rollCode(x::Expr)::Expr = x.head === :let ? x.args[2] : x
 "Whether `x` is the operator of a subscript's integer arithmetic."
 _isIndexArithmetic(x::Expr)::Bool = x.head === :call && length(x.args) >= 2 && x.args[1] in (:+, :-, :*)
 
+"Whether `x` is a comparison of two operands (`i == 3`): an integer literal operand of it varies in a run as a subscript's."
+_isComparison(x::Expr)::Bool =
+  x.head === :call && length(x.args) == 3 && x.args[1] in (:(==), :(!=), :<, :<=, :>, :>=)
+
 """
     _indexShape!(ints, x, inIndex) -> shape
 
 The shape of the code `x`: the integer literals of its subscripts (`a[2569]`, `P[1, 2]`, `a[13821 + (_col - 1)]`, the
-operands of their `+`, `-`, `*`) replaced by `:_INT` and pushed to `ints` in order, line numbers dropped. Other literals
-(an exponent, a function's argument) stay in the shape: their values decide the code's types or methods.
+operands of their `+`, `-`, `*`) and the integer literal operands of its comparisons (`i == 3`: the element an
+assignment at a computed subscript selects) replaced by `:_INT` and pushed to `ints` in order, line numbers dropped.
+Other literals (an exponent, a function's argument) stay in the shape: their values decide the code's types or methods.
 """
 function _indexShape!(ints::Vector{Int}, @nospecialize(x::Any), inIndex::Bool)::Any
   inIndex && x isa Int && (push!(ints, x); return :_INT)
@@ -1776,6 +1781,9 @@ function _indexShape!(ints::Vector{Int}, @nospecialize(x::Any), inIndex::Bool)::
   elseif inIndex && _isIndexArithmetic(x)
     push!(args, x.args[1])
     for y in @view x.args[2:end]; push!(args, _indexShape!(ints, y, true)); end
+  elseif _isComparison(x)
+    push!(args, x.args[1])
+    for y in @view x.args[2:end]; push!(args, _indexShape!(ints, y, y isa Int)); end
   else
     for y in x.args; y isa LineNumberNode || push!(args, _indexShape!(ints, y, false)); end
   end
@@ -1795,6 +1803,8 @@ function _withIndexInts(@nospecialize(x::Any), subs::Vector{Any}, at::Base.RefVa
                 Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]]...)
   elseif inIndex && _isIndexArithmetic(x)
     return Expr(x.head, x.args[1], Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]]...)
+  elseif _isComparison(x)
+    return Expr(x.head, x.args[1], Any[_withIndexInts(y, subs, at, y isa Int) for y in @view x.args[2:end]]...)
   end
   return Expr(x.head, Any[_withIndexInts(y, subs, at, false) for y in x.args]...)
 end
@@ -1901,7 +1911,7 @@ end
 const ROLL_PERIOD = 8
 
 """
-    _rollRuns(stmts; tables = true) -> stmts
+    _rollRuns(stmts; tables = true, regroup = true) -> stmts
 
 Runs of classes of one column (`_isOneColumn`) and of classes' column loops (`_isColumnLoop`) as loops, in their order.
 A run is a group of up to `ROLL_PERIOD` consecutive statements repeated at least twice, each repetition's code
@@ -1920,9 +1930,10 @@ one with the statements of a shape next to each other where their dependencies a
 code kept: grouping can part a run of a longer period into runs too short to roll. `equations!`, `invariants!` and
 `assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps (`RHS!`, `crossings!`, the torn
 blocks' `BLOCK_k!`) take `tables = false`: only runs whose literals are all affine, as there a table's reads cost more
-than the code saves; affine loops cost nothing there.
+than the code saves; affine loops cost nothing there. `regroup = false`: in the statements' order only (a when-branch's
+body, `_rollWhenBody`).
 """
-function _rollRuns(given::Vector{Any}; tables::Bool = true)::Vector{Any}
+function _rollRuns(given::Vector{Any}; tables::Bool = true, regroup::Bool = true)::Vector{Any}
   local stmts::Vector{Any} = Any[_foldIndices(s) for s in given]
   local n::Int = length(stmts)
   local ids::Vector{Int} = zeros(Int, n)
@@ -1935,10 +1946,28 @@ function _rollRuns(given::Vector{Any}; tables::Bool = true)::Vector{Any}
     nodes[i] = _nodeCount(stmts[i])
   end
   local plain::Vector{Any} = _rolled(stmts, ids, ints, nodes, tables)
+  regroup || return plain
   local order::Vector{Int} = _groupedOrder(stmts, ids)
   order == 1:n && return plain
   local grouped::Vector{Any} = _rolled(stmts[order], ids[order], ints[order], nodes[order], tables)
   return sum(_nodeCount, grouped; init = 0) < sum(_nodeCount, plain; init = 0) ? grouped : plain
+end
+
+"Kill switch of `_rollWhenBody`: false leaves a when-branch's body one statement per element."
+const ROLL_WHEN_BODIES = Base.RefValue{Bool}(true)
+
+"""
+    _rollWhenBody(stmts) -> stmts
+
+The statements of a when-branch's body with their runs as loops (`_rollRuns`), in their order (a body's statements
+read what the ones before them assigned: not regrouped). An assignment to an element at a computed subscript
+(`buf[iTick] := u`, MSL's RealFFT: one statement per element of `buf`, each with its element's number compared) and
+an array a function returns assigned element by element are such runs.
+"""
+function _rollWhenBody(stmts::Vector{Any})::Vector{Any}
+  (length(stmts) < 4 || !ROLL_WHEN_BODIES[]) && return stmts
+  local rolled::Vector{Any} = _rollRuns(Any[Expr(:let, Expr(:block), s) for s in stmts]; regroup = false)
+  return Any[_isOneColumn(s) ? (s::Expr).args[2] : s for s in rolled]
 end
 
 "The statements `stmts` with their runs as loops (`_bestRun`, `_runLoop`): `_rollRuns` in the statements' order."
@@ -3342,7 +3371,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       local logged::Vector{Any} = callIds[b] == 0 ? Any[] :
         Any[:(push!(p.state.objectLog, (Float64(t), $(callIds[b]), _col))),
             :(p.state.objectAt = length(p.state.objectLog))]
-      local blk = Expr(:block, logged..., stmtsOf[b]..., :(_fired = true),
+      local blk = Expr(:block, logged..., _rollWhenBody(stmtsOf[b])..., :(_fired = true),
                        (wi in influencers ? [:(p.state.whenFired[$k] = true) for k in ks] : Any[])...)
       #= a lifted cluster of discrete equations (`everyEvent`): wherever the discrete equations run in event mode, at
          every pass of every event and of the start's iteration (pre() the initial values), its conditions the events'

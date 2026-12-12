@@ -692,6 +692,17 @@ end
     local rolled::Vector{Any} = AG._rollRuns(loops; tables = false)
     @test length(rolled) == 1 && rolled[1].args[1] == :(_run = 0:5) && rolled[1].args[2].args[1].head === :for
     @test valuesOf(rolled) == valuesOf(loops)
+    #= a when-branch's body: an assignment at a computed subscript (`buf[i] := u`), one statement per element with its
+       number compared: one loop, the element's number affine in its counter; the kill switch leaves the statements =#
+    local selects::Vector{Any} =
+      Any[Base.remove_linenums!(:(a[$(10 + k)] = Float64(if round(Int, a[5]) <= 8 && round(Int, a[5]) == $k; a[2]; else; a[$(20 + k)]; end)))
+          for k::Int in 1:8]
+    local body::Vector{Any} = AG._rollWhenBody(selects)
+    @test length(body) == 1 && body[1].head === :for && body[1].args[1] == :(_run = 0:7)
+    @test valuesOf(body) == valuesOf(selects) && valuesOf(body)[15] == 2.0 && valuesOf(body)[14] == 24.0
+    AG.ROLL_WHEN_BODIES[] = false
+    @test AG._rollWhenBody(selects) === selects
+    AG.ROLL_WHEN_BODIES[] = true
     #= statements of a shape next to each other where they depend on nothing between: S4 moves up to S1; S3 reads
        what S2 writes and stays after it; S3' writes what S2' reads and stays after it; an unknown call keeps its place =#
     local s1::Expr = one(:(a[2] = a[1] * 2.0))
