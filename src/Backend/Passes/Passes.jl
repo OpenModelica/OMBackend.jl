@@ -57,6 +57,7 @@ include("clockedLowering.jl")
 include("derivatives.jl")
 include("causalize.jl")
 include("Evaluation/Evaluation.jl")
+include("constantConditions.jl")
 include("IndexReduction/IndexReduction.jl")
 include("arrayCodeForm.jl")
 include("structuralModes.jl")
@@ -73,6 +74,7 @@ const PIPELINE = Pair{String, Base.Function}[
   "liftAlgorithms" => liftAlgorithms!,
   "deduplicateEquations" => deduplicateEquations!,
   "addBindingEquations" => addBindingEquations!,
+  "foldConstantConditions" => foldConstantConditions!,
   "booleanizeWhenConditions" => booleanizeWhenConditions!,
   "liftDiscreteEquations" => liftDiscreteEquations!,
   "hoistIfEquationAsserts" => hoistIfEquationAsserts!,

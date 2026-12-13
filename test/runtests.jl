@@ -569,6 +569,9 @@ import .ExampleModels
     #= ── 20z2. Variable structure systems on the arrays-kept route: an array module per mode ── =#
     include("vssArrayCodeTests.jl")
 
+    #= ── 20z3. If-equations of constant conditions resolved before index reduction ── =#
+    include("constantConditionTests.jl")
+
     #= ── 21. The backend reads the frontend's flat model only ──────── =#
     @testset "No DAE in the backend" begin
       #= The frontend's DAE, the previous backend's BDAE and its SimulationCode are gone: the
