@@ -3461,6 +3461,18 @@ package ArrayPath
     der(err) = (y - s)^2;
   end TableStep;
 
+  model TgradAfterEvent "an event at 0.5 by a when-equation, and a right-hand side whose time derivative changes fast (MSL SimpleTriacCircuit): the one-sided time derivative after the event, 1000 cos(500) at 0.5; y's is 0"
+    Real x(start = 0, fixed = true);
+    Real y(start = 1, fixed = true);
+    discrete Real d(start = 0, fixed = true);
+  equation
+    der(x) = sin(1000 * time) + d;
+    der(y) = -y;
+    when time >= 0.5 then
+      d = 1;
+    end when;
+  end TgradAfterEvent;
+
   model DelayedMovingAverage "a moving average by delay() over a window shorter than the solver's steps (Buildings CDL MovingAverage, delta = 300 s over a day): mu = t^3 / 3, y = (mu - delay(mu, 0.1)) / 0.1 = (t^3 - (t - 0.1)^3) / 0.3; y = 99.003 at 10"
     parameter Real delta = 0.1;
     Real mu(start = 0, fixed = true);

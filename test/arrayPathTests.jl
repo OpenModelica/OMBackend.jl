@@ -1164,6 +1164,23 @@ end
     @test tt.retcode == ReturnCode.Success
     @test OMBackend.variableValues(tt, "err")[end] == 0.0
     @test OMBackend.variableValues(tt, "y")[end] == 1.0
+    #= one-sided at the event of 0.5 (as logged), of second order: of first order it was 1.6e-6 off 1000 cos(500),
+       and MSL SimpleTriacCircuit stopped at MaxIters =#
+    local ng::String = _arrayPathTranslate("ArrayPath.TgradAfterEvent"; scalarized = false)
+    @test _arrayPathTaken(ng)
+    local tg = OMBackend.simulate(ng; tspan = (0.0, 1.0))
+    @test tg.retcode == ReturnCode.Success
+    local te::Float64 = OMBackend.CodeGeneration.ArrayPreserveDE._lastEventTime(tg.prob.p, 0.75)
+    @test isapprox(te, 0.5; atol = 1e-9)
+    local (ix::Int, iy::Int) = (tg.prob.f.sys.states[:x], tg.prob.f.sys.states[:y])
+    local dT = zeros(length(tg.u[end]))
+    tg.prob.f.tgrad(dT, tg.u[end], tg.prob.p, te)
+    @test isapprox(dT[ix], 1000 * cos(1000 * te); rtol = 1e-7)
+    #= der(y) = -y does not depend on time: its derivative 0, also one-sided at the start (an event), where the
+       weights are 1e14 (they were summed as rounded: 1e-2 of y) =#
+    @test dT[iy] == 0.0
+    tg.prob.f.tgrad(dT, tg.u[1], tg.prob.p, 0.0)
+    @test dT[iy] == 0.0
   end
 
   @testset "Elements: diagonal(v)[i, j], fill(x, n)[i], u[{1, 3}], one assigned by a when-equation" begin

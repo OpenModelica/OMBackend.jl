@@ -53,11 +53,14 @@ central differences of the step the solver's own take away from t = 0 (relative 
 run: the solver's step 6e-6 there spans all of MSL DifferenceAmplifier's sources (a damped 0.2 GHz sine, ramps of 1 ns),
 and its steps shrank to 1e-25. At most a thousandth of the run times that: a step relative to |t| grew with the run,
 and its truncation error with its square (MSL Machines SMEE_Generator at t = 22 s: a step of 1.3e-4 s, 3e-4 off the
-50 Hz sources' derivative; Rosenbrock's steps shrank from 5e-3 to 1.5e-4 s over the run, 619000 for 30 s). Divided by
-the difference of the two times as represented. One-sided, from t on, where t - h is before the last event at or
+50 Hz sources' derivative; Rosenbrock's steps shrank from 5e-3 to 1.5e-4 s over the run, 619000 for 30 s). Of the
+times as represented (their differences, not the step). One-sided, from t on, where t - h is before the last event at or
 before t (`_lastEventTime`): there the right-hand side is the one of before the event where it reads what is not held
 (a table's value call at a time before its event: ModelicaTest CombiTimeTable Test10, `y` 0 instead of 1 at 1 - 1.2e-8
-in the step after the event at 1; the integrator of `(y - step.y)^2` took 3.7e-24, and `err.y <= 0` failed). An error
+in the step after the event at 1; the integrator of `(y - step.y)^2` took 3.7e-24, and `err.y <= 0` failed). There of
+second order, from t, t + h and t + 2h, of the same step and error order as the central difference: a first-order
+difference of that step was 1.6e-6 off a 1000 rad/s sine's derivative (MSL SimpleTriacCircuit stopped at MaxIters), and
+a smaller step is no cure, as time is rounded relative to |t| inside the right-hand side. An error
 in the right-hand side is recorded as the step-rejecting RHS's (`StepRejectingRHS`).
 """
 struct SharedTgrad{F <: Function} <: Function
@@ -67,13 +70,17 @@ end
 
 function (g::SharedTgrad)(dT::AbstractVector, u::AbstractVector, p::ArrayModelParameters, t::Real)::Nothing
   local tend::Float64 = abs(p.tend[1])
-  local h::Float64 = cbrt(eps(Float64)) * max(min(abs(Float64(t)), 1.0e-3 * tend), 1.0e-9 * tend, floatmin(Float64))
+  local scale::Float64 = max(min(abs(Float64(t)), 1.0e-3 * tend), 1.0e-9 * tend, floatmin(Float64))
+  local h::Float64 = cbrt(eps(Float64)) * scale
   local (tAfter::Float64, tBefore::Float64) = (Float64(t) + h, Float64(t) - h)
-  tBefore < _lastEventTime(p, Float64(t)) && (tBefore = Float64(t))
+  local oneSided::Bool = tBefore < _lastEventTime(p, Float64(t))
+  local tFar::Float64 = oneSided ? Float64(t) + 2.0 * h : Float64(t)
+  oneSided && (tBefore = Float64(t))
   local after::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradAfter : similar(dT)
   local before::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradBefore : similar(dT)
   try
     g.rhs!(after, u, p, tAfter)
+    oneSided && g.rhs!(dT, u, p, tFar) #= dT holds the right-hand side at t + 2h until the combination below =#
     g.rhs!(before, u, p, tBefore)
   catch err
     err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
@@ -81,7 +88,16 @@ function (g::SharedTgrad)(dT::AbstractVector, u::AbstractVector, p::ArrayModelPa
     fill!(dT, NaN)
     return nothing
   end
-  dT .= (after .- before) ./ (tAfter - tBefore)
+  if oneSided
+    #= the three-point formula at t of the times as represented, (-3 f0 + 4 f1 - f2) / 2h for equal spacings, as
+       c1 (f1 - f0) + c2 (f2 - f0) (c0 = -(c1 + c2)): its weights are 1/h, 1e14 near t = 0, and their sum as rounded
+       is not 0, so a right-hand side that does not depend on time got a derivative of a hundredth of its values =#
+    local (d1::Float64, d2::Float64) = (tAfter - tBefore, tFar - tBefore)
+    local (c1::Float64, c2::Float64) = (d2 / (d1 * (d2 - d1)), -d1 / (d2 * (d2 - d1)))
+    dT .= c1 .* (after .- before) .+ c2 .* (dT .- before)
+  else
+    dT .= (after .- before) ./ (tAfter - tBefore)
+  end
   return nothing
 end
 
