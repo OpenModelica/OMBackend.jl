@@ -1035,6 +1035,70 @@ end
       I.CALL(Symbol("Modelica.ComplexMath.'abs'"), I.Expression[z], I.T_REAL(), I.FUNCTION_CALL)
     @test I.toString(OMBackend.Passes.complexProjection(magnitude)) == "(((z.re ^ 2.0) + (z.im ^ 2.0)) ^ 0.5)"
     @test OMBackend.Passes.complexParts(I.CALL(:f, I.Expression[z], complex, I.FUNCTION_CALL)) === nothing
+    #= omc's forms of a component array's equations with the arrays kept, the component's subscript not written out
+       (MSL FundamentalWave and QuasiStatic: 49 models left the array code on them). A record parameter's binding in a
+       for-equation, `for i in 1:2 loop c[i].N = {Complex(1, 0), z}; end for`: an equation per iteration =#
+    local P::Module = OMBackend.Passes
+    local two::Vector{I.Dimension} = I.Dimension[I.DIM_SIZE(2)]
+    local components::I.ModelicaType = I.T_ARRAY(I.T_CLASS(:C), two)
+    local part = (name::Symbol, ty::I.ModelicaType, subs::I.Subscript...) -> I.CrefPart(name, I.Subscript[subs...], ty)
+    local reference = (ty::I.ModelicaType, parts::I.CrefPart...) -> I.CREF(I.ComponentRef(I.CrefPart[parts...]), ty)
+    local i::I.Expression = I.CREF(I.ComponentRef(:i, I.T_INTEGER()), I.T_INTEGER())
+    local one::I.Expression = I.CALL(:Complex, I.Expression[I.REAL(1.0), I.REAL(0.0)], complex, I.FUNCTION_CALL)
+    local binding::I.Equation =
+      I.RECORD_EQUATION(reference(complex, part(:c, components, I.INDEX(i)), part(:N, complex)),
+                        I.ARRAY(I.Expression[one, z], I.T_ARRAY(complex, two)), complex, 2, I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)
+    local range::I.Expression = I.RANGE(I.INTEGER(1), nothing, I.INTEGER(2), I.T_ARRAY(I.T_INTEGER(), two))
+    local loop = (n::Int) -> I.FOR_EQUATION(I.Iterator(:i, I.RANGE(I.INTEGER(1), nothing, I.INTEGER(n), range.ty)),
+                                            I.Equation[binding], I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)
+    @test I.toString.(P.unrolledElementBindings(loop(2))) == ["c[1].N = Complex(1.0, 0.0)", "c[2].N = z"]
+    @test P.unrolledElementBindings(loop(3)) === nothing
+    #= decomposed by fields where the value is a reference; a record equation of a call stays one =#
+    @test I.toString.(P.decomposeRecordEquations(I.Equation[loop(2)])) ==
+          ["c[1].N = Complex(1.0, 0.0)", "c[2].N.re = z.re", "c[2].N.im = z.im"]
+    #= `pin_p.v = plug.pin[k].v` of the components `c[i]`, their `k` as the vector of its values: `c.plug.pin[{2, 1}].v =
+       c.pin_p.v` is `c[i].plug.pin[k[i]].v = c[i].pin_p.v` =#
+    local pins::I.ModelicaType = I.T_ARRAY(I.T_CLASS(:Pin), two)
+    local indices::I.Expression = I.ARRAY(I.Expression[I.INTEGER(2), I.INTEGER(1)], I.T_ARRAY(I.T_INTEGER(), two))
+    local vector::I.T_ARRAY = I.T_ARRAY(complex, two)
+    local paired::I.Expression = reference(vector, part(:c, components), part(:plug, I.T_CLASS(:Plug)),
+                                           part(:pin, pins, I.SLICE(indices)), part(:v, complex))
+    local whole::I.Expression = reference(vector, part(:c, components), part(:pin_p, I.T_CLASS(:Pin)), part(:v, complex))
+    local plugEquation::I.ARRAY_EQUATION = I.ARRAY_EQUATION(paired, whole, vector, I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)
+    @test P.pairedIndices(paired.cref, 2) == (1, 3, [2, 1])
+    @test P.pairedIndices(whole.cref, 2) === nothing && P.pairedIndices(paired.cref, 3) === nothing
+    @test I.toString.(P.pairedElementEquations(plugEquation)) ==
+          ["c[1].plug.pin[2].v = c.pin_p.v[1]", "c[2].plug.pin[1].v = c.pin_p.v[2]"]
+    @test P.pairedElementEquations(I.ARRAY_EQUATION(whole, whole, vector, I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)) === nothing
+    @test length(P.decomposeRecordEquations(I.Equation[plugEquation])) == 4
+    #= that initial for-equation of parameters with fixed = false, its values of parameters: the parts' bindings, as
+       omc scalarizing writes them (`N.im = 0.0`), so that the translation knows which elements are zero (as an unknown
+       of the initialization `N[1].im` was a divisor, 0 at the start: four MSL machine examples ended at DtNaN) =#
+    local free::I.VariableAttributes =
+      I.VariableAttributes(nothing, I.BOOLEAN(false), nothing, nothing, nothing, nothing, nothing, nothing, nothing)
+    local parameter = (cref::I.ComponentRef, ty::I.ModelicaType, attributes::I.VariableAttributes) ->
+      I.Variable(cref, ty, I.PARAMETER(), nothing, attributes, I.NO_DIRECTION, false, I.NOT_CONNECTOR, I.NO_SOURCE, :test)
+    local reals::I.T_ARRAY = I.T_ARRAY(I.T_REAL(), two)
+    local partOf = (name::Symbol) -> I.ComponentRef(I.CrefPart[part(:c, components), part(:N, complex), part(name, I.T_REAL())])
+    local turns::I.Expression = I.CREF(I.ComponentRef(:turns, I.T_REAL()), I.T_REAL())
+    local variables = () -> I.VariableSet(I.Variable[parameter(partOf(:re), reals, free), parameter(partOf(:im), reals, free),
+                                                     parameter(turns.cref, I.T_REAL(), I.NO_ATTRIBUTES)])
+    local modelOf = (set::I.VariableSet) -> I.Model("M", set, I.Partition[], I.Partition[], I.ClockKind[],
+                                                    I.ModelicaFunction[], nothing, I.StructuralMode[],
+                                                    I.StructuralTransition[], nothing)
+    local scaled::I.Expression = I.CALL(:Complex, I.Expression[turns, I.REAL(0.0)], complex, I.FUNCTION_CALL)
+    local ofParameters::I.Equation =
+      I.FOR_EQUATION(I.Iterator(:i, range),
+                     I.Equation[I.RECORD_EQUATION(binding.lhs, I.ARRAY(I.Expression[one, scaled], vector), complex, 2,
+                                                  I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)], I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)
+    local set::I.VariableSet = variables()
+    @test isempty(P.bindRecordParameters!(modelOf(set), I.Equation[ofParameters]))
+    @test I.toString(set[partOf(:re).name].binding) == "{1.0, turns}" && I.toString(set[partOf(:im).name].binding) == "{0.0, 0.0}"
+    @test set[partOf(:re).name].attributes.fixed === nothing
+    #= a value that reads a variable (`z`) stays the initial equation =#
+    set = variables()
+    @test length(P.bindRecordParameters!(modelOf(set), I.Equation[loop(2)])) == 1
+    @test set[partOf(:re).name].binding === nothing && set[partOf(:re).name].attributes.fixed == I.BOOLEAN(false)
   end
 
   @testset "Derivatives solved with the value of another put in; the sum of an element-wise power" begin

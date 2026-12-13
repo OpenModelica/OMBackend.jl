@@ -2126,7 +2126,8 @@ end
 
 """
 Whether the divisors of an explicit solve (`_accessDivisors`) are all nonzero at the instance column `col` of the
-class `c` (with the parameters' values; one that cannot be evaluated counts as zero, as one that reads a parameter
+class `c` (with the parameters' values; round-off for zero, `_roundoffElement`, and one that cannot be evaluated count
+as zero, as one that reads a parameter
 with fixed = false: the initialization computes it, MSL PrismaticWithLengthConstraint's `if positiveBranch then k2
 else -k2`).
 """
@@ -2139,15 +2140,37 @@ function _nonzeroDivisors(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::B
       err isa NotSupported || rethrow(err)
       0.0
     end
-    (value isa Real && !iszero(value)) || return false
+    (value isa Real && !iszero(value) && !_roundoffElement(g, d, value)) || return false
   end
   return true
 end
 
 """
+The size of an element of a parameter array, relative to the array's largest, up to which it is round-off for zero
+(`_roundoffElement`).
+"""
+const ROUNDOFF_ELEMENT = 1.0e-12
+
+"""
+Whether the divisor `d` of an explicit solve, of the value `value`, is an element of a parameter array that is
+round-off beside the array's largest element: a zero that its computation left at 1e-16 (MSL's
+symmetricTransformationMatrix, `sTM.im[3, 2]` -8.2e-17 beside 0.29: the zero-sequence row's sin(2 pi)). The solve
+divides by it as by zero: QuasiStatic's polyphase converter, `iSymmetricalComponent[3].im = sum(sTM.re[3, k] *
+i[k].im + sTM.im[3, k] * i[k].re)` solved for `i[2].re`, had a Jacobian of 1e16 in its loop and the loop's residuals
+at 0.18 (the phase's imaginary current off by a factor of two, the run a Success).
+"""
+function _roundoffElement(g::Gen, d::IR, value::Real)::Bool
+  (d isa Op && d.op == :neg && length(d.args) == 1) && return _roundoffElement(g, d.args[1], value)
+  (d isa Ref && !isempty(d.subs)) || return false
+  local whole::Any = _paramValue!(g, d.name)
+  (whole isa AbstractArray{<:Real} && !isempty(whole)) || return false
+  return abs(value) <= ROUNDOFF_ELEMENT * maximum(abs, whole)
+end
+
+"""
 Whether a divisor of an explicit solve (`_accessDivisors`) is zero at the instance column `col` of the class `c`,
-by the parameters' values; one that reads a parameter with fixed = false (its value comes with the initialization)
-or cannot be evaluated is not. The parameters stay tunable: an instance solved for another of its unknowns is right
+by the parameters' values (round-off for zero too, `_roundoffElement`); one that reads a parameter with fixed = false
+(its value comes with the initialization) or cannot be evaluated is not. The parameters stay tunable: an instance solved for another of its unknowns is right
 for any value of the coefficient.
 """
 function _zeroDivisor(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
@@ -2159,7 +2182,7 @@ function _zeroDivisor(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
       err isa NotSupported || rethrow(err)
       nothing
     end
-    (value isa Real && iszero(value)) && return true
+    (value isa Real && (iszero(value) || _roundoffElement(g, d, value))) && return true
   end
   return false
 end

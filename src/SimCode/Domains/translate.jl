@@ -1430,12 +1430,37 @@ function _recordElementIRx(g::Gen, e::SC.RSUB, ctx::Ctx)::IR
     (1 <= at <= length(records) && records[at] isa SC.RECORD) &&
       return _recordElementIRx(g, SC.RSUB(records[at], e.index, e.fieldName, e.ty), ctx)
   end
+  #= a field of an element of a record array variable (`v[1].re` of `Complex v[3]`, the subscript applied to the
+     whole array: MSL QuasiStatic's VoltageQuasiRMSSensor): the field's variable at the subscripts =#
+  if e.exp isa SC.ASUB && _isRecordArrayRef(e.exp.exp)
+    local c::SC.SimCref = (e.exp.exp::SC.EXP_CREF).cref
+    return _elementRefIR(g, string(c.sym, ".", e.fieldName),
+                         IR[IR[Lit(i) for i in c.subs]; IR[toIR(g, s, ctx) for s in e.exp.subs]])
+  end
+  #= a field of an element of `fill(r, n)`, a record value repeated: the value's field (`fill(Complex(0.0, 0.0), 3)[1].re`,
+     MSL QuasiStatic's polyphase components) =#
+  if e.exp isa SC.ASUB && _isFill(e.exp.exp) && length(e.exp.subs) == length((e.exp.exp::SC.CALL).args) - 1
+    return _recordElementIRx(g, SC.RSUB((e.exp.exp::SC.CALL).args[1], e.index, e.fieldName, e.ty), ctx)
+  end
   _isFunctionCall(g, e.exp) || ns("a field of $(_str(e.exp))")
   local rty::SC.SType = (e.exp::SC.CALL).ty
   (rty isa SC.TYPE_COMPLEX && rty.isRecord) || ns("a field of $(_str(e.exp)), not a record")
   any((t::SC.SType) -> t isa SC.TYPE_COMPLEX && t.isRecord, rty.fieldTypes) && ns("a record result with record fields: $(_str(e.exp))")
   local call::IR = _functionCallIRx(g, e.exp::SC.CALL, ctx)
   return g.functions[String((e.exp::SC.CALL).name)] == 1 ? call : Op(:index, IR[call, Lit(e.index)])
+end
+
+"Whether `x` is `fill(value, n, ...)`."
+_isFill(x::SC.Exp)::Bool = x isa SC.CALL && x.name === :fill && length(x.args) >= 2
+
+"Whether `x` is a reference to an array of records without record fields."
+function _isRecordArrayRef(x::SC.Exp)::Bool
+  x isa SC.EXP_CREF || return false
+  local ty::SC.SType = x.ty
+  ty isa SC.TYPE_ARRAY || return false
+  local ety::SC.SType = ty.elementType
+  (ety isa SC.TYPE_COMPLEX && ety.isRecord) || return false
+  return !any((t::SC.SType) -> t isa SC.TYPE_COMPLEX, ety.fieldTypes)
 end
 
 "Whether `x` is a record value without record fields: a reference to a record variable or element, a record literal."

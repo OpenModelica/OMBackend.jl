@@ -4447,4 +4447,29 @@ package ArrayPath
       der(x[i]) = -x[i] / rC[i];
     end for;
   end FreeArrayRecurrence;
+
+  model RoundoffDivisors "symmetrical components of three phase currents, i = (s, s a^2, s a) with s = (cos(t), sin(t)); the zero-sequence row's sines, sin(2 pi) and sin(4 pi), as their round-off"
+    constant Real pi = 3.141592653589793;
+    parameter Real re[3, 3] = {{1, cos(2 * pi / 3), cos(4 * pi / 3)}, {1, cos(4 * pi / 3), cos(8 * pi / 3)}, {1, cos(2 * pi), cos(4 * pi)}} / 3;
+    parameter Real im[3, 3] = {{0, sin(2 * pi / 3), sin(4 * pi / 3)}, {0, sin(4 * pi / 3), sin(8 * pi / 3)}, {0, -2.4492935982947064e-16, -4.898587196589413e-16}} / 3;
+    Real ire[3];
+    Real iim[3];
+    Real sre[3];
+    Real sim[3];
+    Real x(start = 0, fixed = true);
+    Complex v[2];
+  equation
+    for j in 1:3 loop
+      sre[j] = sum(re[j, k] * ire[k] - im[j, k] * iim[k] for k in 1:3);
+      sim[j] = sum(re[j, k] * iim[k] + im[j, k] * ire[k] for k in 1:3);
+    end for;
+    sre[1] = cos(time);
+    sim[1] = sin(time);
+    for k in 2:3 loop
+      sre[k] = 0;
+      sim[k] = 0;
+    end for;
+    der(x) = iim[3];
+    v = {Complex(x, 1), Complex(2, x)};
+  end RoundoffDivisors;
 end ArrayPath;
