@@ -362,14 +362,16 @@ end
 
 """
 A zero-filled array for an array-typed function variable, its dimensions possibly
-depending on the inputs; an empty one where they are not known.
+depending on the inputs; an empty one where they are not known. A String array of "" (MSL
+Files.sortDirectory's `orderedNames`: a Float64 array took no String).
 """
 function _arrayDefault(v::SC.FunctionVariable)
   local t = _funcParamElemType(v)
-  local jlElemDefault = t isa SC.TYPE_INTEGER ? :Int : t isa SC.TYPE_BOOL ? :Bool : :Float64
+  local jlElemDefault = t isa SC.TYPE_INTEGER ? :Int : t isa SC.TYPE_BOOL ? :Bool : t isa SC.TYPE_STRING ? :String : :Float64
   local dimExprs = map(_daeDimToJulia, v.dimensions)
   local unresolved = any(d -> d isa Number && d <= 0, dimExprs)
-  return !isempty(dimExprs) && !unresolved ? :(zeros($(jlElemDefault), $(dimExprs...))) : :($(jlElemDefault)[])
+  local filled = jlElemDefault === :String ? :(fill("", $(dimExprs...))) : :(zeros($(jlElemDefault), $(dimExprs...)))
+  return !isempty(dimExprs) && !unresolved ? filled : :($(jlElemDefault)[])
 end
 
 """
@@ -694,9 +696,14 @@ An Integer array input is converted to a `Vector{Cint}` before the call: the cal
 `Vector{Int64}`, and ccall does not widen the pointer cast.
 =#
 
-function _ccallElemType(t::SC.SType)
+"""
+The element type of an external function's array argument as the call passes it: a String array's strings (the C
+function's `const char**`, made by ensureExternalC!).
+"""
+function _ccallElemType(t::SC.SType)::Symbol
   t isa SC.TYPE_REAL && return :Cdouble
   t isa Union{SC.TYPE_INTEGER, SC.TYPE_BOOL} && return :Cint
+  t isa SC.TYPE_STRING && return :String
   return :Float64
 end
 
@@ -708,7 +715,8 @@ function generateExternalOutputAllocations(outputs::Vector{SC.FunctionVariable},
       local jlElemType = _ccallElemType(_funcParamElemType(v))
       local dimExprs = map(_daeDimToJulia, v.dimensions)
       local unresolved = any(d -> d isa Number && d <= 0, dimExprs)
-      !isempty(dimExprs) && !unresolved ? :(zeros($(jlElemType), $(dimExprs...))) : :($(jlElemType)[])
+      local filled = jlElemType === :String ? :(fill("", $(dimExprs...))) : :(zeros($(jlElemType), $(dimExprs...)))
+      !isempty(dimExprs) && !unresolved ? filled : :($(jlElemType)[])
     else
       #= a String output the call passes, a `const char**` the C function sets (ModelicaStrings_scanString):
          a "" could not be set, and no method took it (MSL readRealParameter, a MethodError); the call's

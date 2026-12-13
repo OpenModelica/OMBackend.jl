@@ -154,6 +154,12 @@ end
 For an external "C" function (SimCode.EXTERNAL_MODELICA_FUNCTION) whose C function
 OMRuntimeExternalC has no Julia function for: one that ccalls it in the library of its Library
 annotation that OMRuntimeExternalC ships, or else compiled from the code of its Include.
+
+A scalar output argument is the caller's `Ref` (generateExternalOutputAllocations), passed as
+the pointer the C function writes (MSL ModelicaInternal_getenv's `content` and `exist`). A String
+array is a `const char**`: an input as the strings' pointers, an output as pointers the C
+function sets (strings of ModelicaAllocateString), read back into the caller's array
+(ModelicaInternal_readFile's `stringVector`, ModelicaInternal_readDirectory's `names`).
 """
 function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)
   local call = _externalCallExpr(func.external)
@@ -187,18 +193,36 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)
       local v = vars[a]
       if _funcParamIsArray(v)
         local ct = _cScalarType(_funcParamElemType(v))
-        (ct === nothing || ct === :Cstring) && CodeGeneration.unsupported("an external C function's array argument of this type", a)
-        local jt = ct === :Cdouble ? :Float64 : :Cint
+        (ct === nothing || ct == :(Ptr{Cvoid})) && CodeGeneration.unsupported("an external C function's array argument of this type", a)
         local c = Symbol("c", k)
         #= Modelica arrays are row-major in C =#
-        push!(prep, :(local $c = Array{$jt}(ndims($p) > 1 ? permutedims($p, ndims($p):-1:1) : $p)))
-        push!(types, :(Ptr{$jt})); push!(args, c)
-        a in outputs && push!(back, :(ndims($p) > 1 ? ($p .= permutedims($c, ndims($c):-1:1)) : ($p .= $c)))
+        local rowMajor = :(ndims($p) > 1 ? permutedims($p, ndims($p):-1:1) : $p)
+        if ct === :Cstring
+          #= the strings' pointers (a Julia String ends in a NUL); an output's set by the C function =#
+          push!(prep, a in outputs ? :(local $c = fill(Ptr{UInt8}(C_NULL), length($p))) :
+                                     :(local $c = Ptr{UInt8}[pointer(s) for s in $rowMajor]))
+          push!(types, :(Ptr{Ptr{UInt8}})); push!(args, c)
+          if a in outputs
+            local s = Symbol("s", k)
+            push!(back, :(local $s = String[x == C_NULL ? "" : unsafe_string(x) for x in $c]))
+            push!(back, :(ndims($p) > 1 ? ($p .= permutedims(reshape($s, reverse(size($p))), ndims($p):-1:1)) : ($p .= $s)))
+          end
+        else
+          local jt = ct === :Cdouble ? :Float64 : :Cint
+          push!(prep, :(local $c = Array{$jt}($rowMajor)))
+          push!(types, :(Ptr{$jt})); push!(args, c)
+          a in outputs && push!(back, :(ndims($p) > 1 ? ($p .= permutedims($c, ndims($c):-1:1)) : ($p .= $c)))
+        end
       else
-        a in outputs && CodeGeneration.unsupported("an external C function's scalar output argument", a)
         local ct = _cScalarType(v.ty)
         ct === nothing && CodeGeneration.unsupported("an external C function's argument of this type", a)
-        push!(types, ct); push!(args, ct === :Cdouble ? :(Float64($p)) : ct === :Cint ? :(Cint($p)) : p)
+        if a in outputs
+          #= the caller's Ref (generateExternalOutputAllocations) =#
+          ct == :(Ptr{Cvoid}) && CodeGeneration.unsupported("an external C function's scalar output argument", a)
+          push!(types, :(Ref{$ct})); push!(args, p)
+        else
+          push!(types, ct); push!(args, ct === :Cdouble ? :(Float64($p)) : ct === :Cint ? :(Cint($p)) : p)
+        end
       end
     elseif a isa AbstractString
       push!(types, :Cstring); push!(args, p)
@@ -214,9 +238,10 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)
   rt === nothing && CodeGeneration.unsupported("an external C function's result of this type", func.external)
   local ccallExpr = Expr(:call, :ccall, Expr(:tuple, QuoteNode(cname), lib), rt === :Cstring ? :(Ptr{UInt8}) : rt,
                          Expr(:tuple, types...), args...)
+  #= the arguments kept alive through the call: a String array's pointers point into its strings =#
   local body = quote
     $(prep...)
-    local r = $ccallExpr
+    local r = $(Expr(:macrocall, GlobalRef(Base.GC, Symbol("@preserve")), nothing, params..., ccallExpr))
     $(back...)
     return $(rt === :Cstring ? :(unsafe_string(r)) : rt === :Cvoid ? :nothing : :r)
   end

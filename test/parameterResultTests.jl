@@ -42,3 +42,20 @@ end
   #= c[1, 2] = 4: der(x) = -x =#
   @test OMBackend.variableValues(sol, "x")[end] ≈ exp(-1.0) atol = 1e-5
 end
+
+#= C functions that OMRuntimeExternalC has no Julia function for (ensureExternalC!): scalar outputs the C function writes
+   through pointers (ModelicaInternal_getenv's content and exist: "an external C function's scalar output argument"
+   before), and a String array it sets, a const char** (ModelicaInternal_readFile's stringVector: "an external C
+   function's array argument of this type" before); a String array local of a Modelica function (a Float64 array
+   before). ModelicaTest Utilities.TestStreams, TestReadFile, TestFiles, TestInternal. =#
+@testset "External C functions: scalar outputs, a String array output" begin
+  local file = joinpath(@__DIR__, "Models", "ParameterResults.mo")
+  withenv("OMBACKEND_TEST_LINES" => joinpath(@__DIR__, "Models", "ArrayPathTable.txt")) do
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("ParameterResults.ExternalStrings", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
+    OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache))
+    local sol = OMBackend.simulate(OMBackend.canonicalName("ParameterResults.ExternalStrings"); tspan = (0.0, 1.0))
+    @test sol.retcode == OMBackend.DifferentialEquations.ReturnCode.Success
+    #= line 2: "double tab0(2,2)   # y = t on [0, 1]", 36 characters: x = 1 + 36 t =#
+    @test OMBackend.variableValues(sol, "x")[end] ≈ 37.0 rtol = 1e-6
+  end
+end

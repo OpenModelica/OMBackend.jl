@@ -61,4 +61,50 @@ package ParameterResults "a model without continuous equations: its parameters a
   equation
     der(x) = -c[1, 2] / 4 * x;
   end CallMatrixElement;
+
+  function readLines "Modelica.Utilities.Streams.readFile: a String array the C function sets (a const char**)"
+    input String fileName;
+    input Integer n;
+    output String stringVector[n];
+  external "C" ModelicaInternal_readFile(fileName, stringVector, size(stringVector, 1)) annotation(Library = "ModelicaExternalC");
+  end readLines;
+
+  function getEnv "Modelica.Utilities.System.getEnvironmentVariable: two scalar outputs the C function sets"
+    input String name;
+    input Boolean convertToSlash = false;
+    output String content;
+    output Boolean exist;
+  external "C" ModelicaInternal_getenv(name, convertToSlash, content, exist) annotation(Library = "ModelicaExternalC");
+  end getEnv;
+
+  function stringLength "Modelica.Utilities.Strings.length"
+    input String s;
+    output Integer n;
+  external "C" n = ModelicaStrings_length(s) annotation(Library = "ModelicaExternalC");
+  end stringLength;
+
+  function lineLength "the length of line k of the file the environment variable `name` names; -1 where it is not set"
+    input String name;
+    input Integer k;
+    output Real y;
+  protected
+    String file;
+    Boolean exist;
+    String lines[k];
+  algorithm
+    (file, exist) := getEnv(name);
+    if exist then
+      lines := readLines(file, k);
+      y := stringLength(lines[k]);
+    else
+      y := -1;
+    end if;
+  end lineLength;
+
+  model ExternalStrings "C functions not in OMRuntimeExternalC (ModelicaInternal_getenv, ModelicaInternal_readFile) with scalar outputs and a String array output: n the length of line 2 of the file OMBACKEND_TEST_LINES names; x = 1 + n t"
+    parameter Real n = lineLength("OMBACKEND_TEST_LINES", 2);
+    Real x(start = 1, fixed = true);
+  equation
+    der(x) = n;
+  end ExternalStrings;
 end ParameterResults;
