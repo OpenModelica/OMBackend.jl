@@ -62,7 +62,8 @@ jobs:
     strategy:
       fail-fast: false
       # group: OMBACKEND_TEST_GROUP (test/runtests.jl). Linux runs the whole suite in two shards, one per route of the
-      # array path's models: "scalarized" (with the platform tests) and "kept". macOS and Windows run "platform".
+      # array path's models: "scalarized" and "kept", each with one part of the platform tests (split by CI time).
+      # macOS and Windows run "platform".
       matrix:
         include:
           - os: ubuntu-latest
