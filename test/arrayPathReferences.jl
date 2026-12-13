@@ -110,6 +110,7 @@ const SCALARIZED_REFERENCES = Dict{String, Vector{Float64}}(
   "DelayedPair | a[1], b[2], x | (0.0, 1.0) | abstol = 1.0e-10, reltol = 1.0e-8" => [1.5068148192547595, 1.2362328636070115, 2.4758059785984594],
   "DelayedTable | k, y | (0.0, 0.45) | " => [3.0, 30.0],
   "DelayedTable | k, y | (0.0, 1.0) | " => [3.0, 30.0],
+  "ArrayPath.LiteralLocals | z | (0.0, 1.0) | " => [13.000000000000087],
   "ArrayPath.FirstArrayOutput | y[1], y[2], w[1], w[2] | (0.0, 1.0) | " => [0.09720886033533971, 0.0715221730155047, 0.19441772067067942, 0.14304434603100946],
   "ArrayPath.FreeParameterTuple | x[1], x[2] | (0.0, 1.0) | " => [2.2642411144163224, 1.4323323341450782],
   "ArrayPath.FreeParameterTupleSteady | x[1], x[2] | (0.0, 1.0) | " => [3.0, 1.5],

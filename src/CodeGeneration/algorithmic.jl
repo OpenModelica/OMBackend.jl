@@ -269,8 +269,7 @@ function generateLocals(locals::Vector{SC.FunctionVariable})::Vector{Expr}
     end
     local s = _varSymbol(v)
     if v.default !== nothing
-      local bindExpr = expToJuliaExpAlg(v.default)
-      push!(decls, :(local $s = $(_funcParamIsArray(v) ? :(collect($bindExpr)) : bindExpr)))
+      push!(decls, _defaultDeclaration(s, v))
     elseif _funcParamIsArray(v)
       #= `Real invMMX[size(X, 1)]` (MSL Media massToMoleFractions): an array, not the
          scalar default of its element type. =#
@@ -281,6 +280,55 @@ function generateLocals(locals::Vector{SC.FunctionVariable})::Vector{Expr}
     end
   end
   return decls
+end
+
+"""
+The declaration of the function variable `v`, named `s`, from its default: an array as a copy (the body may write into
+it), of the array itself where the default is literals (`_literalValue`).
+"""
+function _defaultDeclaration(s::Symbol, v::SC.FunctionVariable)::Expr
+  local bindExpr = expToJuliaExpAlg(v.default)
+  _funcParamIsArray(v) || return :(local $s = $bindExpr)
+  #= an error of the evaluation (a ragged literal's ensureArray) is the call's, as before: the code evaluates it =#
+  local value = try
+    _literalValue(bindExpr)
+  catch
+    _NOT_LITERAL
+  end
+  return value isa Array ? :(local $s = Base.copy($value)) : :(local $s = collect($bindExpr))
+end
+
+"The value of code that is not a literal array (`_literalValue`)."
+const _NOT_LITERAL = gensym(:notLiteral)
+
+"""
+The value of a local's default `ex` (its generated code) where it is an array of literals: the same functions applied
+as the code would at each call (`Base.vect`, `ensureArray`, `float`, a unary minus), once, here; the code then holds
+the array and a call copies it (`generateLocals`: the body may write into the local). Else `_NOT_LITERAL`. MSL R134a's
+dtofphOnePhase built its five spline tables (`constant Real hl_coef[:, 4] = R134aData.hlcoef`) at every call: 1913
+calls of `Base.vect`, 760 KB and 244 us a call of dt_ph.
+"""
+function _literalValue(@nospecialize(ex))
+  ex isa Union{Float64, Int, Bool} && return ex
+  ex isa Expr || return _NOT_LITERAL
+  if ex.head === :block
+    local xs::Vector{Any} = filter(x -> !(x isa LineNumberNode), ex.args)
+    return length(xs) == 1 ? _literalValue(xs[1]) : _NOT_LITERAL
+  end
+  (ex.head === :vect || ex.head === :call) || return _NOT_LITERAL
+  local args::Vector{Any} = Any[]
+  for a in (ex.head === :call ? ex.args[2:end] : ex.args)
+    local v = _literalValue(a)
+    v === _NOT_LITERAL && return _NOT_LITERAL
+    push!(args, v)
+  end
+  ex.head === :vect && return Base.vect(args...)
+  length(args) == 1 || return _NOT_LITERAL
+  local f = ex.args[1]
+  f == :(OMBackend.CodeGeneration.ensureArray) && return CodeGeneration.ensureArray(args[1])
+  f === :float && return float(args[1])
+  f === :- && return -(args[1])
+  return _NOT_LITERAL
 end
 
 """
@@ -386,8 +434,7 @@ function generateOutputDefaults(outputs::Vector{SC.FunctionVariable})::Vector{Ex
   for v in outputs
     local s = _varSymbol(v)
     if v.default !== nothing
-      local bindExpr = expToJuliaExpAlg(v.default)
-      push!(decls, :(local $s = $(_funcParamIsArray(v) ? :(collect($bindExpr)) : bindExpr)))
+      push!(decls, _defaultDeclaration(s, v))
       continue
     end
     local defaultVal = _funcParamIsArray(v) ? _arrayDefault(v) : _scalarDefault(v.ty; enumeration = 0, other = 0)

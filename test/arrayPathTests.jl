@@ -2324,6 +2324,11 @@ end DivideInLoop;
     local y::Vector{Float64} = [exp(-1) - 2 * exp(-2), 2 * exp(-2) - 4 * exp(-3)]
     @test isapprox(af, [y; 2 .* y]; atol = 1e-6)
     @test maximum(abs.(sf .- af)) < 1e-9
+    #= locals of literal values: built once, at the translate, and copied at each call (`_literalValue`), as the body
+       may write into them: MSL R134a's dtofphOnePhase built its spline tables at every call, 760 KB =#
+    local (sl, al, _) = _bothWays("ArrayPath.LiteralLocals", ["z"])
+    @test isapprox(al, [13.0]; rtol = 1e-6)
+    @test maximum(abs.(sl .- al)) < 1e-9
     #= an initial tuple equation whose targets are parameters with fixed = false is an initial algorithm =#
     local (sp, ap, _) = _bothWays("ArrayPath.FreeParameterTuple", ["x[1]", "x[2]"])
     @test isapprox(ap, [3 - 2 * exp(-1), 1.5 - 0.5 * exp(-2)]; atol = 1e-6)

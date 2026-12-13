@@ -3507,6 +3507,25 @@ package ArrayPath
     mean := (x[1] + x[2] + x[3]) / 3;
   end differences;
 
+  function literalLocals "locals of literal values (MSL R134a's spline tables), one written into: each call from the literals"
+    input Real x;
+    output Real y;
+  protected
+    Real c[3] = {1.0, 2.0, 3.0};
+    constant Real m[2, 2] = [1.0, 2.0; 3.0, 4.0];
+    Real w[2, 2] = [1.0, 2.0; 3.0, 4.0];
+  algorithm
+    c[1] := c[1] + x;
+    w[2, 1] := w[2, 1] + x;
+    y := c[1] + c[2] + c[3] + m[2, 1] + w[2, 1];
+  end literalLocals;
+
+  model LiteralLocals "der(z) = literalLocals(time) = 12 + 2 time: z = 13 at 1 (with c[1], w[2, 1] kept from call to call, larger)"
+    Real z(start = 0, fixed = true);
+  equation
+    der(z) = literalLocals(time);
+  end LiteralLocals;
+
   model FirstArrayOutput "the array output of a function of two outputs, the first taken (i_ = ToSpacePhasor(i)): y[k] = x[k] - x[k + 1], x[i] = x0[i] exp(-i t)"
     Real x[3](start = {1, 2, 4}, each fixed = true);
     Real y[2];
