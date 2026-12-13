@@ -1156,6 +1156,14 @@ end
     local (sf, af, _) = _bothWays("ArrayPath.TableDriveFileName", ["x[1]", "x[2]"])
     @test isapprox(af, [0.5, 1.0]; atol = 1e-6)
     @test maximum(abs.(sf .- af)) < 1e-6
+    #= the time derivative of the step after the table's event at 1 one-sided (`SharedTgrad`, `_lastEventTime`): its
+       probe at 1 - 1.2e-8 read the table's 0 of before the event, and err took 3.7e-24 =#
+    local nt::String = _arrayPathTranslate("ArrayPath.TableStep"; scalarized = false)
+    @test _arrayPathTaken(nt)
+    local tt = OMBackend.simulate(nt; tspan = (0.0, 2.0))
+    @test tt.retcode == ReturnCode.Success
+    @test OMBackend.variableValues(tt, "err")[end] == 0.0
+    @test OMBackend.variableValues(tt, "y")[end] == 1.0
   end
 
   @testset "Elements: diagonal(v)[i, j], fill(x, n)[i], u[{1, 3}], one assigned by a when-equation" begin

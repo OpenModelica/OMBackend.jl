@@ -54,8 +54,11 @@ run: the solver's step 6e-6 there spans all of MSL DifferenceAmplifier's sources
 and its steps shrank to 1e-25. At most a thousandth of the run times that: a step relative to |t| grew with the run,
 and its truncation error with its square (MSL Machines SMEE_Generator at t = 22 s: a step of 1.3e-4 s, 3e-4 off the
 50 Hz sources' derivative; Rosenbrock's steps shrank from 5e-3 to 1.5e-4 s over the run, 619000 for 30 s). Divided by
-the difference of the two times as represented. An error in the right-hand side is recorded as the step-rejecting
-RHS's (`StepRejectingRHS`).
+the difference of the two times as represented. One-sided, from t on, where t - h is before the last event at or
+before t (`_lastEventTime`): there the right-hand side is the one of before the event where it reads what is not held
+(a table's value call at a time before its event: ModelicaTest CombiTimeTable Test10, `y` 0 instead of 1 at 1 - 1.2e-8
+in the step after the event at 1; the integrator of `(y - step.y)^2` took 3.7e-24, and `err.y <= 0` failed). An error
+in the right-hand side is recorded as the step-rejecting RHS's (`StepRejectingRHS`).
 """
 struct SharedTgrad{F <: Function} <: Function
   rhs!::F
@@ -66,6 +69,7 @@ function (g::SharedTgrad)(dT::AbstractVector, u::AbstractVector, p::ArrayModelPa
   local tend::Float64 = abs(p.tend[1])
   local h::Float64 = cbrt(eps(Float64)) * max(min(abs(Float64(t)), 1.0e-3 * tend), 1.0e-9 * tend, floatmin(Float64))
   local (tAfter::Float64, tBefore::Float64) = (Float64(t) + h, Float64(t) - h)
+  tBefore < _lastEventTime(p, Float64(t)) && (tBefore = Float64(t))
   local after::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradAfter : similar(dT)
   local before::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradBefore : similar(dT)
   try
@@ -79,6 +83,21 @@ function (g::SharedTgrad)(dT::AbstractVector, u::AbstractVector, p::ArrayModelPa
   end
   dT .= (after .- before) ./ (tAfter - tBefore)
   return nothing
+end
+
+"""
+    _lastEventTime(p, t) -> Float64
+
+The time of the last event at or before `t` (the start counts as one): the last entry of the discrete values' log
+(`p.dlog`, an entry from each event on) at or before `t`; -Inf where none is.
+"""
+function _lastEventTime(p::ArrayModelParameters, t::Float64)::Float64
+  local log::Vector{Tuple{Float64, Vector{Float64}}} = p.dlog
+  for k::Int in length(log):-1:1
+    local te::Float64 = log[k][1]
+    te <= t && return te
+  end
+  return -Inf
 end
 
 """

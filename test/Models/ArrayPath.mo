@@ -3446,6 +3446,21 @@ package ArrayPath
     end for;
   end TableSegments;
 
+  model TableStep "a time table of one row from t = 1 (MSL CombiTimeTable with its time events, ModelicaTest CombiTimeTable Test10) against a step at 1: err, the integral of their difference squared, stays 0"
+    parameter TimeTable tableID = TimeTable("NoName", "NoName", {{1.0, 1.0}}, 1.0, {2}, 1, 2, 1.0, 1, false, ",", 0);
+    discrete Real nextTimeEvent(start = 0, fixed = true);
+    Real y;
+    Real s;
+    Real err(start = 0, fixed = true);
+  equation
+    when {time >= pre(nextTimeEvent), initial()} then
+      nextTimeEvent = timeTableNextEvent(tableID, time);
+    end when;
+    y = timeTableValue(tableID, 1, time, nextTimeEvent, pre(nextTimeEvent));
+    s = if time < 1 then 0 else 1;
+    der(err) = (y - s)^2;
+  end TableStep;
+
   model DelayedMovingAverage "a moving average by delay() over a window shorter than the solver's steps (Buildings CDL MovingAverage, delta = 300 s over a day): mu = t^3 / 3, y = (mu - delay(mu, 0.1)) / 0.1 = (t^3 - (t - 0.1)^3) / 0.3; y = 99.003 at 10"
     parameter Real delta = 0.1;
     Real mu(start = 0, fixed = true);
