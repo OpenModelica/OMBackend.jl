@@ -1090,17 +1090,20 @@ function _continuousWhenCondition(cond::SC.Exp, simCode::SC.SIM_CODE, callbacks:
     :(!isempty(xs) && all(isnothing, indices) && all(isnothing, indexin(xs, params))) :
     :(!isempty(xs) && all(isnothing, indices))
   quote
-    let _condCache = Ref{Any}(nothing)
+    let _condCache = Ref{Any}(nothing), _condUnmapped = Ref{Bool}(false)
       global $(Symbol("condition$(callbacks)"))
       $(Symbol("condition$(callbacks)")) = (x, t, integrator) -> begin
         local lookuptableStates
         local lookuptableParams
+        #= no state or parameter mapping, found at the first evaluation (it does not change in a run) =#
+        _condUnmapped[] && return 1.0
         if _condCache[] === nothing
           local xs = $(xs)
           local indices = indexin(xs, OMBackend.CodeGeneration.getStatesAsSymbols(integrator.f))
           local params = OMBackend.CodeGeneration.getParametersAsSymbols(integrator.f)
           if $(unresolved)
             OMBackend.CodeGeneration.whenTrace($("[CB-CC$(callbacks) cond] no trigger (no state/param mapping)"), t, xs)
+            _condUnmapped[] = true
             return 1.0
           end
           lookuptableStates = isempty(xs) ? Dict{Symbol, Union{Nothing, Int}}() : Dict(xs .=> indices)
@@ -1488,11 +1491,13 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
     local $(_WHEN_CONDITION_STATES) = x
     local lookuptableStates
     local lookuptableParams
+    _condUnmapped[] && return false
     if _condCache[] === nothing
       local xs = $(Symbol[Symbol(c) for c in condCrefs])
       local indices = indexin(xs, OMBackend.CodeGeneration.getStatesAsSymbols(integrator.f))
       if !isempty(xs) && all(isnothing, indices)
         OMBackend.CodeGeneration.whenTrace($("[CB-DC$(callbacks) cond] false (no state mapping)"), t, xs)
+        _condUnmapped[] = true
         return false
       end
       lookuptableStates = Dict{Symbol, Union{Nothing, Int}}((xs) .=> indices)
@@ -1532,6 +1537,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
     $(ewDecl)
     #= Typed caches: the condition runs after every step. =#
     let _condCache = Ref{Union{Nothing, Tuple{Dict{Symbol, Union{Nothing, Int}}, Dict{Symbol, Int}}}}(nothing),
+        _condUnmapped = Ref{Bool}(false),     # no state mapping, found at the first evaluation (fixed in a run)
         _affCache = Ref{Union{Nothing, Tuple{Dict{Symbol, Int}, Dict{Symbol, Int}}}}(nothing),
         _changeCache = Ref{Union{Nothing, Dict{Symbol, Any}}}(nothing),
         _latch = Ref{Bool}(false),     # the edge latch
