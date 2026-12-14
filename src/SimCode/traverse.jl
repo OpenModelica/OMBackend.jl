@@ -393,9 +393,7 @@ crefName(c::SimCref)::String = isempty(c.subs) ? String(c.sym) : string(c.sym, j
 "The name of the element `index` of the array reference `c` (`crefName` of `elementRead`), without making its reference."
 crefName(c::SimCref, index::Vector{Int})::String = string(crefName(c), join(("[$(i)]" for i in index)))
 
-#= ==================================================================================== =#
-#= Traversals with an accumulator (the passes')                                         =#
-#= ==================================================================================== =#
+#= Traversals with an accumulator (the passes') =#
 
 """
     traverseExpTopDown(e, visitor, arg)

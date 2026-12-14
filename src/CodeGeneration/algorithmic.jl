@@ -126,9 +126,7 @@ function _algAssignment(lhsExp::SC.Exp, rhs::Expr)
   end
 end
 
-#= ==================================================================================== =#
-#= Function variables                                                                   =#
-#= ==================================================================================== =#
+#= Function variables =#
 
 "A function variable as a Julia name."
 _varSymbol(v::SC.FunctionVariable)::Symbol = Symbol(v.name)
@@ -510,9 +508,7 @@ _declarations(outputs::Vector{SC.FunctionVariable}, locals::Vector{SC.FunctionVa
   Expr[d for (v, isOutput) in _declarationOrder(outputs, locals)
        for d in (isOutput ? generateOutputDefaults([v]) : generateLocals([v]))]
 
-#= ==================================================================================== =#
-#= Functions                                                                            =#
-#= ==================================================================================== =#
+#= Functions =#
 
 """
   Generates algorithmic Modelica Code.
@@ -984,9 +980,7 @@ function _externalCall(callExpr::Expr)::Expr
   return Expr(:call, f, _externalPtrArgs(args)...)
 end
 
-#= ==================================================================================== =#
-#= Statements                                                                           =#
-#= ==================================================================================== =#
+#= Statements =#
 
 function generateStatements(statements::Vector{SC.Statement})::Vector{Expr}
   return Expr[generateStatement(s) for s in statements]
@@ -1398,9 +1392,7 @@ function generateStatement(stmt::SC.ASSERT)::Expr
   end
 end
 
-#= ==================================================================================== =#
-#= Expressions                                                                          =#
-#= ==================================================================================== =#
+#= Expressions =#
 
 """
     expToJuliaExpAlg(exp)

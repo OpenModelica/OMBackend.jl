@@ -147,9 +147,7 @@ fieldOf(ref::Union{Nothing, IR.ComponentRef}, f::String)::Union{Nothing, IR.Comp
 elementOf(ref::Union{Nothing, IR.ComponentRef}, ix::Vector{Int})::Union{Nothing, IR.ComponentRef} =
   ref === nothing ? nothing : IR.elementCref(ref, ix)
 
-#= ==================================================================================== =#
-#= Expressions                                                                          =#
-#= ==================================================================================== =#
+#= Expressions =#
 
 const UNARY_BUILTINS = Dict{Symbol, Function}(
   :exp => exp, :log => log, :log10 => log10, :sqrt => sqrt, :sin => sin, :cos => cos, :tan => tan, :asin => asin,
@@ -335,9 +333,7 @@ function recordFieldValues!(out::Vector{Any}, ref::Union{Nothing, IR.ComponentRe
   return out
 end
 
-#= ==================================================================================== =#
-#= Functions and statements                                                             =#
-#= ==================================================================================== =#
+#= Functions and statements =#
 
 """
     functionValues(f, args, ctx)
@@ -546,9 +542,7 @@ function interpretStatements!(body::Vector{Statement}, env::Env, ctx::Interpreta
   return nothing
 end
 
-#= ==================================================================================== =#
-#= The pass                                                                             =#
-#= ==================================================================================== =#
+#= The pass =#
 
 "The literal of a constant output of type `t`; `nothing` for another value."
 function outputLiteral(v, t::SType)::Union{Nothing, Exp}
@@ -645,9 +639,7 @@ function evaluateConstantFunctionOutputs(simCode::SIM_CODE)::SIM_CODE
   return propagateConstants(update(simCode; residualEquations = residuals, ifEquations))
 end
 
-#= ==================================================================================== =#
-#= Values at the start of the build                                                     =#
-#= ==================================================================================== =#
+#= Values at the start of the build =#
 
 """
 The start time the code is generated for: what reads `time` before the simulation (a

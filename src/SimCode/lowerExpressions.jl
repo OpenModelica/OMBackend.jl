@@ -35,9 +35,7 @@
 
 #= The lowering of OMJLIR's names, types and expressions to SimCode's. =#
 
-#= ==================================================================================== =#
-#= Names                                                                                =#
-#= ==================================================================================== =#
+#= Names =#
 
 """
     Names
@@ -87,9 +85,7 @@ codeName(name::Symbol)::Symbol = Symbol(replace(String(name), '.' => '_'))
 enumLiteralName(ty::IR.T_ENUMERATION, literal::Symbol)::Symbol =
   Symbol(last(split(String(ty.name), '.')), ".", literal)
 
-#= ==================================================================================== =#
-#= Types                                                                                =#
-#= ==================================================================================== =#
+#= Types =#
 
 "The SimCode type of an OMJLIR type: an array's dimensions of unknown or non-Integer size are -1."
 simType(::IR.T_REAL)::SType = TYPE_REAL()
@@ -107,9 +103,7 @@ simType(t::IR.T_FUNCTION)::SType = TYPE_FUNCTION(SType[simType(x) for x in t.inp
 simType(::IR.T_NORETCALL)::SType = TYPE_NORETCALL()
 simType(::Union{IR.T_CLOCK, IR.T_UNKNOWN})::SType = TYPE_UNKNOWN()
 
-#= ==================================================================================== =#
-#= Operators                                                                            =#
-#= ==================================================================================== =#
+#= Operators =#
 
 const OPERATORS = Dict{IR.Op, OpKind}(
   IR.ADD => OP_ADD, IR.SUB => OP_SUB, IR.MUL => OP_MUL, IR.DIV => OP_DIV, IR.POW => OP_POW,
@@ -137,9 +131,7 @@ function simOp(op::IR.Op, ty::IR.ModelicaType)::OpKind
   return ty isa IR.T_ARRAY ? get(ELEMENTWISE, k, k) : k
 end
 
-#= ==================================================================================== =#
-#= Expressions                                                                          =#
-#= ==================================================================================== =#
+#= Expressions =#
 
 """
     simExp(names, e)
@@ -215,9 +207,7 @@ callKind(a::IR.CallAttributes)::CallKind = a.builtin ? CALL_BUILTIN : a.impure ?
 subscriptExp(names::Names, s::Union{IR.INDEX, IR.SLICE})::Exp = simExp(names, s.exp)
 subscriptExp(::Names, ::IR.WHOLE)::Exp = WHOLE_DIMENSION()
 
-#= ==================================================================================== =#
-#= References                                                                           =#
-#= ==================================================================================== =#
+#= References =#
 
 """
     simCrefExp(names, cref, ty)

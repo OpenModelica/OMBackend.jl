@@ -36,9 +36,7 @@
 #= Discrete-time equations as when-equations (the previous backend's discreteSynthesis.jl):
    a discrete variable changes only at events (MLS 8.6). =#
 
-#= ==================================================================================== =#
-#= Booleans for the relations of compound when-conditions                              =#
-#= ==================================================================================== =#
+#= Booleans for the relations of compound when-conditions =#
 
 """
     booleanizeWhenConditions!(model)
@@ -135,9 +133,7 @@ isTriggerAtom(e::IR.Expression)::Bool =
 callsAnyOf(@nospecialize(e::IR.Expression), names::Tuple{Vararg{Symbol}})::Bool =
   IR.anyExp(x -> x isa IR.CALL && x.name in names, e)
 
-#= ==================================================================================== =#
-#= Discrete equations as when-clusters                                                  =#
-#= ==================================================================================== =#
+#= Discrete equations as when-clusters =#
 
 """
     Candidate(name, lhs, rhs, source, equation)
@@ -732,9 +728,7 @@ function liftDiscreteEquations(equations::Vector{IR.Equation}, known::Set{Symbol
   return (out, lifted)
 end
 
-#= ==================================================================================== =#
-#= Event functions as discrete variables (the scalar code's)                            =#
-#= ==================================================================================== =#
+#= Event functions as discrete variables (the scalar code's) =#
 
 """
     liftEventFunctions!(model)

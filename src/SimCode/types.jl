@@ -37,9 +37,7 @@
    structural kinds, der/pre as calls, records, clocks, the frontend's names) is resolved
    by the lowering from OMJLIR (`fromOMJLIR`, lowerModel.jl), so the code generators read only these. =#
 
-#= ==================================================================================== =#
-#= Values                                                                               =#
-#= ==================================================================================== =#
+#= Values =#
 
 """
 Root of SimCode's immutable values that compare structurally (`==`, `hash`): types,
@@ -68,9 +66,7 @@ Base.isequal(::Node, ::Node)::Bool = false
   return IR.fieldHashing(T, IR.fieldHash)
 end
 
-#= ==================================================================================== =#
-#= Sources                                                                              =#
-#= ==================================================================================== =#
+#= Sources =#
 
 """
     Source(file, line)
@@ -85,9 +81,7 @@ end
 
 const NO_SOURCE = Source("", 0)
 
-#= ==================================================================================== =#
-#= Types                                                                                =#
-#= ==================================================================================== =#
+#= Types =#
 
 """
     SType
@@ -146,9 +140,7 @@ struct TYPE_FUNCTION <: SType
   outputs::Vector{SType}
 end
 
-#= ==================================================================================== =#
-#= Component references                                                                 =#
-#= ==================================================================================== =#
+#= Component references =#
 
 """
     SimCref(sym, subs, ref)
@@ -178,9 +170,7 @@ Base.:(==)(a::SimCref, b::SimCref)::Bool = a.sym === b.sym && a.subs == b.subs
 Base.isequal(a::SimCref, b::SimCref)::Bool = a == b
 Base.hash(c::SimCref, h::UInt)::UInt = hash(c.subs, hash(c.sym, h))
 
-#= ==================================================================================== =#
-#= Expressions                                                                          =#
-#= ==================================================================================== =#
+#= Expressions =#
 
 """
     OpKind
@@ -425,9 +415,7 @@ struct PARTEVALFUNCTION <: Exp
   ty::TYPE_FUNCTION
 end
 
-#= ==================================================================================== =#
-#= Statements                                                                           =#
-#= ==================================================================================== =#
+#= Statements =#
 
 """
 A statement of an algorithm, a function body, a when-equation's body or an initial
@@ -539,9 +527,7 @@ struct TRANSITION <: Statement
   to::String
 end
 
-#= ==================================================================================== =#
-#= Equations                                                                            =#
-#= ==================================================================================== =#
+#= Equations =#
 
 """
     EQ_ATTR(differentiated, alsoInitial, everyEvent = false)
@@ -671,9 +657,7 @@ struct ASSERT_EQUATION <: Equation
   source::Source
 end
 
-#= ==================================================================================== =#
-#= Variables                                                                            =#
-#= ==================================================================================== =#
+#= Variables =#
 
 "The category of a simulation variable."
 abstract type SimVarType <: Node end
@@ -784,9 +768,7 @@ end
 SIMVAR(name::String, index::Union{Nothing, Int}, varKind::SimVarType, attributes::SimVarAttributes, elementType::SType) =
   SIMVAR(name, index, varKind, attributes, elementType, Int[], nothing, nothing, nothing)
 
-#= ==================================================================================== =#
-#= Functions and initial algorithms                                                     =#
-#= ==================================================================================== =#
+#= Functions and initial algorithms =#
 
 """
     FunctionVariable(name, ty, dimensions, default, fieldDefaults, cref)
@@ -902,9 +884,7 @@ struct INITIAL_ALGORITHM
   section::Bool
 end
 
-#= ==================================================================================== =#
-#= If-equations, structural transitions, the simulation code                            =#
-#= ==================================================================================== =#
+#= If-equations, structural transitions, the simulation code =#
 
 "Control-flow constructs of the simulation code."
 abstract type Construct end

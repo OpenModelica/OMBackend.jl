@@ -115,9 +115,7 @@ function cleanupTrivialResidualEquations(simCode::SIM_CODE; sourcePass::Abstract
   return update(simCode; residualEquations = residuals, initialEquations = initials, ifEquations = ifs)
 end
 
-#= ==================================================================================== =#
-#= Constant conditions                                                                  =#
-#= ==================================================================================== =#
+#= Constant conditions =#
 
 resolvedResidual(eq::RESIDUAL_EQUATION, simCode::SIM_CODE)::RESIDUAL_EQUATION =
   (local e = resolveConstantIfExp(eq.exp, simCode); e === eq.exp ? eq : RESIDUAL_EQUATION(e, eq.source, eq.attr))
@@ -245,9 +243,7 @@ function releasedIrreducibles(simCode::SIM_CODE, resolved::Vector{IF_EQUATION}, 
   return filter(!released, simCode.irreducibleVariables)
 end
 
-#= ==================================================================================== =#
-#= Redundant equations                                                                  =#
-#= ==================================================================================== =#
+#= Redundant equations =#
 
 """
     residualUnknownCount(ht)
@@ -298,9 +294,7 @@ function removeRedundantEquations(simCode::SIM_CODE)::SIM_CODE
   return update(simCode; residualEquations = RESIDUAL_EQUATION[r for (i, r) in enumerate(res) if !(i in removed)])
 end
 
-#= ==================================================================================== =#
-#= semiLinear                                                                           =#
-#= ==================================================================================== =#
+#= semiLinear =#
 
 """
     simplifySemiLinear(simCode)

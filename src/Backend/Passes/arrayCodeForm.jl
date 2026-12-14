@@ -88,9 +88,7 @@ function sampledReadsAsPre!(model::IR.Model)::IR.Model
   return model
 end
 
-#= ==================================================================================== =#
-#= When-assigned variables                                                              =#
-#= ==================================================================================== =#
+#= When-assigned variables =#
 
 """
     whenAssignedDiscrete!(model) -> Model
@@ -139,9 +137,7 @@ function whenStatementTargets!(out::Set{Symbol}, st::IR.Statement, variables::IR
   return nothing
 end
 
-#= ==================================================================================== =#
-#= Clusters evaluated at every pass                                                     =#
-#= ==================================================================================== =#
+#= Clusters evaluated at every pass =#
 
 """
     everyPassClusters!(model) -> Model
@@ -198,9 +194,7 @@ function withoutInitialArms(eq::IR.Equation, targets::Set{Symbol})::Union{Nothin
                           eq.attributes)
 end
 
-#= ==================================================================================== =#
-#= Derivative variables only their definitions read                                     =#
-#= ==================================================================================== =#
+#= Derivative variables only their definitions read =#
 
 """
     dropUnreadDerivatives!(model) -> Model
@@ -273,9 +267,7 @@ function withoutDefinitions(eq::IR.Equation, unread::Set{Symbol})::Union{Nothing
   return (c.name in unread || (IR.hasSubscripts(c) && unsubscriptedName(c) in unread)) ? nothing : eq
 end
 
-#= ==================================================================================== =#
-#= Inlining after index reduction                                                      =#
-#= ==================================================================================== =#
+#= Inlining after index reduction =#
 
 """
     inlineAfterIndexReduction!(model) -> Model
@@ -347,9 +339,7 @@ function inlinedEquation(eq::IR.Equation, functions::Dict{Symbol, IR.ModelicaFun
   return eq
 end
 
-#= ==================================================================================== =#
-#= For-equations over elements                                                          =#
-#= ==================================================================================== =#
+#= For-equations over elements =#
 
 """
     rollLeftArrayEquations!(model) -> Model
@@ -511,9 +501,7 @@ end
 withIterator(eq::IR.Equation, values::Dict{Symbol, Int})::IR.Equation =
   IR.mapEquation!((x::IR.Expression) -> IndexReduction.withIterators(x, values), IR.copyEquation(eq))
 
-#= ==================================================================================== =#
-#= The element form                                                                     =#
-#= ==================================================================================== =#
+#= The element form =#
 
 "The most terms the element form writes out (a reduction's, an array argument's elements): the array code's limit."
 const MAX_ELEMENT_TERMS = 1000

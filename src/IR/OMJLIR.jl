@@ -75,9 +75,7 @@ import ..Traversal: traverseFields, traverseElements
 export Node, Expression, ModelicaType, Subscript, Dimension, ComponentRef, ClockKind
 export Equation, Statement, Variable, VariableKind, VariableSet, ModelicaFunction, Partition, Model
 
-#= ==================================================================================== =#
-#= Abstract types: declared first, the concrete types refer to each other.              =#
-#= ==================================================================================== =#
+#= Abstract types: declared first, the concrete types refer to each other. =#
 
 "Root of the immutable IR values that compare structurally (`==`, `hash`)."
 abstract type Node end
@@ -173,9 +171,7 @@ changed with it). Unrolled per type (`fieldHashing`).
   return fieldHashing(T, fieldHash)
 end
 
-#= ==================================================================================== =#
-#= Source locations                                                                     =#
-#= ==================================================================================== =#
+#= Source locations =#
 
 """
     Source(file, line, column)
@@ -192,9 +188,7 @@ end
 "The source of what the backend creates."
 const NO_SOURCE = Source("", 0, 0)
 
-#= ==================================================================================== =#
-#= Types                                                                                =#
-#= ==================================================================================== =#
+#= Types =#
 
 "`Integer`."
 struct T_INTEGER <: ModelicaType end
@@ -360,9 +354,7 @@ end
 "A dimension of unknown size (`:`)."
 struct DIM_UNKNOWN <: Dimension end
 
-#= ==================================================================================== =#
-#= Component references and subscripts                                                  =#
-#= ==================================================================================== =#
+#= Component references and subscripts =#
 
 """
     CrefPart(name, subscripts, ty)
@@ -477,9 +469,7 @@ end
 "The whole dimension: `x[:]`."
 struct WHOLE <: Subscript end
 
-#= ==================================================================================== =#
-#= Expressions                                                                          =#
-#= ==================================================================================== =#
+#= Expressions =#
 
 """
 Arithmetic, logical and relational operators (NF's Operator.Op); the `_EW` ones are
@@ -756,9 +746,7 @@ struct SOLVER_CLOCK <: ClockKind
   solverMethod::Expression
 end
 
-#= ==================================================================================== =#
-#= Statements: algorithms, function bodies and the bodies of when-equations             =#
-#= ==================================================================================== =#
+#= Statements: algorithms, function bodies and the bodies of when-equations =#
 
 "`lhs := rhs`; `lhs` a component reference, a subscripted one or a `TUPLE` of them."
 struct ASSIGNMENT <: Statement
@@ -885,9 +873,7 @@ struct TRANSITION <: Statement
   to::String
 end
 
-#= ==================================================================================== =#
-#= Equations                                                                            =#
-#= ==================================================================================== =#
+#= Equations =#
 
 """
 When an equation is evaluated (NB's EquationKind): in the continuous-time system
@@ -1011,9 +997,7 @@ mutable struct ASSERT_EQUATION <: Equation
   source::Source
 end
 
-#= ==================================================================================== =#
-#= Variables                                                                            =#
-#= ==================================================================================== =#
+#= Variables =#
 
 "`StateSelect` (MLS 4.8.8.1)."
 @enum StateSelect NEVER AVOID DEFAULT PREFER ALWAYS
@@ -1255,9 +1239,7 @@ isDerivativeCref(c::ComponentRef)::Bool = c.parts[1].ty isa Union{T_DER, T_STATE
 "The reference a derivative's reference is of (`x` of `\$DER.x`, `\$DER.x` of `\$DER.\$DER.x`); `nothing` for another."
 operand(c::ComponentRef)::Union{Nothing, ComponentRef} = isDerivativeCref(c) ? ComponentRef(c.parts[2:end]) : nothing
 
-#= ==================================================================================== =#
-#= References built from references                                                     =#
-#= ==================================================================================== =#
+#= References built from references =#
 
 "The operator part `op` (`\$DER`, `\$STATEDER`) before the parts of `c`."
 withOperator(op::CrefPart, c::ComponentRef)::ComponentRef = ComponentRef(CrefPart[op; c.parts])
@@ -1421,9 +1403,7 @@ function derivativeOf(set::VariableSet, state::Symbol)::Union{Nothing, Variable}
   return set[k.derivative]
 end
 
-#= ==================================================================================== =#
-#= Functions                                                                            =#
-#= ==================================================================================== =#
+#= Functions =#
 
 """
     ExternalDeclaration(name, language, arguments, output, annotation)
@@ -1530,9 +1510,7 @@ ModelicaFunction(name::Symbol, inputs::Vector{FunctionVariable}, outputs::Vector
                  derivatives::Vector{FunctionDerivative}, impure::Bool, inline::Bool, source::Source) =
   ModelicaFunction(name, inputs, outputs, locals, body, external, derivatives, impure, inline, source, FunctionInverse[])
 
-#= ==================================================================================== =#
-#= Partitions and the model                                                             =#
-#= ==================================================================================== =#
+#= Partitions and the model =#
 
 "Evaluated in continuous time and at events."
 struct CONTINUOUS_PARTITION <: Association end
@@ -1668,9 +1646,7 @@ struct Model
   frontendModel::Any
 end
 
-#= ==================================================================================== =#
-#= Types of expressions                                                                 =#
-#= ==================================================================================== =#
+#= Types of expressions =#
 
 "The type of `e`."
 function typeOf(@nospecialize(e::Expression))::ModelicaType
@@ -1723,9 +1699,7 @@ dimensions(::ModelicaType)::Vector{Dimension} = Dimension[]
 
 isArray(ty::ModelicaType)::Bool = ty isa T_ARRAY
 
-#= ==================================================================================== =#
-#= Shapes: values up to the names of their references                                   =#
-#= ==================================================================================== =#
+#= Shapes: values up to the names of their references =#
 
 #= Two expressions have the same shape where one is the other with its references renamed one to one: the same
    nodes, operators, literals, called functions and types, and the same references equal to each other (`x - x` and
@@ -1926,9 +1900,7 @@ function sameShapeField(a::Vector{<:Node}, b::Vector{<:Node}, namesA::Vector{Sym
 end
 sameShapeField(a::Any, b::Any, ::Vector{Symbol}, ::Vector{Symbol})::Bool = isequal(a, b)
 
-#= ==================================================================================== =#
-#= Traversal                                                                            =#
-#= ==================================================================================== =#
+#= Traversal =#
 
 #= By `Traversal` (Traversal.jl): what a node's field holds is declared here, per type; every
    traversal follows from it. =#
@@ -2277,9 +2249,7 @@ end
 isBuiltinCall(e::Expression, name::Symbol)::Bool =
   e isa CALL && e.name === name && e.attributes.builtin
 
-#= ==================================================================================== =#
-#= Printing, in Modelica syntax                                                         =#
-#= ==================================================================================== =#
+#= Printing, in Modelica syntax =#
 
 "`x` in Modelica syntax."
 toString(x::Union{Node, Variable, Equation, EquationBranch, EquationAttributes, Partition})::String = sprint(_print, x)
@@ -2756,9 +2726,7 @@ end
 
 dump(model::Model)::String = sprint(dump, model)
 
-#= ==================================================================================== =#
-#= Forms: values alike as written                                                       =#
-#= ==================================================================================== =#
+#= Forms: values alike as written =#
 
 """
     sameForm(a, b) -> Bool

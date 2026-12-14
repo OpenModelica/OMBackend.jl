@@ -54,9 +54,7 @@ import OMRuntimeExternalC
 
 const SC = SimCode
 
-#= ==================================================================================== =#
-#= Zero-crossing functions                                                              =#
-#= ==================================================================================== =#
+#= Zero-crossing functions =#
 
 realBinary(a::SC.Exp, op::SC.OpKind, b::SC.Exp)::SC.Exp = SC.BINARY(a, op, b)
 realCall(name::Symbol, args::SC.Exp...)::SC.Exp = SC.CALL(name, SC.Exp[args...], SC.TYPE_REAL(), SC.CALL_BUILTIN)
@@ -142,9 +140,7 @@ function transformToZeroCrossingCondition(cond::SC.Exp)::SC.Exp
   return cond
 end
 
-#= ==================================================================================== =#
-#= Operators                                                                            =#
-#= ==================================================================================== =#
+#= Operators =#
 
 """
     opKindToJuliaOperator(k)
@@ -779,10 +775,8 @@ function _replaceHvcats(expr, replacements::Dict{HvcatKey, Symbol})
   return expr
 end
 
-#= ===================================================================
-   Utilities migrated out of mtkCodeGeneration.jl. These are pure
-   predicates / collectors / Expr transforms — no MTK-specific codegen.
-   =================================================================== =#
+#= Utilities migrated out of mtkCodeGeneration.jl. These are pure
+   predicates / collectors / Expr transforms — no MTK-specific codegen. =#
 
 _isCodegenNameChar(c::Char)::Bool =
   isletter(c) || isdigit(c) || c == '_' || c == 'ˍ' || c == '[' || c == ']' || c == '"'
@@ -860,9 +854,7 @@ end
 
 _isLiteralBind(exp::SC.Exp)::Bool = exp isa SC.ScalarLiteral
 
-#= ==================================================================================== =#
-#= The functions the model calls                                                        =#
-#= ==================================================================================== =#
+#= The functions the model calls =#
 
 "The names of the functions an expression (an equation's, a statement's) calls, built-ins too."
 function collectCalledFunctionNames!(names::OrderedSet{String}, e::SC.Exp)::OrderedSet{String}

@@ -165,9 +165,7 @@ function essentialEquations(simCode::SIM_CODE, matchOrder::Vector{Int}, nameOf::
   return essential
 end
 
-#= ==================================================================================== =#
-#= Linearity in a variable                                                              =#
-#= ==================================================================================== =#
+#= Linearity in a variable =#
 
 "The name of a variable reference, or of an element by literal subscripts; `nothing` for another expression."
 scalarReferenceName(e::EXP_CREF)::Union{Nothing, String} = crefName(e.cref)
@@ -212,9 +210,7 @@ end
 "Whether `name` appears in the residual `e`, affinely: the observed equation solves it linearly (Symbolics.symbolic_linear_solve)."
 isLinearlySolvableFor(e::Exp, name::String)::Bool = occursLinearly(e, name) == (true, true)
 
-#= ==================================================================================== =#
-#= The pass                                                                             =#
-#= ==================================================================================== =#
+#= The pass =#
 
 
 """

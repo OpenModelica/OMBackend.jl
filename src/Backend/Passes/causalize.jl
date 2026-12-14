@@ -44,9 +44,7 @@
    They reach an equation's expressions, those of a when-equation's statements included, and
    not the statements of an algorithm section: its code generation takes them as written. =#
 
-#= ==================================================================================== =#
-#= The expressions of an equation                                                       =#
-#= ==================================================================================== =#
+#= The expressions of an equation =#
 
 """
     mapRoots!(g, eq)
@@ -110,9 +108,7 @@ mapRoots(::G, s::Union{IR.RETURN, IR.BREAK, IR.AGENTIC_RECOMPILATION, IR.TRANSIT
 partitionsWithVariables(model::IR.Model) =
   Iterators.flatten((((model.variables, p) for p in model.continuous), ((m.variables, m.system) for m in model.modes)))
 
-#= ==================================================================================== =#
-#= Integer and enumeration variables bound to literals                                  =#
-#= ==================================================================================== =#
+#= Integer and enumeration variables bound to literals =#
 
 """
     resolveIntegerVariables!(model)
@@ -223,9 +219,7 @@ function addAssignedNames!(names::Set{Symbol}, body::Vector{IR.Statement}, candi
   return nothing
 end
 
-#= ==================================================================================== =#
-#= Subscripts of der()                                                                  =#
-#= ==================================================================================== =#
+#= Subscripts of der() =#
 
 """
     moveSubscriptsIntoDer!(model)
@@ -263,9 +257,7 @@ function elementOfArrayValue(e::IR.SUBSCRIPTED)::IR.Expression
   return e.exp.elements[k]
 end
 
-#= ==================================================================================== =#
-#= Higher derivatives                                                                   =#
-#= ==================================================================================== =#
+#= Higher derivatives =#
 
 """
     lowerHigherOrderDerivatives!(model)
@@ -321,9 +313,7 @@ function derivativeVariable(d::IR.CALL, attributes::IR.CallAttributes, variables
   return aux
 end
 
-#= ==================================================================================== =#
-#= Run-time indices, binding references                                                 =#
-#= ==================================================================================== =#
+#= Run-time indices, binding references =#
 
 """
     chooseRuntimeIndices!(model)
@@ -433,9 +423,7 @@ function resolveBindingReferences!(variables::IR.VariableSet)::Nothing
   return nothing
 end
 
-#= ==================================================================================== =#
-#= If-expressions                                                                       =#
-#= ==================================================================================== =#
+#= If-expressions =#
 
 """
     liftIfExpressions!(model)
@@ -630,9 +618,7 @@ isRecordValued(e::IR.Expression)::Bool =
   e isa IR.IF_EXPRESSION ? isRecordValued(e.thenExp) || isRecordValued(e.elseExp) :
   e isa Union{IR.CREF, IR.CALL, IR.RECORD} && IR.typeOf(e) isa IR.T_RECORD
 
-#= ==================================================================================== =#
-#= Record field arrays                                                                  =#
-#= ==================================================================================== =#
+#= Record field arrays =#
 
 """
     expandRecordFieldArrays!(model)
@@ -776,9 +762,7 @@ function bindingElement(b::IR.Expression, index::Vector{Int})::Union{Nothing, IR
   return IR.SUBSCRIPTED(b, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index], IR.elementType(IR.typeOf(b)))
 end
 
-#= ==================================================================================== =#
-#= Record and array equations                                                           =#
-#= ==================================================================================== =#
+#= Record and array equations =#
 
 """
     expandEquations!(model)
@@ -945,9 +929,7 @@ function elementTypeOf(ty::IR.ModelicaType, n::Int)::IR.ModelicaType
   return IR.T_ARRAY(ty.elementType, ty.dimensions[n+1:end])
 end
 
-#= ==================================================================================== =#
-#= Reductions                                                                           =#
-#= ==================================================================================== =#
+#= Reductions =#
 
 """
     unrollConstantReductions!(model)

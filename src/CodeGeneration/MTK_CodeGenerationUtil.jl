@@ -62,9 +62,7 @@ import OMRuntimeExternalC
 
 const SC = SimCode
 
-#= ==================================================================================== =#
-#= Conditions                                                                           =#
-#= ==================================================================================== =#
+#= Conditions =#
 
 """
     expToJuliaBoolMTK(cond, simCode; cachedChange = false)
@@ -267,9 +265,7 @@ function _literalConditionExpr(cond::SC.Exp, simCode::SC.SIM_CODE, obsKws::Vecto
   return nothing
 end
 
-#= ==================================================================================== =#
-#= State of the lowering                                                                =#
-#= ==================================================================================== =#
+#= State of the lowering =#
 
 #= The spatialDistribution() calls of the model being generated (spatialDistributions.jl), as (key, arguments): its
    arguments as scalar Julia expressions (in0, in1, x, positiveVelocity as 1.0 or 0.0, the initial points, the
@@ -378,9 +374,7 @@ or nothing.
 """
 _whenBodyCall(call::SC.Exp)::Union{Nothing, Symbol} = call isa SC.CALL ? get(WHEN_BODY_CALLS[], call, nothing) : nothing
 
-#= ==================================================================================== =#
-#= Expressions                                                                          =#
-#= ==================================================================================== =#
+#= Expressions =#
 
 """
     expToJuliaExpMTK(e, simCode)
@@ -767,9 +761,7 @@ end
 
 expToJuliaExpMTK(e::SC.Exp, ::SC.SIM_CODE)::Expr = OMBackend.unsupported("expression", e)
 
-#= ==================================================================================== =#
-#= References                                                                           =#
-#= ==================================================================================== =#
+#= References =#
 
 """
     _variableExpr(c, simCode)
@@ -1113,9 +1105,7 @@ function _knownValues(names::AbstractArray{String}, simCode::SC.SIM_CODE)::Union
   return table
 end
 
-#= ==================================================================================== =#
-#= Arrays                                                                               =#
-#= ==================================================================================== =#
+#= Arrays =#
 
 """
 An expression of literals only (no variable, no call).
@@ -1205,9 +1195,7 @@ call, not a `let` in the generated code: a scope per literal made the lowering o
 """
 stackRows(rows::AbstractVector) = ndims(first(rows)) >= 2 ? stack(rows; dims = 1) : Matrix(transpose(stack(rows)))
 
-#= ==================================================================================== =#
-#= Calls                                                                                =#
-#= ==================================================================================== =#
+#= Calls =#
 
 """
     _builtinCallMTK(e, simCode)
@@ -1448,9 +1436,7 @@ function getIdxForLookupMTK(crefAsStr::String, simCode::SC.SIM_CODE)
   return Expr(:call, getindex, :(integrator.p), Expr(:call, :getindex, :lookuptableParams, :(Symbol($(crefAsStr)))))
 end
 
-#= ==================================================================================== =#
-#= Values at the build                                                                  =#
-#= ==================================================================================== =#
+#= Values at the build =#
 
 """
     _evalInCodeGeneration(ex)
@@ -1641,9 +1627,7 @@ function _seedInitialAlgValues!(valMap::Dict{Symbol, Float64}, simCode::SC.SIM_C
   return valMap
 end
 
-#= ==================================================================================== =#
-#= The t0 value map                                                                     =#
-#= ==================================================================================== =#
+#= The t0 value map =#
 
 #= One-entry memo: the map is requested once per if-equation branch but only depends on the
    simCode object, and the forward-evaluation sweep is not free. Fields: (the simCode, valMap,
@@ -1919,9 +1903,7 @@ function _extractZeroCrossingLHS(expr::Expr)
   return expr
 end
 
-#= ==================================================================================== =#
-#= Tuple equations                                                                      =#
-#= ==================================================================================== =#
+#= Tuple equations =#
 
 """
     _tupleEquationTargets(lhs, rhs)
@@ -2457,9 +2439,7 @@ end
 _attributeNumber(e::Union{Nothing, SC.Exp}, simCode::SC.SIM_CODE)::Union{Float64, Nothing} =
   _isEvaluableConstant(e) ? _t0Number(() -> evalConstant(e, simCode)) : nothing
 
-#= ==================================================================================== =#
-#= If-equations                                                                         =#
-#= ==================================================================================== =#
+#= If-equations =#
 
 """
 True when every variable reference in `condition` is a DISCRETE simvar or a PARAMETER (no
@@ -2593,9 +2573,7 @@ function deCausalize(eq::SC.RESIDUAL_EQUATION, simCode::SC.SIM_CODE)::Tuple{Any,
   return (expToJuliaExpMTK(e.exp2, simCode), expToJuliaExpMTK(e.exp1, simCode))
 end
 
-#= ==================================================================================== =#
-#= Eager branches                                                                       =#
-#= ==================================================================================== =#
+#= Eager branches =#
 
 function _singleBlockPayload(@nospecialize(e))
   while e isa Expr && e.head === :block
@@ -2626,9 +2604,7 @@ function _guardNonIntegerPowerBasesForEagerBranch(@nospecialize(e))
   return Expr(e.head, args...)
 end
 
-#= ==================================================================================== =#
-#= The system                                                                           =#
-#= ==================================================================================== =#
+#= The system =#
 
 """
     performStructuralSimplify(; observedFilter = nothing, split = !DIRECT_RHS_GENERATION[], indexReduced = false,

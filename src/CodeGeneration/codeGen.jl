@@ -1619,9 +1619,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
   end
 end
 
-#= ==================================================================================== =#
-#= Expressions over the solver's arrays                                                 =#
-#= ==================================================================================== =#
+#= Expressions over the solver's arrays =#
 
 """
     expToJuliaExp(e, simCode; varPrefix = "x", varSuffix = "")

@@ -364,9 +364,7 @@ function getFixedStartConstraintsMTK(vars::Vector, simCode::SC.SIM_CODE)::Vector
   return result
 end
 
-#= ==================================================================================== =#
-#= Initial algorithms                                                                   =#
-#= ==================================================================================== =#
+#= Initial algorithms =#
 
 """
 The names an initial algorithm's statement assigns (`lhs`; a for loop's iterator too) and

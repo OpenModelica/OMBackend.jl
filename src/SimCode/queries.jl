@@ -293,9 +293,7 @@ end
 statementCrefNames!(names::OrderedSet{String}, s::Statement; dynamic::Union{Nothing, Set{Symbol}} = nothing)::OrderedSet{String} =
   statementCrefNames!(names, Statement[s]; dynamic)
 
-#= ==================================================================================== =#
-#= The types of expressions                                                             =#
-#= ==================================================================================== =#
+#= The types of expressions =#
 
 """
     typeOf(e)

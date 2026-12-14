@@ -160,9 +160,7 @@ function replacementCref(r::Replacement)::SimCref
   return r.ref.cref
 end
 
-#= ==================================================================================== =#
-#= Statements and equations                                                             =#
-#= ==================================================================================== =#
+#= Statements and equations =#
 
 """
     substitute(x, replacements)

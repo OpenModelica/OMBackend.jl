@@ -280,9 +280,7 @@ function realStartValues(variables::IR.VariableSet)::Dict{Symbol, IR.Expression}
   return out
 end
 
-#= ==================================================================================== =#
-#= The statements of a body as assignments                                              =#
-#= ==================================================================================== =#
+#= The statements of a body as assignments =#
 
 """
     temporary!(temps, key, ty) -> CREF
@@ -896,9 +894,7 @@ function tupleAssignElements(targets::Vector{IR.Expression}, rhs::IR.Expression)
   return vcat(plain, readBack)
 end
 
-#= ==================================================================================== =#
-#= When-equations from regular algorithm sections                                       =#
-#= ==================================================================================== =#
+#= When-equations from regular algorithm sections =#
 
 """
     liftAlgorithmWhens(algorithms, known)
@@ -1457,9 +1453,7 @@ function discreteInputs(ops::Vector{IR.Statement}, assigned::Set{Symbol})::Vecto
   return out
 end
 
-#= ==================================================================================== =#
-#= Residuals and asserts from regular algorithm sections                                =#
-#= ==================================================================================== =#
+#= Residuals and asserts from regular algorithm sections =#
 
 """
     residualsOfAlgorithms(algorithms, constrained, whenLifted, realStarts)

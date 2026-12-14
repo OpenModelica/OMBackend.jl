@@ -36,9 +36,7 @@
 
 #= MTK code generation: discrete affects and clusters, the event iteration, asserts, self-scheduling time whens, when statements. =#
 
-#= ==================================================================================== =#
-#= Equation-form affects                                                                =#
-#= ==================================================================================== =#
+#= Equation-form affects =#
 
 """
 An operand inside an event affect. `pre(x)` becomes `ModelingToolkit.Pre(x)`, the
@@ -262,9 +260,7 @@ function _isBoolDiscreteName(name::String, simCode::SC.SIM_CODE)::Bool
   return entry !== nothing && last(entry).elementType isa SC.TYPE_BOOL
 end
 
-#= ==================================================================================== =#
-#= Imperative affects                                                                   =#
-#= ==================================================================================== =#
+#= Imperative affects =#
 
 #= Names substituted statically inside an affect body (post-event branch values replacing
    stale observed reads). Default: no substitution. =#
@@ -608,9 +604,7 @@ function _imperativeClusterAffect(assigns::Vector{Tuple{Symbol, SC.Exp, Bool}}, 
   return :(ModelingToolkit.ImperativeAffect($(fn), $(mod); observed = $(obs), skip_checks = true))
 end
 
-#= ==================================================================================== =#
-#= Module-level declarations of the generated model                                    =#
-#= ==================================================================================== =#
+#= Module-level declarations of the generated model =#
 
 """
 A discrete's start attribute as a number: a literal, an enumeration literal (its index), or
@@ -919,9 +913,7 @@ function _gatherClusterAssigns(weq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE)::Uni
   return isempty(assigns) ? nothing : assigns
 end
 
-#= ==================================================================================== =#
-#= Self-scheduling time whens                                                           =#
-#= ==================================================================================== =#
+#= Self-scheduling time whens =#
 
 """
 The relations comparing `time` against a `pre()` value (a self-scheduling time event) of an
@@ -1122,9 +1114,7 @@ function relationRefreshEntries(relations::Vector)::Expr
   return :(Base.invokelatest(() -> Any[$(entries...)]))
 end
 
-#= ==================================================================================== =#
-#= Asserts                                                                              =#
-#= ==================================================================================== =#
+#= Asserts =#
 
 """
 One generated assert (`assertEntries`): its `ModelicaAssert` construction, whether it is time-varying, and its
@@ -1356,9 +1346,7 @@ _exprMentionsPrefix(@nospecialize(e), prefix::String) =
 
 _exprMentions(@nospecialize(e), s::Symbol) = e === s || (e isa Expr && any(a -> _exprMentions(a, s), e.args))
 
-#= ==================================================================================== =#
-#= Discrete clusters                                                                    =#
-#= ==================================================================================== =#
+#= Discrete clusters =#
 
 """
 Whether a relation has no continuous-time operand: only time, parameters, constants and
@@ -1725,9 +1713,7 @@ function createDiscreteBoolWhenEvents(simCode::SC.SIM_CODE)::Vector{Expr}
   return events
 end
 
-#= ==================================================================================== =#
-#= When statements                                                                      =#
-#= ==================================================================================== =#
+#= When statements =#
 
 """
 The target of field `f` of a record target of a tuple assignment: the field's variable

@@ -48,9 +48,7 @@ function fromOMJLIR(model::IR.Model)::SIM_CODE
   return lowerStructuralModes(model)
 end
 
-#= ==================================================================================== =#
-#= Structural modes                                                                     =#
-#= ==================================================================================== =#
+#= Structural modes =#
 
 """
     lowerStructuralModes(model)
@@ -99,9 +97,7 @@ function sharedModeVariables(model::IR.Model)::Vector{String}
   return vcat(common, String[inMode(v) for v in model.variables if v.kind isa Union{IR.StateOrAlgebraic, IR.DISCRETE}])
 end
 
-#= ==================================================================================== =#
-#= The system                                                                           =#
-#= ==================================================================================== =#
+#= The system =#
 
 """
     lowerSystem(model, variables, partition; name = model.name, functions)
@@ -253,9 +249,7 @@ function systemNames(vars::Vector{IR.Variable})::Names
   return names
 end
 
-#= ==================================================================================== =#
-#= Equations                                                                            =#
-#= ==================================================================================== =#
+#= Equations =#
 
 "The equations of a partition by what the simulation code makes of them."
 struct ClassifiedEquations
@@ -425,9 +419,7 @@ function splitTupleEquation(eq::EQUATION, ht::HT)::Union{Nothing, Vector{Equatio
   return eqs
 end
 
-#= ==================================================================================== =#
-#= Asserts                                                                              =#
-#= ==================================================================================== =#
+#= Asserts =#
 
 """
     lowerAsserts(names, ht, asserts, initialEquations)
@@ -572,9 +564,7 @@ function elementsBySubscript(e::ASUB, ht::OrderedDict{String, Tuple{Int, SIMVAR}
   return ASUB(ARRAY_EXP(TYPE_ARRAY(elementTy, Int[length(elements)]), true, elements), e.subs)
 end
 
-#= ==================================================================================== =#
-#= When-equations                                                                       =#
-#= ==================================================================================== =#
+#= When-equations =#
 
 """
     substituteSampleTriggers(whens, equations)
@@ -861,9 +851,7 @@ function lowerStructuralTransition(names::Names, w::IR.WHEN_EQUATION)::Structura
   return IMPLICIT_STRUCTURAL_TRANSITION(stmts, simSource(w.source), EQ_ATTR_DEFAULT)
 end
 
-#= ==================================================================================== =#
-#= Statements                                                                           =#
-#= ==================================================================================== =#
+#= Statements =#
 
 "The statements in the simulation code."
 simStatements(names::Names, body::Vector{IR.Statement})::Vector{Statement} = Statement[simStatement(names, s) for s in body]
