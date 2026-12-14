@@ -875,8 +875,27 @@ function constructorElement(e::IR.ARRAY_CONSTRUCTOR, k::Int)::Union{Nothing, IR.
   (values === nothing || !(1 <= k <= length(values))) && return nothing
   local body::IR.Expression = withIterator(e.body, e.iterators[end].name, values[k])
   length(e.iterators) == 1 && return body
-  length(e.ty.dimensions) == length(e.iterators) || return nothing
+  #= the iterators' dimensions, then the body's (`withBodyDimensions`) =#
+  length(e.ty.dimensions) >= length(e.iterators) || return nothing
   return IR.ARRAY_CONSTRUCTOR(body, e.iterators[1:end - 1], IR.T_ARRAY(e.ty.elementType, e.ty.dimensions[2:end]))
+end
+
+"""
+    withBodyDimensions(e) -> Expression
+
+`e` with each array constructor whose type has its iterators' dimensions only, its body an array, typed with the
+body's dimensions after them (MLS 10.4.1). omc types `array(array(m[\$m1].i[\$i1].xs for \$i1 in 1:2) for \$m1 in 1:3)`,
+`xs` a `Real[1]`, as `Real[3, 2]`: the start of `x[size(a, 1) - 1](start = x_start)` of MSL's TransferFunction in
+`transferFunction[na]` of PowerConverters' Filter in `filter[m]`. Its elements were taken as `{m[1].i[2].xs[1]}`, an
+array, and the start did not evaluate ("the start of filter.transferFunction.x does not evaluate").
+"""
+function withBodyDimensions(@nospecialize(e::IR.Expression))::IR.Expression
+  return IR.mapExp(e) do x
+    (x isa IR.ARRAY_CONSTRUCTOR && x.ty isa IR.T_ARRAY && length(x.ty.dimensions) == length(x.iterators)) || return x
+    local body::IR.ModelicaType = IR.typeOf(x.body)
+    body isa IR.T_ARRAY || return x
+    return IR.ARRAY_CONSTRUCTOR(x.body, x.iterators, IR.T_ARRAY(x.ty.elementType, vcat(x.ty.dimensions, body.dimensions)))
+  end
 end
 
 """
@@ -1347,7 +1366,8 @@ ones, a `NestedValue`; another scalar one an `EachValue` (read
 as written). A dimension of the value without a literal size (`fill(0.0, n)` typed `Real[n]`) is the variable's.
 NotHandled for an array value of other dimensions.
 """
-function elementValue(@nospecialize(a::IR.Expression), v::IR.Variable, E::Elements)::ElementValue
+function elementValue(@nospecialize(written::IR.Expression), v::IR.Variable, E::Elements)::ElementValue
+  local a::IR.Expression = withBodyDimensions(written)
   local sizes = E.sizes[v.name]
   local ty = IR.typeOf(a)
   local dims::Vector{Int} = ty isa IR.T_ARRAY ? Int[something(IR.dimensionSize(d), -1) for d in IR.dimensions(ty)] : Int[]

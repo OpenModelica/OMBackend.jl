@@ -591,6 +591,48 @@ end
     end
   end
 
+  @testset "an array constructor typed without its body's dimensions (omc's)" begin
+    #= omc's start of m.i.x (Real[3, 2, 1]): {m[$m1].i[$i1].xs for $i1 in 1:2, $m1 in 1:3} typed Real[3, 2], xs a Real[1]
+       (MSL ThyristorBridge2mPulse_DC_Drive's Filter): each element's start the element of xs, not an array of it =#
+    local program = Modelica"""
+      package Nested
+        model Inner
+          parameter Real xs[1] = {1};
+          Real x[1](start = xs, each fixed = true);
+        equation
+          der(x) = -x;
+        end Inner;
+        model Mid
+          Inner i[2];
+        end Mid;
+        model Top
+          Mid m[3];
+        end Top;
+      end Nested;
+    """
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("Nested.Top", OMFrontend.translateToSCode(program); scalarize = false)
+    local model = OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache))
+    local v = model.variables[Symbol("m.i.x")]
+    local written = v.attributes.start::_IRM.CREF
+    local ps = written.cref.parts
+    local int = n -> _IRM.CREF(_IRM.ComponentRef(n, _IRM.T_INTEGER()), _IRM.T_INTEGER())
+    local over = (n, k) -> _IRM.Iterator(n, _IRM.RANGE(_IRM.INTEGER(1), nothing, _IRM.INTEGER(k),
+                                                       _IRM.T_ARRAY(_IRM.T_INTEGER(), _IRM.Dimension[_IRM.DIM_SIZE(k)])))
+    local body = _IRM.CREF(_IRM.ComponentRef(_IRM.CrefPart[
+      _IRM.CrefPart(ps[1].name, _IRM.Subscript[_IRM.INDEX(int(Symbol("\$m1")))], ps[1].ty),
+      _IRM.CrefPart(ps[2].name, _IRM.Subscript[_IRM.INDEX(int(Symbol("\$i1")))], ps[2].ty), ps[3]]), written.ty)
+    local omcStart = _IRM.ARRAY_CONSTRUCTOR(body, _IRM.Iterator[over(Symbol("\$i1"), 2), over(Symbol("\$m1"), 3)],
+                                            _IRM.T_ARRAY(_IRM.T_REAL(), _IRM.Dimension[_IRM.DIM_SIZE(3), _IRM.DIM_SIZE(2)]))
+    local a = v.attributes
+    local omcVariable = _IRM.Variable(v.cref, v.ty, v.kind, v.binding,
+                                      _IRM.VariableAttributes(omcStart, a.fixed, a.nominal, a.min, a.max, a.unit, a.displayUnit,
+                                                              a.quantity, a.stateSelect),
+                                      v.direction, v.isProtected, v.connector, v.source, v.origin)
+    local E = _IRd.elements(model.variables)
+    @test [_IRM.toString(e.attributes.start) for e in _IRd.elementVariables(omcVariable, E)] ==
+          ["m[$j].i[$k].xs[1]" for j in 1:3 for k in 1:2]
+  end
+
   @testset "solved derivatives in a cycle stay unknowns; withIterator" begin
     local ref = n -> _IRM.CREF(_IRM.ComponentRef(n, _IRM.T_REAL()), _IRM.T_REAL())
     local sub = (a, b) -> _IRM.BINARY(a, _IRM.SUB, b, _IRM.T_REAL())
