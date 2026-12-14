@@ -4757,6 +4757,15 @@ function _searchRelations!(du::AbstractVector, a::AbstractVector, u::AbstractVec
   return _searchCombinations!(du, a, u, p, t, fire, rel0, d0, wider)
 end
 
+"The most relations `_searchCombinations!` tries the combinations of (2^12 = 4096)."
+const MAX_SEARCH_SLOTS = 12
+
+"""
+The combinations of n relations (`_searchCombinations!`) for n = 1 to `MAX_SEARCH_SLOTS`: the bit masks of 0 to
+2^n - 1, fewest set bits first. Made once: the search at an event sorted up to 4096 masks.
+"""
+const SEARCH_MASKS = Vector{Int}[sort!(collect(0:((1 << n) - 1)); by = count_ones) for n in 1:MAX_SEARCH_SLOTS]
+
 """
     _searchCombinations!(du, a, u, p, t, fire, rel0, d0, slots) -> Bool
 
@@ -4768,21 +4777,22 @@ function _searchCombinations!(du::AbstractVector, a::AbstractVector, u::Abstract
                               slots::Vector{Int})::Bool
   local trace::Bool = _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE")
   trace && _traceLine("[arraycode] relation search at t = ", t, ": relations ", _vectorText(slots))
-  (isempty(slots) || length(slots) > 12) && return false
-  local masks::Vector{Int} = sort!(collect(0:((1 << length(slots)) - 1)); by = count_ones)
-  for mask::Int in masks
+  (isempty(slots) || length(slots) > MAX_SEARCH_SLOTS) && return false
+  local candidate::Vector{Bool} = similar(p.rel)
+  local dBefore::Vector{Float64} = similar(p.d)
+  for mask::Int in SEARCH_MASKS[length(slots)]
     p.rel .= rel0
     p.d .= d0
     for (k::Int, slot::Int) in enumerate(slots)
       (mask >> (k - 1)) & 1 == 1 && (p.rel[slot] = !rel0[slot])
     end
-    local candidate::Vector{Bool} = copy(p.rel)
+    copyto!(candidate, p.rel)
     #= the discrete variables of these relations: a loop cut at one reads its last value, so until they stay =#
     local stable::Bool = false
     p.state.forced = true
     try
       for _ in 1:6
-        local dBefore::Vector{Float64} = copy(p.d)
+        copyto!(dBefore, p.d)
         p.code.equations!(du, a, u, p, t, NO_CROSSINGS, false, fire)
         p.code.whens!(du, a, u, p, t, NO_CROSSINGS, false, false)
         if dBefore == p.d
