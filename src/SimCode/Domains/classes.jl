@@ -2125,6 +2125,17 @@ function _affineDivisors(g::Gen, lhs::IR, rhs::IR, key::String)::Union{Nothing, 
 end
 
 """
+Whether `d` reads a parameter whose value comes at the start, not at the translation: one with fixed = false (the
+initialization computes it), one with a start binding (`Gen.startBindings`), one the translation has no value of
+(`Gen.startComputed`: a binding it does not evaluate, its value a placeholder 0 until the start). MSL
+InductionMachines.IMC_Transformer: the transformer's stray inductances `fill(L2sigma, m)` from its data record
+(`sqrt(Z2ph^2 - R2^2) / (2 pi f)`), 0 at the translation; `_zeroDivisor` took `der(l2sigma.i)` out of the inductors'
+equations and the matching ended one unknown short ("98 equations share 97 unknowns").
+"""
+_readsStartValue(g::Gen, d::IR)::Bool =
+  any((r::Ref) -> r.name in g.freeParams || haskey(g.startBindings, r.name) || r.name in g.startComputed, accesses!(Ref[], d))
+
+"""
 Whether the divisors of an explicit solve (`_accessDivisors`) are all nonzero at the instance column `col` of the
 class `c` (with the parameters' values; round-off for zero, `_roundoffElement`, and one that cannot be evaluated count
 as zero, as one that reads a parameter
@@ -2169,13 +2180,13 @@ end
 
 """
 Whether a divisor of an explicit solve (`_accessDivisors`) is zero at the instance column `col` of the class `c`,
-by the parameters' values (round-off for zero too, `_roundoffElement`); one that reads a parameter with fixed = false
-(its value comes with the initialization) or cannot be evaluated is not. The parameters stay tunable: an instance solved for another of its unknowns is right
-for any value of the coefficient.
+by the parameters' values (round-off for zero too, `_roundoffElement`); one that reads a parameter without a value at
+the translation (`_readsStartValue`) or cannot be evaluated is not. The parameters stay tunable: an instance solved for
+another of its unknowns is right for any value of the coefficient.
 """
 function _zeroDivisor(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
-    any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && continue
+    _readsStartValue(g, d) && continue
     local value::Any = try
       _evalStatic(g, d, c.domain, col; structural = false)
     catch err

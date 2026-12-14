@@ -4599,4 +4599,36 @@ package ArrayPath
     der(x) = -1.0e6 * floor(time) * (x - 2);
   end FloorCoefficient;
 
+  record StartComputedData "values computed in a record from a String comparison, as MSL's TransformerData: the
+    translation has none (a placeholder 0 until the start)"
+    parameter String c = "y";
+    parameter Real z = if c == "y" then 2.0 else 1.0;
+    final parameter Real L = sqrt(z ^ 2 - 1.0) * 1.0e-3;
+  end StartComputedData;
+
+  model StartComputedInductance "a Yy00 transformer (ideal core, index 2) whose stray inductances come from such a record
+    (MSL InductionMachines.IMC_Transformer); OpenModelica 1.28.0-dev: load.i[1] = 18.66389, load.i[2] = 14.72870 at 0.05"
+    import Modelica.Electrical.Polyphase;
+    import Modelica.Electrical.Analog;
+    parameter StartComputedData data;
+    Polyphase.Sources.SineVoltage sineVoltage(m = 3, V = fill(100 * sqrt(2 / 3), 3), f = fill(50, 3));
+    Polyphase.Basic.Star star(m = 3);
+    Analog.Basic.Ground ground;
+    Analog.Basic.Ground ground2;
+    Modelica.Electrical.Machines.BasicMachines.Transformers.Yy.Yy00 transformer(n = 2, R1 = 0.01, L1sigma = data.L,
+      R2 = 0.01, L2sigma = data.L);
+    Polyphase.Basic.Resistor load(m = 3, R = fill(1, 3));
+    Polyphase.Basic.Star loadStar(m = 3);
+  initial equation
+    transformer.i1[1:2] = zeros(2);
+  equation
+    connect(star.pin_n, ground.p);
+    connect(star.plug_p, sineVoltage.plug_n);
+    connect(sineVoltage.plug_p, transformer.plug1);
+    connect(transformer.starpoint2, ground2.p);
+    connect(transformer.plug2, load.plug_p);
+    connect(load.plug_n, loadStar.plug_p);
+    connect(loadStar.pin_n, ground2.p);
+  end StartComputedInductance;
+
 end ArrayPath;

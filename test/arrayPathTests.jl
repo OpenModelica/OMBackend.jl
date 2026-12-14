@@ -2514,6 +2514,14 @@ end DivideInLoop;
     #= the event-generating functions' values in the key: at floor(time)'s event x is still 1.0 =#
     local (sf, af, _) = _bothWays("ArrayPath.FloorCoefficient", ["x"]; tspan = (0.0, 2.0))
     @test occursin("constantJacobian = true", jacCode("ArrayPath.FloorCoefficient")) && isapprox(af[1], 2.0; rtol = 1e-9)
+    #= a coefficient of a parameter the translation has no value of (`startComputed`, 0 until the start) is no zero
+       divisor: the transformer's stray inductances from a record (MSL IMC_Transformer's TransformerData). The matching
+       took der(l2sigma.i) out of the inductors' equations and ended one unknown short; OpenModelica 1.28.0-dev's values =#
+    local (sl, al, _) = _bothWays("ArrayPath.StartComputedInductance", ["load.i[1]", "load.i[2]"]; tspan = (0.0, 0.05))
+    @test isapprox(al, [18.66389, 14.72870]; rtol = 1e-4) && isapprox(sl, al; rtol = 1e-5)
+    #= the inductance still one the translation has no value of (a frontend that folds the record's String comparison
+       makes this test pass without the case) =#
+    @test occursin(r"START_COMPUTED = Set\{Symbol\}\(\[[^\]]*:P_transformer_l2sigma_inductor_L\b", jacCode("ArrayPath.StartComputedInductance"))
     #= a regular algorithm reading its target before assigning it: n := pre(n) + u at each change of u (the event
        iteration did not settle: n grew by u at every pass); OpenModelica 1.27.1: u = 4, n = 10, m = 20 at 1 =#
     local (sn, an, _) = _bothWays("ArrayPath.RegularAlgReads", ["u", "n", "m"])

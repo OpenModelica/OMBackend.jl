@@ -66,6 +66,7 @@ const SCALARIZED_REFERENCES = Dict{String, Vector{Float64}}(
   "ArrayPath.ConstantJacobian | v | (0.0, 1.0) | " => [0.7768698398515677],
   "ArrayPath.NonConstantJacobian | v | (0.0, 1.0) | " => [0.9051482536448705],
   "ArrayPath.FloorCoefficient | x | (0.0, 2.0) | " => [2.0],
+  "ArrayPath.StartComputedInductance | load.i[1], load.i[2] | (0.0, 0.05) | " => [18.663887057710603, 14.728700519705123],
   "ArrayPath.InitialReductionFor | T[1], T[2], T[3] | (0.0, 1.0) | " => [0.0, 0.36787944624020635, 1.1036383387206132],
   "ArrayPath.RolledTables | a.x, b.x | (0.0, 1.0) | " => [0.9999999999999996, 1.9999999999999991],
   "GearedInertias | j1.phi, j2.w, j3.phi | (0.0, 1.0) | abstol = 1.0e-8, reltol = 1.0e-8" => [0.012497666159043458, -0.2157355349177035, 0.08500280060914901],
