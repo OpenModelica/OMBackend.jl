@@ -1953,6 +1953,90 @@ function _rollRuns(given::Vector{Any}; tables::Bool = true, regroup::Bool = true
   return sum(_nodeCount, grouped; init = 0) < sum(_nodeCount, plain; init = 0) ? grouped : plain
 end
 
+"""
+    _branchCallMemos(g, body, starts, b, wi) -> IdDict(call => local)
+
+The calls of pure functions (`Op(:fcall)`, not in `g.impure`, no external object) that the assignments of branch `b` of
+when-equation `wi` make more than once (equal by their key, `irKey`), each call object with the local that holds its
+value from its first use on (`Op(:memo)`, `_withCallMemos`): where no entry of the branch assigns a variable the call
+reads, its value is the same at each use. A tuple assignment in an algorithm's when is one assignment per target and
+element (`Passes.tupleAssignElements`), each with the call: MSL RealFFT's `(info, abs, arg) := realFFT(buf, nf)`
+called `realFFT` (7 ms) 803 times at the terminal event, 11.5 s of Rectifier6pulseFFT's 13 s. None in a branch with a
+dynamic state set's switch (it writes the states). A call object's key is made once (a call shared by the elements'
+assignments: one key of its 4000-element argument, not 803).
+"""
+function _branchCallMemos(g::Gen, body::Vector{Tuple{Symbol, Ref, IR}}, starts::Vector{Int}, b::Int,
+                          wi::Int)::IdDict{Op, Symbol}
+  local memos::IdDict{Op, Symbol} = IdDict{Op, Symbol}()
+  local writes::Set{String} = Set{String}()
+  local keyOf::IdDict{Op, String} = IdDict{Op, String}()
+  local counts::Dict{String, Int} = Dict{String, Int}()
+  local calls::Dict{String, Op} = Dict{String, Op}()
+  for (i::Int, (kind::Symbol, target::Ref, value::IR)) in enumerate(body)
+    findlast(st -> st <= i, starts) == b || continue
+    kind == :switch && return memos
+    kind == :call || push!(writes, target.name)
+    (kind == :assign && !_callOfParameters(g, value)) || continue
+    for c::Op in _pureCalls!(Op[], g, value)
+      local k::String = get!(() -> SimCode.Domains.irKey(c), keyOf, c)
+      counts[k] = get(counts, k, 0) + 1
+      calls[k] = c
+    end
+  end
+  local localOf::Dict{String, Symbol} = Dict{String, Symbol}()
+  for k::String in sort!(collect(keys(counts)))
+    counts[k] >= 2 || continue
+    any(nm::String -> nm in writes, _irReadNames!(Set{String}(), calls[k])) && continue
+    localOf[k] = Symbol("_call", wi, "_", b, "_", length(localOf) + 1)
+  end
+  for (c::Op, k::String) in keyOf
+    haskey(localOf, k) && (memos[c] = localOf[k])
+  end
+  return memos
+end
+
+"The calls of pure functions in `x` (`_branchCallMemos`), through its operations' arguments, into `out`."
+function _pureCalls!(out::Vector{Op}, g::Gen, x::IR)::Vector{Op}
+  x isa Op || return out
+  if x.op == :fcall && !(String((x.args[1]::Lit).v) in g.impure) && !_hasOp(x, :object)
+    push!(out, x)
+  end
+  foreach(a::IR -> _pureCalls!(out, g, a), x.args)
+  return out
+end
+
+"""
+`x` with the calls of `memos` (`_branchCallMemos`, the call objects of `x`) as `Op(:memo)` of their local, through its
+operations' arguments; an operation without one is `x` itself.
+"""
+function _withCallMemos(x::IR, memos::IdDict{Op, Symbol})::IR
+  (isempty(memos) || !(x isa Op)) && return x
+  if x.op == :fcall
+    local m::Union{Nothing, Symbol} = get(memos, x, nothing)
+    m === nothing || return Op(:memo, IR[Lit(m), x])
+  end
+  local args::Vector{IR} = IR[_withCallMemos(a, memos) for a in x.args]
+  return all(k::Int -> args[k] === x.args[k], eachindex(args)) ? x : Op(x.op, args)
+end
+
+"The names of the variables `x` reads, into `out`: not through pre() (a body's assignment leaves a pre() value)."
+function _irReadNames!(out::Set{String}, x::IR)::Set{String}
+  if x isa Ref
+    push!(out, x.name)
+    foreach(s::IR -> _irReadNames!(out, s), x.subs)
+  elseif x isa Pre
+    foreach(s::IR -> _irReadNames!(out, s), x.ref.subs)
+  elseif x isa Op
+    foreach(a::IR -> _irReadNames!(out, a), x.args)
+  elseif x isa Rel
+    _irReadNames!(out, x.lhs)
+    _irReadNames!(out, x.rhs)
+  elseif x isa EvFn
+    _irReadNames!(out, x.arg)
+  end
+  return out
+end
+
 "Kill switch of `_rollWhenBody`: false leaves a when-branch's body one statement per element."
 const ROLL_WHEN_BODIES = Base.RefValue{Bool}(true)
 
@@ -2598,6 +2682,8 @@ function jl(g::Gen, x::IR)
     x.op == :probed && return Expr(:block, args[2], args[1])
     #= a temporary's value (a tuple equation's call) =#
     x.op == :setlocal && return Expr(:(=), args...)
+    #= a when-branch's call made once, at its first use (`_branchCallMemos`) =#
+    x.op == :memo && return :($(args[1]) === nothing ? ($(args[1]) = $(args[2])) : $(args[1]))
     x.op == :assertcall && return :(($(args[1])) || $(_assertFailed)(p, $(args[3]), ($(args[3]), _col), t, $(args[2])))
     x.op == :terminate && return :(_terminate!(p, $(args[1])))
     #= OMJL's structural change k with its new value (`_structuralChange!`) =#
@@ -3328,6 +3414,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       push!(objectCalls, (wi, Expr(:block, reads...)))
       callIds[b] = length(objectCalls)
     end
+    #= per branch: its pure calls made in more than one of its assignments, each once (`_branchCallMemos`) =#
+    local memosOf::Vector{IdDict{Op, Symbol}} =
+      IdDict{Op, Symbol}[_branchCallMemos(g, w.body, w.starts, b, wi) for b in eachindex(branchConds)]
     for (i, (kind, target, value)) in enumerate(w.body)
       local b = findlast(st -> st <= i, w.starts)
       if kind == :call
@@ -3352,7 +3441,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
            settled. A pure one gives the same value. =#
         push!(stmtsOf[b], :(p.d[$(_linear(info, idx))] = Float64(get!(() -> $(jl(g, value)), p.state.whenMemo, ($wi, $i, _col)))))
       else
-        push!(stmtsOf[b], :(p.d[$(_linear(info, idx))] = Float64($(jl(g, value)))))
+        push!(stmtsOf[b], :(p.d[$(_linear(info, idx))] = Float64($(jl(g, _withCallMemos(value, memosOf[b]))))))
       end
     end
     local elems = _condElements(w.cond)
@@ -3371,7 +3460,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       local logged::Vector{Any} = callIds[b] == 0 ? Any[] :
         Any[:(push!(p.state.objectLog, (Float64(t), $(callIds[b]), _col))),
             :(p.state.objectAt = length(p.state.objectLog))]
-      local blk = Expr(:block, logged..., _rollWhenBody(stmtsOf[b])..., :(_fired = true),
+      local memoLocals::Vector{Any} = Any[:(local $(m) = nothing) for m in sort!(unique(values(memosOf[b])))]
+      local blk = Expr(:block, logged..., memoLocals..., _rollWhenBody(stmtsOf[b])..., :(_fired = true),
                        (wi in influencers ? [:(p.state.whenFired[$k] = true) for k in ks] : Any[])...)
       #= a lifted cluster of discrete equations (`everyEvent`): wherever the discrete equations run in event mode, at
          every pass of every event and of the start's iteration (pre() the initial values), its conditions the events'

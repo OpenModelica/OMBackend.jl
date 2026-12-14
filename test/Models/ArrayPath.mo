@@ -2635,6 +2635,61 @@ package ArrayPath
     end when;
   end TupleArrayTarget;
 
+  function spread "n = k and sums of neighbours of b, plus k"
+    input Real b[4];
+    input Integer k;
+    output Integer n;
+    output Real a[3];
+  algorithm
+    n := k;
+    for i in 1:3 loop
+      a[i] := b[i] + b[i + 1] + k;
+    end for;
+  end spread;
+
+  model MemoTupleWhen "a when algorithm's tuple of a pure call with an array output (MSL RealFFT's (info, abs, arg) := realFFT(buf, nf)): one call per firing; b + 1 at 0.1, 0.3, ...; at 0.55 n = 2, a = {11, 13, 15}; at 0.85 in an if m = 2, c = {13, 15, 17}"
+    discrete Real b[4](start = {1, 2, 3, 4}, each fixed = true);
+    discrete Integer n(start = 0, fixed = true);
+    discrete Real a[3](start = zeros(3), each fixed = true);
+    discrete Integer m(start = 0, fixed = true);
+    discrete Real c[3](start = zeros(3), each fixed = true);
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = 1;
+  algorithm
+    when sample(0.1, 0.2) then
+      b := pre(b) + {1, 1, 1, 1};
+    end when;
+    when time > 0.55 then
+      (n, a) := spread(b, 2);
+    end when;
+    when time > 0.85 then
+      if n > 1 then
+        (m, c) := spread(b, n);
+      end if;
+    end when;
+  end MemoTupleWhen;
+
+  model MemoWrites "MemoTupleWhen with a write between two calls and an elsewhen: at 0.25 the elsewhen n = 1, e = {4, 6, 8}; at 0.5 n = 2, a = {5, 7, 9}, b[1] := 10, m = 2, c = {14, 7, 9}"
+    discrete Real b[4](start = {1, 2, 3, 4}, each fixed = true);
+    discrete Integer n(start = 0, fixed = true);
+    discrete Integer m(start = 0, fixed = true);
+    discrete Real a[3](start = zeros(3), each fixed = true);
+    discrete Real c[3](start = zeros(3), each fixed = true);
+    discrete Real e[3](start = zeros(3), each fixed = true);
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = 1;
+  algorithm
+    when time > 0.5 then
+      (n, a) := spread(b, 2);
+      b[1] := 10;
+      (m, c) := spread(b, 2);
+    elsewhen time > 0.25 then
+      (n, e) := spread(b, 1);
+    end when;
+  end MemoWrites;
+
   function seedPair "a start for a pair of states from a seed (large, as a random generator's)"
     input Integer seed;
     output Integer s[2];

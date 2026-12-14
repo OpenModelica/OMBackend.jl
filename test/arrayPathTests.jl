@@ -2485,6 +2485,20 @@ end DivideInLoop;
        tuple's range, an illegal instruction under @inbounds); the last tick at 0.5 =#
     local (sq, aq, _) = _bothWays("ArrayPath.RecordTupleWhen", ["r.a", "r.b", "q"]; tspan = (0.0, 0.55))
     @test isapprox(aq, [0.5, 1.0, 1.5]; atol = 1e-12) && isapprox(sq, aq; atol = 1e-12)
+    #= a when algorithm's tuple of a pure call, one assignment per target and element: the call made once per firing
+       (a memo local, `_branchCallMemos`), also in an if; none where the call reads a target of the branch
+       (WhenReadsTarget's step(s)) =#
+    local (sm, am, _) = _bothWays("ArrayPath.MemoTupleWhen", ["n", "a[1]", "a[2]", "a[3]", "m", "c[1]", "c[2]", "c[3]"])
+    @test am == [2.0, 11.0, 13.0, 15.0, 2.0, 13.0, 15.0, 17.0] && sm == am
+    local memoCode::String = string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName("ArrayPath.MemoTupleWhen")][1])
+    @test length(unique(m.match for m in eachmatch(r"_call\d+_\d+_\d+", memoCode))) == 2
+    #= a write of what the call reads between two calls (no memo in that branch), an elsewhen (its own memo) =#
+    local (sw, aw, _) = _bothWays("ArrayPath.MemoWrites", ["n", "a[1]", "a[2]", "a[3]", "m", "c[1]", "c[2]", "c[3]", "e[1]", "e[2]", "e[3]"])
+    @test aw == [2.0, 5.0, 7.0, 9.0, 2.0, 14.0, 7.0, 9.0, 4.0, 6.0, 8.0] && sw == aw
+    @test unique(m.match for m in eachmatch(r"_call\d+_\d+_\d+",
+                 string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName("ArrayPath.MemoWrites")][1]))) == ["_call1_2_1"]
+    _arrayPathTranslate("ArrayPath.WhenReadsTarget"; scalarized = false)
+    @test !occursin(r"_call\d+_\d+_\d+", string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName("ArrayPath.WhenReadsTarget")][1]))
     #= a regular algorithm reading its target before assigning it: n := pre(n) + u at each change of u (the event
        iteration did not settle: n grew by u at every pass); OpenModelica 1.27.1: u = 4, n = 10, m = 20 at 1 =#
     local (sn, an, _) = _bothWays("ArrayPath.RegularAlgReads", ["u", "n", "m"])
