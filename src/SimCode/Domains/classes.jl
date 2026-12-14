@@ -500,37 +500,98 @@ end
 
 """
 The value of an expression that depends only on slots and parameters, at a domain column; `structural`: the code
-depends on the parameters it reads (they are not tunable).
+depends on the parameters it reads (they are not tunable). NotSupported for another expression (`_notStaticReason`);
+`_staticValue` is the same without the throw.
 """
 function _evalStatic(g::Gen, x::IR, d::Matrix{Int}, col::Int; structural::Bool = true)
-  if x isa Lit
-    return x.v
-  elseif x isa Slot
-    return d[x.k, col]
-  elseif x isa Ref
-    local info = g.vars[x.name]
-    (info.kind == :param && !x.der) || ns("condition on variable $(x.name)")
+  local value = _staticValue(g, x, d, col, structural)
+  value === NOT_STATIC && ns(_notStaticReason(g, x))
+  return value
+end
+
+"The value `_staticValue` gives for an expression that does not depend only on slots and parameters with values."
+struct NotStatic end
+const NOT_STATIC = NotStatic()
+
+"""
+The value of `x` at the column `col` of the domain `d` where it depends only on slots and parameters with a value
+(`_evalStatic`), else `NOT_STATIC`. Throws nothing itself: an error of the evaluation (an index out of bounds, a domain
+error) is the caller's.
+"""
+function _staticValue(g::Gen, x::IR, d::Matrix{Int}, col::Int, structural::Bool)
+  x isa Lit && return x.v
+  x isa Slot && return d[x.k, col]
+  if x isa Ref
+    (g.vars[x.name].kind == :param && !x.der) || return NOT_STATIC
     structural && push!(g.structural, x.name)
+    _hasParamValue(g, x.name) || return NOT_STATIC
     local v = _paramValue!(g, x.name)
     isempty(x.subs) && return v
-    return v[(_evalStatic(g, s, d, col; structural = structural) for s in x.subs)...]
-  elseif x isa Op
-    local a = [_evalStatic(g, y, d, col; structural = structural) for y in x.args]
-    #= a String parameter's translated value: the code depends on it =#
-    x.op == :stringparam && (structural && push!(g.structural, a[3]); return a[2])
-    x.op == :neg && return -a[1]
-    x.op == :! && return !a[1]
-    x.op == :&& && return a[1] && a[2]
-    x.op == :|| && return a[1] || a[2]
-    x.op == :if && return a[1] ? a[2] : a[3]
-    x.op == :index && return a[1][a[2:end]...]
-    x.op == :vect && return a
-    #= an array by its elements, column-major, its dimensions first (`_valueIRx`) =#
-    x.op == :arrayval && return length(a[1]) == 1 ? a[2:end] : reshape(a[2:end], a[1]...)
-    (x.op in (:initial, :sample) || !isdefined(Base, x.op)) && ns("condition $(x.op)() in an if-equation")
-    return getfield(Base, x.op)(a...)
+    local subs::Vector{Any} = _staticValues(g, x.subs, d, col, structural)
+    any(s -> s === NOT_STATIC, subs) && return NOT_STATIC
+    return v[subs...]
   end
-  ns("condition not static")
+  x isa Op || return NOT_STATIC
+  local a::Vector{Any} = _staticValues(g, x.args, d, col, structural)
+  any(v -> v === NOT_STATIC, a) && return NOT_STATIC
+  #= a String parameter's translated value: the code depends on it =#
+  x.op == :stringparam && (structural && push!(g.structural, a[3]); return a[2])
+  x.op == :neg && return -a[1]
+  x.op == :! && return !a[1]
+  x.op == :&& && return a[1] && a[2]
+  x.op == :|| && return a[1] || a[2]
+  x.op == :if && return a[1] ? a[2] : a[3]
+  x.op == :index && return a[1][a[2:end]...]
+  x.op == :vect && return a
+  #= an array by its elements, column-major, its dimensions first (`_valueIRx`) =#
+  x.op == :arrayval && return length(a[1]) == 1 ? a[2:end] : reshape(a[2:end], a[1]...)
+  _isBaseOp(x.op) || return NOT_STATIC
+  return getfield(Base, x.op)(a...)
+end
+
+"The values of `xs` (`_staticValue`), up to the first that is `NOT_STATIC`."
+function _staticValues(g::Gen, xs::Vector{IR}, d::Matrix{Int}, col::Int, structural::Bool)::Vector{Any}
+  local values::Vector{Any} = Vector{Any}(undef, 0)
+  sizehint!(values, length(xs))
+  for y in xs
+    local v = _staticValue(g, y, d, col, structural)
+    push!(values, v)
+    v === NOT_STATIC && break
+  end
+  return values
+end
+
+"Whether the operator `op` of a static expression is a function of Base (`_staticValue`): not `initial()`, `sample()`."
+_isBaseOp(op::Symbol)::Bool = !(op in (:initial, :sample)) && isdefined(Base, op)
+
+"Whether the parameter `name` has a value at the translation (`_paramValue!`)."
+_hasParamValue(g::Gen, name::String)::Bool = haskey(g.params, name) || g.vars[name].var.value !== nothing
+
+"""
+Why `_staticValue` gives `NOT_STATIC` for `x`: the message of `_evalStatic`'s NotSupported, of the first part (in
+evaluation order) it cannot evaluate.
+"""
+function _notStaticReason(g::Gen, x::IR)::String
+  (x isa Lit || x isa Slot) && return ""
+  if x isa Ref
+    (g.vars[x.name].kind == :param && !x.der) || return "condition on variable $(x.name)"
+    _hasParamValue(g, x.name) || return "the value of parameter $(x.name)"
+    return _firstReason(g, x.subs)
+  end
+  x isa Op || return "condition not static"
+  local inner::String = _firstReason(g, x.args)
+  isempty(inner) || return inner
+  x.op in (:stringparam, :neg, :!, :&&, :||, :if, :index, :vect, :arrayval) && return ""
+  return _isBaseOp(x.op) ? "" : "condition $(x.op)() in an if-equation"
+end
+
+"The first reason of `xs` (`_notStaticReason`), or \"\"."
+function _firstReason(g::Gen, xs::Vector{IR})::String
+  for y in xs
+    local r::String = _notStaticReason(g, y)
+    isempty(r) || return r
+  end
+  return ""
 end
 
 """
@@ -686,48 +747,113 @@ end
 
 #= ---------------------------------------------------------------- element level =#
 
-function _evalInt(g::Gen, x::IR, d::Matrix{Int}, col::Int)::Int
+"""
+An Integer subscript's value (`_intValue`), or why it has none: `reason` is empty for a value (then `value` holds it).
+"""
+struct IntValue
+  value::Int
+  reason::String
+end
+
+"An `IntValue` that holds a value."
+_intOk(value::Int)::IntValue = IntValue(value, "")
+
+"An `IntValue` without a value, for `reason`."
+_intFailed(reason::String)::IntValue = IntValue(0, reason)
+
+"Whether `v` holds a value."
+_hasValue(v::IntValue)::Bool = isempty(v.reason)
+
+"""
+The value of the Integer subscript `x` at the column `col` of the domain `d` (`_evalInt`), or why it has none.
+Throws nothing itself.
+"""
+function _intValue(g::Gen, x::IR, d::Matrix{Int}, col::Int)::IntValue
   if x isa Lit
-    x.v isa Integer || ns("non-integer subscript")
-    return Int(x.v)
+    x.v isa Integer || return _intFailed("non-integer subscript")
+    return _intOk(Int(x.v))
   elseif x isa Slot
-    return d[x.k, col]
+    return _intOk(d[x.k, col])
   elseif x isa Op
     #= an element of a literal index vector (`u[{1, 3}[\$i1]]`, a selection) =#
     if x.op == :index && x.args[1] isa Lit && x.args[1].v isa AbstractArray{<:Integer}
       local values = x.args[1].v
-      local ks::Vector{Int} = Int[_evalInt(g, y, d, col) for y in x.args[2:end]]
-      (length(ks) == ndims(values) && checkbounds(Bool, values, ks...)) || ns("subscript out of range")
-      return Int(values[ks...])
+      local ks::Vector{Int} = Vector{Int}(undef, length(x.args) - 1)
+      for k in 2:length(x.args)
+        local v::IntValue = _intValue(g, x.args[k], d, col)
+        _hasValue(v) || return v
+        ks[k - 1] = v.value
+      end
+      (length(ks) == ndims(values) && checkbounds(Bool, values, ks...)) || return _intFailed("subscript out of range")
+      return _intOk(Int(values[ks...]))
     end
-    local a = [_evalInt(g, y, d, col) for y in x.args]
-    x.op == :+ && return a[1] + a[2]
-    x.op == :- && return a[1] - a[2]
-    x.op == :* && return a[1] * a[2]
-    x.op == :neg && return -a[1]
-    ns("subscript operator $(x.op)")
+    local a::Vector{Int} = Vector{Int}(undef, length(x.args))
+    for k in eachindex(x.args)
+      local v::IntValue = _intValue(g, x.args[k], d, col)
+      _hasValue(v) || return v
+      a[k] = v.value
+    end
+    x.op == :+ && return _intOk(a[1] + a[2])
+    x.op == :- && return _intOk(a[1] - a[2])
+    x.op == :* && return _intOk(a[1] * a[2])
+    x.op == :neg && return _intOk(-a[1])
+    return _intFailed("subscript operator $(x.op)")
   elseif x isa Ref
     local info = g.vars[x.name]
-    (info.kind == :param && isempty(info.dims)) || ns("subscript depends on variable $(x.name)")
+    (info.kind == :param && isempty(info.dims)) || return _intFailed("subscript depends on variable $(x.name)")
     push!(g.structural, x.name)
+    _hasParamValue(g, x.name) || return _intFailed("the value of parameter $(x.name)")
     local v = _paramValue!(g, x.name)
-    v isa Integer || ns("non-integer subscript $(x.name)")
-    return Int(v)
+    v isa Integer || return _intFailed("non-integer subscript $(x.name)")
+    return _intOk(Int(v))
   end
-  ns("subscript")
+  return _intFailed("subscript")
+end
+
+"The value of the Integer subscript `x` at the column `col` of the domain `d`; NotSupported where it has none (`_intValue`)."
+function _evalInt(g::Gen, x::IR, d::Matrix{Int}, col::Int)::Int
+  local v::IntValue = _intValue(g, x, d, col)
+  _hasValue(v) || ns(v.reason)
+  return v.value
 end
 
 """
-Zero-based position of an element in a variable (row-major); subscripts 1-based.
+The zero-based position (row-major) of the element of the variable `name` at the 1-based subscripts `idx`, or why there
+is none. Throws nothing.
 """
-function _elementOffset(info::VarInfo, idx::Vector{Int}, name::String)::Int
-  length(idx) == length(info.dims) || ns("subscript count of $(name)")
-  local off = 0
+function _offsetValue(info::VarInfo, idx::Vector{Int}, name::String)::IntValue
+  length(idx) == length(info.dims) || return _intFailed("subscript count of $(name)")
+  local off::Int = 0
   for (i, d) in zip(idx, info.dims)
-    (1 <= i <= d) || ns("subscript $(i) out of 1:$(d) on $(name)")
+    (1 <= i <= d) || return _intFailed("subscript $(i) out of 1:$(d) on $(name)")
     off = off * d + (i - 1)
   end
-  return off
+  return _intOk(off)
+end
+
+"""
+Zero-based position of an element in a variable (row-major); subscripts 1-based. NotSupported where there is none
+(`_offsetValue`).
+"""
+function _elementOffset(info::VarInfo, idx::Vector{Int}, name::String)::Int
+  local v::IntValue = _offsetValue(info, idx, name)
+  _hasValue(v) || ns(v.reason)
+  return v.value
+end
+
+"""
+The zero-based position of the element of `info` (the variable `name`) that the subscripts `subs` name at the column
+`col` of the domain `d` (`_intValue`, `_offsetValue`), or why there is none; `idx` is scratch.
+"""
+function _elementValue(g::Gen, info::VarInfo, name::String, subs::Vector{IR}, d::Matrix{Int}, col::Int,
+                       idx::Vector{Int})::IntValue
+  empty!(idx)
+  for s in subs
+    local v::IntValue = _intValue(g, s, d, col)
+    _hasValue(v) || return v
+    push!(idx, v.value)
+  end
+  return _offsetValue(info, idx, name)
 end
 
 "The ids of the event sources (a relation `Rel`, an event-generating function `EvFn`) in an expression that `want` takes, into `ids`."
@@ -1224,16 +1350,13 @@ function _eliminateAliases!(g::Gen)::Int
     (ix.dims == g.vars[y.name].dims && length(x.subs) == length(y.subs) &&
      all(k::Int -> irKey(x.subs[k]) == irKey(y.subs[k]), eachindex(x.subs))) || continue
     local covered::Vector{Int} = Int[]
-    try
-      for j in 1:size(c.domain, 2)
-        empty!(idx)
-        foreach(s::IR -> push!(idx, _evalInt(g, s, c.domain, j)), x.subs)
-        push!(covered, _elementOffset(ix, idx, x.name) + 1)
-      end
-    catch err
-      err isa NotSupported || rethrow(err)
-      continue
+    local complete::Bool = true
+    for j in 1:size(c.domain, 2)
+      local offset::IntValue = _elementValue(g, ix, x.name, x.subs, c.domain, j, idx)
+      _hasValue(offset) || (complete = false; break)
+      push!(covered, offset.value + 1)
     end
+    complete || continue
     local key::Tuple{String, String} = x.name < y.name ? (x.name, y.name) : (y.name, x.name)
     local entry::Tuple{Bool, Vector{Int}, Vector{Int}} = get!(() -> (negated, Int[], Int[]), pairs, key)
     entry[1] == negated || (push!(conflicting, key); continue)
@@ -1435,14 +1558,8 @@ function _simplifySemiLinear!(g::Gen)::Int
   local element::Function = function (r::Ref, c::EqClass, j::Int)
     local info::Union{Nothing, VarInfo} = get(g.vars, r.name, nothing)
     (info === nothing || r.der || length(r.subs) != length(info.dims)) && return nothing
-    empty!(idx)
-    try
-      foreach(s::IR -> push!(idx, _evalInt(g, s, c.domain, j)), r.subs)
-      return (r.name, _elementOffset(info, idx, r.name))
-    catch err
-      err isa NotSupported || rethrow(err)
-      return nothing
-    end
+    local offset::IntValue = _elementValue(g, info, r.name, r.subs, c.domain, j, idx)
+    return _hasValue(offset) ? (r.name, offset.value) : nothing
   end
   local find::Function = function (v::Tuple{String, Int})
     local negated::Bool = false
@@ -2145,12 +2262,7 @@ else -k2`).
 function _nonzeroDivisors(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
     any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && return false
-    local value::Any = try
-      _evalStatic(g, d, c.domain, col; structural = false)
-    catch err
-      err isa NotSupported || rethrow(err)
-      0.0
-    end
+    local value = _staticValue(g, d, c.domain, col, false)
     (value isa Real && !iszero(value) && !_roundoffElement(g, d, value)) || return false
   end
   return true
@@ -2187,12 +2299,7 @@ another of its unknowns is right for any value of the coefficient.
 function _zeroDivisor(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
     _readsStartValue(g, d) && continue
-    local value::Any = try
-      _evalStatic(g, d, c.domain, col; structural = false)
-    catch err
-      err isa NotSupported || rethrow(err)
-      nothing
-    end
+    local value = _staticValue(g, d, c.domain, col, false)
     (value isa Real && (iszero(value) || _roundoffElement(g, d, value))) && return true
   end
   return false
@@ -2216,12 +2323,7 @@ function _largestCoefficient(g::Gen, c::EqClass, col::Int, acc::Vector{Ref}, acc
   local magnitude::Function = function (k::Int)
     local form::Union{Nothing, Tuple{IR, IR}} = _affine(residual, irKey(acc[k]))
     (form === nothing || !_parametersOnly(g, form[1])) && return nothing
-    local value::Any = try
-      _evalStatic(g, form[1], c.domain, col; structural = false)
-    catch err
-      err isa NotSupported || rethrow(err)
-      nothing
-    end
+    local value = _staticValue(g, form[1], c.domain, col, false)
     return value isa Real ? abs(Float64(value)) : nothing
   end
   local own::Union{Nothing, Float64} = magnitude(access)
