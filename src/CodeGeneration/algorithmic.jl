@@ -70,13 +70,9 @@ _algAssignedMaxIndex(idx::Int) = Int(idx)
 _algAssignedMaxIndex(idx::AbstractUnitRange) = isempty(idx) ? 0 : Int(last(idx))
 _algAssignedMaxIndex(::Colon) = 0
 function _algAssignedMaxIndex(idx)
-  try
-    return maximum(Int, idx; init=0)
-  catch err
-    #= Not integer indices (an InexactError): no growth. =#
-    CodeGeneration.OMBackend._fallback(err, :algAssignedMaxIndex)
-    return 0
-  end
+  #= not integer indices: no growth =#
+  all(CodeGeneration._isIntValue, idx) || return 0
+  return maximum(Int, idx; init = 0)
 end
 
 "A subscript as a Julia index (`:` as itself)."

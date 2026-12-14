@@ -455,6 +455,20 @@ end
    `function <Model>Model(tspan)`, while DATA_STRUCTURE_ASSIGNMENTS run at
    module load time. =#
 """
+Whether `arr[idxs...] = val` stores `val` as it is: the indices within `arr`, `val` a value of
+its element type (an integer-valued Real for Int, a Real for Float64, a Bool for Bool).
+"""
+function _storesElement(arr::Array{T}, idxs::Vector{Int}, @nospecialize(val))::Bool where {T}
+  checkbounds(Bool, arr, idxs...) || return false
+  T === Bool && return val isa Bool
+  T === Int && return _isIntValue(val)
+  return val isa Real
+end
+
+"A value `Int` converts exactly: an integer-valued Real within Int's range."
+_isIntValue(@nospecialize(v))::Bool = v isa Integer || (v isa Real && isinteger(v) && typemin(Int) <= v <= typemax(Int))
+
+"""
 Module-level prelude for array parameters referenced by DATA_STRUCTURE
 constructors. Two cases:
 
@@ -571,13 +585,11 @@ function createArrayParameterPrelude(simCode::SC.SIM_CODE)::Vector{Expr}
     local arr = Array{elemType}(undef, maxIdx...)
     local complete::Bool = true
     for (idxs, val, _) in entries
-      try
-        arr[idxs...] = val
-      catch _e
-        OMBackend._fallback(_e, :arrayParameterElement)
+      if !_storesElement(arr, idxs, val)
         complete = false
         break
       end
+      arr[idxs...] = val
     end
     complete || continue
     push!(emitted, baseName)

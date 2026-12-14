@@ -320,7 +320,7 @@ function _timeThreshold(rel::SC.Exp, simCode::SC.SIM_CODE)::Union{Nothing, Vecto
   (rel isa SC.RELATION && rel.op in (SC.OP_LESS, SC.OP_LESSEQ, SC.OP_GREATER, SC.OP_GREATEREQ)) || return nothing
   local thr = _isTimeCref(rel.exp1) ? rel.exp2 : _isTimeCref(rel.exp2) ? rel.exp1 : nothing
   thr === nothing && return nothing
-  local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(thr, simCode), nothing, :timeThreshold)
+  local v = SC.tryEvalNumeric(thr, simCode)
   return v === nothing ? nothing : Float64[v]
 end
 
@@ -566,11 +566,11 @@ _isPreCref(e::SC.Exp)::Bool = e isa SC.PRE || SC.isBuiltin(e, :pre)
 """
 function _timeOffsetOverPeriod(e::SC.Exp, simCode::SC.SIM_CODE)::Union{Nothing, Tuple{Float64, Float64}}
   (e isa SC.BINARY && e.op === SC.OP_DIV) || return nothing
-  local p = OMBackend._tryOr(() -> SC.tryEvalNumeric(e.exp2, simCode), nothing, :timePeriod)
+  local p = SC.tryEvalNumeric(e.exp2, simCode)
   p === nothing && return nothing
   local num = e.exp1
   local s = if num isa SC.BINARY && num.op === SC.OP_SUB
-    _isTimeCref(num.exp1) ? OMBackend._tryOr(() -> SC.tryEvalNumeric(num.exp2, simCode), nothing, :timeShift) : nothing
+    _isTimeCref(num.exp1) ? SC.tryEvalNumeric(num.exp2, simCode) : nothing
   else
     _isTimeCref(num) ? 0.0 : nothing
   end
@@ -592,7 +592,7 @@ function _affinePreThreshold(thr::SC.Exp, simCode::SC.SIM_CODE, stmts::Vector{SC
   for k in 0:2
     local s = _substitutePre(thr, Float64(k), name)
     s === nothing && return nothing
-    local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(s, simCode), nothing, :pulseThreshold)
+    local v = SC.tryEvalNumeric(s, simCode)
     v === nothing && return nothing
     push!(f, v)
   end
@@ -613,7 +613,7 @@ function _countsUpByOne(stmts::Vector{SC.Statement}, name::String, simCode::SC.S
       local own = Ref("")
       local s = _substitutePre(st.right, k, own)
       (s === nothing || own[] != name) && return false
-      local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(s, simCode), nothing, :pulseCount)
+      local v = SC.tryEvalNumeric(s, simCode)
       v === nothing && return false
       push!(values, v)
     end

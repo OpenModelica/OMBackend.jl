@@ -293,12 +293,7 @@ function _cacheBuild!(OMB::Module, modelName::String, cname::String, buildHash::
   if res isa Tuple && length(res) >= 5
     REDUCED_SYSTEMS[cname] = res[5]
   end
-  try
-    PRISTINE_P[cname] = deepcopy(res[1].p)
-  catch _e
-    OMB._fallback(_e, :imtkPristineParameters, impact = :result)
-    delete!(PRISTINE_P, cname)
-  end
+  PRISTINE_P[cname] = deepcopy(res[1].p)
   @info "[IMTK GEN] structural_simplify ran in backend; build cached" model = modelName
   DUMP_ENABLED[] && _dumpReduced(OMB, modelName, cname)
   return nothing

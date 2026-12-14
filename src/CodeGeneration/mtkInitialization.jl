@@ -563,7 +563,7 @@ function _fixedStartForInitialAlgorithm(name::String, sv::SC.SIMVAR, simCode::SC
   _readsTunableParameter(start, simCode) &&
     throw(ArgumentError("the start value of $(name), read by an initial algorithm, reads a tunable parameter; " *
                         "the initial algorithm is evaluated when the model is compiled, so it would keep its compiled value"))
-  local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(start, simCode), nothing, :initAlgStart)
+  local v = SC.tryEvalNumeric(start, simCode)
   v === nothing || return v
   local folded = _foldParameterBindStatic(start, simCode)
   folded === nothing || return folded
@@ -584,7 +584,7 @@ that evaluates (`start = x0`, a parameter); else its literal start (0.0 without 
 function _initAlgStartValue(sv::SC.SIMVAR, simCode::SC.SIM_CODE)::Float64
   local start = sv.attributes.start
   start === nothing && return 0.0
-  local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(start, simCode), nothing, :initAlgStart)
+  local v = SC.tryEvalNumeric(start, simCode)
   return v === nothing ? _readStartAttributeAsLiteral(sv) : v
 end
 

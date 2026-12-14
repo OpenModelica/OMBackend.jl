@@ -379,25 +379,20 @@ equations — keep them algebraic and let MTK tear the loop.
 """
 function _collectCyclicSCCDiscretes(simCode::SC.SIM_CODE, whenAssignedSet::OrderedSet{String})::OrderedSet{String}
   local cyclic = OrderedSet{String}()
-  try
-    local (sccs, eqToVar) = SC.residualComponents(simCode)
-    for scc in sccs
-      length(scc) > 1 || continue
-      for eqIdx in scc
-        1 <= eqIdx <= length(eqToVar) || continue
-        local varName = eqToVar[eqIdx]
-        isempty(varName) && continue
-        varName in whenAssignedSet && continue
-        local entry = get(simCode.stringToSimVarHT, varName, nothing)
-        entry === nothing && continue
-        if entry[2].varKind isa SC.DISCRETE
-          push!(cyclic, varName)
-        end
+  local (sccs, eqToVar) = SC.residualComponents(simCode)
+  for scc in sccs
+    length(scc) > 1 || continue
+    for eqIdx in scc
+      1 <= eqIdx <= length(eqToVar) || continue
+      local varName = eqToVar[eqIdx]
+      isempty(varName) && continue
+      varName in whenAssignedSet && continue
+      local entry = get(simCode.stringToSimVarHT, varName, nothing)
+      entry === nothing && continue
+      if entry[2].varKind isa SC.DISCRETE
+        push!(cyclic, varName)
       end
     end
-  catch err
-    #= Cyclic SCC demotion skipped (the structure changes). =#
-    OMBackend._fallback(err, :cyclicDiscreteDemotion; impact = :result)
   end
   return cyclic
 end
