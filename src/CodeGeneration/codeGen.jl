@@ -1531,7 +1531,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
     _fires
   end
   #= The names of the `let` below, which the condition, its affect and its initialization share. =#
-  local shared = Symbol[:_condCache, :_affCache, :_changeCache, :_latch, :_changeSeedValues]
+  local shared = Symbol[:_condCache, :_condUnmapped, :_affCache, :_changeCache, :_latch, :_changeSeedValues]
   tickCalls === nothing || append!(shared, (:_tickAt, :_tickTaken))
   quote
     $(ewDecl)
