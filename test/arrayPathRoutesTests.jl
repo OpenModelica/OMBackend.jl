@@ -40,8 +40,10 @@ end
         @test sol.t[end] ≈ stop atol = 1e-6
       end
     end
-    #= in an if-equation of a when-equation (OpenModelica fails to build it): the fourth tick, 0.35 =#
-    for sol in runs("TerminateInWhenIf")
+    #= in an if-equation of a when-equation (OpenModelica fails to build it): the fourth tick, 0.35. The function
+       `report`'s assert of level warning prints its message (modelicaAssertWarning) =#
+    for scalarized in ROUTES
+      local sol = @test_logs (:warn, "n reached 3") match_mode = :any _routeRun("TerminateInWhenIf", scalarized)
       @test sol.retcode == ReturnCode.Terminated
       @test sol.t[end] ≈ 0.35 atol = 1e-9
       @test OMBackend.variableValues(sol, "n")[end] == 4.0

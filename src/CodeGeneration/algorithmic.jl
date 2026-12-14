@@ -1369,27 +1369,27 @@ by name. Any other level expression means error.
 isWarningAssertionLevel(level::SC.Exp)::Bool = level isa SC.ENUM_LITERAL && endswith(String(level.name), "warning")
 
 """
+The message of a violated assert of level warning in a Modelica function or algorithm. The generated code calls this
+function: `@warn` there expands to about 140 expression nodes per assert, each compiled with the model.
+"""
+function modelicaAssertWarning(message::AbstractString)::Nothing
+  @warn message
+  return nothing
+end
+
+"""
   Modelica's assert: AssertionLevel.error (the default) throws an error when the condition is
-  false, AssertionLevel.warning prints a warning.
+  false, AssertionLevel.warning prints a warning (`modelicaAssertWarning`).
 """
 function generateStatement(stmt::SC.ASSERT)::Expr
   local condExpr = expToJuliaExpAlg(stmt.condition)
   local msgExpr = expToJuliaExpAlg(stmt.message)
-  if !isWarningAssertionLevel(stmt.level)
-    #= Base.error: a Modelica local may be called `error` (MSL Water IF97's `Integer error`
-       flag of the inverse iterations: "objects of type Int64 are not callable"). =#
-    quote
-      if !($condExpr)
-        Base.error($msgExpr)
-      end
-    end
-  else
-    quote
-      if !($condExpr)
-        @warn $msgExpr
-      end
-    end
-  end
+  #= GlobalRefs, not names: a Modelica local may be called `error` (MSL Water IF97's `Integer error` flag of the
+     inverse iterations: "objects of type Int64 are not callable"). An Expr built directly: `quote` adds a block and
+     line numbers of this file. =#
+  local report::GlobalRef = isWarningAssertionLevel(stmt.level) ? GlobalRef(@__MODULE__, :modelicaAssertWarning) :
+                            GlobalRef(Base, :error)
+  return Expr(:if, Expr(:call, GlobalRef(Base, :!), condExpr), Expr(:call, report, msgExpr))
 end
 
 #= Expressions =#
