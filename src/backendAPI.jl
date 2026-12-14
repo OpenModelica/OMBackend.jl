@@ -377,10 +377,10 @@ function clearCaches!(; models::Bool=true,
   implementations && (empty!(CodeGeneration.MODELICA_FUNCTION_IMPLS); empty!(CodeGeneration.MODELICA_FUNCTION_OWNERS);
                       empty!(CodeGeneration.MODEL_FUNCTIONS); empty!(CodeGeneration.COMPILED_CODE_SIZES);
                       empty!(CodeGeneration.COMPILED_BODIES);
-                      #= the calling task's memos of the calls and the failed eager evaluations (another
-                         task's go with it) =#
+                      #= the calling task's memo of the calls (another task's goes with it) and the
+                         failed eager evaluations =#
                       delete!(task_local_storage(), :ombackendCallMemo);
-                      delete!(task_local_storage(), :ombackendEagerFailures);
+                      @lock(CodeGeneration.EAGER_FAILURES_LOCK, empty!(CodeGeneration.EAGER_FAILURES));
                       push!(cleared, "implementations"))
   wrappers        && (empty!(CodeGeneration.MODELICA_FUNCTION_WRAPPERS); push!(cleared, "wrappers"))
   extractors      && (empty!(CodeGeneration.ELEM_FUNC_CACHE); empty!(CodeGeneration.TUPLE_ELEM_FUNC_CACHE);

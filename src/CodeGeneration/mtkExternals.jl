@@ -1863,30 +1863,67 @@ function _symbolicFuncDispatch(funcName::Symbol, origArgs::Vector{Any}, isArray:
 end
 
 """
-The eager symbolic evaluations of a function that threw a TypeError (a condition on a symbolic value), by their
-arguments, for the implementation they ran with (`impl`; a new build has new ones). The same call throws again; it
+The eager symbolic evaluations of a function that failed (a TypeError: a condition on a symbolic value; an
+_EAGER_SYMBOLIC_FAILURE), by their
+arguments' pattern (_eagerPattern), for the implementation they ran with (`impl`; a new build has new ones). The same call throws again; it
 falls back at once (`_eagerFailed`). A throw cost 0.5-2 ms on this Mac: MSL BatchPlant's translate threw 4918 times,
-most of the 8 s its eliminated variables' residuals took. Kept per task (no locks between threads), as the call memo.
+most of the 8 s its eliminated variables' residuals took. One record for all tasks (EAGER_FAILURES, under its lock):
+the translation's tasks each started empty when it was kept per task, and BatchPlant still threw 1161 times.
 """
 mutable struct EagerFailures
   impl::Any
   args::Set{Tuple}
 end
 
+const EAGER_FAILURES = Dict{Symbol, EagerFailures}()
+const EAGER_FAILURES_LOCK = ReentrantLock()
+
+"The failures of `funcName` for its current implementation; the caller holds EAGER_FAILURES_LOCK."
 function _eagerFailures(funcName::Symbol)::EagerFailures
-  local all = get!(() -> Dict{Symbol, EagerFailures}(), task_local_storage(), :ombackendEagerFailures)::Dict{Symbol, EagerFailures}
   local impl::Any = get(MODELICA_FUNCTION_IMPLS, funcName, nothing)
-  local f::EagerFailures = get!(() -> EagerFailures(impl, Set{Tuple}()), all, funcName)
+  local f::EagerFailures = get!(() -> EagerFailures(impl, Set{Tuple}()), EAGER_FAILURES, funcName)
   f.impl === impl || (f.impl = impl; empty!(f.args))
   return f
 end
 
-"Whether the eager evaluation of `funcName` with the arguments `key` threw a TypeError before (EagerFailures)."
-_eagerFailed(funcName::Symbol, key::Tuple)::Bool = key in _eagerFailures(funcName).args
+"A symbolic argument (or array element) in an eager evaluation's pattern (_eagerPattern)."
+struct SymbolicSlot end
 
-"A failed eager evaluation: a TypeError recorded (EagerFailures)."
-_eagerFailure!(funcName::Symbol, key::Tuple, err)::Nothing =
-  (err isa TypeError && push!(_eagerFailures(funcName).args, key); nothing)
+"""
+The arguments of an eager evaluation as its control flow sees them: a symbolic value (a Num or
+term that is not a number) is `SymbolicSlot()`, an array is the Tuple of its elements' patterns,
+every other value is itself. The code up to the first condition on a symbolic value runs the
+same for every call with the same pattern, so a TypeError there (a symbolic value in a boolean
+context) or a MethodError (a term where a record goes) is thrown again: MSL BatchPlant's IF97 functions threw 1630 times with arguments
+recorded by value, once per function and pattern by this.
+"""
+_eagerPattern(args::Tuple)::Tuple = map(_eagerPatternOf, args)
+_eagerPatternOf(x::Union{Float64, Int, Bool})::Union{Float64, Int, Bool} = x
+_eagerPatternOf(x::AbstractArray)::Tuple = Tuple(_eagerPatternOf(el) for el in x)
+function _eagerPatternOf(x)
+  local v = Symbolics.unwrap(x)
+  (x isa Symbolics.Num || x isa SymbolicUtils.BasicSymbolic) && !(v isa Number) && return SymbolicSlot()
+  x isa Symbolics.Arr && return SymbolicSlot()
+  return x isa Symbolics.Num ? v : x
+end
+
+"Whether the eager evaluation of `funcName` with arguments of the pattern of `args` failed before (EagerFailures)."
+function _eagerFailed(funcName::Symbol, args::Tuple)::Bool
+  local pattern::Tuple = _eagerPattern(args)
+  return @lock EAGER_FAILURES_LOCK pattern in _eagerFailures(funcName).args
+end
+
+"""
+A failed eager evaluation recorded by its arguments' pattern (EagerFailures): a TypeError, or an
+_EAGER_SYMBOLIC_FAILURE, as the MethodError of IF97's `rho_ph`, whose `waterBaseProp_ph` call
+fell back to a term where `rho_props_ph` takes a record (BatchPlant: 1129 of its 1161 throws).
+"""
+function _eagerFailure!(funcName::Symbol, args::Tuple, err)::Nothing
+  err isa Union{TypeError, _EAGER_SYMBOLIC_FAILURE} || return nothing
+  local pattern::Tuple = _eagerPattern(args)
+  @lock EAGER_FAILURES_LOCK push!(_eagerFailures(funcName).args, pattern)
+  return nothing
+end
 
 """
 A Modelica function's code as a RuntimeGeneratedFunction can compile it, or `nothing`. An RGF's
