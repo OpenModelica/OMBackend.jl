@@ -289,17 +289,32 @@ it), of the array itself where the default is literals (`_literalValue`).
 function _defaultDeclaration(s::Symbol, v::SC.FunctionVariable)::Expr
   local bindExpr = expToJuliaExpAlg(v.default)
   _funcParamIsArray(v) || return :(local $s = $bindExpr)
-  #= an error of the evaluation (a ragged literal's ensureArray) is the call's, as before: the code evaluates it =#
-  local value = try
-    _literalValue(bindExpr)
-  catch
-    _NOT_LITERAL
-  end
-  return value isa Array ? :(local $s = Base.copy($value)) : :(local $s = collect($bindExpr))
+  local value = _literalValue(bindExpr)
+  return _isNumberArray(value) ? :(local $s = Base.copy($value)) : :(local $s = collect($bindExpr))
 end
 
 "The value of code that is not a literal array (`_literalValue`)."
 const _NOT_LITERAL = gensym(:notLiteral)
+
+"The literal numbers `_literalValue` takes."
+const LiteralNumber = Union{Float64, Int, Bool}
+
+"`true` for a literal number (`_literalValue`)."
+_isNumber(@nospecialize(x))::Bool = x isa LiteralNumber
+
+"`true` for a dense array of literal numbers (`_literalValue`). `Base.copy` of it shares nothing with it."
+_isNumberArray(@nospecialize(x))::Bool = x isa Array{<:LiteralNumber}
+
+"""
+`true` where `xs` are arrays of literal numbers, all of one size: `Base.vect` of them is a vector of arrays that
+`ensureArray` stacks into one array without an error (a ragged one throws a DimensionMismatch).
+"""
+function _equalNumberArrays(xs::Vector{Any})::Bool
+  isempty(xs) && return false
+  all(_isNumberArray, xs) || return false
+  local sz = size(first(xs))
+  return all(x -> size(x) == sz, xs)
+end
 
 """
 The value of a local's default `ex` (its generated code) where it is an array of literals: the same functions applied
@@ -307,9 +322,14 @@ as the code would at each call (`Base.vect`, `ensureArray`, `float`, a unary min
 the array and a call copies it (`generateLocals`: the body may write into the local). Else `_NOT_LITERAL`. MSL R134a's
 dtofphOnePhase built its five spline tables (`constant Real hl_coef[:, 4] = R134aData.hlcoef`) at every call: 1913
 calls of `Base.vect`, 760 KB and 244 us a call of dt_ph.
+
+Each step takes only arguments it cannot fail on, so nothing here throws: `Base.vect` of numbers, or of number arrays of
+one size (the rows `ensureArray` stacks); `ensureArray` of what `Base.vect` built here; `float` and the minus of a number
+or a number array. Any other default (a ragged literal, an array beside a number) is `_NOT_LITERAL`: the code evaluates
+it at each call, and an error there is the call's.
 """
 function _literalValue(@nospecialize(ex))
-  ex isa Union{Float64, Int, Bool} && return ex
+  _isNumber(ex) && return ex
   ex isa Expr || return _NOT_LITERAL
   if ex.head === :block
     local xs::Vector{Any} = filter(x -> !(x isa LineNumberNode), ex.args)
@@ -317,17 +337,23 @@ function _literalValue(@nospecialize(ex))
   end
   (ex.head === :vect || ex.head === :call) || return _NOT_LITERAL
   local args::Vector{Any} = Any[]
-  for a in (ex.head === :call ? ex.args[2:end] : ex.args)
+  for a in (ex.head === :call ? @view(ex.args[2:end]) : ex.args)
     local v = _literalValue(a)
     v === _NOT_LITERAL && return _NOT_LITERAL
     push!(args, v)
   end
-  ex.head === :vect && return Base.vect(args...)
+  if ex.head === :vect
+    local numbers::Bool = !isempty(args) && all(_isNumber, args)
+    return numbers || _equalNumberArrays(args) ? Base.vect(args...) : _NOT_LITERAL
+  end
   length(args) == 1 || return _NOT_LITERAL
+  local x = args[1]
   local f = ex.args[1]
-  f == :(OMBackend.CodeGeneration.ensureArray) && return CodeGeneration.ensureArray(args[1])
-  f === :float && return float(args[1])
-  f === :- && return -(args[1])
+  #= x is a number, a number array or a vector of number arrays of one size (`Base.vect` above): ensureArray takes all =#
+  f == :(OMBackend.CodeGeneration.ensureArray) && return CodeGeneration.ensureArray(x)
+  (_isNumber(x) || _isNumberArray(x)) || return _NOT_LITERAL
+  f === :float && return float(x)
+  f === :- && return -(x)
   return _NOT_LITERAL
 end
 
