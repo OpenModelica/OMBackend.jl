@@ -1762,16 +1762,28 @@ end
 
 """
 Whole Float64 literals in index position fault plain numeric evaluation (the lowering
-emits `x[3.0]`): Int literals.
+emits `x[3.0]`; `_substituteExprValues` makes every number a Float64): Int literals. Index
+positions: a reference's subscripts, the output index of `tupleElementCall` and
+`tupleArrayElementAt` (MultiBody Fourbar_analytic: 96 MethodErrors of
+`tupleArrayElementAt(:planarRotation, 1.0, ...)` at t0).
 """
 _intifyFloatIndices(@nospecialize(x)) = x
 function _intifyFloatIndices(x::Expr)
   if x.head == :ref && length(x.args) >= 2
-    return Expr(x.head, _intifyFloatIndices(x.args[1]),
-                (i isa Float64 && isinteger(i) ? Int(i) : _intifyFloatIndices(i) for i in x.args[2:end])...)
+    return Expr(x.head, _intifyFloatIndices(x.args[1]), (_intIndex(i) for i in x.args[2:end])...)
+  end
+  if x.head == :call && length(x.args) >= 3 && _takesOutputIndex(x.args[1])
+    return Expr(:call, x.args[1], x.args[2], _intIndex(x.args[3]), (_intifyFloatIndices(a) for a in x.args[4:end])...)
   end
   return Expr(x.head, (_intifyFloatIndices(a) for a in x.args)...)
 end
+
+_intIndex(@nospecialize(i)) = i isa Float64 && isinteger(i) ? Int(i) : _intifyFloatIndices(i)
+
+"Whether the callee `f` is a function whose second argument is an output index (`OMBackend.CodeGeneration.f`)."
+_takesOutputIndex(@nospecialize(f))::Bool =
+  f isa Expr && f.head === :. && length(f.args) == 2 && f.args[2] isa QuoteNode &&
+  f.args[2].value in (:tupleElementCall, :tupleArrayElementAt)
 
 """
     evalCausalRHSAtT0(rhsExpr, valMap, explicit = Set{Symbol}())
