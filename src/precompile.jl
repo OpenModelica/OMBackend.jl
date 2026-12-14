@@ -191,9 +191,9 @@ function _precompileSolveAsModels(prob::ModelingToolkit.SciMLBase.AbstractODEPro
   prob = CodeGeneration.withProblemCallbacks(prob, buildCallbacks, callbacks)
   prob = ModelingToolkit.SciMLBase.remake(prob; callback = CodeGeneration._eraseCallbackSet(get(prob.kwargs, :callback, nothing)))
   local initKw = CodeGeneration.defaultInitializeKwargs(prob, (;), false)
-  local tolKw = CodeGeneration.defaultToleranceKwargs(prob, (;))
   for solver in (defaultSolver(), daeFallbackSolver())
-    solve(prob, CodeGeneration.defaultSolverFor(solver, prob, prob.f.sys, Set{Symbol}(), false); initKw..., tolKw...)
+    local chosen = CodeGeneration.defaultSolverFor(solver, prob, prob.f.sys, Set{Symbol}(), false)
+    solve(prob, chosen; initKw..., CodeGeneration.defaultToleranceKwargs(prob, (;), chosen)...)
   end
   return nothing
 end

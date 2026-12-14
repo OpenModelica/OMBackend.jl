@@ -602,7 +602,7 @@ function defaultInitializeKwargs(problem, kwargs, tableClusters::Bool)
 end
 
 """
-    defaultToleranceKwargs(problem, kwargs) -> NamedTuple
+    defaultToleranceKwargs(problem, kwargs, solver = nothing) -> NamedTuple
 
 The absolute tolerance per unknown of a mass-matrix problem whose algebraic
 unknowns include derivatives (`xˍt`: MTK's dummy derivatives from index
@@ -629,27 +629,91 @@ fixed only through the open switch's Goff (the algebraic block's condition
 stalled in 5e-13 s steps (MaxIters at 2.0027 s; left out, 2.5 s in 28 s).
 Controlled, they were what MSL 3.2.3's AIMC_DOL needed (2026-10-23); on 4.1.0
 its IMC_DOL is closer to the reference left out (0.0033 A against 0.0060).
+
+A solve by a Rosenbrock method (`solver`: Rodas5P, the default) controls the error of the states only, as
+OpenModelica's DASSL and the array code do (switch OMBACKEND_STATES_ERROR_CONTROL): every algebraic unknown is left
+out (`STATES_ONLY_ABSTOL`, which the algebraic step control and the event re-solve's checks read as the solve's own
+tolerance), and the error norm is the RMS over the states (`StatesRMSNorm`). The algebraic unknowns follow the states
+through the constraints, which the step's projection and the re-solves keep within the tolerance. MSL QuasiStatic
+IMC_Transformer sim 19.4 -> 8.5 s (130893 -> 56232 steps,
+the same values against omc).
 """
-function defaultToleranceKwargs(problem, kwargs)
+function defaultToleranceKwargs(problem, kwargs, solver = nothing)
   local abstol = get(kwargs, :abstol, 1.0e-6)
   abstol isa Number || return (;)
   local rows::Vector{Int} = _algebraicRows(problem.f)
   isempty(rows) && return (;)
-  problem.f.sys === nothing && return (;)
+  local n::Int = length(problem.u0)
+  local perUnknown::Vector{Float64} = fill(Float64(abstol), n)
+  perUnknown[_derivativeRows(problem, rows)] .= Inf
+  if _statesErrorControl(problem, solver, kwargs) && length(rows) < n
+    for k in rows
+      isinf(perUnknown[k]) || (perUnknown[k] = STATES_ONLY_ABSTOL)
+    end
+    return (; abstol = perUnknown, internalnorm = StatesRMSNorm(n, n - length(rows)))
+  end
+  any(isinf, perUnknown) || return (;)
+  return (; abstol = perUnknown)
+end
+
+"""
+    _derivativeRows(problem, rows) -> Vector{Int}
+
+The algebraic `rows` of `problem` whose unknowns are derivatives (`defaultToleranceKwargs`): OMBackend's by their kind
+(DUMMY_DER, ALGEBRAIC_DER), MTK's own by its schedule. None for a problem without a system.
+"""
+function _derivativeRows(problem, rows::Vector{Int})::Vector{Int}
+  problem.f.sys === nothing && return Int[]
   local unknowns::Vector = ModelingToolkit.get_unknowns(problem.f.sys)
-  length(unknowns) == length(problem.u0) || return (;)
-  #= OMBackend's derivative unknowns by their kind; MTK's own by its schedule =#
+  length(unknowns) == length(problem.u0) || return Int[]
   local mtkDerivatives::Set{Any} = mtkDerivativeVariables(problem.f.sys)
   local isDerivative::Function = (u) -> begin
     local k::Union{Nothing, SimCodeKind} = simCodeKind(u)
     k === nothing ? Symbolics.unwrap(u) in mtkDerivatives : k.irKind isa Union{SC.IR.DUMMY_DER, SC.IR.ALGEBRAIC_DER}
   end
-  local derivatives::Vector{Int} = Int[k for k in rows if isDerivative(unknowns[k])]
-  isempty(derivatives) && return (;)
-  local perUnknown::Vector{Float64} = fill(Float64(abstol), length(problem.u0))
-  perUnknown[derivatives] .= Inf
-  return (; abstol = perUnknown)
+  return Int[k for k in rows if isDerivative(unknowns[k])]
 end
+
+"OrdinaryDiffEqRosenbrock, whose Rodas5Pr OrdinaryDiffEq does not export (`_statesErrorControl`)."
+const _ROSENBROCK = parentmodule(OrdinaryDiffEq.Rodas5P)
+
+"""
+Whether a solve of `problem` by `solver` controls the error of the states only (`defaultToleranceKwargs`): a Rodas
+method (Rodas5P, the default) with the algebraic step control (`_isRodas`: its cap and projection keep the algebraic
+unknowns within the tolerance), the switch OMBACKEND_STATES_ERROR_CONTROL on. Not:
+- FBDF or another method with a Newton iteration: it measures its convergence in the same tolerances;
+- Rosenbrock23 and the other FSAL methods: no algebraic step control, their DAE residual term divided by the tolerance;
+- Rodas5Pr: its residual control divides by the tolerances;
+- with a norm or an initialization of the caller's (CheckInit's residual check divides by the tolerances), or an
+  initialization problem (OverrideInit passes the tolerance to NonlinearSolve, which takes a scalar).
+"""
+_statesErrorControl(problem, solver, kwargs)::Bool =
+  _isRodas(solver) && !(solver isa _ROSENBROCK.Rodas5Pr) &&
+  !haskey(kwargs, :internalnorm) && !haskey(kwargs, :initializealg) &&
+  !ModelingToolkit.SciMLBase.has_initializeprob(problem.f) && OMBackend.envSwitch("OMBACKEND_STATES_ERROR_CONTROL")
+
+"""
+    StatesRMSNorm(nUnknowns, nStates)
+
+The error norm of a solve whose error control is on the states only (`defaultToleranceKwargs`): the root mean square
+over the states of a vector of all the unknowns, whose algebraic entries the tolerance `STATES_ONLY_ABSTOL` made 0;
+OrdinaryDiffEq's norm divides by every unknown, sqrt(nUnknowns / nStates) times looser (MSL IMC_Transformer:
+112 unknowns, 27 states, 2.0). A scalar's absolute value, a
+vector of another length or of other numbers (ForwardDiff's Duals) the default norm. Where the algebraic entries are
+not 0 it is larger than the default, sqrt(nUnknowns / nStates) times: BrownFullBasicInit's check of the residual
+before its nonlinear solve (the last of the event re-solve's methods, `_eventReinit!`) is that much stricter.
+"""
+struct StatesRMSNorm
+  nUnknowns::Int
+  nStates::Int
+end
+(n::StatesRMSNorm)(u::Number, t) = DiffEqBase.ODE_DEFAULT_NORM(u, t)
+function (n::StatesRMSNorm)(u::AbstractArray, t)
+  (eltype(u) === Float64 && length(u) == n.nUnknowns) || return DiffEqBase.ODE_DEFAULT_NORM(u, t)
+  return sqrt(real(sum(abs2, u)) / n.nStates)
+end
+#= a scalar in OrdinaryDiffEq's broadcasts (calculate_residuals!) =#
+Base.broadcastable(n::StatesRMSNorm) = Ref(n)
 
 
 """
@@ -1026,7 +1090,7 @@ function ODE_MODE_MTK_PROGRAM_GENERATION(simCode::SC.SIM_CODE, modelName::String
       global LATEST_SOLVE_TRIPLE = (_problemForSolver, _solver, nothing)
       local _initKw = OMBackend.CodeGeneration.defaultInitializeKwargs(_problemForSolver, kwargs,
                                                                        $(_modelHasTableClusters(simCode)))
-      local _tolKw = (; OMBackend.CodeGeneration.defaultToleranceKwargs(_problemForSolver, kwargs)...,
+      local _tolKw = (; OMBackend.CodeGeneration.defaultToleranceKwargs(_problemForSolver, kwargs, _solver)...,
                       OMBackend.Runtime.solverVerbosity(kwargs)...)
       #= the relations' crossings checked as often as the array code checks them, a delay's history as dense as
          OpenModelica's (relationStepKwargs) =#
