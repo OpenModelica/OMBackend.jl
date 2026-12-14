@@ -1126,6 +1126,15 @@ end
                                 reltol = 1e-9, abstol = 1e-9)
     @test a ≈ [1.0, 0.85, 0.15, 0.04625] atol = 1e-7
     @test maximum(abs.(s .- a)) < 1e-7
+    #= an element of a scalar is the scalar (`pickElement`): omc's `mean.t0 = time` of a `Real[2] mean.t0` (MSL
+       PolyphaseRectifier's Mean blocks) was `mean[2].t0 = time[2]`, a BoundsError at the build =#
+    let IRx = OMBackend.OMJLIR, IRd = OMBackend.Passes.IndexReduction
+      local E = IRd.elements(IRx.VariableSet())
+      local t = IRx.CREF(IRx.ComponentRef(:time), IRx.T_REAL())
+      local second = IRx.Subscript[IRx.INDEX(IRx.INTEGER(2))]
+      @test IRd.pickElement(t, second, IRx.T_REAL(), E) === t
+      @test IRd.pickElement(IRx.REAL(0.5), second, IRx.T_REAL(), E) == IRx.REAL(0.5)
+    end
     #= `pre(e) = 0.5` gives a when-assigned variable its value before the first event (`_addInitialEquations!`), of a
        component array's elements too (MSL Timer's `pre(entryTime) = 0`) =#
     for (model, names) in (("ArrayPath.PreStartCell", ["e"]), ("ArrayPath.PreStarts", ["c[1].e", "c[2].e"]))

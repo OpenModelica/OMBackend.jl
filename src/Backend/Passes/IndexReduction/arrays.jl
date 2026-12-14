@@ -920,9 +920,12 @@ end
 (`(2 * {a, b})[1]` is `2 * a`, `selectElement`; `{f(i) for i in 1:n}[2]` is `f(2)`, a nested constructor by each
 subscript in turn; `cos({a, b})[2]` is `cos(b)`, `der({a, b})[2]` is `der(b)`, `(not {a, b})[2]` is `not b`: an
 element-wise operator, `isElementwise`, also where it is left inside the picked element); subscripted where it is not.
+A scalar is its own element: omc's `mean.t0 = time` of a `Real[2] mean.t0` (MSL Blocks.Math.Mean in an array of
+components) is `mean[2].t0 = time`, where `time[2]` was a BoundsError at the build.
 """
 function pickElement(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscript}, @nospecialize(ty::IR.ModelicaType),
                      E::Elements)::IR.Expression
+  (!isArrayValued(e) && IR.typeOf(e) isa IR.ScalarType) && return e
   local index::Union{Nothing, Vector{Int}} = IR.literalIndices(subscripts)
   if e isa IR.ARRAY_CONSTRUCTOR && index !== nothing
     local body = constructorElement(e, index[1])
