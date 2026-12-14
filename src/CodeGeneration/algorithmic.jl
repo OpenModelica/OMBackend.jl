@@ -517,72 +517,122 @@ _declarations(outputs::Vector{SC.FunctionVariable}, locals::Vector{SC.FunctionVa
   To avoid world-age issues when these functions are called from MTK's RuntimeGeneratedFunctions,
   each is an implementation stored in MODELICA_FUNCTION_IMPLS and a wrapper created at module
   load time that looks it up (createModelicaFunctionWrapper).
+
+  Two passes: each function's code (`_functionCode`), then each function's registration in the model module
+  (`_registration`), which needs the names of all compiled functions.
 """
 function generateFunctions(functions::Vector{SC.ModelicaFunction};
                            compiled::Bool = CodeGeneration.OMBackend.envSwitch("OMBACKEND_COMPILED_FUNCTIONS"))::Tuple{Vector{Expr}, Vector{String}}
-  local jFuncs = Expr[]
-  local names = String[]
-  local codes = Tuple{SC.ModelicaFunction, Int, Bool, Tuple{Vararg{Int}}, Expr, Union{Expr, Nothing}}[]
-  for func in functions
-    local inputs = generateIOL(func.inputs)
-    local outputs = generateIOL(func.outputs)
-    local nArgs = length(inputs)
-    local isArrayFunc = hasArrayOutput(func)
-    #= Scalar element-extraction wrappers for all array-returning functions: called with
-       symbolic arguments, an array function gives an array literal node that the index
-       reduction cannot differentiate; a scalar wrapper a term it can. =#
-    local outputDims = isArrayFunc ? computeArrayOutputDims(func) : ()
-    local funcBody = if func isa SC.MODELICA_FUNCTION
-      local inputConversions = vcat(generateArrayConversions(func.inputs), generateIntegerInputConversions(func.inputs))
-      local returnExpr = length(outputs) > 1 ? Expr(:tuple, outputs...) : length(outputs) == 1 ? outputs[1] : nothing
-      _CURRENT_RETURN_EXPR[] = returnExpr
-      local statements::Expr = Expr(:block, inputConversions..., _declarations(func.outputs, func.locals)...,
-                                    generateStatements(func.statements)...,
-                                    :(return $(returnExpr)))
-      _scalarizeLiteralIndexedLocals!(_directCalls!(statements), func.locals)
-    elseif func.external.language == "FORTRAN 77"
-      _fortranExternalBody(func)
-    else
-      ensureExternalC!(func)
-      #= ccall-mutable buffers for every output, the array inputs converted to their C element
-         type, the protected locals the call passes (MSL realFFT_raw's work array); the Refs
-         dereferenced in the return. =#
-      local cArguments = _externalArgumentNames(func.external)
-      Expr(:block, generateExternalInputConversions(func.inputs)..., generateExternalOutputAllocations(func.outputs, cArguments)...,
-           generateLocals(func.locals)..., namespaceifyExternalFunction(_externalCallExpr(func.external)),
-           generateExternalReturnExpr(func.outputs, cArguments))
-    end
-    local anonFunc = nArgs == 0 ? Expr(:->, Expr(:tuple), funcBody) :
-      nArgs == 1 ? Expr(:->, inputs[1], funcBody) : Expr(:->, Expr(:tuple, inputs...), funcBody)
-    #= compiled: CodeGeneration's functions (compiledFunction), not a closure of the model module,
-       which runs interpreted. An external C function's too: MSL's CombiTable1Ds lookup took 620 ns
-       and 96 bytes a call interpreted, and SoftStarter's crossing functions call it at every
-       condition evaluation. Not a FORTRAN 77 one: its LAPACK routine is the work. =#
-    local compilable = compiled && (func isa SC.MODELICA_FUNCTION || func.external.language != "FORTRAN 77") ?
-      CodeGeneration._compilableFunction(anonFunc) : nothing
-    push!(codes, (func, nArgs, isArrayFunc, outputDims, anonFunc, compilable))
-  end
-  local compiledNames = Set{Symbol}(Symbol(c[1].name) for c in codes if c[6] !== nothing)
-  for (func, nArgs, isArrayFunc, outputDims, anonFunc, compilable) in codes
-    #= a compiled function's calls of the compiled ones: their entries (compiledFunction) =#
-    local impl = compilable === nothing ? anonFunc :
-      :(OMBackend.CodeGeneration.compiledFunction($(QuoteNode(Symbol(func.name))), $(QuoteNode(compilable)),
-                                                  $(Expr(:tuple, QuoteNode.(sort!(collect(intersect(_calledNames(compilable), compiledNames))))...)),
-                                                  @__MODULE__, $(anonFunc)))
-    local f = quote
-      #= Create the wrapper function (always re-created to apply correct flags) =#
-      OMBackend.CodeGeneration.createModelicaFunctionWrapper($(QuoteNode(Symbol(func.name))), $(nArgs), $(isArrayFunc), $(outputDims))
-      #= Store the implementation in the dictionary =#
-      OMBackend.CodeGeneration.MODELICA_FUNCTION_IMPLS[$(QuoteNode(Symbol(func.name)))] = $(impl)
-      OMBackend.CodeGeneration.MODELICA_FUNCTION_OWNERS[$(QuoteNode(Symbol(func.name)))] = @__MODULE__
-      OMBackend.CodeGeneration._setOutputSize!($(QuoteNode(Symbol(func.name))),
-                                               $(isArrayFunc && isempty(outputDims) ? _outputSizeFunction(func, generateIOL(func.inputs)) : nothing))
-      $(_functionDerivativeRuleExpr(func, functions))
-    end
-    push!(jFuncs, f)
-    push!(names, func.name)
-  end
-  return jFuncs, names
+  local codes::Vector{FunctionCode} = FunctionCode[_functionCode(func, compiled) for func in functions]
+  local compiledNames = Set{Symbol}(Symbol(c.func.name) for c in codes if c.compilable !== nothing)
+  local registrations::Vector{Expr} = Expr[_registration(c, compiledNames, functions) for c in codes]
+  return registrations, String[c.func.name for c in codes]
+end
+
+"The code of one Modelica function (`_functionCode`), before its registration (`_registration`)."
+struct FunctionCode
+  func::SC.ModelicaFunction
+  "The input names, in order."
+  inputs::Vector{Symbol}
+  "Whether an output is an array."
+  isArrayFunc::Bool
+  "The output dimensions where they are literal (`computeArrayOutputDims`), else `()`."
+  outputDims::Tuple{Vararg{Int}}
+  "The function as an anonymous function of its inputs."
+  lambda::Expr
+  "`lambda` as CodeGeneration compiles it (`_compilableFunction`), or `nothing`: it runs in the model module."
+  compilable::Union{Expr, Nothing}
+end
+
+"""
+The code of the Modelica function `func`: its body as an anonymous function of its inputs, and with `compiled`, the
+same as CodeGeneration compiles it (`_isCompilable`).
+"""
+function _functionCode(func::SC.ModelicaFunction, compiled::Bool)::FunctionCode
+  local inputs::Vector{Symbol} = generateIOL(func.inputs)
+  local isArrayFunc::Bool = hasArrayOutput(func)
+  #= Scalar element-extraction wrappers for all array-returning functions: called with
+     symbolic arguments, an array function gives an array literal node that the index
+     reduction cannot differentiate; a scalar wrapper a term it can. =#
+  local outputDims::Tuple{Vararg{Int}} = isArrayFunc ? computeArrayOutputDims(func) : ()
+  local lambda::Expr = _lambda(inputs, _functionBody(func))
+  local compilable::Union{Expr, Nothing} = compiled && _isCompilable(func) ? CodeGeneration._compilableFunction(lambda) : nothing
+  return FunctionCode(func, inputs, isArrayFunc, outputDims, lambda, compilable)
+end
+
+"The anonymous function of `inputs` with the body `body`."
+function _lambda(inputs::Vector{Symbol}, body::Expr)::Expr
+  local args::Any = length(inputs) == 1 ? only(inputs) : Expr(:tuple, inputs...)
+  return Expr(:->, args, body)
+end
+
+"""
+The body of a Modelica function with an algorithm: the inputs converted, the outputs and locals declared, the statements
+and the return of the outputs.
+"""
+function _functionBody(func::SC.MODELICA_FUNCTION)::Expr
+  local outputs::Vector{Symbol} = generateIOL(func.outputs)
+  local inputConversions = vcat(generateArrayConversions(func.inputs), generateIntegerInputConversions(func.inputs))
+  local returnExpr = length(outputs) > 1 ? Expr(:tuple, outputs...) : length(outputs) == 1 ? outputs[1] : nothing
+  _CURRENT_RETURN_EXPR[] = returnExpr
+  local statements::Expr = Expr(:block, inputConversions..., _declarations(func.outputs, func.locals)...,
+                                generateStatements(func.statements)...,
+                                :(return $(returnExpr)))
+  return _scalarizeLiteralIndexedLocals!(_directCalls!(statements), func.locals)
+end
+
+"The body of an external function: a FORTRAN 77 one's (`_fortranExternalBody`) or a C one's (`_externalCBody`)."
+_functionBody(func::SC.EXTERNAL_MODELICA_FUNCTION)::Expr = _isFortran77(func) ? _fortranExternalBody(func) : _externalCBody(func)
+
+"""
+The body of an external C function: ccall-mutable buffers for every output, the array inputs converted to their C
+element type, the protected locals the call passes (MSL realFFT_raw's work array); the Refs dereferenced in the return.
+"""
+function _externalCBody(func::SC.EXTERNAL_MODELICA_FUNCTION)::Expr
+  ensureExternalC!(func)
+  local cArguments = _externalArgumentNames(func.external)
+  return Expr(:block, generateExternalInputConversions(func.inputs)..., generateExternalOutputAllocations(func.outputs, cArguments)...,
+              generateLocals(func.locals)..., namespaceifyExternalFunction(_externalCallExpr(func.external)),
+              generateExternalReturnExpr(func.outputs, cArguments))
+end
+
+"Whether `func` is an external FORTRAN 77 function."
+_isFortran77(::SC.MODELICA_FUNCTION)::Bool = false
+_isFortran77(func::SC.EXTERNAL_MODELICA_FUNCTION)::Bool = func.external.language == "FORTRAN 77"
+
+"""
+Whether CodeGeneration compiles `func` (`compiledFunction`) instead of a closure of the model module, which runs
+interpreted. An external C function too: MSL's CombiTable1Ds lookup took 620 ns and 96 bytes a call interpreted, and
+SoftStarter's crossing functions call it at every condition evaluation. Not a FORTRAN 77 one: its LAPACK routine is the
+work.
+"""
+_isCompilable(func::SC.ModelicaFunction)::Bool = !_isFortran77(func)
+
+"""
+The code that registers the function of `c` in the model module: its wrapper (`createModelicaFunctionWrapper`, always
+re-created to apply the right flags), its implementation (`_implementation`) and owner, its output size and its
+derivative rule.
+"""
+function _registration(c::FunctionCode, compiledNames::Set{Symbol}, functions::Vector{SC.ModelicaFunction})::Expr
+  local name = QuoteNode(Symbol(c.func.name))
+  local outputSize = c.isArrayFunc && isempty(c.outputDims) ? _outputSizeFunction(c.func, c.inputs) : nothing
+  return Expr(:block,
+              :(OMBackend.CodeGeneration.createModelicaFunctionWrapper($name, $(length(c.inputs)), $(c.isArrayFunc), $(c.outputDims))),
+              :(OMBackend.CodeGeneration.MODELICA_FUNCTION_IMPLS[$name] = $(_implementation(c, compiledNames))),
+              :(OMBackend.CodeGeneration.MODELICA_FUNCTION_OWNERS[$name] = @__MODULE__),
+              :(OMBackend.CodeGeneration._setOutputSize!($name, $outputSize)),
+              _functionDerivativeRuleExpr(c.func, functions))
+end
+
+"""
+The implementation of the function of `c`: its anonymous function, or where CodeGeneration compiles it, the compiled
+entry (`compiledFunction`), with the compiled functions it calls (`compiledNames`) as their entries too.
+"""
+function _implementation(c::FunctionCode, compiledNames::Set{Symbol})::Expr
+  c.compilable === nothing && return c.lambda
+  local callees = Expr(:tuple, QuoteNode.(sort!(collect(intersect(_calledNames(c.compilable), compiledNames))))...)
+  return :(OMBackend.CodeGeneration.compiledFunction($(QuoteNode(Symbol(c.func.name))), $(QuoteNode(c.compilable)),
+                                                     $callees, @__MODULE__, $(c.lambda)))
 end
 
 """
