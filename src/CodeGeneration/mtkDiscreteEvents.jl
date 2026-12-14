@@ -1925,7 +1925,7 @@ function _createWhenStatementsMTK(statements::Vector{SC.Statement}, simCode::SC.
             end)
     elseif wStmt isa SC.TERMINATE
       push!(res, quote
-              @info "Modelica terminate() reached" message=$(expToJuliaExpMTK(wStmt.message, simCode))
+              OMBackend.CodeGeneration.terminateReached($(expToJuliaExpMTK(wStmt.message, simCode)))
               OMBackend.DifferentialEquations.terminate!(integrator)
             end)
     elseif wStmt isa SC.NORETCALL
@@ -1933,7 +1933,7 @@ function _createWhenStatementsMTK(statements::Vector{SC.Statement}, simCode::SC.
     elseif wStmt isa SC.ASSERT
       local msgExpr = expToJuliaExpMTK(wStmt.message, simCode)
       local violated = if AlgorithmicCodeGeneration.isWarningAssertionLevel(wStmt.level)
-        :(@warn string("Assertion violated at time ", integrator.t, ": ", $(msgExpr)))
+        :(OMBackend.CodeGeneration.assertWarningAt(integrator.t, $(msgExpr)))
       else
         :(throw(OMBackend.CodeGeneration.ModelicaAssertionError(integrator.t, string($(msgExpr)), $(string(wStmt.condition)))))
       end

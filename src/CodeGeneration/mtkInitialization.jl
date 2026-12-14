@@ -828,7 +828,7 @@ function _initialWhenOpToJulia(wStmt::SC.Statement, simCode::SC.SIM_CODE,
     local cond = lowerAlg(wStmt.condition)
     local msg = lowerAlg(wStmt.message)
     local violated = AlgorithmicCodeGeneration.isWarningAssertionLevel(wStmt.level) ?
-      :(@warn string("Assertion violated at the initialization: ", $(msg))) :
+      :(OMBackend.CodeGeneration.assertWarningAtInitialization($(msg))) :
       :(throw(OMBackend.CodeGeneration.ModelicaAssertionError(LATEST_PROBLEM.tspan[1], string($(msg)), $(string(wStmt.condition)))))
     return :(if !($cond); $(violated); end; nothing)
   elseif wStmt isa SC.TERMINATE
