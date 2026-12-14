@@ -2499,6 +2499,21 @@ end DivideInLoop;
                  string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName("ArrayPath.MemoWrites")][1]))) == ["_call1_2_1"]
     _arrayPathTranslate("ArrayPath.WhenReadsTarget"; scalarized = false)
     @test !occursin(r"_call\d+_\d+_\d+", string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName("ArrayPath.WhenReadsTarget")][1]))
+    #= a derivative affine in the states with coefficients held between events: the Jacobian kept (`_constantJacobian`,
+       ColoredJacobian); the same values with it computed at each step; not for a quadratic one =#
+    local (sj, aj, _) = _bothWays("ArrayPath.ConstantJacobian", ["v"])
+    @test isapprox(aj[1], 1 - exp(-1.5); rtol = 1e-5) && isapprox(sj, aj; rtol = 1e-6)
+    local jacCode(m::String)::String = string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName(m)][1])
+    @test occursin("constantJacobian = true", jacCode("ArrayPath.ConstantJacobian"))
+    withenv("OMBACKEND_CONSTANT_JACOBIAN" => "false") do
+      local (_, ak, _) = _bothWays("ArrayPath.ConstantJacobian", ["v"])
+      @test occursin("constantJacobian = false", jacCode("ArrayPath.ConstantJacobian")) && isapprox(ak, aj; rtol = 1e-9)
+    end
+    local (sq2, aq2, _) = _bothWays("ArrayPath.NonConstantJacobian", ["v"])
+    @test occursin("constantJacobian = false", jacCode("ArrayPath.NonConstantJacobian")) && isapprox(sq2, aq2; rtol = 1e-6)
+    #= the event-generating functions' values in the key: at floor(time)'s event x is still 1.0 =#
+    local (sf, af, _) = _bothWays("ArrayPath.FloorCoefficient", ["x"]; tspan = (0.0, 2.0))
+    @test occursin("constantJacobian = true", jacCode("ArrayPath.FloorCoefficient")) && isapprox(af[1], 2.0; rtol = 1e-9)
     #= a regular algorithm reading its target before assigning it: n := pre(n) + u at each change of u (the event
        iteration did not settle: n grew by u at every pass); OpenModelica 1.27.1: u = 4, n = 10, m = 20 at 1 =#
     local (sn, an, _) = _bothWays("ArrayPath.RegularAlgReads", ["u", "n", "m"])

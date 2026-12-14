@@ -282,16 +282,18 @@ struct ArrayEntry{C <: ArrayModelCode, F <: ArrayEntryFunctions}
   nAssertCrossings::Int
   minDelayTime::Float64
   continuousDelays::Bool
+  #= the Jacobian is constant between events (`_constantJacobian`): kept by `ColoredJacobian` =#
+  constantJacobian::Bool
 end
 
 function ArrayEntry(code::C, functions::F; parameters::ArrayParameterData, startsAtEachStart::Bool, usesHomotopy::Bool,
                     usesInitial::Bool, usesTerminal::Bool, hasParameterAlgorithms::Bool, hasInitialAlgorithms::Bool,
                     hasFreeStarts::Bool, hasInitialAsserts::Bool, hasAsserts::Bool, nDiscreteUnknowns::Int,
-                    nAssertCrossings::Int, minDelayTime::Float64,
-                    continuousDelays::Bool)::ArrayEntry{C, F} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
+                    nAssertCrossings::Int, minDelayTime::Float64, continuousDelays::Bool,
+                    constantJacobian::Bool = false)::ArrayEntry{C, F} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
   return ArrayEntry{C, F}(code, functions, parameters, startsAtEachStart, usesHomotopy, usesInitial, usesTerminal,
                           hasParameterAlgorithms, hasInitialAlgorithms, hasFreeStarts, hasInitialAsserts, hasAsserts,
-                          nDiscreteUnknowns, nAssertCrossings, minDelayTime, continuousDelays)
+                          nDiscreteUnknowns, nAssertCrossings, minDelayTime, continuousDelays, constantJacobian)
 end
 
 "The entry of a translate's module: one type for every model."
@@ -311,7 +313,8 @@ function specialized(e::ArrayEntry)::ArrayEntry
                     hasInitialAlgorithms = e.hasInitialAlgorithms, hasFreeStarts = e.hasFreeStarts,
                     hasInitialAsserts = e.hasInitialAsserts, hasAsserts = e.hasAsserts,
                     nDiscreteUnknowns = e.nDiscreteUnknowns, nAssertCrossings = e.nAssertCrossings,
-                    minDelayTime = e.minDelayTime, continuousDelays = e.continuousDelays)
+                    minDelayTime = e.minDelayTime, continuousDelays = e.continuousDelays,
+                    constantJacobian = e.constantJacobian)
 end
 
 """
@@ -604,7 +607,7 @@ function entryProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, parameters:
   #= a domain error or an assert in the right-hand side rejects the step (the solver retries smaller), as in the
      scalar path (MSL DifferenceAmplifier's x^y of a negative x at a trial point); its type erased =#
   local rhs::StepRejectingRHS{Function} = StepRejectingRHS{Function}(fs.rhs!)
-  local jac = jacPattern === nothing ? nothing : wrap(ColoredJacobian(rhs, jacPattern), (jacPattern, u0, p, t0))
+  local jac = jacPattern === nothing ? nothing : wrap(ColoredJacobian(rhs, jacPattern, e.constantJacobian), (jacPattern, u0, p, t0))
   #= with a Jacobian given and no ForwardDiff, DiffEqBase leaves the right-hand side as it is (`promote_f`: its wrap
      path needs `f.jac === nothing`): the model's own function type in the problem compiled the solver again for each
      model (3 s each; the package tests 27 min for 15). Wrapped here then, as DiffEqBase wraps it; the time derivative
@@ -636,7 +639,7 @@ function entrySpecializedProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, 
   local jacPattern::JacobianPattern = fs.jacobianPattern()
   local rhs = StepRejectingRHS(fs.rhs!)
   local f = SciMLBase.ODEFunction{true, SciMLBase.FullSpecialize}(
-    rhs; jac_prototype = jacPattern, jac = jacPattern === nothing ? nothing : ColoredJacobian(rhs, jacPattern),
+    rhs; jac_prototype = jacPattern, jac = jacPattern === nothing ? nothing : ColoredJacobian(rhs, jacPattern, e.constantJacobian),
     tgrad = SharedTgrad{typeof(fs.rhs!)}(fs.rhs!))
   local cb = isempty(cbs) ? nothing : SciMLBase.CallbackSet(cbs...)
   #= a terminate() or a structural change at the initialization: the problem ends at its start =#

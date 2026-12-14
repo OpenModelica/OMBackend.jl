@@ -1188,10 +1188,212 @@ with 1e-10 (724 steps); IMC_DOL's currents before its switch closes. omc's DASSL
 const DEFAULT_ABSTOL = 1.0e-10
 
 """
-    ColoredJacobian(rhs, pattern)
+The dependence of an expression of the array code for `_constantJacobian`, ordered: on parameters, slots, held
+discrete values and relations only (`_JC_CONST`), on time as well (`_JC_TIME`), affine in the continuous unknowns
+(states, their derivatives, algebraic variables) with coefficients of the first kind (`_JC_AFFINE`), any other
+(`_JC_OTHER`).
+"""
+const _JC_CONST = 0
+const _JC_TIME = 1
+const _JC_AFFINE = 2
+const _JC_OTHER = 3
+
+"""
+    _jcKind(g, x) -> Int
+
+The dependence of `x` (`_JC_CONST` ... `_JC_OTHER`). A relation and an event-generating function hold their values
+between events (the right-hand side runs with `mode` false), as do pre() and the discrete variables (a relation
+under noEvent is an operation, `Op(:<)`, not a `Rel`); a subscript that is not constant, an impure call and an
+external object are of the last kind. Through +, -, negation, noEvent and homotopy the largest of the arguments'; a
+product affine where one factor is and the others are constant; a quotient where the numerator is and the denominator
+constant; an if-expression of a constant condition the larger of its branches'; any other operation the largest of
+its arguments' where that is at most time, else the last kind.
+"""
+function _jcKind(g::Gen, x::IR, held::Set{String})::Int
+  (x isa Lit || x isa Slot || x isa Rel || x isa EvFn) && return _JC_CONST
+  #= pre(a[k]) with a subscript of the unknowns reads another element as they change =#
+  x isa Pre && return any(s::IR -> _jcKind(g, s, held) != _JC_CONST, x.ref.subs) ? _JC_OTHER : _JC_CONST
+  x isa TimeIR && return _JC_TIME
+  if x isa Ref
+    any(s::IR -> _jcKind(g, s, held) != _JC_CONST, x.subs) && return _JC_OTHER
+    local kind::Symbol = g.vars[x.name].kind
+    return (kind == :param || kind == :discrete || (kind == :alg && x.name in held)) ? _JC_CONST : _JC_AFFINE
+  end
+  x isa Op || return _JC_OTHER
+  #= a delay's history changes at its own time events, which the key does not see =#
+  (x.op == :object || x.op == :delay) && return _JC_OTHER
+  (x.op == :fcall && String((x.args[1]::Lit).v) in g.impure) && return _JC_OTHER
+  local kinds::Vector{Int} = Int[_jcKind(g, a, held) for a in x.args]
+  local top::Int = maximum(kinds; init = _JC_CONST)
+  (top == _JC_CONST || top == _JC_OTHER) && return top
+  if x.op in (:+, :-, :neg, :noEvent, :homotopy)
+    return top
+  elseif x.op == :*
+    local affine::Int = count(==(_JC_AFFINE), kinds)
+    affine == 0 && return top
+    return (affine == 1 && count(==(_JC_TIME), kinds) == 0) ? _JC_AFFINE : _JC_OTHER
+  elseif x.op == :/
+    length(kinds) == 2 || return _JC_OTHER
+    kinds[2] == _JC_CONST && return kinds[1]
+    return (kinds[2] == _JC_TIME && kinds[1] != _JC_AFFINE) ? _JC_TIME : _JC_OTHER
+  elseif x.op == :if
+    length(kinds) == 3 || return _JC_OTHER
+    kinds[1] == _JC_CONST && return max(kinds[2], kinds[3])
+    return top <= _JC_TIME ? _JC_TIME : _JC_OTHER
+  end
+  return top <= _JC_TIME ? top : _JC_OTHER
+end
+
+"""
+    _constantJacobian(g, el, needed) -> Bool
+
+Whether the Jacobian of the right-hand side in the states is constant between events: every equation the state
+derivatives need (`needed`) affine in the continuous unknowns with coefficients of parameters, slots and the values
+events hold (`_jcKind`), so that the derivatives are A u + b(t) with A fixed by those values (a linear circuit of
+ideal switches: MSL CauerLowPassSC). Not with an algorithm among them, a dynamic state set's switch (its states change
+at an event without a discrete value telling) or a structural change; not with the kill switch
+OMBACKEND_CONSTANT_JACOBIAN off. `ColoredJacobian` then keeps its differences while the values it reads stay
+(`_sameJacobianKey`).
+"""
+function _constantJacobian(g::Gen, el::InstanceTable, matchRow::Vector{Int}, needed::BitVector)::Bool
+  _OMBACKEND.envSwitch("OMBACKEND_CONSTANT_JACOBIAN") || return false
+  isempty(g.structuralChanges) || return false
+  any(w::WhenClass -> any(e -> e[1] == :switch, w.body), g.whens) && return false
+  local trace::Bool = _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE")
+  #= first with every algebraic variable counted as held: a row of another kind then rejects the model before the
+     fixed point of `_heldAlgebraics` runs (a large nonlinear model) =#
+  local allAlg::Set{String} = Set{String}(name for (name, info) in g.vars if info.kind == :alg)
+  local checked::Dict{Int, Bool} = Dict{Int, Bool}()
+  for r::Int in eachindex(needed)
+    needed[r] || continue
+    local ci::Int = el.class[r]
+    ci <= 0 && (trace && println("[arraycode] Jacobian not constant: an algorithm"); return false)
+    local ok::Bool = get!(checked, ci) do
+      local c::EqClass = g.classes[ci]
+      max(_jcKind(g, c.lhs, allAlg), _jcKind(g, c.rhs, allAlg)) <= _JC_AFFINE
+    end
+    ok || (trace && println("[arraycode] Jacobian not constant: ", g.classes[ci].text); return false)
+  end
+  local held::Set{String} = _heldAlgebraics(g, el, matchRow)
+  empty!(checked)
+  for r::Int in eachindex(needed)
+    needed[r] || continue
+    local ci::Int = el.class[r]
+    if ci <= 0
+      trace && println("[arraycode] Jacobian not constant: an algorithm")
+      return false
+    end
+    local ok::Bool = get!(checked, ci) do
+      local c::EqClass = g.classes[ci]
+      max(_jcKind(g, c.lhs, held), _jcKind(g, c.rhs, held)) <= _JC_AFFINE
+    end
+    if !ok
+      trace && println("[arraycode] Jacobian not constant: ", g.classes[ci].text)
+      return false
+    end
+  end
+  return true
+end
+
+"""
+    _heldAlgebraics(g, el, matchRow) -> Set{String}
+
+The algebraic variables whose every element is given by an equation `v = e` (or `e = v`) whose `e` is constant
+between events (`_jcKind` `_JC_CONST`, these variables counted as constant): an if-expression's lifted value
+(`ifEq_tmp = if rel then Goff else 1`, MSL Analog's ideal switches), a coefficient of parameters. To a fixed point:
+one such variable can define the next.
+"""
+function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int})::Set{String}
+  local nS::Int = g.nStates
+  #= the algebraic unknowns' variable names, by their number after the states =#
+  local nameOf::Vector{String} = fill("", g.nAlg)
+  for (name::String, info::VarInfo) in g.vars
+    info.kind == :alg || continue
+    for k::Int in (info.offset + 1):(info.offset + prod(info.dims; init = 1))
+      1 <= k <= g.nAlg && (nameOf[k] = name)
+    end
+  end
+  local held::Set{String} = Set{String}()
+  while true
+    local defining::Dict{String, Bool} = Dict{String, Bool}()
+    for r::Int in eachindex(matchRow)
+      local u::Int = matchRow[r] - nS
+      (1 <= u <= g.nAlg) || continue
+      local v::String = nameOf[u]
+      (isempty(v) || v in held || get(defining, v, true) == false) && continue
+      local ci::Int = el.class[r]
+      local ok::Bool = false
+      if ci > 0
+        local c::EqClass = g.classes[ci]
+        ok = (c.lhs isa Ref && (c.lhs::Ref).name == v && !(c.lhs::Ref).der && _jcKind(g, c.rhs, held) == _JC_CONST &&
+              all(s::IR -> _jcKind(g, s, held) == _JC_CONST, (c.lhs::Ref).subs)) ||
+             (c.rhs isa Ref && (c.rhs::Ref).name == v && !(c.rhs::Ref).der && _jcKind(g, c.lhs, held) == _JC_CONST &&
+              all(s::IR -> _jcKind(g, s, held) == _JC_CONST, (c.rhs::Ref).subs))
+      end
+      defining[v] = ok
+    end
+    local added::Bool = false
+    for (v::String, ok::Bool) in defining
+      ok && (push!(held, v); added = true)
+    end
+    added || return held
+  end
+end
+
+"""
+    _sameJacobianKey(key, p) -> Bool
+
+Whether the values of `p` a constant Jacobian (`_constantJacobian`) is fixed by are those `key` holds
+(`_jacobianKey!`): the discrete values and their pre() values, the event-generating functions' values (a coefficient
+`floor(time)`: at its event the states can be as they were), the relations, the samples, the initialization's phase
+and homotopy parameter, the parameters, and the states' and algebraic variables' pre() values, one after the other.
+"""
+function _sameJacobianKey(key::Vector{Float64}, p::ArrayModelParameters)::Bool
+  local k::Int = 0
+  for part in (p.d, p.dpre, p.evv, p.homotopy, p.values, p.upre, p.aleft)
+    k = _samePart(key, k, part)
+    k < 0 && return false
+  end
+  for part in (p.rel, p.sampleActive, p.initPhase)
+    k = _samePart(key, k, part)
+    k < 0 && return false
+  end
+  return k == length(key)
+end
+
+"The position in `key` after `part` where it holds `part`'s values from `k + 1` on; -1 where it does not (`_sameJacobianKey`)."
+function _samePart(key::Vector{Float64}, k::Int, part::AbstractVector)::Int
+  k + length(part) <= length(key) || return -1
+  for v in part
+    k += 1
+    #= isequal: a NaN kept is the same value =#
+    isequal(key[k], Float64(v)) || return -1
+  end
+  return k
+end
+
+"`key` holding the values a constant Jacobian is fixed by (`_sameJacobianKey`)."
+function _jacobianKey!(key::Vector{Float64}, p::ArrayModelParameters)::Nothing
+  empty!(key)
+  for part in (p.d, p.dpre, p.evv, p.homotopy, p.values, p.upre, p.aleft)
+    append!(key, part)
+  end
+  for part in (p.rel, p.sampleActive, p.initPhase)
+    for v in part
+      push!(key, Float64(v))
+    end
+  end
+  return nothing
+end
+
+"""
+    ColoredJacobian(rhs, pattern, constant = false)
 
 The Jacobian of an array model's right-hand side `rhs` by central differences in the sparsity `pattern`: the columns
 that share no row perturbed together (`columnGroups`), each state by its own step, `JACOBIAN_STEP * max(|u[j]|, 1)`.
+`constant` (`_constantJacobian`): a Jacobian that does not change between events, kept with the values it is fixed
+by and given again while they stay (`_sameJacobianKey`), as long as all its entries are finite: MSL CauerLowPassSC, 12
+column groups (24 right-hand sides, 66 us of the step's 100), 7.98 s to 3.55 s, its states within 1.6e-12.
 Left to the solver, a sparse prototype takes one step for every state, from
 the norm of the whole state vector (DifferentiationInterface's pushforward): beside a pressure of 1e5 Pa a mass
 fraction of 0.01 was moved by 0.61, and the medium's `log` of a negative fraction rejected every first step (MSL
@@ -1206,16 +1408,41 @@ struct ColoredJacobian{F} <: Function
   above::Vector{Float64}
   below::Vector{Float64}
   base::Vector{Float64}
+  constant::Bool
+  #= a constant Jacobian's entries (`kept`), and the values they are fixed by (`_jacobianKey!`) =#
+  kept::Base.RefValue{Bool}
+  entries::Vector{Float64}
+  key::Vector{Float64}
 end
 
-function ColoredJacobian(rhs::F, pattern::_SPARSE.SparseMatrixCSC{Float64, Int}) where {F}
+function ColoredJacobian(rhs::F, pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, constant::Bool = false) where {F}
   local n::Int = size(pattern, 2)
-  return ColoredJacobian{F}(rhs, columnGroups(pattern), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n))
+  return ColoredJacobian{F}(rhs, columnGroups(pattern), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), constant,
+                            Base.RefValue{Bool}(false), Float64[], Float64[])
 end
 
 function (c::ColoredJacobian)(J::_SPARSE.SparseMatrixCSC{Float64, Int}, u::AbstractVector{Float64}, p, t)::Nothing
   local rows::Vector{Int} = _SPARSE.rowvals(J)
   local values::Vector{Float64} = _SPARSE.nonzeros(J)
+  if c.constant && c.kept[] && length(c.entries) == length(values) && _sameJacobianKey(c.key, p)
+    copyto!(values, c.entries)
+    return nothing
+  end
+  _coloredDifferences!(c, J, rows, values, u, p, t)
+  if c.constant
+    c.kept[] = all(isfinite, values)
+    if c.kept[]
+      resize!(c.entries, length(values))
+      copyto!(c.entries, values)
+      _jacobianKey!(c.key, p)
+    end
+  end
+  return nothing
+end
+
+"The central differences of `ColoredJacobian` `c` into `values`, the entries of `J` (`rows` their rows)."
+function _coloredDifferences!(c::ColoredJacobian, J::_SPARSE.SparseMatrixCSC{Float64, Int}, rows::Vector{Int},
+                              values::Vector{Float64}, u::AbstractVector{Float64}, p, t)::Nothing
   local (steps::Vector{Float64}, point::Vector{Float64}) = (c.steps, c.point)
   local (above::Vector{Float64}, below::Vector{Float64}) = (c.above, c.below)
   local based::Bool = false
@@ -3742,6 +3969,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   end
   local jacProto::Union{Nothing, Expr} = pattern === nothing ? nothing :
     :(Symbolics.SparseArrays.sparse($(pattern[1]), $(pattern[2]), ones($(length(pattern[1]))), $nStates, $nStates, $(_keepFirst)))
+  #= the Jacobian constant between events: kept by `ColoredJacobian` while the values it is fixed by stay =#
+  local constantJacobian::Bool = pattern !== nothing && _constantJacobian(g, el, matchRow, needed)
+  (constantJacobian && _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE")) && println("[arraycode] Jacobian constant between events")
   local paramsType::UnionAll = ArrayModelParameters
   #= the model's functions the common entry code calls, by the fields of `ArrayEntryFunctions` =#
   local entryFunctions::Dict{Symbol, Any} = Dict{Symbol, Any}(
@@ -4348,7 +4578,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       hasInitialAlgorithms = $(!isempty(initAlgBody)), hasFreeStarts = $(!isempty(freeStartStmts)),
       hasInitialAsserts = $(!isempty(initAssertBody)), hasAsserts = !isempty(ASSERTS) || FUNCTION_ASSERTS,
       nDiscreteUnknowns = N_DISCRETE_UNKNOWNS, nAssertCrossings = $(nCross), minDelayTime = Float64(MIN_DELAY_TIME),
-      continuousDelays = CONTINUOUS_DELAYS)
+      continuousDelays = CONTINUOUS_DELAYS, constantJacobian = $(constantJacobian))
 
     #= The problem and its event callbacks, as getMTKProblem returns them: one type for every model. `starts`: a mode's
        start values at a structural change (`entryProblemParts`). =#

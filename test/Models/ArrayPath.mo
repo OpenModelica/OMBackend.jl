@@ -4573,4 +4573,30 @@ package ArrayPath
     der(x) = iim[3];
     v = {Complex(x, 1), Complex(2, x)};
   end RoundoffDivisors;
+  model ConstantJacobian "an RC charge whose conductance g a time relation doubles at 0.5: the derivative affine in v with a coefficient held between events (the Jacobian kept); v(1) = 1 - exp(-1.5)"
+    Real v(start = 0, fixed = true);
+    Real g;
+    Real i;
+  equation
+    g = if time > 0.5 then 2.0 else 1.0;
+    i = g * (1 - v);
+    der(v) = i;
+  end ConstantJacobian;
+
+  model NonConstantJacobian "ConstantJacobian with a current quadratic in v: the Jacobian computed at each step"
+    Real v(start = 0, fixed = true);
+    Real g;
+    Real i;
+  equation
+    g = if time > 0.5 then 2.0 else 1.0;
+    i = g * (1 - v * v);
+    der(v) = i;
+  end NonConstantJacobian;
+
+  model FloorCoefficient "A constant Jacobian whose coefficient floor(time) changes at an event where x is as it was (x = 1 on [0, 1)): kept, its Jacobian 0 stood for -1e6 after t = 1. x(2) = 2 - exp(-1e6)"
+    Real x(start = 1, fixed = true);
+  equation
+    der(x) = -1.0e6 * floor(time) * (x - 2);
+  end FloorCoefficient;
+
 end ArrayPath;
