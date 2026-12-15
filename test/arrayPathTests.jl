@@ -2520,6 +2520,21 @@ end DivideInLoop;
     end
     local (sq2, aq2, _) = _bothWays("ArrayPath.NonConstantJacobian", ["v"])
     @test occursin("constantJacobian = false", jacCode("ArrayPath.NonConstantJacobian")) && isapprox(sq2, aq2; rtol = 1e-6)
+    #= a Jacobian of 64 column groups that changes from step to step: FBDF instead of the default Rodas5P
+       (`jacobianCostSolver`); with 8 groups, or with the switch off, Rodas5P =#
+    local meanPulled(model::String) = begin
+      local name::String = _arrayPathTranslate(model; scalarized = false)
+      @test _arrayPathTaken(name)
+      local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-6)
+      local n::Int = length(sol.u[end]); local m::Float64 = (n + 1) / 2
+      @test sol.retcode == ReturnCode.Success && maximum(abs(sol.u[end][i] - (m + (i - m) * exp(-1.0))) for i in 1:n) < 1e-4
+      sol.alg
+    end
+    @test meanPulled("ArrayPath.MeanPulled") isa OMBackend.OrdinaryDiffEqBDF.FBDF
+    @test meanPulled("ArrayPath.MeanPulled8") isa OMBackend.OrdinaryDiffEq.Rodas5P
+    withenv("OMBACKEND_BDF_JACOBIAN_GROUPS" => "false") do
+      @test meanPulled("ArrayPath.MeanPulled") isa OMBackend.OrdinaryDiffEq.Rodas5P
+    end
     #= the event-generating functions' values in the key: at floor(time)'s event x is still 1.0 =#
     local (sf, af, _) = _bothWays("ArrayPath.FloorCoefficient", ["x"]; tspan = (0.0, 2.0))
     @test occursin("constantJacobian = true", jacCode("ArrayPath.FloorCoefficient")) && isapprox(af[1], 2.0; rtol = 1e-9)

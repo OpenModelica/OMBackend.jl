@@ -648,12 +648,46 @@ function entrySpecializedProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, 
 end
 
 """
+The column groups from which a Jacobian that changes from step to step makes FBDF the default solver
+(`jacobianCostSolver`).
+"""
+const BDF_JACOBIAN_GROUPS = 64
+
+"""
+    jacobianCostSolver(solver, e) -> solver
+
+The default solver (`OMBackend.defaultSolver()`, Rodas5P) replaced by FBDF (`OMBackend.daeFallbackSolver()`) for a
+model of `e` whose Jacobian's differences take at least `BDF_JACOBIAN_GROUPS` column groups and change from step to
+step (not `constantJacobian`). Rodas5P computes the Jacobian at every step, two right-hand sides per group
+(`ColoredJacobian`); FBDF keeps it over many steps. Any other solver is kept, and so is the default where the switch
+OMBACKEND_BDF_JACOBIAN_GROUPS is off.
+
+MSL 4.1.0 Spice3BenchmarkFourBitBinaryAdder: 88 groups (the transistors' junction voltages coupled through the
+gates' loops), 176 right-hand sides for each Jacobian and 19425 Jacobians; 634.5 s with Rodas5P, 93.5 s with FBDF
+(1283 Jacobians), the states within 1.1e-4 V. Few groups are no reason: of the 51 MSL models with a simulation over
+3 s on the array route, 13 have 12 to 26 groups, and on 7 of them FBDF stopped (Unstable, MaxIters) and on 5 it
+took longer (CauerLowPassSC, 12 groups and a constant Jacobian: 3.3 s with Rodas5P, 6.7 s with FBDF).
+"""
+function jacobianCostSolver(solver, e::ArrayEntry)
+  (solver == _OMBACKEND.defaultSolver() && !e.constantJacobian &&
+   _OMBACKEND.envSwitch("OMBACKEND_BDF_JACOBIAN_GROUPS")) || return solver
+  local pattern::JacobianPattern = e.functions.jacobianPattern()
+  pattern === nothing && return solver
+  local groups::Int = length(columnGroups(pattern))
+  groups < BDF_JACOBIAN_GROUPS && return solver
+  @info "[ARRAY: solver] a Jacobian of $(groups) column groups: FBDF instead of the default Rodas5P"
+  return _OMBACKEND.daeFallbackSolver()
+end
+
+"""
     entrySimulate(e, tspan, solver, parameters, starts, abstol; kwargs...) -> solution
 
-The simulation of the model of `e` over `tspan` with `solver` (a translate's `simulate`).
+The simulation of the model of `e` over `tspan` with `solver` (a translate's `simulate`; the default solver as
+`jacobianCostSolver` chooses).
 """
 function entrySimulate(e::ArrayEntry, tspan::Tuple{Real, Real}, solver, parameters::AbstractDict,
                        starts::Union{Nothing, AbstractDict{String, Float64}}, abstol; kwargs...)
+  solver = jacobianCostSolver(solver, e)
   local (ode, callbacks) = entryProblem(e, tspan, parameters, starts)
   local prob = _problemFor(ode, solver)
   local initKw = (; _initializeKwargs(prob, kwargs, abstol)...,

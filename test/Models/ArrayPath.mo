@@ -4593,6 +4593,20 @@ package ArrayPath
     der(v) = i;
   end NonConstantJacobian;
 
+  model MeanPulled "n states each pulled to their mean m = (n + 1) / 2, at a rate 1 + (mean - m)^2 that stays 1: each
+    derivative reads every state (a full Jacobian, n column groups) and is not affine in them. x[i](t) = m + (i - m) exp(-t)"
+    parameter Integer n = 64;
+    Real x[n](start = {i for i in 1:n}, each fixed = true);
+    Real mean;
+  equation
+    mean = sum(x) / n;
+    der(x) = (1 + (mean - (n + 1) / 2) ^ 2) * (fill(mean, n) - x);
+  end MeanPulled;
+
+  model MeanPulled8 "MeanPulled with 8 states: 8 column groups"
+    extends MeanPulled(n = 8);
+  end MeanPulled8;
+
   model FloorCoefficient "A constant Jacobian whose coefficient floor(time) changes at an event where x is as it was (x = 1 on [0, 1)): kept, its Jacobian 0 stood for -1e6 after t = 1. x(2) = 2 - exp(-1e6)"
     Real x(start = 1, fixed = true);
   equation
