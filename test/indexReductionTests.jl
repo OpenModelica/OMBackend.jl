@@ -343,6 +343,20 @@ end
     @test zero(_irEquationOf(folded.equations, :z).rhs)
     #= the model is not changed =#
     @test !zero(_irEquationOf(model.continuous[1].equations, :x).rhs)
+    #= a when-equation kept as written: the structure reads its target only (`discreteTargets`), the fold of its
+       expressions was the cost of large ones (MSL Rectifier12pulseFFT's realFFT at terminal(), 1.1 s a fold) =#
+    local withWhen = _irUnreduced("KnownValuesWhen")
+    local foldedWhen = _Ev.withKnownValues(withWhen, withWhen.continuous[1])
+    local whenOf = (eqs::Vector) -> only(filter(e -> isassigned(eqs, e) && eqs[e] isa _IRM.WHEN_EQUATION, eachindex(eqs)))
+    local w = whenOf(foldedWhen.equations)
+    @test w == whenOf(withWhen.continuous[1].equations)
+    @test string(foldedWhen.equations[w]) == string(withWhen.continuous[1].equations[w])
+    @test occursin("k", string(foldedWhen.equations[w])) && zero(_irEquationOf(foldedWhen.equations, :x).rhs)
+    #= and simulated: d = pre(d) * y at y > 0.5 (k * c = 0), y = time =#
+    local (fmw, fw) = _irFlat("KnownValuesWhen")
+    OMBackend.translate(fmw; functionList = fw)
+    local solw = OMBackend.simulate(OMBackend.canonicalName("IndexReduction.KnownValuesWhen"); tspan = (0.0, 1.0))
+    @test solw.retcode == ReturnCode.Success && isapprox(OMBackend.variableValues(solw, "d")[end], 0.5; atol = 1e-3)
   end
 
   @testset "copyEquation: the copy mapped in place, the original kept" begin

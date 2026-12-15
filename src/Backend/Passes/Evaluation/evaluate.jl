@@ -338,6 +338,13 @@ function withKnownValuesAndConstants(model::IR.Model, partition::IR.Partition;
       end
       continue
     end
+    if original isa IR.WHEN_EQUATION
+      #= a when-equation as written (a copy): the structure reads its targets only (`discreteTargets`), and no plan
+         its expressions; its values are the simulation's to fold. MSL Rectifier12pulseFFT's realFFT at terminal(),
+         802 element assignments of its 4000 samples each (6.4 M nodes): 1.1 s a fold, 4 folds a reduction =#
+      equations[i] = IR.copyEquation(original)
+      continue
+    end
     local eq::IR.Equation = IR.copyEquation(original)
     equations[i] = eq
     IR.mapEquation!((@nospecialize(e::IR.Expression)) -> substitute(e, i), eq)

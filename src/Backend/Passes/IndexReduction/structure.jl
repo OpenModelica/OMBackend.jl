@@ -427,10 +427,16 @@ function expandDerivatives!(equations::Vector{IR.Equation}, continuous::Set{Symb
       local shape::Union{Nothing, EquationShape} = shapeOf!(shapes, eq)
       (shape !== nothing && !hasDerivative!(shape.class)) && continue
     end
+    #= a when-equation without der(): nothing to expand, and rebuilding it costs its size (MSL Rectifier12pulseFFT's
+       realFFT at terminal(), 6.4 M nodes) =#
+    (eq isa IR.WHEN_EQUATION && !IR.anyExp(_isDerCall, eq)) && continue
     IR.mapEquation!(expand, eq)
   end
   return derived
 end
+
+"Whether `e` is a call of der()."
+_isDerCall(@nospecialize(e::IR.Expression))::Bool = e isa IR.CALL && e.attributes.builtin && e.name === :der
 
 """
     DerivativeTemplates()
