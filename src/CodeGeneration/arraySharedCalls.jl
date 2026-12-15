@@ -105,6 +105,8 @@ function _plainArgument!(reads::Vector{StateRead}, @nospecialize(x::Any), counte
     return startswith(name, "P_") || startswith(name, "_call")
   end
   x isa Expr || return false
+  #= an array argument of plain elements (`[a[9693], a[9612]]`, a Spice3 device's terminal voltages) =#
+  x.head === :vect && return all(a::Any -> _plainArgument!(reads, a, counters), x.args)
   if x.head === :ref
     local buffer::Symbol = _bufferOf(x.args[1])
     buffer === :none && return false
@@ -333,10 +335,14 @@ A loop over literal columns (`_loopCounter`: a class's instances, `for _k = 0:1`
 likewise, each pass on its own: the statements of the body with the loop's counter among `counters`, the locals in the
 body. A call there reads its elements at subscripts in the counters (`a[1892 + _k]`), any element of the buffer to the
 writes. MSL BatchPlant_StandardWater: one statement of a two-instance class read 67 fields of
-`waterBaseProp_ph(u[27 + _k], u[29 + _k], round(Int, p.d[606 + _k]), 0)`, a call each.
+`waterBaseProp_ph(u[27 + _k], u[29 + _k], round(Int, p.d[606 + _k]), 0)`, a call each. In the body of the loop over
+`own` (`passes`: its counter's values) an element at a subscript in `own` alone is each pass's element, for the reads
+and the writes (`_loopReads!`, `_loopWrites!`): a rolled run's `a[8499 + -47 * _run] = bjtNoBypassCode(...)[1]` writes
+no argument of the call it shares with the run's next statements (MSL Spice3BenchmarkFourBitBinaryAdder).
 """
 function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefValue{Int},
-                     counters::Vector{Symbol} = NO_COUNTERS)::Vector{Any}
+                     counters::Vector{Symbol} = NO_COUNTERS, own::Symbol = :none,
+                     passes::Vector{Int} = Int[])::Vector{Any}
   isempty(pure) && return stmts
   local counts::Dict{Expr, Int} = Dict{Expr, Int}()
   for st::Any in stmts
@@ -344,15 +350,19 @@ function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefVal
   end
   #= none shared among these statements: only their loops' bodies, and `stmts` itself where none of those shares =#
   if !any(n::Int -> n > 1, values(counts))
-    local loops::Vector{Any} = stmts
-    for (i::Int, st::Any) in enumerate(stmts)
-      _isSharingLoop(st) || continue
-      local loop::Expr = _shareLoopCalls(st::Expr, pure, counter, counters)
-      loop === st && continue
-      loops === stmts && (loops = copy(stmts))
-      loops[i] = loop
+    any(_isSharingLoop, stmts) || return stmts
+    local loops::Vector{Any} = Any[]
+    local changed::Bool = false
+    for st::Any in stmts
+      if _isSharingLoop(st)
+        local done::Vector{Any} = _sharedLoop(st::Expr, pure, counter, counters)
+        changed |= length(done) != 1 || done[1] !== st
+        append!(loops, done)
+      else
+        push!(loops, st)
+      end
     end
-    return loops
+    return changed ? loops : stmts
   end
   local shared::Dict{Expr, Tuple{Symbol, Vector{StateRead}}} = Dict{Expr, Tuple{Symbol, Vector{StateRead}}}()
   local out::Vector{Any} = Any[]
@@ -360,7 +370,7 @@ function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefVal
   local found::Vector{Expr} = Expr[]
   for st::Any in stmts
     empty!(writes)
-    _stateWrites!(writes, st, pure)
+    own === :none ? _stateWrites!(writes, st, pure) : _loopWrites!(writes, st, own, passes, pure)
     isempty(writes) ||
       filter!(kv::Pair{Expr, Tuple{Symbol, Vector{StateRead}}} -> !_readsWritten(kv[2][2], writes), shared)
     local current::Any = isempty(shared) ? st : _replaceShared(st, shared, pure, counters)
@@ -368,7 +378,8 @@ function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefVal
     _exitsEarly(current) || _unconditionalCalls!(found, current, pure, counts, counters)
     local added::Bool = false
     for call::Expr in found
-      local reads::Vector{StateRead} = _callReads(call, counters)
+      local reads::Vector{StateRead} =
+        own === :none ? _callReads(call, counters) : _loopReads!(StateRead[], call, own, passes)
       _readsWritten(reads, writes) && continue
       counter[] += 1
       local name::Symbol = Symbol("_call", counter[])
@@ -377,7 +388,7 @@ function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefVal
       added = true
     end
     added && (current = _replaceShared(current, shared, pure, counters))
-    push!(out, _isSharingLoop(current) ? _shareLoopCalls(current::Expr, pure, counter, counters) : current)
+    _isSharingLoop(current) ? append!(out, _sharedLoop(current::Expr, pure, counter, counters)) : push!(out, current)
   end
   return out
 end
@@ -450,6 +461,162 @@ function _shareLoopCalls(x::Expr, pure::Set{Symbol}, counter::Base.RefValue{Int}
   own in counters && return x
   local body::Vector{Any} = (x.args[2]::Expr).args
   local inner::Vector{Symbol} = vcat(counters, own)
-  local sharedBody::Vector{Any} = _shareCalls(body, pure, counter, vcat(inner, _slotLocals(body, inner)))
+  local sharedBody::Vector{Any} = _shareCalls(body, pure, counter, vcat(inner, _slotLocals(body, inner)), own,
+                                              _rangeValues((x.args[1]::Expr).args[2]))
   return sharedBody === body ? x : Expr(:for, x.args[1], Expr(:block, sharedBody...))
+end
+
+"""
+    _sharedLoop(x, pure, counter, counters) -> Vector{Any}
+
+The loop `x` (`_isSharingLoop`) as statements: the calls of its body that are the same in every pass evaluated once
+before it (`_hoistLoopCalls`), then the loop with the calls of its body shared in each pass (`_shareLoopCalls`).
+"""
+function _sharedLoop(x::Expr, pure::Set{Symbol}, counter::Base.RefValue{Int}, counters::Vector{Symbol})::Vector{Any}
+  local stmts::Vector{Any} = _hoistLoopCalls(x, pure, counter, counters)
+  stmts[end] = _shareLoopCalls(stmts[end]::Expr, pure, counter, counters)
+  return stmts
+end
+
+"""
+    _hoistLoopCalls(x, pure, counter, counters) -> Vector{Any}
+
+The loop `x` (`_isSharingLoop`, at least two passes) after the shared calls of its body that do not read its own counter
+(`_isSharedCall` in the counters around it, `counters`), that every pass evaluates (`_unconditionalCalls!`) and whose
+reads none of its passes writes (`_loopWrites!`): each evaluated once, before the loop, into a local (`_callN`,
+`counter` numbering them) the loop reads. A record-valued call whose fields are assigned in a rolled run
+(`_rollRuns`) is such a call: MSL Spice3BenchmarkFourBitBinaryAdder's
+`for _run = 0:6; a[2507 + _run] = bjtNoBypassCode(...)[1 + _run]; end`, the BJT model evaluated once per field read.
+`[x]` where its counter is that of a loop around it or none is hoisted.
+"""
+function _hoistLoopCalls(x::Expr, pure::Set{Symbol}, counter::Base.RefValue{Int}, counters::Vector{Symbol})::Vector{Any}
+  local own::Symbol = _loopCounter(x)
+  (own === :none || own in counters) && return Any[x]
+  local passes::Vector{Int} = _rangeValues((x.args[1]::Expr).args[2])
+  length(passes) >= 2 || return Any[x]
+  local body::Vector{Any} = (x.args[2]::Expr).args
+  #= the calls in the counters around the loop only: one that reads `own` is no plain call there =#
+  local counts::Dict{Expr, Int} = Dict{Expr, Int}()
+  for st::Any in body
+    _countSharedCalls!(counts, st, pure, counters)
+  end
+  isempty(counts) && return Any[x]
+  for k::Expr in keys(counts)
+    counts[k] = 2
+  end
+  local found::Vector{Expr} = Expr[]
+  for st::Any in body
+    _exitsEarly(st) && return Any[x]
+    _unconditionalCalls!(found, st, pure, counts, counters)
+  end
+  isempty(found) && return Any[x]
+  local writes::Vector{StateRead} = _loopWrites!(StateRead[], x.args[2], own, passes, pure)
+  local shared::Dict{Expr, Tuple{Symbol, Vector{StateRead}}} = Dict{Expr, Tuple{Symbol, Vector{StateRead}}}()
+  local out::Vector{Any} = Any[]
+  for call::Expr in found
+    local reads::Vector{StateRead} = _callReads(call, counters)
+    _readsWritten(reads, writes) && continue
+    counter[] += 1
+    local name::Symbol = Symbol("_call", counter[])
+    push!(out, :(local $name = $call))
+    shared[call] = (name, reads)
+  end
+  isempty(shared) && return Any[x]
+  push!(out, _replaceShared(x, shared, pure, counters))
+  return out
+end
+
+"The values of a loop's counter over the literal range `x` (`_literalRange`)."
+function _rangeValues(@nospecialize(x::Any))::Vector{Int}
+  x isa Int && return Int[x]
+  x isa Vector{Int} && return x
+  local e::Expr = x::Expr
+  e.head === :vect && return Int[a::Int for a in e.args]
+  return length(e.args) == 3 ? collect((e.args[2]::Int):(e.args[3]::Int)) :
+                               collect((e.args[2]::Int):(e.args[3]::Int):(e.args[4]::Int))
+end
+
+"""
+    _loopWrites!(writes, x, own, passes, pure) -> writes
+
+What the body `x` of a loop over `own` writes in all its passes (`passes`, the counter's values), onto `writes`
+(`StateRead`): an assignment to a buffer element at a subscript in `own` alone (`a[2507 + _run]`, `_counterIndex`)
+the element of each pass, anything else as `_stateWrites!` gives it.
+"""
+function _loopWrites!(writes::Vector{StateRead}, @nospecialize(x::Any), own::Symbol, passes::Vector{Int},
+                      pure::Set{Symbol})::Vector{StateRead}
+  x isa Expr || return writes
+  if x.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && _passElement(x.args[1], own)
+    local lhs::Expr = x.args[1]::Expr
+    local buffer::Symbol = _bufferOf(lhs.args[1])
+    for k::Int in passes
+      push!(writes, (buffer, _indexAt(lhs.args[2], own, k)))
+    end
+    _loopWrites!(writes, x.args[2], own, passes, pure)
+    return writes
+  end
+  if x.head === :local || x.head === :const
+    #= a local's definition writes the local, its value is walked below =#
+  elseif x.head in (:(=), :(+=), :(-=), :(*=), :(/=), :(.=), :(.+=), :(.-=), :(.*=), :(./=))
+    _assignmentWrites!(writes, x.args[1])
+  elseif x.head === :call && _mayWriteState(x.args[1], pure)
+    push!(writes, (:all, 0))
+  end
+  for a::Any in x.args
+    (x.head === :local && a isa Expr && a.head === :(=) && a.args[1] isa Symbol) &&
+      (_loopWrites!(writes, a.args[2], own, passes, pure); continue)
+    _loopWrites!(writes, a, own, passes, pure)
+  end
+  return writes
+end
+
+"""
+    _loopReads!(reads, x, own, passes) -> reads
+
+The elements the shared call `x` (`_isSharedCall`) in the body of a loop over `own` reads in all its passes (`passes`),
+onto `reads` (`StateRead`): at a literal subscript that element, at a subscript in `own` alone the element of each pass,
+at any other subscript any element of the buffer.
+"""
+function _loopReads!(reads::Vector{StateRead}, @nospecialize(x::Any), own::Symbol, passes::Vector{Int})::Vector{StateRead}
+  x isa Expr || return reads
+  if x.head === :ref && _bufferOf(x.args[1]) !== :none
+    local buffer::Symbol = _bufferOf(x.args[1])
+    if length(x.args) == 2 && x.args[2] isa Int
+      push!(reads, (buffer, x.args[2]::Int))
+    elseif _passElement(x, own)
+      for k::Int in passes
+        push!(reads, (buffer, _indexAt(x.args[2], own, k)))
+      end
+    else
+      push!(reads, (buffer, 0))
+    end
+    return reads
+  end
+  for a::Any in x.args
+    _loopReads!(reads, a, own, passes)
+  end
+  return reads
+end
+
+"Whether `lhs` is a buffer's element at one subscript in the counter `own` alone (`_counterIndex`)."
+function _passElement(@nospecialize(lhs::Any), own::Symbol)::Bool
+  (lhs isa Expr && lhs.head === :ref && length(lhs.args) == 2) || return false
+  _bufferOf(lhs.args[1]) === :none && return false
+  return _counterIndex(lhs.args[2], Symbol[own])
+end
+
+"The value of the subscript `x` in the counter `own` alone (`_counterIndex`) where `own` is `k`."
+function _indexAt(@nospecialize(x::Any), own::Symbol, k::Int)::Int
+  x isa Int && return x
+  x isa Symbol && return k
+  local e::Expr = x::Expr
+  if e.head === :ref
+    local table::Array{Int} = e.args[1]::Array{Int}
+    return table[Int[_indexAt(i, own, k) for i in @view e.args[2:end]]...]
+  end
+  local values::Vector{Int} = Int[_indexAt(a, own, k) for a in @view e.args[2:end]]
+  local f::Symbol = e.args[1]::Symbol
+  f === :+ && return sum(values)
+  f === :* && return prod(values)
+  return length(values) == 1 ? -values[1] : values[1] - sum(@view values[2:end])
 end
