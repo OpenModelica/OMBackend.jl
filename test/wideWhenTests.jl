@@ -38,8 +38,12 @@ _orNodes(@nospecialize(ex))::Int = ex isa Expr ? (ex.head === :||) + sum(_orNode
   """
   local scode = OMFrontend.translateToSCode(program)
   #= e[i] rises at t = (N + 1 - i) / M: 9 rises before 0.95, one at a time; v counts them =#
-  for (model, wide) in (("WideWhen.Narrow", false), ("WideWhen.Wide", true))
-    local (fm, cache) = OMFrontend.instantiateSCodeToFM(model, scode; scalarize = false)
+  #= kept arrays: one when on e[N] (its rise test); scalarized: N whens and the one on e[1], ..., e[N], which waits for
+     the N others (`_whenDependencies`: its hold test, a `||` over N) =#
+  for scalar in (false, true), (model, wide) in (("WideWhen.Narrow", false), ("WideWhen.Wide", true))
+    empty!(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE)
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM(model, scode; scalarize = scalar)
+    #= the array code also for the scalarized model (as OMCompiler's translate) =#
     @test OMBackend.translate(fm; scalarize = false, functionList = OMFrontend.cacheToFunctionList(cache)) !== nothing
     local name = only(k for k in keys(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE) if endswith(k, last(split(model, '.'))))
     local code = OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[name][1]

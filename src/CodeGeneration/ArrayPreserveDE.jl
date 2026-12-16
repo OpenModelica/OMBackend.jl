@@ -3161,7 +3161,7 @@ function _stmtCode(g::Gen, stmts::Vector{Stmt}, condBase::Int, nwhen::Int; inWhe
       local ex = nothing
       for i in length(st.branches):-1:1
         local blk = Expr(:block, _stmtCode(g, st.branches[i][2], condBase, nwhen; inWhen = true)..., :(_fired = true))
-        local cond = foldl((x, y) -> :($x || $y), [:($v && !p.wcond[$k]) for (v, k) in zip(cs[i], ks[i])])
+        local cond = _orAll(Any[:($v && !p.wcond[$k]) for (v, k) in zip(cs[i], ks[i])])
         ex = ex === nothing ? Expr(:if, cond, blk) : Expr(:elseif, cond, blk, ex)
       end
       ex = Expr(:if, ex.args...)
@@ -3212,6 +3212,23 @@ elements is an expression N deep, whose lowering and compilation grew faster tha
 ManyEventsManyConditions: N = 4000, 4.7 s of compilation).
 """
 const WIDE_WHEN_CONDITION = 16
+
+"""
+`x1 || x2 || ...` of the expressions `xs`; over `WIDE_WHEN_CONDITION` of them flat, `any((x1, x2, ...))`, for operands
+without side effects (locals, reads of the buffers): the same value. The nested `||` is one level deeper per operand,
+and its lowering grew faster than its size (ManyEventsManyConditions scalarized, a when waiting for N others: the
+module's evaluation 7.4 s at N = 250).
+"""
+_orAll(xs::Vector)::Any = length(xs) > WIDE_WHEN_CONDITION ? :(any(($(xs...),))) : foldl((x, y) -> :($x || $y), xs)
+
+"Whether a when-condition element in `lo:hi` rose: true now (`p.wnew`), false at the sweep's start (`p.wcond`)."
+_rose(p::ArrayModelParameters, lo::Int, hi::Int)::Bool = any(k -> p.wnew[k] && !p.wcond[k], lo:hi)
+
+"Whether a when-condition element in `lo:hi` is about to fire: it rose and its body has not run in this settle."
+_pending(p::ArrayModelParameters, lo::Int, hi::Int)::Bool = any(k -> p.wnew[k] && !p.wcond[k] && !p.state.whenFired[k], lo:hi)
+
+"Whether the body of a when-condition element in `lo:hi` ran in the current settle."
+_ranIn(p::ArrayModelParameters, lo::Int, hi::Int)::Bool = any(k -> p.state.whenFired[k], lo:hi)
 
 """
 `_oneColumn` of a block of statements, with their runs as loops (`_rollWhenBody`, on the folded statements): a
@@ -3698,9 +3715,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local wjc::WhenClass = g.whens[wj]
     local n::Int = length(_condElements(wjc.cond)) * size(wjc.domain, 2)
     local base::Int = whenCondBases[wj]
-    push!(pendCode, :(local $(Symbol("_pend", wj)) =
-                        any(k -> p.wnew[k] && !p.wcond[k] && !p.state.whenFired[k], $(base + 1):$(base + n))))
-    push!(pendCode, :(local $(Symbol("_ran", wj)) = any(k -> p.state.whenFired[k], $(base + 1):$(base + n))))
+    push!(pendCode, :(local $(Symbol("_pend", wj)) = $(_pending)(p, $(base + 1), $(base + n))))
+    push!(pendCode, :(local $(Symbol("_ran", wj)) = $(_ranIn)(p, $(base + 1), $(base + n))))
   end
   #= the when-bodies' calls that read an external object, one entry per branch that has any: its when-equation and the
      calls (`objectCall!`, `replayObjects!`) =#
@@ -3785,7 +3801,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     for bc in branchConds
       local n = length(_condElements(bc))
       #= the first element that rose, in the elements' order (`any` stops there as `||` does) =#
-      push!(rises, n > WIDE_WHEN_CONDITION ? :(any(_ek -> p.wnew[_ek] && !p.wcond[_ek], ($(ks[pos])):($(ks[pos + n - 1])))) :
+      push!(rises, n > WIDE_WHEN_CONDITION ? :($(_rose)(p, $(ks[pos]), $(ks[pos + n - 1]))) :
                    foldl((x, y) -> :($x || $y), [:(p.wnew[$k] && !p.wcond[$k]) for k in ks[pos:(pos + n - 1)]]))
       pos += n
     end
@@ -3803,8 +3819,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
          sources =#
       #= it waits while one of them is about to run, and after one ran until a pass changed nothing (`quiet`) =#
       local hold = isempty(whenDeps[wi]) ? nothing :
-        :($(foldl((x, y) -> :($x || $y), [Symbol("_pend", wj) for wj in whenDeps[wi]])) ||
-          !p.state.quiet && $(foldl((x, y) -> :($x || $y), [Symbol("_ran", wj) for wj in whenDeps[wi]])))
+        :($(_orAll(Any[Symbol("_pend", wj) for wj in whenDeps[wi]])) ||
+          !p.state.quiet && $(_orAll(Any[Symbol("_ran", wj) for wj in whenDeps[wi]])))
       local guard = w.everyEvent ? :(mode || p.state.forced) :
                     hold === nothing ? :(fire && ($(rises[b]))) :
                     :(fire && ($(rises[b])) && !($hold && (p.state.deferred = true)))
