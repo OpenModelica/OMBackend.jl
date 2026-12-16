@@ -518,8 +518,7 @@ function _blockDamped!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R
     x0 .= x
     for _ in 1:13
       x .= x0 .- scale .* dx
-      residual!(r, x, args...)
-      s.residuals += 1
+      _trialResiduals!(s, residual!, args)
       if all(isfinite, r) && sum(abs2, r) < (1.0 - 1.0e-4 * scale) * before
         lower = true
         break
@@ -529,6 +528,26 @@ function _blockDamped!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R
     lower || return false
   end
   return false
+end
+
+"""
+    _trialResiduals!(s, residual!, args) -> Nothing
+
+The residuals `s.r` at a shortened step's trial point `s.x` (`_blockDamped!`); NaN where the residuals throw there (a
+domain error, a function's assert: `_RHS_STEP_ERRORS`), a trial that does not lower them, the step halved again.
+Thrown on, it ended the attempt at the full step: MSL HeatExchangerSimulation (20 cells per pipe), the start's loop,
+IF97's `T < 273.15 K` at 139 K, the array model did not start.
+"""
+function _trialResiduals!(s::BlockSolver, residual!::R, args::Tuple)::Nothing where {R <: Function}
+  s.residuals += 1
+  try
+    residual!(s.r, s.x, args...)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    _OMBACKEND.CodeGeneration.LAST_RHS_ERROR[] = err
+    fill!(s.r, NaN)
+  end
+  return nothing
 end
 
 "The Newton step `s.dx` for the residuals `s.r` with the kept factorization (the least-norm one with a pseudo-inverse)."

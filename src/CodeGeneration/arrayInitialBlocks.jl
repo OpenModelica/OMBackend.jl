@@ -47,7 +47,10 @@ is not structurally regular, or that is one block, is solved whole.
 
 `scaledTrustRegionSolve`'s residual: `residual!` of the unknowns times `scale`, each row times `rows`. `residual!` is a
 field of abstract type: the problem has one type for every model, so NonlinearSolve's solve compiles once (into the
-package image) and not again for each model's residual.
+package image) and not again for each model's residual. NaN where `residual!` throws at a trial point (a domain error,
+a function's assert: `_RHS_STEP_ERRORS`), a step the trust region rejects and shortens: thrown on, it ended the
+initialization (MSL HeatExchangerSimulation, 20 cells per pipe: IF97's `T < 273.15 K` at 139 K, the array model did
+not start).
 """
 struct _ScaledResidual
   residual!::Function
@@ -56,7 +59,14 @@ struct _ScaledResidual
 end
 
 function (r::_ScaledResidual)(res::AbstractVector, w::AbstractVector, ::Any)::Nothing
-  r.residual!(res, w .* r.scale)
+  try
+    r.residual!(res, w .* r.scale)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    _OMBACKEND.CodeGeneration.LAST_RHS_ERROR[] = err
+    fill!(res, NaN)
+    return nothing
+  end
   res .*= r.rows
   return nothing
 end
@@ -111,7 +121,13 @@ struct _ErasedResidual
 end
 
 function (r::_ErasedResidual)(res::AbstractVector, z::AbstractVector, p::Any)::Nothing
-  r.residual!(res, z, p)
+  try
+    r.residual!(res, z, p)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    _OMBACKEND.CodeGeneration.LAST_RHS_ERROR[] = err
+    fill!(res, NaN)
+  end
   return nothing
 end
 

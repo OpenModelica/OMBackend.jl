@@ -163,5 +163,23 @@ import OMBackend
     @test string(P.elementOf(sliced(range), [2])) == "w[3]"
     @test string(P.elementOf(sliced(IRp.WHOLE()), [5])) == "w[5]"
     @test string(P.elementOf(IRp.CREF(ref(part(:v, Int[], W)), W), [2])) == "v[2]"
+    #= the same picked by Evaluation's `selectElement` (MSL HeatExchangerSimulation, 20 cells: `Wb_flows[{2, ..., 20}][19]`
+       read the whole array, UndefVarError) =#
+    local pick = (e::IRp.Expression, k::Int) -> string(P.Evaluation.selectElement(e, IRp.Subscript[IRp.INDEX(IRp.INTEGER(k))], IRp.T_REAL()))
+    @test pick(sliced(list), 3) == "w[4]" && pick(sliced(range), 1) == "w[2]"
+  end
+  @testset "a trial point where the model throws: NaN residuals" begin
+    #= a line search's or a damped step's trial point past a medium's region (IF97's T < 273.15 K, MSL
+       HeatExchangerSimulation): NaN, a rejected trial, not a thrown initialization =#
+    local CG = OMBackend.CodeGeneration
+    local throwing = (a...) -> throw(DomainError(-1.0, "T < 273.15 K"))
+    local res = zeros(2)
+    CG.ArrayPreserveDE._ErasedResidual(throwing)(res, zeros(2), nothing)
+    @test all(isnan, res)
+    res .= 0.0
+    CG.ArrayPreserveDE._ScaledResidual(throwing, ones(2), ones(2))(res, zeros(2), nothing)
+    @test all(isnan, res)
+    @test all(isnan, CG._trialResidual(zeros(2), throwing, zeros(2), Float64[], [1, 2], zeros(2), nothing, 2))
+    @test_throws BoundsError CG.ArrayPreserveDE._ErasedResidual((a...) -> throw(BoundsError([1], 2)))(res, zeros(2), nothing)
   end
 end
