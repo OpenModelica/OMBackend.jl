@@ -568,10 +568,12 @@ function createIfEquation(::Vector,
     end
   end
   local relayGuesses = Expr[]
-  local _t0ValMap = nothing
-  local _t0Explicit = Set{Symbol}()
+  #= the cached t0 map and its explicit names, read only (`evalCausalRHSAtT0`): not a copy of them per if-equation =#
+  local _t0ValMap::Union{Nothing, Dict{Symbol, Float64}} = nothing
+  local _t0Explicit::Set{Symbol} = Set{Symbol}()
   if selBranch !== nothing
-    (_t0ValMap, _t0Explicit) = MTK_CodeGenerationUtil._buildT0ValueMapAndExplicit(simCode)
+    _t0ValMap = MTK_CodeGenerationUtil._t0ValueMapShared(simCode)
+    _t0Explicit = MTK_CodeGenerationUtil._t0ExplicitShared(simCode)
   end
   #= Branches that define different variables (a switch with an arc:
      i = Goff*v once the arc is out, v = Ron*i when closed) take the residual form,
