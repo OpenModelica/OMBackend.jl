@@ -50,7 +50,7 @@
     ComponentGroup(cls, members, part)
 
 Separately declared top-level components of the class `cls`, `members` in order, and the part that stands for them in
-the rolled variables' references (named by the members joined by `|`, of type `T_COMPONENTS`).
+the rolled variables' references (named by the members, `groupName`, of type `T_COMPONENTS`).
 """
 struct ComponentGroup
   cls::Symbol
@@ -63,6 +63,22 @@ struct RolledNames
   base::Dict{Tuple{Int, Symbol}, IR.ComponentRef}
   auxiliary::Dict{Symbol, Tuple{Int, Int, IR.CrefPart}}
 end
+
+"The most members a group's name lists (`groupName`)."
+const MAX_NAMED_MEMBERS = 8
+
+"""
+    groupName(members) -> Symbol
+
+The name of the part that stands for the instances `members` (a component group's, an auxiliary's): the members
+joined by `|`; past `MAX_NAMED_MEMBERS` of them the first and the last, `first|...|last`. A name of all the members
+made each name of the group's variables, and with it every hash, key and text of them, as long as the instances are
+many (ScalableTestSuite DistributionSystemModelicaIndividual_N_80_M_80, 12880 instances: 96 s and 334 GiB to
+translate, quadratic in the instances). Unique: an identifier has no `|`, and a member is in one group; and the
+variables sort as by the whole name, which no other name shares up to the `|` after the first member.
+"""
+groupName(members::Vector{Symbol})::Symbol =
+  length(members) <= MAX_NAMED_MEMBERS ? Symbol(join(String.(members), "|")) : Symbol(members[1], "|...|", members[end])
 
 """
     componentGroups(variables) -> Vector{ComponentGroup}
@@ -88,7 +104,7 @@ function componentGroups(variables::IR.VariableSet)::Vector{ComponentGroup}
   for cls in order
     local members::Vector{Symbol} = byClass[cls]
     length(members) >= 2 || continue
-    push!(groups, ComponentGroup(cls, members, IR.CrefPart(Symbol(join(String.(members), "|")), IR.Subscript[],
+    push!(groups, ComponentGroup(cls, members, IR.CrefPart(groupName(members), IR.Subscript[],
                                                            IR.T_COMPONENTS(cls, members))))
   end
   return groups
@@ -539,7 +555,7 @@ function rolledAuxiliary(auxs::Vector{Symbol}, j::Int, variables::IR.VariableSet
   isempty(IR.dimensions(first.ty)) || throw(NotHandled("the auxiliary array $(first.name)"))
   all(x::Symbol -> typeof(variables[x].kind) == typeof(first.kind) && variables[x].ty == first.ty, auxs) ||
     throw(NotHandled("auxiliaries $(join(String.(auxs), ", ")) of other kinds or types"))
-  local part::IR.CrefPart = IR.CrefPart(Symbol(join(String.(auxs), "|")), IR.Subscript[], IR.T_COMPONENTS(Symbol("auxiliary", j), auxs))
+  local part::IR.CrefPart = IR.CrefPart(groupName(auxs), IR.Subscript[], IR.T_COMPONENTS(Symbol("auxiliary", j), auxs))
   for (k, x) in enumerate(auxs)
     names.auxiliary[x] = (1, k, part)
   end
