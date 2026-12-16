@@ -557,6 +557,9 @@ import .ExampleModels
     #= ── 20w4. Held discretes keep their values where an event moves the integrator ── =#
     include("heldDiscreteTests.jl")
 
+    #= ── 20w5. History reads by search; a discrete cluster that would grow per level stays equations ── =#
+    include("historyIndexTests.jl")
+
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")
 

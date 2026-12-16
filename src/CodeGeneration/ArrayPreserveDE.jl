@@ -181,12 +181,30 @@ function _stepKwargs(kwargs::Base.Pairs, tspan::Tuple{Real, Real}, nRelations::I
 end
 
 """
-    RootLogEntry
+    RootLog()
 
-The algebraic loops' roots at a time of a run (`ArrayRuntimeState.rootLog`): the time, each loop family's guesses
-(`ArrayModelParameters.loops`) and each large block's (`BlockSolver.y`) as the last solve left them.
+The algebraic loops' roots at the times of a run (`ArrayRuntimeState.rootLog`), flat: entry `k` at `times[k]`, its
+values from `data[starts[k]]` on, each loop family's guesses (`ArrayModelParameters.loops`, by column) and then each
+large block's (`BlockSolver.y`) as the last solve left them. An entry equal to the one before it is not logged
+(`_logRoots!`): a read at its time takes that one, the same roots.
 """
-const RootLogEntry = Tuple{Float64, Vector{Matrix{Float64}}, Vector{Vector{Float64}}}
+struct RootLog
+  times::Vector{Float64}
+  starts::Vector{Int}
+  data::Vector{Float64}
+end
+RootLog() = RootLog(Float64[], Int[], Float64[])
+Base.length(log::RootLog) = length(log.times)
+Base.isempty(log::RootLog) = isempty(log.times)
+
+"The first `n` entries of `log` kept (a solve restarted from its start, `_restoreStart!`)."
+function _truncateRootLog!(log::RootLog, n::Int)::Nothing
+  n >= length(log) && return nothing
+  resize!(log.data, log.starts[n + 1] - 1)
+  resize!(log.times, n)
+  resize!(log.starts, n)
+  return nothing
+end
 
 """
 A parameter rule of an array model (`PARAMETER_RULES`, in dependency order): the parameter, the parameters its
@@ -269,7 +287,7 @@ mutable struct ArrayRuntimeState
   strings::Vector{String}
   leftLimit::Tuple{Float64, Vector{Float64}}
   atStart::Union{Nothing, ArrayStartState}
-  rootLog::Vector{RootLogEntry}
+  rootLog::RootLog
   forced::Bool   #= the buffered relations hold a combination being tried (`_searchRelations!`) =#
   delays::DelayState   #= the histories of the delay() calls' arguments, one per instance (`delayedValue`, delays.jl) =#
   terminal::Bool   #= the terminal event, after the solve: terminal() is true (`_terminalEvent!`) =#
@@ -291,7 +309,7 @@ end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
-                    nothing, RootLogEntry[], false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
+                    nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
                     fill(false, nWhens), false, false)
 
 """
@@ -1032,9 +1050,28 @@ end
 The loops' roots of the run at time `t` logged (`ArrayRuntimeState.rootLog`): after the initialization and at each
 accepted step. Nothing for a model without algebraic loops.
 """
-function _logRoots!(p::ArrayModelParameters, t::Real)::Nothing
-  (isempty(p.loops) && isempty(p.blocks)) && return nothing
-  push!(p.state.rootLog, (Float64(t), map(copy, p.loops), Vector{Float64}[copy(b.y) for b in p.blocks]))
+_logRoots!(p::ArrayModelParameters, t::Real)::Nothing = _logRoots!(p.state.rootLog, p.loops, p.blocks, t)
+
+"`_logRoots!` onto `log` from the loop families' guesses `loops` and the blocks' (each `b.y` of `blocks`)."
+function _logRoots!(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real)::Nothing
+  (isempty(loops) && isempty(blocks)) && return nothing
+  local start::Int = length(log.data) + 1
+  for G in loops
+    append!(log.data, G)
+  end
+  for b in blocks
+    append!(log.data, b.y)
+  end
+  if !isempty(log)
+    local before::Int = log.starts[end]
+    if start - before == length(log.data) - start + 1 &&
+       view(log.data, before:(start - 1)) == view(log.data, start:length(log.data))
+      resize!(log.data, start - 1)
+      return nothing
+    end
+  end
+  push!(log.times, Float64(t))
+  push!(log.starts, start)
   return nothing
 end
 
@@ -1048,16 +1085,23 @@ guesses set to that entry's too; the current ones where nothing is logged. A rea
 from the run's last roots: at t = 0, after a run that ended on the other side of a quaternion's `Q * Q = 1`, on the
 other root.
 """
-function _rootsAt(p::ArrayModelParameters, t::Real, right::Bool)::Vector{Matrix{Float64}}
-  local log::Vector{RootLogEntry} = p.state.rootLog
-  isempty(log) && return map(copy, p.loops)
-  local at::Int = right ? searchsortedlast(log, (Float64(t),); by = first) :
-                          searchsortedfirst(log, (Float64(t),); by = first) - 1
-  local entry::RootLogEntry = log[clamp(at, 1, length(log))]
-  for (b, y) in zip(p.blocks, entry[3])
-    b.y .= y
+_rootsAt(p::ArrayModelParameters, t::Real, right::Bool)::Vector{Matrix{Float64}} = _rootsAt(p.state.rootLog, p.loops, p.blocks, t, right)
+
+"`_rootsAt` from `log`, of the loop families' guesses `loops` (their shapes), the blocks' (`b.y` of `blocks`) set."
+function _rootsAt(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real, right::Bool)::Vector{Matrix{Float64}}
+  isempty(log) && return map(copy, loops)
+  local at::Int = right ? searchsortedlast(log.times, Float64(t)) : searchsortedfirst(log.times, Float64(t)) - 1
+  local o::Int = log.starts[clamp(at, 1, length(log))]
+  local out::Vector{Matrix{Float64}} = Vector{Matrix{Float64}}(undef, length(loops))
+  for (k, G) in enumerate(loops)
+    out[k] = copyto!(similar(G), 1, log.data, o, length(G))
+    o += length(G)
   end
-  return map(copy, entry[2])
+  for b in blocks
+    copyto!(b.y, 1, log.data, o, length(b.y))
+    o += length(b.y)
+  end
+  return out
 end
 
 """
@@ -1100,7 +1144,7 @@ function _restoreStart!(p::ArrayModelParameters)::Nothing
   for (b, y) in zip(p.blocks, s.blocks)
     b.y .= y
   end
-  resize!(p.state.rootLog, s.nRootLog)
+  _truncateRootLog!(p.state.rootLog, s.nRootLog)
   fill!(p.sampleActive, false)
   p.state.terminal = false
   p.state.pending = (NaN, Float64[]); p.state.leftLimit = (NaN, Float64[]); p.state.terminated = nothing
@@ -1140,6 +1184,16 @@ time the final ones; `right` takes the values after an event instant (the second
 """
 _dlogIndex(times, t, tend, right::Bool = false) =
   (right || t >= tend || t <= times[1]) ? max(1, searchsortedlast(times, t)) : max(1, searchsortedfirst(times, t) - 1)
+
+"""
+`_dlogIndex` of the log itself (not empty), searched by its entries' times: a read per point without the log's times
+collected for it (O(log E), not O(E)).
+"""
+function _dlogIndex(log::Vector{Tuple{Float64, Vector{Float64}}}, t::Real, tend::Float64, right::Bool = false)::Int
+  local key::Tuple{Float64} = (Float64(t),)
+  return (right || t >= tend || t <= first(log[1])) ? max(1, searchsortedlast(log, key; by = first)) :
+                                                      max(1, searchsortedfirst(log, key; by = first) - 1)
+end
 
 const _OMBACKEND = parentmodule(parentmodule(@__MODULE__))
 
@@ -1700,10 +1754,7 @@ function SII.observed(sys::ArraySystem, x)
   end
   kind == :param && return (_, p, _) -> p.values[i]
   i in _equationDiscretes(model) && return (u, p, t) -> (Base.@invokelatest model.pointValues(u, p, t))[2][i]
-  return (_, p, t) -> begin
-    local times = first.(p.dlog)
-    isempty(times) ? NaN : p.dlog[_dlogIndex(times, t, p.tend[1])][2][i]
-  end
+  return (_, p, t) -> isempty(p.dlog) ? NaN : p.dlog[_dlogIndex(p.dlog, t, p.tend[1])][2][i]
 end
 SII.observed(sys::ArraySystem, x::ArrayVar) = invoke(SII.observed, Tuple{ArraySystem, Any}, sys, x)
 SII.all_variable_symbols(sys::ArraySystem) =
@@ -4392,8 +4443,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
        from there, the others the log's =#
     function pointValues(u, p, t, right::Bool = false)
       local a = similar(u, $nAlg)
-      local times = first.(p.dlog)
-      local k = isempty(times) ? 0 : $(_dlogIndex)(times, t, p.tend[1], right)
+      local k = isempty(p.dlog) ? 0 : $(_dlogIndex)(p.dlog, t, p.tend[1], right)
       local entry = k == 0 ? vcat(p.d, Float64.(p.rel), p.evv) : p.dlog[k][2]
       local nD = length(p.d); local nR = length(p.rel)
       local d = entry[1:nD]
@@ -4405,7 +4455,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                               zeros($nAlg), copy(p.aleft), p.tgradAfter, p.tgradBefore, p.edu, p.ebuf, p.blocks, $(_rootsAt)(p, t, right), p.loopWork, p.pass, p.state,
                               p.model, p.code)
       $(isempty(g.startObjects) ? nothing : :(startObjects!(p) && (p.state.objectAt = 0)))
-      POSITIONS_OBJECTS && k > 0 && q.code.replayObjects!(u, q, times[k])
+      POSITIONS_OBJECTS && k > 0 && q.code.replayObjects!(u, q, first(p.dlog[k]))
       local delays::$(DelayState) = p.state.delays
       local limit::$(DelayLimit) = delays.limit
       delays.limit = right ? $(DELAY_RIGHT) : $(DELAY_LEFT)

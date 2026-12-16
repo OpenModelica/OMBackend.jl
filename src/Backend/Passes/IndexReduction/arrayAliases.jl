@@ -357,11 +357,18 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
   local reads = (eq::IR.Equation) ->
     IR.anyExp((@nospecialize(x::IR.Expression)) ->
                 x isa IR.CREF && haskey(replacements, first(aliasReference(x.cref, variables))), eq)
-  partition.equations = IR.Equation[rewriteAliasLeaves(eq, (i, Int[]), kept, substitute, reads)
-                                    for (i, eq) in enumerate(partition.equations)]
+  #= a reference `substitute` does not rewrite throws NotHandled: the starts merged above are put back first, so the
+     caller keeps the model as written =#
   local noLeaves::Set{EquationLeaf} = Set{EquationLeaf}()
-  partition.initialEquations = IR.Equation[rewriteAliasLeaves(eq, (0, Int[]), noLeaves, substitute, reads)
-                                           for eq in partition.initialEquations]
+  local (equations::Vector{IR.Equation}, initialEquations::Vector{IR.Equation}) = try
+    (IR.Equation[rewriteAliasLeaves(eq, (i, Int[]), kept, substitute, reads) for (i, eq) in enumerate(partition.equations)],
+     IR.Equation[rewriteAliasLeaves(eq, (0, Int[]), noLeaves, substitute, reads) for eq in partition.initialEquations])
+  catch
+    foreach(((n, a),) -> (variables[n].attributes = a), Iterators.reverse(changedAttributes))
+    rethrow()
+  end
+  partition.equations = equations
+  partition.initialEquations = initialEquations
   local removed::Set{Symbol} = Set{Symbol}(v.name for v in undo.removed)
   foreach(n -> (variables[n].kind = IR.ALGEBRAIC()), states)
   filter!(v -> !(v.name in removed), variables)
@@ -382,7 +389,7 @@ function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache,
                         shapes::EquationShapes = EquationShapes())::Tuple{Scalarized, Union{Nothing, Plan}}
   local order::Vector{Symbol} = Symbol[v.name for v in model.variables]
   #= a reference it does not rewrite (a slice of the representative that ends inside a part's dimensions) throws
-     before the model is changed =#
+     with the model as written (the merged starts put back) =#
   local aliases::AliasUndo = try
     substituteArrayAliases!(model, view)
   catch err

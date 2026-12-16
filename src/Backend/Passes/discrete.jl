@@ -462,6 +462,24 @@ inlineSiblings(e::IR.Expression, subst::Dict{Symbol, IR.Expression})::IR.Express
     return (x, true)
   end
 
+"The most nodes a lifted cluster's member has with its siblings inlined (`emitCluster!`)."
+const MAX_INLINED_CLUSTER = 100_000
+
+"""
+The node count of `inlineSiblings(e, subst)` from the members' counts `sizes` (a sibling read outside `pre()`,
+`edge()` and `change()` counts as its inlined right-hand side), at most `MAX_INLINED_CLUSTER + 1`: counted on the
+members' own right-hand sides, not on the inlined trees.
+"""
+function inlinedSize(@nospecialize(e::IR.Expression), sizes::Dict{Symbol, Int})::Int
+  isBuiltinCallOf(e, (:pre, :edge, :change)) && return 1
+  (e isa IR.CREF && haskey(sizes, e.cref.name)) && return sizes[e.cref.name]
+  local n::Int = 1
+  for c::IR.Expression in IR.children(e)
+    n = min(n + inlinedSize(c, sizes), MAX_INLINED_CLUSTER + 1)
+  end
+  return n
+end
+
 """
 `e` with `pre(n)` for `n` in `members` replaced by its value at the initialization (for one
 without a start value, its type's default: `false`, `0`, the first literal).
@@ -618,6 +636,17 @@ function emitCluster!(out::Vector{IR.Equation}, cluster::Vector{Symbol}, candida
     return nothing
   end
   local members = Set{Symbol}(cluster)
+  #= a member read twice by a later one doubles its size per level: past MAX_INLINED_CLUSTER nodes the cluster stays
+     equations, as a cyclic one =#
+  local sizes = Dict{Symbol, Int}()
+  for n in order
+    sizes[n] = inlinedSize(candidates[n].rhs, sizes)
+    if sizes[n] > MAX_INLINED_CLUSTER
+      @warn "[OMJLIR: liftDiscreteEquations] discrete cluster left unlifted: its inlined right-hand sides exceed $(MAX_INLINED_CLUSTER) nodes" n
+      foreach(m -> push!(out, candidates[m].equation), cluster)
+      return nothing
+    end
+  end
   local subst = Dict{Symbol, IR.Expression}()
   local body = Tuple{IR.CREF, IR.Expression, IR.Source}[]
   for n in order
