@@ -560,6 +560,9 @@ import .ExampleModels
     #= ── 20w5. History reads by search; a discrete cluster that would grow per level stays equations ── =#
     include("historyIndexTests.jl")
 
+    #= ── 20w6. Callbacks index the states by names quoted at the build ── =#
+    include("lookupSymbolTests.jl")
+
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")
 

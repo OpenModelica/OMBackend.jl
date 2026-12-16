@@ -499,7 +499,27 @@ function isParametricOnlyEquation(eq::SC.Equation, simCode::SC.SIM_CODE)::Bool
   end
 end
 
-function _substituteExprValues(expr, valMap::Dict{Symbol, Float64})
+"""
+    T0Overlay(top, base)
+
+The t0 values of `base` with those of `top` over them (`merge(base, top)` read without the copy): what
+`_substituteExprValues` reads (`haskey`, `getindex`).
+"""
+struct T0Overlay
+  top::AbstractDict{Symbol, Float64}
+  base::Dict{Symbol, Float64}
+end
+Base.haskey(o::T0Overlay, k::Symbol)::Bool = haskey(o.top, k) || haskey(o.base, k)
+Base.getindex(o::T0Overlay, k::Symbol)::Float64 = haskey(o.top, k) ? Float64(o.top[k]) : o.base[k]
+
+"The names with an explicit t0 value: those of `base` and the keys of `top` (`T0Overlay`'s), read without the union."
+struct T0ExplicitOverlay
+  top::AbstractDict{Symbol, Float64}
+  base::Set{Symbol}
+end
+Base.in(k::Symbol, o::T0ExplicitOverlay)::Bool = haskey(o.top, k) || k in o.base
+
+function _substituteExprValues(expr, valMap::Union{Dict{Symbol, Float64}, T0Overlay})
   if expr isa Number
     return Float64(expr)
   end

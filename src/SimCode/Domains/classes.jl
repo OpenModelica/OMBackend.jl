@@ -2620,7 +2620,7 @@ function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vec
   #= per class: its accesses and their divisors (`_accessDivisors`) =#
   local accessesOf::Dict{Int, Vector{Ref}} = Dict{Int, Vector{Ref}}()
   local divisorsOf::Dict{Int, Vector{Union{Nothing, Vector{IR}}}} = Dict{Int, Vector{Union{Nothing, Vector{IR}}}}()
-  local solves::Function = function (e::Int, v::Int, access::Int)
+  local solvesOnce::Function = function (e::Int, v::Int, access::Int)
     assigned[v] && return false
     local r::Int = block[e]
     (r, unknownIds[v]) in el.aliased && return false
@@ -2631,6 +2631,10 @@ function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vec
     (ds !== nothing && _nonzeroDivisors(g, ds, c, el.col[r])) || return false
     return _largestCoefficient(g, c, el.col[r], acc, access, Int[x[2] for x in reads[e] if x[1] != v])
   end
+  #= the tearing asks the same (instance, unknown, access) many times (each candidate's score and lookahead cascades);
+     the answer is fixed here (`assigned` and `reads` set above), so it is computed once =#
+  local solvesMemo::Dict{Tuple{Int, Int, Int}, Bool} = Dict{Tuple{Int, Int, Int}, Bool}()
+  local solves::Function = (e::Int, v::Int, access::Int) -> get!(() -> solvesOnce(e, v, access)::Bool, solvesMemo, (e, v, access))
   #= (instance, unknown, access) in causal order, the iteration variables, the instances solved =#
   local (order::Vector{Tuple{Int, Int, Int}}, tears::Vector{Int}, used::BitVector) = _tearOrder(reads, readers, outs, solves, 1)
   local unknowns::Set{Tuple{String, Bool}} = _unknownVariables(g, unknownIds)
@@ -3159,15 +3163,25 @@ toward a nonlinear loop).
 function _unknownVariables(g::Gen, ids::AbstractArray{Int})::Set{Tuple{String, Bool}}
   local found::Set{Tuple{String, Bool}} = Set{Tuple{String, Bool}}()
   local nS::Int = g.nStates
+  #= the states' and the algebraic variables' positions, sorted: a variable holds one where the first position past
+     its offset is within its elements (a search per variable, not a scan of `ids`) =#
+  local states::Vector{Int} = sort!(Int[u for u in ids if u <= nS])
+  local algs::Vector{Int} = sort!(Int[u - nS for u in ids if u > nS])
   for (name::String, info::VarInfo) in g.vars
     local n::Int = prod(info.dims; init = 1)
     if info.kind == :state
-      any(u::Int -> u <= nS && info.offset < u <= info.offset + n, ids) && push!(found, (name, true))
+      _holdsPosition(states, info.offset, n) && push!(found, (name, true))
     elseif info.kind == :alg
-      any(u::Int -> u > nS && info.offset < u - nS <= info.offset + n, ids) && push!(found, (name, false))
+      _holdsPosition(algs, info.offset, n) && push!(found, (name, false))
     end
   end
   return found
+end
+
+"Whether the sorted positions `sorted` hold one in `offset + 1 : offset + n`."
+function _holdsPosition(sorted::Vector{Int}, offset::Int, n::Int)::Bool
+  local k::Int = searchsortedfirst(sorted, offset + 1)
+  return k <= length(sorted) && sorted[k] <= offset + n
 end
 
 """

@@ -218,7 +218,10 @@ function _fixedPointInitialConditions(ifEq::SC.IF_EQUATION, simCode::SC.SIM_CODE
     push!(conds, transformToMTKContinuousConditionEquation(b.condition, simCode; atInitial = true))
     push!(closed, MTK_CodeGenerationUtil.condClosedAtBoundary(b.condition))
   end
-  local (valMap, explicit) = MTK_CodeGenerationUtil._buildT0ValueMapAndExplicit(simCode)
+  #= the cached t0 map and its explicit names, read only: each round reads them with rT0 over them (`T0Overlay`), not
+     copies of them =#
+  local valMap::Dict{Symbol, Float64} = MTK_CodeGenerationUtil._t0ValueMapShared(simCode)
+  local explicit::Set{Symbol} = MTK_CodeGenerationUtil._t0ExplicitShared(simCode)
   local ivs = Bool[true for _ in condBranches]
   for _round in 1:8
     local newIvs = Bool[evalInitialCondition(conds[k], simCode; closedBoundary = closed[k], extraVals = rT0)
@@ -232,12 +235,9 @@ function _fixedPointInitialConditions(ifEq::SC.IF_EQUATION, simCode::SC.SIM_CODE
     end
     local rT0Changed = false
     if sel !== nothing
-      local mergedMap = copy(valMap)
-      local mergedExplicit = copy(explicit)
-      for (k, v) in rT0
-        mergedMap[k] = v
-        push!(mergedExplicit, k)
-      end
+      #= rT0 over the map: a target set below is read by the later ones of the round (rT0 holds it) =#
+      local mergedMap = T0Overlay(rT0, valMap)
+      local mergedExplicit = T0ExplicitOverlay(rT0, explicit)
       for r in sel.residualEquations
         local gv = try
           local (rhsE, lhsE) = deCausalize(r, simCode)
@@ -251,9 +251,6 @@ function _fixedPointInitialConditions(ifEq::SC.IF_EQUATION, simCode::SC.SIM_CODE
         if gv !== nothing && (!haskey(rT0, gv.first) || rT0[gv.first] != gv.second)
           rT0[gv.first] = gv.second
           rT0Changed = true
-          #= Later targets of the same round may depend on this one. =#
-          mergedMap[gv.first] = gv.second
-          push!(mergedExplicit, gv.first)
         end
       end
     end

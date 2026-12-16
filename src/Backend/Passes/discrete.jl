@@ -517,17 +517,24 @@ function topologicalOrder(cluster::Vector{Symbol}, candidates::Dict{Symbol, Cand
     push!(successors[d], n)
     indegree[n] += 1
   end
-  local byName = names -> sort!(names; by = n -> legacyName(candidates[n].lhs.cref))
-  local queue = byName([n for n in cluster if indegree[n] == 0])
+  #= each name's key once; the ready names kept sorted by it: a name that becomes ready goes after those of a key not
+     greater (`searchsortedlast`), the order a stable sort of the queue after each step gave =#
+  local key = Dict{Symbol, String}(n => legacyName(candidates[n].lhs.cref) for n in cluster)
+  local queue = sort!([n for n in cluster if indegree[n] == 0]; by = n -> key[n])
+  local queueKeys = String[key[n] for n in queue]
   local order = Symbol[]
   while !isempty(queue)
     local n = popfirst!(queue)
+    popfirst!(queueKeys)
     push!(order, n)
     for m in successors[n]
       indegree[m] -= 1
-      indegree[m] == 0 && push!(queue, m)
+      if indegree[m] == 0
+        local at::Int = searchsortedlast(queueKeys, key[m]) + 1
+        insert!(queue, at, m)
+        insert!(queueKeys, at, key[m])
+      end
     end
-    byName(queue)
   end
   return length(order) == length(cluster) ? order : nothing
 end

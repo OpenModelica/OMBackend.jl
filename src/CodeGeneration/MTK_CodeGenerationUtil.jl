@@ -125,8 +125,8 @@ function _preValueLookup(arg::SC.Exp, simCode::SC.SIM_CODE; cachedChange::Bool =
   local entry = get(simCode.stringToSimVarHT, SC.crefName(arg.cref), nothing)
   (entry === nothing || SC.isScalarParameter(last(entry))) && return expToJuliaExpMTK(arg, simCode)
   local name = last(entry).name
-  cachedChange && return :(get(_changePreValues, Symbol($(name)), integrator.u[lookuptableStates[Symbol($(name))]]))
-  return :(integrator.uprev[lookuptableStates[Symbol($(name))]])
+  cachedChange && return :(get(_changePreValues, $(QuoteNode(Symbol(name))), integrator.u[lookuptableStates[$(QuoteNode(Symbol(name)))]]))
+  return :(integrator.uprev[lookuptableStates[$(QuoteNode(Symbol(name)))]])
 end
 
 """
@@ -1443,9 +1443,9 @@ function getIdxForLookupMTK(crefAsStr::String, simCode::SC.SIM_CODE)
   crefAsStr == "time" && return :t
   local simVar = last(simCode.stringToSimVarHT[crefAsStr])
   if !SC.isScalarParameter(simVar)
-    return Expr(:call, getindex, :x, Expr(:call, :getindex, :lookuptableStates, :(Symbol($(crefAsStr)))))
+    return Expr(:call, getindex, :x, Expr(:call, :getindex, :lookuptableStates, QuoteNode(Symbol(crefAsStr))))
   end
-  return Expr(:call, getindex, :(integrator.p), Expr(:call, :getindex, :lookuptableParams, :(Symbol($(crefAsStr)))))
+  return Expr(:call, getindex, :(integrator.p), Expr(:call, :getindex, :lookuptableParams, QuoteNode(Symbol(crefAsStr))))
 end
 
 #= Values at the build =#
@@ -1757,11 +1757,23 @@ end
 
 _buildT0ValueMap(simCode::SC.SIM_CODE)::Dict{Symbol, Float64} = first(_buildT0ValueMapAndExplicit(simCode))
 
+"The t0 map of `simCode` as cached (`_T0_MAP_CACHE`), shared: read only, not to be changed."
+function _t0ValueMapShared(simCode::SC.SIM_CODE)::Dict{Symbol, Float64}
+  _t0MapCachedFor(simCode) || _buildT0ValueMapAndExplicit(simCode)
+  return _T0_MAP_CACHE[][2]
+end
+
+"The names of `simCode`'s t0 map with an explicit value as cached (`_T0_MAP_CACHE`), shared: read only."
+function _t0ExplicitShared(simCode::SC.SIM_CODE)::Set{Symbol}
+  _t0MapCachedFor(simCode) || _buildT0ValueMapAndExplicit(simCode)
+  return _T0_MAP_CACHE[][3]
+end
+
 """
 True when every variable-position Symbol of the expression is explicit. Call heads and
 qualified references are code, not variables.
 """
-function _exprSymbolsExplicit(@nospecialize(e), explicit::Set{Symbol})::Bool
+function _exprSymbolsExplicit(@nospecialize(e), explicit::Union{Set{Symbol}, T0ExplicitOverlay})::Bool
   e isa Symbol && return e in explicit
   e isa Expr || return true
   e.head == :. && return true
@@ -1804,8 +1816,8 @@ A causalized right-hand side evaluated at the t0 value map; nothing where it is 
 statically evaluable or reads a variable without an explicit value (a seed contaminated by
 0.0 defaults can pull the consistent-initial-conditions solve to a wrong root).
 """
-function evalCausalRHSAtT0(@nospecialize(rhsExpr), valMap::Dict{Symbol, Float64},
-                           explicit::Set{Symbol} = Set{Symbol}())::Union{Float64, Nothing}
+function evalCausalRHSAtT0(@nospecialize(rhsExpr), valMap::Union{Dict{Symbol, Float64}, T0Overlay},
+                           explicit::Union{Set{Symbol}, T0ExplicitOverlay} = Set{Symbol}())::Union{Float64, Nothing}
   OMBackend.evaluationRejected(parentmodule(@__MODULE__)) && return nothing
   _exprSymbolsExplicit(rhsExpr, explicit) || return nothing
   local numExpr = _intifyFloatIndices(_substituteExprValues(rhsExpr, valMap))
@@ -1896,8 +1908,9 @@ function evalInitialCondition(mtkCond::Expr, simCode::SC.SIM_CODE; closedBoundar
                               extraVals::Union{Nothing, AbstractDict{Symbol, Float64}} = nothing)::Bool
   #= under another package's precompile, eval would mutate this closed module's bindings =#
   OMBackend.evaluationRejected(parentmodule(@__MODULE__)) && return true
-  local valMap = _buildT0ValueMap(simCode)
-  extraVals === nothing || merge!(valMap, extraVals)
+  #= the cached map read, not copied (one copy per condition per round was O(variables) each); `extraVals` over it =#
+  local base::Dict{Symbol, Float64} = _t0ValueMapShared(simCode)
+  local valMap::Union{Dict{Symbol, Float64}, T0Overlay} = extraVals === nothing ? base : T0Overlay(extraVals, base)
   local numExpr = _substituteExprValues(_extractZeroCrossingLHS(mtkCond), valMap)
   local value = try
     _numberOf(_evalInCodeGeneration(numExpr))

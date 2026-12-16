@@ -2733,24 +2733,35 @@ function mergeSoftGuesses(reducedSystem, pairs::AbstractVector; force::Bool = fa
     unkByStr[variableName(u)] = u
   end
   local gs = Dict{Any, Any}(ModelingToolkit.guesses(reducedSystem))
+  #= the guesses' keys by name, once (not a scan of the guesses per pair): a name of one key reads its value; a name
+     of several is scanned as before (the first in the Dict's order, which an insertion may change) =#
+  local keysByName = Dict{String, Vector{Any}}()
+  for k in keys(gs)
+    local kn = variableName(k)
+    kn === nothing || push!(get!(() -> Any[], keysByName, kn), k)
+  end
   local changed = false
   for p in pairs
     local nm::String = String(first(p)::Union{Symbol, AbstractString})
     haskey(unkByStr, nm) || continue
+    local named::Vector{Any} = get(keysByName, nm, Any[])
     local cur = nothing
-    for (k, v) in gs
-      if variableName(k) == nm
-        cur = v
-        break
+    if length(named) == 1
+      cur = gs[only(named)]
+    elseif length(named) > 1
+      for (k, v) in gs
+        if variableName(k) == nm
+          cur = v
+          break
+        end
       end
     end
     #= guesses values may be Num-wrapped; unwrap before the default-0.0 test =#
     local curv = cur === nothing ? nothing : Symbolics.value(cur)
     if force || curv === nothing || (curv isa Number && iszero(curv))
-      for k in collect(keys(gs))
-        variableName(k) == nm && delete!(gs, k)
-      end
+      foreach(k -> delete!(gs, k), named)
       gs[unkByStr[nm]] = last(p)
+      keysByName[nm] = Any[unkByStr[nm]]
       changed = true
     end
   end
@@ -2960,7 +2971,10 @@ function splitInitialValues(reducedSystem, finalInitialValues::AbstractVector,
       local unkStr::Union{Nothing, String} = variableName(unk)
       unkStr in hardSymStrSet && continue
       Symbolics.unwrap(unk) in mtkDerivatives || continue
-      local ivMapForResolve::Dict{Any, Any} = filter(p -> variableName(p.first) != unkStr, explicitIVMap)
+      #= explicitIVMap holds hard IVs only, whose names are all in hardSymStrSet and so not unkStr: nothing to filter
+         (the resolver only reads it); a nameless unknown filtered as before =#
+      local ivMapForResolve::Dict{Any, Any} =
+        unkStr === nothing ? filter(p -> variableName(p.first) != unkStr, explicitIVMap) : explicitIVMap
       local resolved = resolveAliasInitialValue(unk, aliasIdx, ivMapForResolve)
       resolved === nothing && continue
       push!(hardInitialValues, unk => Float64(resolved))
@@ -2984,7 +2998,9 @@ function splitInitialValues(reducedSystem, finalInitialValues::AbstractVector,
          algebraic constraints and guesses (e.g. phi inferred from x,y via
          x = L*sin(phi)). Adding hard 0.0 would override this inference. =#
       if Symbolics.unwrap(diffState) in mtkDerivatives
-        local ivMapForResolve::Dict{Any, Any} = filter(p -> variableName(p.first) != diffStateStr, explicitIVMap)
+        #= as above: diffStateStr is not in hardSymStrSet, which holds every name of explicitIVMap =#
+        local ivMapForResolve::Dict{Any, Any} =
+          diffStateStr === nothing ? filter(p -> variableName(p.first) != diffStateStr, explicitIVMap) : explicitIVMap
         local resolved = resolveAliasInitialValue(diffState, aliasIdx, ivMapForResolve)
         local finalVal = something(resolved, 0.0)
         push!(hardInitialValues, diffState => finalVal)
@@ -3626,7 +3642,7 @@ end
 
 """
 The names the legacy callbacks index the state vector by
-(`lookuptableStates[Symbol("name")]`, or `[:name]` for a pre() read) in
+(`lookuptableStates[:name]`; the older form `lookuptableStates[Symbol("name")]` is recognized too) in
 generated code `ex`, and the variables a compiled continuous-when condition
 reads (`WhenCondition(names, ...)`, not its parameters): it reads them by the
 system's value functions, which read an observed variable too, but they stay

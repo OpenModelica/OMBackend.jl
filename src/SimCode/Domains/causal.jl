@@ -290,10 +290,13 @@ function _neededRows(g::Gen, el::InstanceTable, matchRow::Vector{Int}, producer:
   local needed::BitVector = falses(length(el.class))
   local stack::Vector{Int} = copy(roots)
   foreach(r -> (needed[r] = true), stack)
+  #= a block's members marked once: a second member of it finds them all needed =#
+  local expanded::BitVector = falses(length(loops.blocks))
   while !isempty(stack)
     local r::Int = pop!(stack)
     #= a block is solved whole =#
-    if loops.blockOf[r] > 0
+    if loops.blockOf[r] > 0 && !expanded[loops.blockOf[r]]
+      expanded[loops.blockOf[r]] = true
       for q in loops.blocks[loops.blockOf[r]]
         needed[q] && continue
         needed[q] = true

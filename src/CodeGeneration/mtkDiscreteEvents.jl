@@ -654,8 +654,9 @@ function liftedDiscretesDecl(simCode::SC.SIM_CODE)::Expr
   local names = liftedDiscreteNames(simCode)
   isempty(names) && return Expr(:block)
   local starts = Dict{String, Float64}()
+  local nameSet = Set{String}(names)
   for (_, (_, sv)) in simCode.stringToSimVarHT
-    (sv.varKind isa SC.DISCRETE || sv.name in names) || continue
+    (sv.varKind isa SC.DISCRETE || sv.name in nameSet) || continue
     local v = _discreteStartValue(sv, simCode)
     v === nothing || (starts[sv.name] = v)
   end
@@ -1759,7 +1760,7 @@ number).
 """
 function _stateAssignment(var::SC.SIMVAR, value)::Expr
   quote
-    $(MTK_CodeGenerationUtil.STATE_INDEX) = lookuptableStates[Symbol($(var.name))]
+    $(MTK_CodeGenerationUtil.STATE_INDEX) = lookuptableStates[$(QuoteNode(Symbol(var.name)))]
     integrator.u[$(MTK_CodeGenerationUtil.STATE_INDEX)] = $(value)
     $(Symbol(var.name)) = integrator.u[$(MTK_CodeGenerationUtil.STATE_INDEX)]
   end
@@ -1944,7 +1945,7 @@ function _createWhenStatementsMTK(statements::Vector{SC.Statement}, simCode::SC.
     elseif wStmt isa SC.REINIT
       local var = last(simCode.stringToSimVarHT[SC.crefName(wStmt.stateVar)])
       push!(res, quote
-              $(MTK_CodeGenerationUtil.STATE_INDEX) = lookuptableStates[Symbol($(var.name))]
+              $(MTK_CodeGenerationUtil.STATE_INDEX) = lookuptableStates[$(QuoteNode(Symbol(var.name)))]
               OMBackend.CodeGeneration.noteReinit!(integrator, $(MTK_CodeGenerationUtil.STATE_INDEX))
               integrator.u[$(MTK_CodeGenerationUtil.STATE_INDEX)] = $(expToJuliaExpMTK(wStmt.value, simCode))
             end)
