@@ -1114,10 +1114,71 @@ function directPosition(x::IR.CREF, array::Symbol, values::Dict{Symbol, Int}, E:
 end
 
 """
+    slicedElement(x, values) -> Union{Nothing, CREF}
+
+The reference that `x`, a variable sliced by literals and subscripted again (`T[{2, 3, ..., n}][i]`: the frontend's
+`Ttilde = T[2:n]` as an equation over its elements), reads at the iterators `values`: each slice taken at its outer
+index (`T[i + 1]`), so that the slice is not rebuilt, nor its elements made, at each of its elements (ScalableTestSuite
+SimpleAdvection_N_6400: 12 s and 16 GiB, quadratic in N). `nothing` where a slice is not of Integer literals or a
+range of them, an outer subscript is not known at `values` or out of its slice, or a part before the last has a
+dimension it does not subscript.
+"""
+function slicedElement(x::IR.SUBSCRIPTED, values::Dict{Symbol, Int})::Union{Nothing, IR.CREF}
+  x.exp isa IR.CREF || return nothing
+  local parts::Vector{IR.CrefPart} = x.exp.cref.parts
+  local outer::Vector{Int} = Vector{Int}(undef, length(x.subscripts))
+  for (k, s) in enumerate(x.subscripts)
+    s isa IR.INDEX || return nothing
+    local i::Union{Nothing, Int} = iteratorIndex(s.exp, values)
+    i === nothing && return nothing
+    outer[k] = i
+  end
+  local used::Int = 0
+  local out::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(parts))
+  for (n, p) in enumerate(parts)
+    (n < length(parts) && p.ty isa IR.T_ARRAY && length(p.subscripts) < length(p.ty.dimensions)) && return nothing
+    local subs::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, length(p.subscripts))
+    for (k, s) in enumerate(p.subscripts)
+      if s isa IR.INDEX
+        subs[k] = s
+      elseif s isa IR.SLICE
+        used += 1
+        used <= length(outer) || return nothing
+        local v::Union{Nothing, Int} = sliceValue(s.exp, outer[used])
+        v === nothing && return nothing
+        subs[k] = IR.INDEX(IR.INTEGER(v))
+      else
+        return nothing
+      end
+    end
+    out[n] = IR.CrefPart(p.name, subs, p.ty)
+  end
+  used == length(outer) || return nothing
+  return IR.CREF(IR.ComponentRef(out), x.ty)
+end
+
+"The `k`th value of the slice `e`, an array of Integer literals or a range of literals; `nothing` for another or out of it."
+function sliceValue(@nospecialize(e::IR.Expression), k::Int)::Union{Nothing, Int}
+  if e isa IR.ARRAY
+    (1 <= k <= length(e.elements)) || return nothing
+    local element::IR.Expression = e.elements[k]
+    return element isa IR.INTEGER ? element.value : nothing
+  end
+  e isa IR.RANGE || return nothing
+  local a::Union{Nothing, Int} = foldInteger(e.start)
+  local b::Union{Nothing, Int} = foldInteger(e.stop)
+  local step::Union{Nothing, Int} = e.step === nothing ? 1 : foldInteger(e.step)
+  (a === nothing || b === nothing || step === nothing || step == 0 || k < 1) && return nothing
+  local v::Int = a + (k - 1) * step
+  return (step > 0 ? v <= b : v >= b) ? v : nothing
+end
+
+"""
     scalarWithIterators(e, values, E) -> Expression
 
 `withIterators` for the scalarized model: a reference into an array of `E` whose subscripts are known at `values`
-is its element variable's at once (`directElement`); another reference, and the rest, as `withIterators` does.
+is its element variable's at once (`directElement`), also through a slice by literals (`slicedElement`); another
+reference, and the rest, as `withIterators` does.
 """
 function scalarWithIterators(e::IR.Expression, values::Dict{Symbol, Int}, E::Elements)::IR.Expression
   isempty(values) && return e
@@ -1126,17 +1187,26 @@ function scalarWithIterators(e::IR.Expression, values::Dict{Symbol, Int}, E::Ele
       local inner::Dict{Symbol, Int} = filter(((name, _),) -> all(it -> it.name !== name, x.iterators), values)
       return (IR.mapChildren(c -> scalarWithIterators(c, inner, E), x), false)
     end
+    if x isa IR.SUBSCRIPTED
+      local sliced::Union{Nothing, IR.CREF} = slicedElement(x, values)
+      sliced === nothing || return (scalarCref(sliced, values, E), false)
+    end
     x isa IR.CREF || return (x, true)
-    (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
-      return (IR.INTEGER(values[x.cref.name]), false)
-    IR.hasSubscripts(x.cref) || return (x, false)
-    local direct::Union{Nothing, IR.CREF} = directElement(x, values, E)
-    direct === nothing || return (direct, false)
-    local parts::Vector{IR.CrefPart} =
-      IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
-                  for p in x.cref.parts]
-    return (IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), false)
+    return (scalarCref(x, values, E), false)
   end
+end
+
+"A reference `x` at the iterators `values` (`scalarWithIterators`)."
+function scalarCref(x::IR.CREF, values::Dict{Symbol, Int}, E::Elements)::IR.Expression
+  (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
+    return IR.INTEGER(values[x.cref.name])
+  IR.hasSubscripts(x.cref) || return x
+  local direct::Union{Nothing, IR.CREF} = directElement(x, values, E)
+  direct === nothing || return direct
+  local parts::Vector{IR.CrefPart} =
+    IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
+                for p in x.cref.parts]
+  return IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty)
 end
 
 """

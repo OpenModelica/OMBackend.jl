@@ -566,6 +566,9 @@ import .ExampleModels
     #= ── 20w7. A when on a vector of conditions: its rise test over the elements' range, not a nested `||` ── =#
     include("wideWhenTests.jl")
 
+    #= ── 20w8. An array equal to a slice of another: each element read from the slice at once ── =#
+    include("sliceElementTests.jl")
+
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")
 
