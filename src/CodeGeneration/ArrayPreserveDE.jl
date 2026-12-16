@@ -3206,6 +3206,21 @@ end
 _oneColumn(body::Expr)::Expr = Expr(:let, Expr(:block), _foldSlots(body, Dict{Symbol, Int}(:_col => 1)))
 
 """
+A when-condition of more elements than this (a `when e then` on a vector `e`): its rise test is `any` over the
+elements' range and its `whenFired` marks a loop, not one `||` and one statement per element. The nested `||` of N
+elements is an expression N deep, whose lowering and compilation grew faster than N (ScalableTestSuite's
+ManyEventsManyConditions: N = 4000, 4.7 s of compilation).
+"""
+const WIDE_WHEN_CONDITION = 16
+
+"""
+`_oneColumn` of a block of statements, with their runs as loops (`_rollWhenBody`, on the folded statements): a
+when-condition's elements, one statement each.
+"""
+_rolledColumn(body::Expr)::Expr =
+  Expr(:let, Expr(:block), Expr(:block, _rollWhenBody(Any[_foldSlots(s, Dict{Symbol, Int}(:_col => 1)) for s in body.args])...))
+
+"""
     _inlineIndexSlots(x, codes, inIndex) -> x
 
 `x` with the slots `codes` (symbol => its affine code over the loop's counter) replaced by their code where they are
@@ -3769,7 +3784,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local rises = Any[]
     for bc in branchConds
       local n = length(_condElements(bc))
-      push!(rises, foldl((x, y) -> :($x || $y), [:(p.wnew[$k] && !p.wcond[$k]) for k in ks[pos:(pos + n - 1)]]))
+      #= the first element that rose, in the elements' order (`any` stops there as `||` does) =#
+      push!(rises, n > WIDE_WHEN_CONDITION ? :(any(_ek -> p.wnew[_ek] && !p.wcond[_ek], ($(ks[pos])):($(ks[pos + n - 1])))) :
+                   foldl((x, y) -> :($x || $y), [:(p.wnew[$k] && !p.wcond[$k]) for k in ks[pos:(pos + n - 1)]]))
       pos += n
     end
     for b in length(branchConds):-1:1
@@ -3778,7 +3795,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
             :(p.state.objectAt = length(p.state.objectLog))]
       local memoLocals::Vector{Any} = Any[:(local $(m) = nothing) for m in sort!(unique(values(memosOf[b])))]
       local blk = Expr(:block, logged..., memoLocals..., _rollWhenBody(stmtsOf[b])..., :(_fired = true),
-                       (wi in influencers ? [:(p.state.whenFired[$k] = true) for k in ks] : Any[])...)
+                       (!(wi in influencers) ? Any[] : length(ks) > WIDE_WHEN_CONDITION ?
+                          Any[:(for _wk in ($(ks[1])):($(ks[end])); p.state.whenFired[_wk] = true; end)] :
+                          Any[:(p.state.whenFired[$k] = true) for k in ks])...)
       #= a lifted cluster of discrete equations (`everyEvent`): wherever the discrete equations run in event mode, at
          every pass of every event and of the start's iteration (pre() the initial values), its conditions the events'
          sources =#
@@ -3791,7 +3810,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                     :(fire && ($(rises[b])) && !($hold && (p.state.deferred = true)))
       inst = inst === nothing ? Expr(:if, guard, blk) : Expr(b == 1 ? :if : :elseif, guard, blk, inst)
     end
-    push!(whenConds, w.nslots == 0 ? _oneColumn(cond) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), cond))
+    push!(whenConds, w.nslots == 0 ? _rolledColumn(cond) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), cond))
     push!(whenBody, w.nslots == 0 ? _oneColumn(inst) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), inst))
   end
   #= the object calls of one logged firing: its entry `_id`, its instance `_which` =#
