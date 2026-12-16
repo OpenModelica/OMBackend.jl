@@ -490,7 +490,7 @@ function _fill_observed_u0!(newU0::Vector{Float64},
     if !(varName in symsOfOldProblem)
       try
         local oldSym = getproperty(oldSys, varName)
-        newU0[i] = last(solutionAtChange[oldSym])
+        newU0[i] = solutionAtChange[oldSym, lastindex(solutionAtChange.t)]
       catch err
         #= Variable not observable in old system; keep the start= value. =#
         OMBackend._fallback(err, :vssOldValue; impact = :result)
@@ -881,7 +881,7 @@ function recompilation(activeModeName::String, structuralCallback::StructuralCha
     local stateVars = Dict{String,Float64}()
     for sym in ModelingToolkit.get_unknowns(sysAtChange)
       try
-        stateVars[string(ModelingToolkit.getname(sym))] = last(solAtChange[sym])
+        stateVars[string(ModelingToolkit.getname(sym))] = solAtChange[sym, lastindex(solAtChange.t)]
       catch err
         OMBackend._fallback(err, :agentStateSnapshot; impact = :result)
       end

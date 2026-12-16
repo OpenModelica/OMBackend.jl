@@ -441,17 +441,15 @@ function _collectTimeThresholds(cond::SC.Exp, simCode::SC.SIM_CODE)::Union{Nothi
 end
 
 """
-The lookup tables of a callback, built at its first call (`cache` a Ref of them).
+The lookup tables of a callback, taken at its first call (`cache` a Ref of them): the system's, shared by its callbacks
+(`sharedLookupTables`).
 """
 function _lookupTables(cache::Symbol)::Expr
   quote
     local lookuptableStates
     local lookuptableParams
     if $(cache)[] === nothing
-      local states = OMBackend.CodeGeneration.getStatesAsSymbols(integrator.f)
-      local params = OMBackend.CodeGeneration.getParametersAsSymbols(integrator.f)
-      lookuptableStates = Dict(sym => i for (i, sym) in enumerate(states))
-      lookuptableParams = Dict(sym => i for (i, sym) in enumerate(params))
+      (lookuptableStates, lookuptableParams) = OMBackend.CodeGeneration.sharedLookupTables(integrator.f)
       $(cache)[] = (lookuptableStates, lookuptableParams)
     else
       local cached = $(cache)[]
@@ -1107,7 +1105,7 @@ function _continuousWhenCondition(cond::SC.Exp, simCode::SC.SIM_CODE, callbacks:
             return 1.0
           end
           lookuptableStates = isempty(xs) ? Dict{Symbol, Union{Nothing, Int}}() : Dict(xs .=> indices)
-          lookuptableParams = Dict(sym => i for (i, sym) in enumerate(params))
+          lookuptableParams = OMBackend.CodeGeneration.sharedLookupTables(integrator.f)[2]
           _condCache[] = (lookuptableStates, lookuptableParams)
         else
           local cached = _condCache[]
@@ -1501,7 +1499,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
         return false
       end
       lookuptableStates = Dict{Symbol, Union{Nothing, Int}}((xs) .=> indices)
-      lookuptableParams = OMBackend.CodeGeneration._indexTable(OMBackend.CodeGeneration.getParametersAsSymbols(integrator.f))
+      lookuptableParams = OMBackend.CodeGeneration.sharedLookupTables(integrator.f)[2]
       _condCache[] = (lookuptableStates, lookuptableParams)
     else
       local cached = _condCache[]
@@ -1539,10 +1537,10 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
     let _condCache = Ref{Union{Nothing, Tuple{Dict{Symbol, Union{Nothing, Int}}, Dict{Symbol, Int}}}}(nothing),
         _condUnmapped = Ref{Bool}(false),     # no state mapping, found at the first evaluation (fixed in a run)
         _affCache = Ref{Union{Nothing, Tuple{Dict{Symbol, Int}, Dict{Symbol, Int}}}}(nothing),
-        _changeCache = Ref{Union{Nothing, Dict{Symbol, Any}}}(nothing),
+        _changeCache = Ref{Union{Nothing, Dict{Symbol, Float64}}}(nothing),
         _latch = Ref{Bool}(false),     # the edge latch
         $((tickCalls === nothing ? () : (:(_tickAt = Ref(NaN)), :(_tickTaken = Ref(NaN))))...)
-        _changeSeedValues = Dict{Symbol, Any}($(changeSeedPairs...))
+        _changeSeedValues = Dict{Symbol, Float64}($(changeSeedPairs...))
       $(_tieredCondition(Symbol("condition$(callbacks)"), condBody, shared))
       global $(Symbol("affect$(callbacks)!"))
       $(Symbol("affect$(callbacks)!")) = (integrator, $(MTK_CodeGenerationUtil.PRE_SNAPSHOT) = OMBackend.CodeGeneration.instantPre(integrator)) -> begin
@@ -1553,10 +1551,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
         local lookuptableStates
         local lookuptableParams
         if _affCache[] === nothing
-          local states = OMBackend.CodeGeneration.getStatesAsSymbols(integrator.f)
-          local params = OMBackend.CodeGeneration.getParametersAsSymbols(integrator.f)
-          lookuptableStates = Dict{Symbol, Int}(sym => i for (i, sym) in enumerate(states))
-          lookuptableParams = Dict{Symbol, Int}(sym => i for (i, sym) in enumerate(params))
+          (lookuptableStates, lookuptableParams) = OMBackend.CodeGeneration.sharedLookupTables(integrator.f)
           _affCache[] = (lookuptableStates, lookuptableParams)
         else
           local cached = _affCache[]
@@ -1570,7 +1565,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
         $(_conditionThresholdSchedule(laterThresholds, simCode))
         OMBackend.CodeGeneration._autoDtReset!(integrator)
         add_tstop!(integrator, integrator.t + 1E-12)
-        local _changePreValues = _changeCache[] === nothing ? Dict{Symbol, Any}() : _changeCache[]
+        local _changePreValues = _changeCache[] === nothing ? Dict{Symbol, Float64}() : _changeCache[]
         _changeCache[] = _changePreValues
         $(_changeMemoryUpdates(condCrefs, simCode, :(integrator.u))...)
         #= On the state vector: the body bound the model's variables by name (a variable `x`

@@ -70,10 +70,13 @@ function _settle!(du::AbstractVector, a::AbstractVector, u::AbstractVector, p::A
   local flips::BitVector = falses(length(rel0))
   fill!(p.state.whenFired, false)
   local quiet::Bool = false
+  #= the values before each pass, in buffers of this call (refilled per pass) =#
+  local relBefore::Vector{Bool} = similar(p.rel); local dBefore::Vector{Float64} = similar(p.d)
+  local rBefore::Vector{Float64} = similar(p.ureinit); local wBefore::Vector{Bool} = similar(p.wnew)
+  local eBefore::Vector{Float64} = similar(p.evv)
   for pass::Int in 1:50
-    local relBefore::Vector{Bool} = copy(p.rel); local dBefore::Vector{Float64} = copy(p.d)
-    local rBefore::Vector{Float64} = copy(p.ureinit); local wBefore::Vector{Bool} = copy(p.wnew)
-    local eBefore::Vector{Float64} = copy(p.evv)
+    copyto!(relBefore, p.rel); copyto!(dBefore, p.d); copyto!(rBefore, p.ureinit); copyto!(wBefore, p.wnew)
+    copyto!(eBefore, p.evv)
     p.state.deferred = false
     p.state.quiet = quiet; quiet = false
     c.equations!(du, a, u, p, t, NO_CROSSINGS, true, fire)
@@ -634,9 +637,10 @@ was the value after it (`when sample() then bs := pre(b)` of `b = time >= 0.2` a
 function relationsChanged(u::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegrator)::Bool
   local p::ArrayModelParameters = integrator.p
   local c::ArrayModelCode = p.code
-  local rel0::Vector{Bool} = copy(p.rel); local w0::Vector{Bool} = copy(p.wcond)
-  local e0::Vector{Float64} = copy(p.evv)
-  local d0::Vector{Float64} = copy(p.d)
+  #= the values to restore, in the state's buffers (no copies per step) =#
+  local (rel0::Vector{Bool}, w0::Vector{Bool}, e0::Vector{Float64}, d0::Vector{Float64}) = p.state.afterStep
+  copyto!(resize!(rel0, length(p.rel)), p.rel); copyto!(resize!(w0, length(p.wcond)), p.wcond)
+  copyto!(resize!(e0, length(p.evv)), p.evv); copyto!(resize!(d0, length(p.d)), p.d)
   local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
   if c.crossingsOnly
     c.crossings!(du, p.abuf, u, p, t, NO_CROSSINGS, true)

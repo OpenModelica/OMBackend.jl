@@ -427,7 +427,7 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
     local numeric = numericChoice(s, rows, order, classes, partition, differentiated, functions, point; forced)
     numeric === nothing || return numeric
   end
-  order = vcat(forced, filter(c -> !(c in forced), order))
+  order = let isForced = Set{Int}(forced); vcat(forced, filter(c -> !(c in isForced), order)) end
   return structuralChoice(s, rows, order)
 end
 

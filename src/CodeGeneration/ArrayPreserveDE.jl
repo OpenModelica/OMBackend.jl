@@ -305,12 +305,14 @@ mutable struct ArrayRuntimeState
   whenFired::Vector{Bool}
   deferred::Bool
   quiet::Bool
+  #= `relationsChanged`'s copies of rel, wcond, evv and d, restored after its evaluation (reused at every step) =#
+  afterStep::Tuple{Vector{Bool}, Vector{Bool}, Vector{Float64}, Vector{Float64}}
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
-                    fill(false, nWhens), false, false)
+                    fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]))
 
 """
     InitialPass(on, x, r)

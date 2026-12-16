@@ -3703,6 +3703,27 @@ The index of each name in `names` (the states or parameters of a callback's look
 """
 _indexTable(names::AbstractVector)::Dict{Symbol, Int} = Dict{Symbol, Int}(Symbol(n) => i for (i, n) in enumerate(names))
 
+"""
+The last system's lookup tables (`sharedLookupTables`): the system and its states' and parameters' indices by name.
+"""
+const _SHARED_LOOKUP_TABLES = Ref{Any}(nothing)
+
+"""
+    sharedLookupTables(f) -> (states, params)
+
+The indices of the states and the parameters of `f`'s system by name, which the callbacks' lookup tables hold (read
+only). They depend on the system only: built once per system and shared by all callbacks of its problems, not once per
+callback (C callbacks held C copies over all states and parameters).
+"""
+function sharedLookupTables(f)::Tuple{Dict{Symbol, Int}, Dict{Symbol, Int}}
+  local sys = f.sys
+  local last = _SHARED_LOOKUP_TABLES[]
+  last !== nothing && last[1] === sys && return last[2]
+  local tables = (_indexTable(getStatesAsSymbols(f)), _indexTable(getParametersAsSymbols(f)))
+  _SHARED_LOOKUP_TABLES[] = (sys, tables)
+  return tables
+end
+
 function getParametersAsSymbols(odeFunc::ODEFunction)
   odeFunc.sys === nothing && return Symbol[]
   local params = ModelingToolkit.parameters(odeFunc.sys)
