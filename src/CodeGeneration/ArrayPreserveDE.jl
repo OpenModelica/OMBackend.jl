@@ -1993,7 +1993,7 @@ compiled at LLVM level 0, where inference is most of their compile.
 const COLD_CHUNK_NODES = Base.RefValue(5_000)
 
 "The number of expression nodes of `x`."
-_nodeCount(x)::Int = x isa Expr ? 1 + sum(_nodeCount, x.args; init = 0) : 1
+_nodeCount(x)::Int = x isa Expr ? (x.head === :loopinfo ? 0 : 1 + sum(_nodeCount, x.args; init = 0)) : 1
 
 "Every symbol in `x`, into `out`."
 function _symbolsIn!(out::Set{Symbol}, @nospecialize(x::Any))::Set{Symbol}
@@ -3263,11 +3263,24 @@ function _affineIndex(a::Int, b::Int, k::Symbol)::Any
 end
 
 """
+The loop metadata that keeps LLVM from unrolling a loop over a class's columns (`_loopCode`), the last statement of
+its body. The loops of a torn block over a few columns each were unrolled in full, and their compilation grew with
+the block (ScalableTestSuite DistributionSystemModelicaActiveLoads_N_160_M_10: five `BLOCK_1!` chunks of 142 loops of
+8 columns, 27 s of the translation's 30 s; 1.75 s not unrolled). The operations and their order stay: the same results.
+"""
+_noUnroll()::Expr = Expr(:loopinfo, (Symbol("llvm.loop.unroll.disable"),))
+
+"`_noUnroll` in Julia source (an exported model, `exportModel`): source has no syntax for the metadata itself."
+macro noUnroll()
+  return esc(_noUnroll())
+end
+
+"""
 A loop over the domain columns `cols` of a class running `body` with the slots (and _col, the column) bound: an
 affine range when the columns allow it, else a table. Slots with one value over the columns are folded into `body`
 (`_foldSlots`): a single column's code has no slot left. In an affine range a varying slot's code is put into the
 subscripts that read it (`_inlineIndexSlots`, `_foldIndices`); a `local` only for a slot read elsewhere. A table loop
-binds only the slots `body` reads.
+binds only the slots `body` reads. Neither is unrolled (`_noUnroll`).
 """
 function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Expr)
   local M = vcat(domain[:, cols], reshape(cols, 1, :))
@@ -3286,11 +3299,28 @@ function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Ex
     local folded::Any = _foldIndices(_inlineIndexSlots(_foldSlots(body, fixed), varying, false))
     local used::Set{Symbol} = _symbolsIn!(Set{Symbol}(), folded)
     local sets = [:(local $(syms[k]) = $(varying[syms[k]])) for k in 1:rows if b[k] != 0 && syms[k] in used]
-    return :(for _k in 0:$(m - 1); $(sets...); $folded; end)
+    return _withNoUnroll(:(for _k in 0:$(m - 1); $(sets...); $folded; end))
   end
   local read::Set{Symbol} = _symbolsIn!(Set{Symbol}(), body)
   local sets = [:(local $(syms[k]) = $M[$k, _c]) for k in 1:rows if syms[k] in read]
-  return :(for _c in 1:$m; $(sets...); $body; end)
+  return _withNoUnroll(:(for _c in 1:$m; $(sets...); $body; end))
+end
+
+"""
+The loop `loop` with `_noUnroll` as its body's last statement: in the body's last code where that is a block (the
+loop printed and its size, `_nodeCount`, as without it).
+"""
+function _withNoUnroll(loop::Expr)::Expr
+  local body::Expr = loop.args[2]
+  local k::Int = findlast(x -> !(x isa LineNumberNode), body.args)
+  local last::Any = body.args[k]
+  local args::Vector{Any} = copy(body.args)
+  if last isa Expr && last.head === :block
+    args[k] = Expr(:block, last.args..., _noUnroll())
+  else
+    push!(args, _noUnroll())
+  end
+  return Expr(:for, loop.args[1], Expr(:block, args...))
 end
 
 """

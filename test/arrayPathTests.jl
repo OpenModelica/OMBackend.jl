@@ -671,7 +671,9 @@ end
     local one::Expr = AG._loopCode(2, [4; 7;;], [1], :(a[s1 + s2] = 0.0))
     @test one == Expr(:let, Expr(:block), :(a[11] = 0.0))
     local loop::Expr = AG._loopCode(2, [4 4; 7 8], [1, 2], :(a[s1 + s2] = 0.0))
-    @test Base.remove_linenums!(loop) == Base.remove_linenums!(:(for _k in 0:1; a[11 + _k] = 0.0; end))
+    #= not unrolled by LLVM: the loop's metadata last =#
+    @test Base.remove_linenums!(loop) ==
+      Base.remove_linenums!(:(for _k in 0:1; a[11 + _k] = 0.0; $(AG._noUnroll()); end))
     #= a slot read outside a subscript keeps its local =#
     local kept::Expr = AG._loopCode(1, [4 5], [1, 2], :(a[s1] = s1 * 0.5))
     @test occursin("local s1 = 4 + _k", string(kept)) && occursin("a[4 + _k]", string(kept))

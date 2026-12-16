@@ -113,7 +113,8 @@ end
 Adds what the code `x` reads and writes to `acc`, its `for` loops over known ranges enumerated with their counters in
 `env`; `values`: the locals of a value (not an index). Known: arithmetic and `_ORDER_FUNCTIONS` of literals, `t`, the
 parameter locals (`P_...`, views of `p.values`, never written here), tables, buffer elements at known subscripts, under
-assignments to buffer elements (not `p.values`), `let` and `begin` blocks, `local`s, `if`, `&&`, `||` and `for`.
+assignments to buffer elements (not `p.values`), `let` and `begin` blocks, `local`s, `if`, `&&`, `||`, `for` and a
+loop's metadata (`:loopinfo`, no access).
 """
 function _accesses!(acc::StatementAccess, @nospecialize(x::Any), env::Dict{Symbol, Int}, values::Set{Symbol})::Bool
   (x isa Number || x isa LineNumberNode || x isa String || x isa Array{Int}) && return true
@@ -174,6 +175,9 @@ function _accesses!(acc::StatementAccess, @nospecialize(x::Any), env::Dict{Symbo
       inner[spec.args[1]::Symbol] = k
       _accesses!(acc, x.args[2], inner, copy(values)) || return false
     end
+    return true
+  elseif h === :loopinfo
+    #= a loop's metadata (`_noUnroll`): no access =#
     return true
   end
   return false
