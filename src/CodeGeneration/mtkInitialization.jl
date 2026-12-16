@@ -473,7 +473,7 @@ arms were left out where a model had a section: a table's first next event (MSL 
 at the start was read with it (ArrayPath.TableSection: k(0) = 0 for -1).
 """
 function _earlyInitialAlgorithms(simCode::SC.SIM_CODE)::Vector{SC.INITIAL_ALGORITHM}
-  local late = _lateSections(simCode)
+  local late = Base.IdSet{SC.INITIAL_ALGORITHM}(_lateSections(simCode))
   local early = filter(ia -> !(ia in late), simCode.initialAlgorithms)
   return any(_readsDerivative, early) ? filter(!_readsDerivative, early) : early
 end
@@ -1089,8 +1089,17 @@ function _collectBoolRhsCrefs!(names::OrderedSet{String}, op::SC.Statement)::Ord
 end
 
 "Whether the runtime initial algorithm (`generateInitialAlgorithmFunction`) has a `terminate()`."
-_initialTerminates(simCode::SC.SIM_CODE)::Bool =
-  any(ia -> (!ia.section || ia in _lateSections(simCode)) && any(_hasTerminate, ia.statements), simCode.initialAlgorithms)
+function _initialTerminates(simCode::SC.SIM_CODE)::Bool
+  #= the late sections once, not per section =#
+  local late::Union{Nothing, Base.IdSet{SC.INITIAL_ALGORITHM}} = nothing
+  for ia in simCode.initialAlgorithms
+    any(_hasTerminate, ia.statements) || continue
+    ia.section || return true
+    late === nothing && (late = Base.IdSet{SC.INITIAL_ALGORITHM}(_lateSections(simCode)))
+    ia in late && return true
+  end
+  return false
+end
 
 _hasTerminate(s::SC.Statement)::Bool =
   s isa SC.TERMINATE ||
@@ -1112,7 +1121,7 @@ function generateInitialAlgorithmFunction(simCode::SC.SIM_CODE)::Expr
       return Dict{Any, Any}()
     end
   end
-  local late = _lateSections(simCode)
+  local late = Base.IdSet{SC.INITIAL_ALGORITHM}(_lateSections(simCode))
   local whenAlgorithms = filter(ia -> !ia.section || ia in late, simCode.initialAlgorithms)
   isempty(whenAlgorithms) && return noRuntimePass
   local lhsNames = OrderedSet{String}()

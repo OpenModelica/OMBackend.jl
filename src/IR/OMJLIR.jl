@@ -2208,8 +2208,11 @@ function referenceProblems(model::Model)::Vector{Symbol}
     eq isa ALGORITHM && (append!(refs, eq.outputs); statementReferences!(refs, eq.statements))
     eq isa WHEN_EQUATION && foreach(b::WhenBranch -> statementReferences!(refs, b.body), eq.branches)
   end
+  local seen::Set{Symbol} = Set{Symbol}()
   for c in refs
-    (structureInName(c) && !(c.name in out)) && push!(out, c.name)
+    c.name in seen && continue
+    push!(seen, c.name)
+    structureInName(c) && push!(out, c.name)
   end
   return out
 end

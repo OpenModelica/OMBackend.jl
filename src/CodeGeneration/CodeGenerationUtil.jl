@@ -209,7 +209,30 @@ end
 
 "Whether `name` names a function of the model."
 _isSimCodeFunctionName(name::AbstractString, simCode::SC.SIM_CODE)::Bool =
-  any(f -> f.name == OMBackend.canonicalName(name), simCode.functions)
+  haskey(modelFunctionIndex(simCode), OMBackend.canonicalName(name))
+
+"The last model's functions (weakly) with their length and `modelFunctionIndex`."
+const FUNCTION_INDEX = Base.RefValue{Any}(nothing)
+
+"""
+    modelFunctionIndex(simCode) -> Dict(name => index)
+
+The position of each function of `simCode.functions` by its name (the first of a name), made once per functions
+vector (and length): a lookup per call or field access, not a scan of the functions.
+"""
+function modelFunctionIndex(simCode::SC.SIM_CODE)::Dict{String, Int}
+  local functions::Vector{SC.ModelicaFunction} = simCode.functions
+  local cached::Any = FUNCTION_INDEX[]
+  if cached isa Tuple{WeakRef, Int, Dict{String, Int}} && cached[1].value === functions && cached[2] == length(functions)
+    return cached[3]
+  end
+  local index::Dict{String, Int} = Dict{String, Int}()
+  for (i::Int, f::SC.ModelicaFunction) in enumerate(functions)
+    get!(index, f.name, i)
+  end
+  FUNCTION_INDEX[] = (WeakRef(functions), length(functions), index)
+  return index
+end
 
 """
   Removes all comments from a given exp
@@ -794,6 +817,34 @@ function equationMentionsVariableName(eqStr::AbstractString, varName::AbstractSt
     beforeOk && afterOk && return true
     startIdx = nextind(eqStr, firstIdx)
   end
+end
+
+"""
+    _nameTokenCounts(strings) -> Dict(token => count)
+
+For each maximal run of name characters (`_isCodegenNameChar`) in `strings`, the number of strings it is in. A name of
+name characters only is in a string by `equationMentionsVariableName` exactly when it is one of its tokens.
+"""
+function _nameTokenCounts(strings::Vector{String})::Dict{String, Int}
+  local counts::Dict{String, Int} = Dict{String, Int}()
+  local seen::Set{String} = Set{String}()
+  for str::String in strings
+    empty!(seen)
+    local start::Int = 0
+    for i::Int in eachindex(str)
+      if _isCodegenNameChar(str[i])
+        start == 0 && (start = i)
+      elseif start != 0
+        push!(seen, str[start:prevind(str, i)])
+        start = 0
+      end
+    end
+    start == 0 || push!(seen, str[start:end])
+    for tok::String in seen
+      counts[tok] = get(counts, tok, 0) + 1
+    end
+  end
+  return counts
 end
 
 "Whether `e` reads a derivative."

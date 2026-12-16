@@ -210,6 +210,59 @@ function _readsWritten(reads::Vector{StateRead}, writes::Vector{StateRead})::Boo
   return false
 end
 
+"""
+The calls `_shareCalls` shares so far (`calls`: each with its local and the elements its arguments read), indexed by
+the elements (`byElement`) and the buffers (`byBuffer`) they read, so that a statement's writes find the calls they
+end (`_readsWritten`) without a look at the others. An index entry whose call was ended, or shared again under another
+local, is passed over.
+"""
+struct SharedCalls
+  calls::Dict{Expr, Tuple{Symbol, Vector{StateRead}}}
+  byElement::Dict{StateRead, Vector{Tuple{Expr, Symbol}}}
+  byBuffer::Dict{Symbol, Vector{Tuple{Expr, Symbol}}}
+end
+
+SharedCalls() = SharedCalls(Dict{Expr, Tuple{Symbol, Vector{StateRead}}}(), Dict{StateRead, Vector{Tuple{Expr, Symbol}}}(),
+                            Dict{Symbol, Vector{Tuple{Expr, Symbol}}}())
+
+"Shares `call` in `s` under the local `name`, its arguments reading `reads`."
+function _share!(s::SharedCalls, call::Expr, name::Symbol, reads::Vector{StateRead})::Nothing
+  s.calls[call] = (name, reads)
+  for r::StateRead in reads
+    push!(get!(Vector{Tuple{Expr, Symbol}}, s.byElement, r), (call, name))
+    push!(get!(Vector{Tuple{Expr, Symbol}}, s.byBuffer, r[1]), (call, name))
+  end
+  return nothing
+end
+
+"Ends the calls of `s` whose arguments read what `writes` writes (`_readsWritten`): all for `(:all, 0)`."
+function _dropWritten!(s::SharedCalls, writes::Vector{StateRead})::Nothing
+  isempty(s.calls) && return nothing
+  for (wb::Symbol, wi::Int) in writes
+    if wb === :all
+      empty!(s.calls); empty!(s.byElement); empty!(s.byBuffer)
+      return nothing
+    end
+    if wi == 0
+      _dropEntries!(s, pop!(s.byBuffer, wb, nothing))
+    else
+      _dropEntries!(s, pop!(s.byElement, (wb, wi), nothing))
+      _dropEntries!(s, pop!(s.byElement, (wb, 0), nothing))
+    end
+  end
+  return nothing
+end
+
+"Ends the shared calls of `entries` (an index entry of `SharedCalls`) that are still shared under their local."
+function _dropEntries!(s::SharedCalls, entries::Union{Nothing, Vector{Tuple{Expr, Symbol}}})::Nothing
+  entries === nothing && return nothing
+  for (call::Expr, name::Symbol) in entries
+    local entry::Union{Nothing, Tuple{Symbol, Vector{StateRead}}} = get(s.calls, call, nothing)
+    (entry !== nothing && entry[1] === name) && delete!(s.calls, call)
+  end
+  return nothing
+end
+
 "Whether `x` leaves its statement early (`return`, `break`, `continue`, a `@goto`): then nothing of it is shared."
 function _exitsEarly(@nospecialize(x::Any))::Bool
   x isa Expr || return false
@@ -364,15 +417,15 @@ function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefVal
     end
     return changed ? loops : stmts
   end
-  local shared::Dict{Expr, Tuple{Symbol, Vector{StateRead}}} = Dict{Expr, Tuple{Symbol, Vector{StateRead}}}()
+  local sharing::SharedCalls = SharedCalls()
+  local shared::Dict{Expr, Tuple{Symbol, Vector{StateRead}}} = sharing.calls
   local out::Vector{Any} = Any[]
   local writes::Vector{StateRead} = StateRead[]
   local found::Vector{Expr} = Expr[]
   for st::Any in stmts
     empty!(writes)
     own === :none ? _stateWrites!(writes, st, pure) : _loopWrites!(writes, st, own, passes, pure)
-    isempty(writes) ||
-      filter!(kv::Pair{Expr, Tuple{Symbol, Vector{StateRead}}} -> !_readsWritten(kv[2][2], writes), shared)
+    isempty(writes) || _dropWritten!(sharing, writes)
     local current::Any = isempty(shared) ? st : _replaceShared(st, shared, pure, counters)
     empty!(found)
     _exitsEarly(current) || _unconditionalCalls!(found, current, pure, counts, counters)
@@ -384,7 +437,7 @@ function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefVal
       counter[] += 1
       local name::Symbol = Symbol("_call", counter[])
       push!(out, :(local $name = $call))
-      shared[call] = (name, reads)
+      _share!(sharing, call, name, reads)
       added = true
     end
     added && (current = _replaceShared(current, shared, pure, counters))

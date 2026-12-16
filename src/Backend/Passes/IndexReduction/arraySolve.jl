@@ -1022,8 +1022,12 @@ function pieceRead(x::IR.Expression, rows::Vector{Pair{Int, Symbol}}, iterators:
   readName(x, E.arrayNames) in pieced || return nothing
   local piece::Union{Nothing, Symbol} = nothing
   local hits::Int = 0
+  #= one map of the iterators' values, set per row =#
+  local values::Dict{Symbol, Int} = Dict{Symbol, Int}()
   for (r, d) in rows
-    local values::Dict{Symbol, Int} = Dict{Symbol, Int}(zip(iterators, view.origins[r].iteration))
+    for (iterator::Symbol, value::Int) in zip(iterators, view.origins[r].iteration)
+      values[iterator] = value
+    end
     for o in solution.through[d]
       (haskey(pieceOf, o) && isElementAt(x, values, o, E)) || continue
       piece === nothing || piece === pieceOf[o] ||

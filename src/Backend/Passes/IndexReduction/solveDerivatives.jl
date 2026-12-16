@@ -815,15 +815,18 @@ function solveThroughSolved!(solved::Dict{Symbol, DerivativeValue}, equationOf::
     (atStart !== nothing && isfinite(atStart) && abs(atStart) > ZERO_PIVOT) || return nothing
     return solvedValue(substituted, d, c)
   end
-  #= cycles of two =#
+  #= cycles of two; each value's reads once (`readsNow`), again after it is solved anew =#
+  local readsNow::Dict{Symbol, Set{Symbol}} = Dict{Symbol, Set{Symbol}}()
+  local readsOfSolved = (u::Symbol) -> get!(() -> readsOf(solved[u]), readsNow, u)
   for a in sort!(collect(keys(solved)))
-    local ra = readsOf(solved[a])
+    local ra = readsOfSolved(a)
     isempty(ra) && continue
     for b in sort!(collect(ra))
-      (b !== a && haskey(solved, b) && a in readsOf(solved[b])) || continue
+      (b !== a && haskey(solved, b) && a in readsOfSolved(b)) || continue
       local value = solveFrom(a, equationOf[a], Set([b]))
       value === nothing && continue
       solved[a] = value
+      delete!(readsNow, a)
       through[a] = Set{Symbol}([b])
       break
     end

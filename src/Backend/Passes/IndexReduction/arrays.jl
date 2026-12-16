@@ -613,12 +613,25 @@ end
 
 "The derivative arrays `derived` (each with its operator part and the array it is the derivative of) into `E`, each after the array it is the derivative of (`\$DER.\$DER.x` after `\$DER.x`)."
 function addDerivedArrays!(E::Elements, derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}})::Nothing
-  while !isempty(derived)
-    local ready = findfirst(d -> haskey(E.elements, d[3]), derived)
-    ready === nothing && throw(NotHandled("the arrays $(join((d[1].name for d in derived), ", ")), made of arrays not known"))
-    local (v::IR.Variable, operators::Vector{IR.CrefPart}, of::Symbol) = popat!(derived, ready)
-    addDerivedElements!(E, v, operators, of)
+  #= the first one (in `derived`'s order) whose array `E` has, as by a scan per step: the ready ones in a min-heap of
+     their positions, the others waiting for their array, which an added one (`E.elements[v.name]`) releases =#
+  local ready::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}()
+  local waiting::Dict{Symbol, Vector{Int}} = Dict{Symbol, Vector{Int}}()
+  for (k::Int, d::Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}) in enumerate(derived)
+    haskey(E.elements, d[3]) ? push!(ready, k) : push!(get!(Vector{Int}, waiting, d[3]), k)
   end
+  local done::Int = 0
+  while !isempty(ready)
+    local (v::IR.Variable, operators::Vector{IR.CrefPart}, of::Symbol) = derived[pop!(ready)]
+    addDerivedElements!(E, v, operators, of)
+    done += 1
+    foreach(k::Int -> push!(ready, k), something(pop!(waiting, v.name, nothing), Int[]))
+  end
+  if done < length(derived)
+    local left::Vector{Int} = sort!(collect(Iterators.flatten(values(waiting))))
+    throw(NotHandled("the arrays $(join((derived[k][1].name for k in left), ", ")), made of arrays not known"))
+  end
+  empty!(derived)
   return nothing
 end
 

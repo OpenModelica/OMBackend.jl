@@ -653,7 +653,9 @@ function planDemotions(simCode::SC.SIM_CODE,
      count, take the most-mentioned ones up to `excess`. =#
   if excess > 0
     local residualDefined = _residualDefinedDiscretes(equations, discreteSet)
-    local eqStrings = [string(eq) for eq in equations]
+    local eqStrings::Vector{String} = String[string(eq) for eq in equations]
+    #= the equations each name is a whole token of: one pass over the strings, not one per discrete =#
+    local mentionCounts::Dict{String, Int} = _nameTokenCounts(eqStrings)
     local mentions = Tuple{String, Int}[]
     for dv in discreteVariables
       dv in toDemote && continue
@@ -662,7 +664,8 @@ function planDemotions(simCode::SC.SIM_CODE,
          is merely an input strands it with no equation (under-determination). =#
       local dvSym = string(Symbol(dv))
       dvSym in residualDefined || continue
-      local n = count(s -> equationMentionsVariableName(s, dvSym), eqStrings)
+      local n::Int = all(_isCodegenNameChar, dvSym) ? get(mentionCounts, dvSym, 0) :
+        count(s -> equationMentionsVariableName(s, dvSym), eqStrings)
       n > 0 && push!(mentions, (dv, n))
     end
     sort!(mentions; by = t -> -t[2])

@@ -371,6 +371,21 @@ mutable struct Gen
   #= the objects found so far are classified (`_objectStructure!`): one found later (a binding's read, at the code's
      generation) is at once =#
   objectsClassified::Bool
+  #= indices: the first of `objects` of each label and of each parameter (`_pushObject!`), the slot of each String
+     parameter in `strings` (`_stringRead`), the symbols `paramSyms` took (`_paramValue!`) =#
+  objectAt::Dict{String, Int}
+  objectOfParam::Dict{String, Int}
+  stringAt::Dict{String, Int}
+  takenParamSyms::Set{Symbol}
+end
+
+"Appends the external object `slot` to `g.objects`, with its indices (`Gen.objectAt`, `Gen.objectOfParam`)."
+function _pushObject!(g::Gen, slot::ObjectSlot)::Int
+  push!(g.objects, slot)
+  local k::Int = length(g.objects)
+  get!(g.objectAt, slot.label, k)
+  get!(g.objectOfParam, slot.param, k)
+  return k
 end
 
 "A relation of a template by its expression and scope (the iterators' slots, the element-wise dimensions)."
@@ -406,13 +421,13 @@ function _paramValue!(g::Gen, name::String)
   #= the name's symbol, numbered where another parameter's name gives the same (`c.k` and `c_k`: P_c_k) =#
   local base::String = string("P_", replace(name, r"[^A-Za-z0-9_]" => "_"))
   local sym::Symbol = Symbol(base)
-  local taken::Set{Symbol} = Set{Symbol}(values(g.paramSyms))
   local k::Int = 1
-  while sym in taken
+  while sym in g.takenParamSyms
     k += 1
     sym = Symbol(base, "_", k)
   end
   g.paramSyms[name] = sym
+  push!(g.takenParamSyms, sym)
   return val
 end
 
@@ -2369,35 +2384,43 @@ _readyOpen(outs::Vector{Int})::Int = isempty(outs) ? 1 : 0
 
 The number of a torn block's unknowns known once `v` is (`_tearBlock`'s state not changed): `v` and those the
 instances then left with one unknown solve explicitly, or the algorithms whose inputs are then known assign, in turn.
+The state is changed in place and undone before it returns (a log of the changes): the cost is the cascade's, not the
+block's.
 """
 function _tearCascade(v::Int, known::BitVector, used::BitVector, open::Vector{Int}, reads::Vector{Vector{Tuple{Int, Int}}},
                       readers::Vector{Vector{Int}}, outs::Vector{Vector{Int}}, solves::Function)::Int
-  local k::BitVector = copy(known); local u::BitVector = copy(used); local o::Vector{Int} = copy(open)
+  local knownLog::Vector{Int} = Int[]; local usedLog::Vector{Int} = Int[]; local openLog::Vector{Int} = Int[]
   local queue::Vector{Int} = Int[]
   local pending::Vector{Int} = Int[v]
   local learned::Int = 0
   while !isempty(pending)
     local next::Int = pop!(pending)
-    k[next] = true
+    known[next] || (known[next] = true; push!(knownLog, next))
     learned += 1
     for e in readers[next]
-      o[e] -= 1
-      (o[e] == _readyOpen(outs[e]) && !u[e]) && push!(queue, e)
+      open[e] -= 1
+      push!(openLog, e)
+      (open[e] == _readyOpen(outs[e]) && !used[e]) && push!(queue, e)
     end
     while !isempty(queue) && isempty(pending)
       local e::Int = popfirst!(queue)
-      (u[e] || o[e] != _readyOpen(outs[e])) && continue
+      (used[e] || open[e] != _readyOpen(outs[e])) && continue
       if !isempty(outs[e])
-        u[e] = true
+        used[e] = true
+        push!(usedLog, e)
         append!(pending, outs[e])
         continue
       end
-      local (x::Int, access::Int) = reads[e][findfirst(y::Tuple{Int, Int} -> !k[y[1]], reads[e])]
+      local (x::Int, access::Int) = reads[e][findfirst(y::Tuple{Int, Int} -> !known[y[1]], reads[e])]
       solves(e, x, access) || continue
-      u[e] = true
+      used[e] = true
+      push!(usedLog, e)
       push!(pending, x)
     end
   end
+  foreach(x::Int -> (known[x] = false), knownLog)
+  foreach(e::Int -> (used[e] = false), usedLog)
+  foreach(e::Int -> (open[e] += 1), openLog)
   return learned
 end
 
@@ -2441,11 +2464,41 @@ function _tearOrder(reads::Vector{Vector{Tuple{Int, Int}}}, readers::Vector{Vect
   local order::Vector{Tuple{Int, Int, Int}} = Tuple{Int, Int, Int}[]
   local tears::Vector{Int} = Int[]
   local queue::Vector{Int} = Int[e for e in 1:nE if open[e] == _readyOpen(outs[e])]
+  #= the candidates ranked by their scores (`_tearScore`), the best first and the lowest index among equal ones, as a
+     stable sort of the scores in the unknowns' order: (-unlocks, -readers left, unknown). A score changes only where
+     an instance the unknown reads changes (an unknown it reads learned, the instance used): those are marked
+     (`stale`) and scored again before the next tear, not all unknowns =#
+  local ranked::DataStructures.SortedSet{Tuple{Int, Int, Int}} = DataStructures.SortedSet{Tuple{Int, Int, Int}}()
+  local scoreOf::Vector{Tuple{Int, Int}} = fill((0, 0), nU)
+  local isRanked::BitVector = falses(nU)
+  local stale::BitVector = falses(nU)
+  local staleList::Vector{Int} = Int[]
+  local unrank! = (v::Int) -> (isRanked[v] && (delete!(ranked, (-scoreOf[v][1], -scoreOf[v][2], v)); isRanked[v] = false); nothing)
+  local rank! = function (v::Int)
+    scoreOf[v] = _tearScore(v, known, used, open, reads, readers, outs, solves)
+    push!(ranked, (-scoreOf[v][1], -scoreOf[v][2], v))
+    isRanked[v] = true
+    return nothing
+  end
+  local touch! = function (e::Int)
+    for (x::Int, _) in reads[e]
+      (stale[x] || known[x] || assigned[x]) && continue
+      stale[x] = true
+      push!(staleList, x)
+    end
+    return nothing
+  end
+  local use! = (e::Int) -> (used[e] = true; touch!(e))
+  for v in 1:nU
+    (known[v] || assigned[v]) || rank!(v)
+  end
   local learn!::Function = function (v::Int)
     known[v] = true
+    unrank!(v)
     for e in readers[v]
       open[e] -= 1
       (open[e] == _readyOpen(outs[e]) && !used[e]) && push!(queue, e)
+      touch!(e)
     end
   end
   while true
@@ -2453,38 +2506,34 @@ function _tearOrder(reads::Vector{Vector{Tuple{Int, Int}}}, readers::Vector{Vect
       local e::Int = popfirst!(queue)
       (used[e] || open[e] != _readyOpen(outs[e])) && continue
       if !isempty(outs[e])
-        used[e] = true
+        use!(e)
         push!(order, (e, 0, 0))
         foreach(learn!, outs[e])
         continue
       end
       local (v::Int, access::Int) = reads[e][findfirst(x::Tuple{Int, Int} -> !known[x[1]], reads[e])]
       solves(e, v, access) || continue
-      used[e] = true
+      use!(e)
       push!(order, (e, v, access))
       learn!(v)
     end
     all(known) && break
-    local scored::Vector{Tuple{Tuple{Int, Int}, Int}} = Tuple{Tuple{Int, Int}, Int}[]
-    for v in 1:nU
-      (known[v] || assigned[v]) && continue
-      local unlocks::Function = function (e::Int)
-        used[e] && return false
-        isempty(outs[e]) || return open[e] == 1
-        open[e] == 2 || return false
-        local other::Union{Nothing, Int} = findfirst(x::Tuple{Int, Int} -> !known[x[1]] && x[1] != v, reads[e])
-        return other !== nothing && solves(e, reads[e][other]...)
-      end
-      push!(scored, ((count(unlocks, readers[v]), count(e::Int -> !used[e], readers[v])), v))
+    for v in staleList
+      stale[v] = false
+      known[v] && continue
+      unrank!(v)
+      rank!(v)
     end
-    isempty(scored) && ns("algorithms in an algebraic loop that read each other's outputs")
-    sort!(scored; by = first, rev = true)
-    local best::Int = scored[1][2]
+    empty!(staleList)
+    isempty(ranked) && ns("algorithms in an algebraic loop that read each other's outputs")
+    local best::Int = first(ranked)[3]
     if lookahead > 1
       local bestCascade::Int = -1
-      for (score, v) in first(scored, lookahead)
+      local seen::Int = 0
+      for (minusUnlocks, _, v) in ranked
+        (seen += 1) > lookahead && break
         #= one that unlocks no instance solves none in turn: its cascade is itself =#
-        score[1] == 0 && break
+        minusUnlocks == 0 && break
         local c::Int = _tearCascade(v, known, used, open, reads, readers, outs, solves)
         c > bestCascade && ((best, bestCascade) = (v, c))
       end
@@ -2493,6 +2542,30 @@ function _tearOrder(reads::Vector{Vector{Tuple{Int, Int}}}, readers::Vector{Vect
     learn!(best)
   end
   return (order, tears, used)
+end
+
+"""
+    _tearScore(v, known, used, open, reads, readers, outs, solves) -> (unlocks, readers left)
+
+The score of tearing `v` (`_tearOrder`): the instances its being known lets be solved or run (an equation left with
+one other unknown it solves, an algorithm left with `v` as its one input), then the instances reading it not used.
+"""
+function _tearScore(v::Int, known::BitVector, used::BitVector, open::Vector{Int}, reads::Vector{Vector{Tuple{Int, Int}}},
+                    readers::Vector{Vector{Int}}, outs::Vector{Vector{Int}}, solves::Function)::Tuple{Int, Int}
+  local unlocks::Int = 0
+  local left::Int = 0
+  for e::Int in readers[v]
+    used[e] && continue
+    left += 1
+    if !isempty(outs[e])
+      open[e] == 1 && (unlocks += 1)
+      continue
+    end
+    open[e] == 2 || continue
+    local other::Union{Nothing, Int} = findfirst(x::Tuple{Int, Int} -> !known[x[1]] && x[1] != v, reads[e])
+    (other !== nothing && solves(e, reads[e][other]...)) && (unlocks += 1)
+  end
+  return (unlocks, left)
 end
 
 """

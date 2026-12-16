@@ -832,6 +832,21 @@ function _modelHasSwitchClusters(simCode::SC.SIM_CODE)::Bool
   local isAlgebraic = name -> haskey(ht, name) && last(ht[name]).varKind isa SC.ALG_VARIABLE
   local isUnknown = name -> haskey(ht, name) && !SC.isScalarParameter(last(ht[name]))
   local ifConds = [names((b.condition for b in ifEq.branches)...) for ifEq in simCode.ifEquations]
+  #= the if-equations whose conditions read each name, and the unknowns each one's branches select (one of an
+     equation's names), each made once, not per when-equation =#
+  local ifsReading = Dict{String, Vector{Int}}()
+  for (k, conds) in enumerate(ifConds), nm in conds
+    push!(get!(Vector{Int}, ifsReading, nm), k)
+  end
+  local selectedOf = Dict{Int, Vector{String}}()
+  local selected = k -> get!(selectedOf, k) do
+    local out = String[]
+    for branch in simCode.ifEquations[k].branches, eq in branch.residualEquations
+      local unknowns = filter(isUnknown, names(eq.exp))
+      length(unknowns) == 1 && push!(out, first(unknowns))
+    end
+    out
+  end
   #= Per candidate operand: the names that make an equation the cluster's own. =#
   local own = Dict{String, Set{String}}()
   for weq in simCode.whenEquations
@@ -844,11 +859,20 @@ function _modelHasSwitchClusters(simCode::SC.SIM_CODE)::Bool
     #= The members, and what they select: an if-equation on a member whose branches set one
        unknown each to parameter values (the lowered `if off then Goff else 1`). =#
     local ownNames = Set{String}(string(d) for (d, _, _) in assigns)
-    for (k, ifEq) in enumerate(simCode.ifEquations)
-      any(in(ownNames), ifConds[k]) || continue
-      for branch in ifEq.branches, eq in branch.residualEquations
-        local unknowns = filter(isUnknown, names(eq.exp))
-        length(unknowns) == 1 && union!(ownNames, unknowns)
+    #= the if-equations in their order, each taken where its conditions read a name of `ownNames` as it is then: a
+       name a taken one adds takes the later ones that read it (a heap of their indices) =#
+    local queue = DataStructures.BinaryMinHeap{Int}()
+    local queued = Set{Int}()
+    local enqueue = (nm, after) -> for k in get(ifsReading, nm, Int[])
+      (k > after && !(k in queued)) && (push!(queued, k); push!(queue, k))
+    end
+    foreach(nm -> enqueue(nm, 0), ownNames)
+    while !isempty(queue)
+      local k = pop!(queue)
+      for nm in selected(k)
+        nm in ownNames && continue
+        push!(ownNames, nm)
+        enqueue(nm, k)
       end
     end
     foreach(op -> union!(get!(own, op, Set{String}()), ownNames), operands)
@@ -856,8 +880,9 @@ function _modelHasSwitchClusters(simCode::SC.SIM_CODE)::Bool
   isempty(own) && return false
   #= One pass over the equations (an if-equation branch's with its condition). =#
   local read = Set{String}(); local foreign = Set{String}()
-  local visit = ns -> for (op, ownNames) in own
-    op in ns || continue
+  local visit = ns -> for op in ns
+    local ownNames = get(own, op, nothing)
+    ownNames === nothing && continue
     push!(read, op)
     any(in(ns), ownNames) || push!(foreign, op)
   end

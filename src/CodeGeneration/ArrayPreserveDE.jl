@@ -98,7 +98,7 @@ import ...SimCode.Domains: DomainSystem, InstanceTable, EqClass, EvFn, Gen, IR, 
 
 const SII = ModelingToolkit.SymbolicIndexingInterface
 import ..CodeGeneration: NonlinearSolve, ADTypes, DiffEqBase, SciMLBase, OrdinaryDiffEq, LinearSolve, SciMLLogging,
-  LAST_RHS_ERROR, _resetRHSError!
+  LAST_RHS_ERROR, _resetRHSError!, DataStructures
 
 "Where crossing functions are written (`CrossingOut`): nowhere, a view of the callback's output, or a vector."
 const CrossingTarget = Union{Nothing, SubArray{Float64, 1, Vector{Float64}, Tuple{UnitRange{Int}}, true}, Vector{Float64}}
@@ -2181,7 +2181,7 @@ function _rollRuns(given::Vector{Any}; tables::Bool = true, regroup::Bool = true
 end
 
 """
-    _branchCallMemos(g, body, starts, b, wi) -> IdDict(call => local)
+    _branchCallMemos(g, body, entries, b, wi) -> IdDict(call => local)
 
 The calls of pure functions (`Op(:fcall)`, not in `g.impure`, no external object) that the assignments of branch `b` of
 when-equation `wi` make more than once (equal by their key, `irKey`), each call object with the local that holds its
@@ -2192,15 +2192,15 @@ called `realFFT` (7 ms) 803 times at the terminal event, 11.5 s of Rectifier6pul
 dynamic state set's switch (it writes the states). A call object's key is made once (a call shared by the elements'
 assignments: one key of its 4000-element argument, not 803).
 """
-function _branchCallMemos(g::Gen, body::Vector{Tuple{Symbol, Ref, IR}}, starts::Vector{Int}, b::Int,
+function _branchCallMemos(g::Gen, body::Vector{Tuple{Symbol, Ref, IR}}, entries::Vector{Int}, b::Int,
                           wi::Int)::IdDict{Op, Symbol}
   local memos::IdDict{Op, Symbol} = IdDict{Op, Symbol}()
   local writes::Set{String} = Set{String}()
   local keyOf::IdDict{Op, String} = IdDict{Op, String}()
   local counts::Dict{String, Int} = Dict{String, Int}()
   local calls::Dict{String, Op} = Dict{String, Op}()
-  for (i::Int, (kind::Symbol, target::Ref, value::IR)) in enumerate(body)
-    findlast(st -> st <= i, starts) == b || continue
+  for i::Int in entries
+    local (kind::Symbol, target::Ref, value::IR) = body[i]
     kind == :switch && return memos
     kind == :call || push!(writes, target.name)
     (kind == :assign && !_callOfParameters(g, value)) || continue
@@ -2220,6 +2220,27 @@ function _branchCallMemos(g::Gen, body::Vector{Tuple{Symbol, Ref, IR}}, starts::
     haskey(localOf, k) && (memos[c] = localOf[k])
   end
   return memos
+end
+
+"""
+    _branchOfEntries(starts, n) -> branches
+
+For each of a when body's `n` entries, its branch: the last of `starts` (where each branch's body begins) at or before
+it, as `findlast(st -> st <= i, starts)`, 0 for none. One sweep over the starts in their order of position.
+"""
+function _branchOfEntries(starts::Vector{Int}, n::Int)::Vector{Int}
+  local out::Vector{Int} = zeros(Int, n)
+  local order::Vector{Int} = sortperm(starts)
+  local best::Int = 0
+  local k::Int = 1
+  for i::Int in 1:n
+    while k <= length(order) && starts[order[k]] <= i
+      best = max(best, order[k])
+      k += 1
+    end
+    out[i] = best
+  end
+  return out
 end
 
 "The calls of pure functions in `x` (`_branchCallMemos`), through its operations' arguments, into `out`."
@@ -2285,9 +2306,10 @@ end
 function _rolled(stmts::Vector{Any}, ids::Vector{Int}, ints::Vector{Vector{Int}}, nodes::Vector{Int},
                  tables::Bool)::Vector{Any}
   local out::Vector{Any} = Any[]
+  local reps::Matrix{Int} = _runLengths(ids, ints, !tables)
   local i::Int = 1
   while i <= length(stmts)
-    local (p::Int, r::Int) = _bestRun(nodes, ids, ints, i, !tables)
+    local (p::Int, r::Int) = _bestRun(nodes, ids, ints, reps, i)
     if p == 0
       push!(out, stmts[i])
       i += 1
@@ -2300,18 +2322,18 @@ function _rolled(stmts::Vector{Any}, ids::Vector{Int}, ints::Vector{Vector{Int}}
 end
 
 """
-    _bestRun(nodes, ids, ints, i, affine) -> (period, repetitions)
+    _bestRun(nodes, ids, ints, reps, i) -> (period, repetitions)
 
 The run `_rollRuns` takes at statement `i`: of the periods up to `ROLL_PERIOD`, the one whose run covers the most
 statements (the shortest of equal ones), with at least two repetitions, a subscript literal, and a loop smaller than the
 statements by at least 64 nodes. `nodes`: the statements' sizes; `ids`: their shapes (`0`: not rollable, `_isRollable`); `ints`:
-their literals. `affine`: only as far as every literal is affine in the repetition. `(0, 0)`: no run.
+their literals; `reps`: the repetitions of each period from each statement (`_runLengths`). `(0, 0)`: no run.
 """
-function _bestRun(nodes::Vector{Int}, ids::Vector{Int}, ints::Vector{Vector{Int}}, i::Int, affine::Bool)::Tuple{Int, Int}
+function _bestRun(nodes::Vector{Int}, ids::Vector{Int}, ints::Vector{Vector{Int}}, reps::Matrix{Int}, i::Int)::Tuple{Int, Int}
   local best::Tuple{Int, Int} = (0, 0)
   ids[i] == 0 && return best
   for p::Int in 1:ROLL_PERIOD
-    local r::Int = _runLength(ids, ints, i, p, affine)
+    local r::Int = reps[p, i]
     (r >= 2 && p * r > best[1] * best[2]) || continue
     local size::Int = 0
     local literals::Int = 0
@@ -2326,32 +2348,41 @@ function _bestRun(nodes::Vector{Int}, ids::Vector{Int}, ints::Vector{Vector{Int}
 end
 
 """
-    _runLength(ids, ints, i, p, affine) -> repetitions
+    _runLengths(ids, ints, affine) -> reps
 
-How often the `p` statements from `i` repeat in a row: the same shapes (`ids`, all one column), with `affine` only as
-long as each of their literals stays affine in the repetition (`_affineAt`).
+`reps[p, i]`: how often the `p` statements from `i` repeat in a row: the same shapes (`ids`, all one column), with
+`affine` only as long as each of their literals stays affine in the repetition. In one pass from the end per period:
+`c` repetitions after the first need each statement `j` of the first `c` periods to have its shape again at `j + p`
+(`same`), and with `affine` each of the first `c - 1` periods' literals the same step to `j + p` as to `j + 2p`
+(`step`): a run of `same` from `i` of length `s` gives `1 + s ÷ p` repetitions, one of `step` of length `a` at most
+`2 + a ÷ p`.
 """
-function _runLength(ids::Vector{Int}, ints::Vector{Vector{Int}}, i::Int, p::Int, affine::Bool)::Int
-  local r::Int = 1
-  while i + (r + 1) * p - 1 <= length(ids)
-    local same::Bool = true
-    for k::Int in 0:(p - 1)
-      if ids[i + k] == 0 || ids[i + r * p + k] != ids[i + k] || (affine && r >= 2 && !_affineAt(ints, i + k, p, r))
-        same = false
-        break
-      end
+function _runLengths(ids::Vector{Int}, ints::Vector{Vector{Int}}, affine::Bool)::Matrix{Int}
+  local n::Int = length(ids)
+  local reps::Matrix{Int} = ones(Int, ROLL_PERIOD, n)
+  local same::Vector{Int} = zeros(Int, n + 1)
+  local step::Vector{Int} = zeros(Int, n + 1)
+  for p::Int in 1:ROLL_PERIOD
+    same[n + 1] = 0
+    step[n + 1] = 0
+    for j::Int in n:-1:1
+      same[j] = (ids[j] != 0 && j + p <= n && ids[j + p] == ids[j]) ? same[j + 1] + 1 : 0
+      affine || continue
+      step[j] = (j + 2 * p <= n && _sameStep(ints[j], ints[j + p], ints[j + 2 * p])) ? step[j + 1] + 1 : 0
     end
-    same || break
-    r += 1
+    for i::Int in 1:n
+      local r::Int = 1 + same[i] ÷ p
+      reps[p, i] = affine ? min(r, 2 + step[i] ÷ p) : r
+    end
   end
-  return r
+  return reps
 end
 
-"Whether the literals of statement `i + c * p` continue those of `i` and `i + p` affinely (`c >= 2`)."
-function _affineAt(ints::Vector{Vector{Int}}, i::Int, p::Int, c::Int)::Bool
-  local (first::Vector{Int}, second::Vector{Int}, at::Vector{Int}) = (ints[i], ints[i + p], ints[i + c * p])
-  for row::Int in eachindex(first)
-    at[row] == first[row] + (second[row] - first[row]) * c || return false
+"Whether the literals `c` continue `a` and `b` affinely: `c - b == b - a`, row by row."
+function _sameStep(a::Vector{Int}, b::Vector{Int}, c::Vector{Int})::Bool
+  length(a) == length(b) == length(c) || return false
+  for row::Int in eachindex(a)
+    c[row] - b[row] == b[row] - a[row] || return false
   end
   return true
 end
@@ -3631,21 +3662,26 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
     local branchConds = (w.cond isa Op && w.cond.op == :elsewhen) ? w.cond.args : IR[w.cond]
     local stmtsOf = [Any[] for _ in branchConds]
+    #= the branch of each entry of the body (`_branchOfEntries`), and the entries of each branch, once =#
+    local branchOf::Vector{Int} = _branchOfEntries(w.starts, length(w.body))
+    local entriesOf::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in branchConds]
+    for (i::Int, b::Int) in enumerate(branchOf)
+      b in eachindex(entriesOf) && push!(entriesOf[b], i)
+    end
     #= per branch: the number of its object calls (0: none) and the calls =#
     local callIds::Vector{Int} = zeros(Int, length(branchConds))
     for b in eachindex(branchConds)
-      local reads::Vector{Any} = Any[jl(g, value) for (i, (kind, _, value)) in enumerate(w.body)
-                                     if findlast(st -> st <= i, w.starts) == b && kind != :reinit && kind != :switch &&
-                                        _hasOp(value, :object)]
+      local reads::Vector{Any} = Any[jl(g, w.body[i][3]) for i in entriesOf[b]
+                                     if w.body[i][1] != :reinit && w.body[i][1] != :switch && _hasOp(w.body[i][3], :object)]
       isempty(reads) && continue
       push!(objectCalls, (wi, Expr(:block, reads...)))
       callIds[b] = length(objectCalls)
     end
     #= per branch: its pure calls made in more than one of its assignments, each once (`_branchCallMemos`) =#
     local memosOf::Vector{IdDict{Op, Symbol}} =
-      IdDict{Op, Symbol}[_branchCallMemos(g, w.body, w.starts, b, wi) for b in eachindex(branchConds)]
+      IdDict{Op, Symbol}[_branchCallMemos(g, w.body, entriesOf[b], b, wi) for b in eachindex(branchConds)]
     for (i, (kind, target, value)) in enumerate(w.body)
-      local b = findlast(st -> st <= i, w.starts)
+      local b = branchOf[i] == 0 ? nothing : branchOf[i]
       if kind == :call
         push!(stmtsOf[b], jl(g, value))
         continue
@@ -3864,9 +3900,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     nm in g.structural && ns("parameter $(nm) with fixed = false used structurally")
     haskey(layoutOf, nm) || continue
   end
+  local freeSyms::Set{Symbol} = Set{Symbol}(g.paramSyms[f] for f in g.freeParams if haskey(g.paramSyms, f))
   for (_, deps, _) in rules
-    any(d -> d in Symbol[g.paramSyms[f] for f in g.freeParams if haskey(g.paramSyms, f)], deps) &&
-      ns("a parameter binding depends on a parameter with fixed = false")
+    any(d -> d in freeSyms, deps) && ns("a parameter binding depends on a parameter with fixed = false")
   end
   local initStates = Int[k for k in initUnknowns if 0 < k <= g.nStates]
   local initParams = Int[layoutOf[freeCols[k - g.nStates][1]][1] + freeCols[k - g.nStates][2] for k in initUnknowns if k > g.nStates]
@@ -4934,15 +4970,40 @@ function _initAlgPlan(g::Gen)::Tuple{Vector{AlgClass}, BitVector}
   local refresh::BitVector = falses(n)
   #= before the first evaluation of the equations each computed variable holds its start =#
   local stale::Set{String} = copy(computed)
+  #= Kahn's counters: the algorithms each one still waits for, and those it still waits for of its assigners; the
+     ready ones in min-heaps, so the first ready one is the smallest index (a done one leaves them lazily) =#
+  local left::Vector{Int} = Int[length(w) for w in waitsFor]
+  local leftAssigners::Vector{Int} = Int[length(a) for a in assigners]
+  local waiters::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:n]
+  local assigned::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:n]
+  for i::Int in 1:n
+    foreach(j::Int -> push!(waiters[j], i), waitsFor[i])
+    foreach(j::Int -> push!(assigned[j], i), assigners[i])
+  end
+  local readyHeap::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}(Int[i for i in 1:n if left[i] == 0])
+  local assignedHeap::DataStructures.BinaryMinHeap{Int} =
+    DataStructures.BinaryMinHeap{Int}(Int[i for i in 1:n if leftAssigners[i] == 0])
+  local firstLeft::Int = 1
   while length(order) < n
-    local ready::Union{Nothing, Int} = findfirst(i::Int -> !done[i] && all(j::Int -> done[j], waitsFor[i]), 1:n)
+    local k::Int = _firstReady!(readyHeap, done)
     #= a cycle: the first whose assigners have run. What an assignment reaches through the equations is every
        variable of an equation its target is in, also one that does not depend on it: `tNext = k * len` reached `m`
        of `y = m - tNext + len`, so `k = integer(m / len) + 1` waited for it and it for k; as written, tNext took
        k's start (Buildings' ConvertTime: the calendar time a period off) =#
-    ready === nothing && (ready = findfirst(i::Int -> !done[i] && all(j::Int -> done[j], assigners[i]), 1:n))
-    local k::Int = ready === nothing ? findfirst(!, done) : ready
+    k == 0 && (k = _firstReady!(assignedHeap, done))
+    while done[firstLeft]
+      firstLeft += 1
+    end
+    k == 0 && (k = firstLeft)
     done[k] = true
+    for i::Int in waiters[k]
+      left[i] -= 1
+      left[i] == 0 && push!(readyHeap, i)
+    end
+    for i::Int in assigned[k]
+      leftAssigners[i] -= 1
+      leftAssigners[i] == 0 && push!(assignedHeap, i)
+    end
     push!(order, algs[k])
     if !isdisjoint(reads[k], stale)
       refresh[length(order)] = true

@@ -111,15 +111,32 @@ function arrayAliasPairs(view::Scalarized, blocked::Set{Symbol})::Dict{Tuple{Sym
   local leaf = (j::Int) -> (view.origins[j].equation, view.origins[j].path)
   local leafSize::Dict{EquationLeaf, Int} = Dict{EquationLeaf, Int}()
   foreach(o -> (leafSize[(o.equation, o.path)] = get(leafSize, (o.equation, o.path), 0) + 1), view.origins)
-  while true
-    local inPairs::Dict{EquationLeaf, Int} = Dict{EquationLeaf, Int}()
-    for p in values(pairs), j in p.equations
-      inPairs[leaf(j)] = get(inPairs, leaf(j), 0) + 1
-    end
-    local before::Int = length(pairs)
-    filter!(((_, p),) -> all(j -> inPairs[leaf(j)] == leafSize[leaf(j)], p.equations), pairs)
-    length(pairs) == before && return pairs
+  #= in rounds, as a recount per round would: the pairs that fail at the round's counts leave together; the next round
+     looks only at the pairs of the leaves whose counts they changed =#
+  local inPairs::Dict{EquationLeaf, Int} = Dict{EquationLeaf, Int}()
+  local pairsOf::Dict{EquationLeaf, Vector{Tuple{Symbol, Symbol}}} = Dict{EquationLeaf, Vector{Tuple{Symbol, Symbol}}}()
+  for (k, p) in pairs, j in p.equations
+    inPairs[leaf(j)] = get(inPairs, leaf(j), 0) + 1
+    push!(get!(Vector{Tuple{Symbol, Symbol}}, pairsOf, leaf(j)), k)
   end
+  local candidates::Set{Tuple{Symbol, Symbol}} = Set{Tuple{Symbol, Symbol}}(keys(pairs))
+  while !isempty(candidates)
+    local failing::Vector{Tuple{Symbol, Symbol}} =
+      [k for k in candidates if haskey(pairs, k) && !all(j -> inPairs[leaf(j)] == leafSize[leaf(j)], pairs[k].equations)]
+    empty!(candidates)
+    local changed::Set{EquationLeaf} = Set{EquationLeaf}()
+    for k in failing
+      for j in pairs[k].equations
+        inPairs[leaf(j)] -= 1
+        push!(changed, leaf(j))
+      end
+    end
+    foreach(k -> delete!(pairs, k), failing)
+    for l in changed, k in pairsOf[l]
+      haskey(pairs, k) && push!(candidates, k)
+    end
+  end
+  return pairs
 end
 
 """

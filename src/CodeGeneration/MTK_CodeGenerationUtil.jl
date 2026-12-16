@@ -279,12 +279,22 @@ const SPATIAL_CALLS = Tuple{String, Vector{Any}}[]
    kept under. Both reset at the start of each model's (or structural mode's) generation. =#
 const DELAY_CALLS = Tuple{String, Any, Any}[]
 const DELAY_MODEL = Ref{Symbol}(:none)
+#= The position of each key in DELAY_CALLS and SPATIAL_CALLS: reset with them (`resetLoweringCalls!`) =#
+const DELAY_INDEX = Dict{String, Int}()
+const SPATIAL_INDEX = Dict{String, Int}()
+
+"Empties DELAY_CALLS and SPATIAL_CALLS with their indices, at the start of a model's (or structural mode's) generation."
+function resetLoweringCalls!()::Nothing
+  empty!(DELAY_CALLS); empty!(DELAY_INDEX)
+  empty!(SPATIAL_CALLS); empty!(SPATIAL_INDEX)
+  return nothing
+end
 
 function _delayIndex!(key::String, x, delayTime)::Int
-  local k = findfirst(c -> first(c) == key, DELAY_CALLS)
-  k === nothing || return k
-  push!(DELAY_CALLS, (key, x, delayTime))
-  return length(DELAY_CALLS)
+  return get!(DELAY_INDEX, key) do
+    push!(DELAY_CALLS, (key, x, delayTime))
+    length(DELAY_CALLS)
+  end
 end
 
 #= The argument of a when body the event iteration runs (codeGen.jl: the relation whens of
@@ -587,7 +597,7 @@ function expToJuliaExpMTK(e::SC.RSUB, simCode::SC.SIM_CODE)::Expr
      `Euler.getPeak(...).V_flow` of the pressure curve's parameters: FieldError on a Num) =#
   if ix >= 1 && e.exp isa SC.CALL && e.exp.kind !== SC.CALL_BUILTIN && !(e.fieldName in ("re", "im"))
     local fnName = String(e.exp.name)
-    local i = findfirst(f -> f.name == fnName, simCode.functions)
+    local i::Union{Nothing, Int} = get(modelFunctionIndex(simCode), fnName, nothing)
     #= one output, the record (its fields' names share the head): with more, TSUB's index would pick an output =#
     if i !== nothing && _oneOutput(simCode.functions[i])
       return expToJuliaExpMTK(SC.TSUB(e.exp, ix, e.ty), simCode)
@@ -1285,8 +1295,10 @@ function _spatialDistributionExpr(call::SC.CALL, k::Int, simCode::SC.SIM_CODE)::
   local args = Any[lower(a[1]), lower(a[2]), lower(a[3]), :(ifelse($(lower(a[4])), 1.0, 0.0)),
                    map(lower, points)..., map(lower, values)...]
   local key = string(call)
-  local i = findfirst(c -> first(c) == key, SPATIAL_CALLS)
-  i === nothing && (push!(SPATIAL_CALLS, (key, args)); i = length(SPATIAL_CALLS))
+  local i::Int = get!(SPATIAL_INDEX, key) do
+    push!(SPATIAL_CALLS, (key, args))
+    length(SPATIAL_CALLS)
+  end
   return :(OMBackend.CodeGeneration.spatialLookup($(QuoteNode(DELAY_MODEL[])), $i, $k, t, $(args...)))
 end
 

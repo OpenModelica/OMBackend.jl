@@ -858,11 +858,10 @@ function _objectRead(g::Gen, name::String)::Union{Nothing, IR}
   local root::Union{Nothing, Tuple{String, SC.CALL}} = _objectRoot(g, name)
   root === nothing && return nothing
   local (nm::String, call::SC.CALL) = root
-  local k::Union{Nothing, Int} = findfirst((o::ObjectSlot) -> o.label == nm, g.objects)
+  local k::Union{Nothing, Int} = get(g.objectAt, nm, nothing)
   if k === nothing
     _objectDependencies!(g, nm, call)
-    push!(g.objects, ObjectSlot(nm, nm, _objectValue(g, nm, call), _destructorName(call)))
-    k = length(g.objects)
+    k = _pushObject!(g, ObjectSlot(nm, nm, _objectValue(g, nm, call), _destructorName(call)))
   end
   return Op(:object, IR[Lit(k), Lit(nm)])
 end
@@ -983,15 +982,15 @@ function _objectElementRead(g::Gen, name::String, subs::Vector{IR})::Union{Nothi
   root === nothing && return nothing
   local (dims::Vector{Int}, call::SC.CALL) = root
   length(subs) == length(dims) || ns("partial subscripts on the external objects $(name)")
-  local first::Union{Nothing, Int} = findfirst((o::ObjectSlot) -> o.param == name, g.objects)
+  local first::Union{Nothing, Int} = get(g.objectOfParam, name, nothing)
   if first === nothing
     _objectDependencies!(g, name, call)
     first = length(g.objects) + 1
     for t in Iterators.product((1:d for d in reverse(dims))...)   #= row-major: the last index fastest =#
       local index::Vector{Int} = reverse!(collect(Int, t))
       local label::String = "$(name)[$(join(index, ","))]"
-      push!(g.objects, ObjectSlot(label, name, _objectValue(g, label, _objectElementCall(g, call, dims, index)),
-                                  _destructorName(call)))
+      _pushObject!(g, ObjectSlot(label, name, _objectValue(g, label, _objectElementCall(g, call, dims, index)),
+                                 _destructorName(call)))
     end
   end
   if all((s::IR) -> s isa Lit, subs)
@@ -1027,8 +1026,10 @@ override reaches it), its value and name (`Op(:stringparam)`; a parameter bindin
 which fixes it).
 """
 function _stringRead(g::Gen, name::String, value::String)::IR
-  local k::Union{Nothing, Int} = findfirst(s::Tuple{String, String} -> s[1] == name, g.strings)
-  k === nothing && (push!(g.strings, (name, value)); k = length(g.strings))
+  local k::Int = get!(g.stringAt, name) do
+    push!(g.strings, (name, value))
+    length(g.strings)
+  end
   return Op(:stringparam, IR[Lit(k), Lit(value), Lit(name)])
 end
 
@@ -3594,7 +3595,8 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
                 -1000, false, Dict{Int, Int}(), AlgClass[], String[], AssertClass[], functionOutputs, Dict{String, String}(),
                 Set{String}(), Tuple{String, String}[], ObjectSlot[], false, DelaySite[], false,
                 Dict{String, SC.RECORD}(), Tuple{Symbol, String, Symbol}[], Set{String}(), _functionInverses(sc.functions),
-                Dict{String, IR}(), Dict{String, Vector{String}}(), Set{String}(), false)
+                Dict{String, IR}(), Dict{String, Vector{String}}(), Set{String}(), false, Dict{String, Int}(),
+                Dict{String, Int}(), Dict{String, Int}(), Set{Symbol}())
   local stateNamesOrdered::Vector{String} = String[]; local algNamesOrdered::Vector{String} = String[]
   local discreteNamesOrdered::Vector{String} = String[]
   local u0::Vector{Float64} = Float64[]; local d0::Vector{Float64} = Float64[]; local a0::Vector{Float64} = Float64[]

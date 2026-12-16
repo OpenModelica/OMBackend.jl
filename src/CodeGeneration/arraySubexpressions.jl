@@ -67,7 +67,7 @@ The value calls (`_isValueCall`) of at least 4 nodes that `x` evaluates whenever
 under `if`, `&&` or `||` (a branch's call may not run), not in the arguments of other calls (a model function's call
 is shared by `_shareCalls` on its plain arguments).
 """
-function _countSubexpressions!(counts::Dict{Expr, Int}, @nospecialize(x::Any))::Nothing
+function _countSubexpressions!(counts::AbstractDict{Expr, Int}, @nospecialize(x::Any))::Nothing
   x isa Expr || return nothing
   x.head in (:if, :elseif, :&&, :||) && return nothing
   if x.head === :call
@@ -84,15 +84,16 @@ function _countSubexpressions!(counts::Dict{Expr, Int}, @nospecialize(x::Any))::
   return nothing
 end
 
-"`x` with the occurrences of `sub` that `_countSubexpressions!` counts replaced by `name`."
-function _replaceSubexpression(@nospecialize(x::Any), sub::Expr, name::Symbol)::Any
+"`x` with the occurrences that `_countSubexpressions!` counts of the keys of `names` replaced by their names."
+function _replaceSubexpressions(@nospecialize(x::Any), names::Dict{Expr, Symbol})::Any
   x isa Expr || return x
   x.head in (:if, :elseif, :&&, :||) && return x
   if x.head === :call
     (x.args[1] isa Symbol && (x.args[1]::Symbol) in _ORDER_FUNCTIONS) || return x
-    x == sub && return name
+    local name::Union{Nothing, Symbol} = get(names, x, nothing)
+    name === nothing || return name
   end
-  return Expr(x.head, Any[_replaceSubexpression(y, sub, name) for y in x.args]...)
+  return Expr(x.head, Any[_replaceSubexpressions(y, names) for y in x.args]...)
 end
 
 """
@@ -102,57 +103,69 @@ The code `value` (an assignment's right side) with each subexpression it evaluat
 (`_countSubexpressions!`) once into a local (`_eN`, `counter` numbering them), the largest first; the locals in an
 order where each follows those it reads. Taken where it saves nodes: `(c - 1) * (n - 1) > 3` for `c` occurrences of
 `n` nodes.
+
+The counts are taken once. A taken subexpression of `c` occurrences becomes one (its local's value): each of its own
+subexpressions loses `c - 1` times its occurrences in it. A larger one that holds it occurs once (else it would have
+been taken first) and stays once, so counts only fall, and a subexpression no longer taken never is again: the
+candidates are visited once, the largest first (equal sizes in the order the value first evaluates them). A taken subexpression is
+never in one taken later (smaller), so all are replaced in one pass at the end.
 """
 function _sharedValues(@nospecialize(value::Any), counter::Base.RefValue{Int})::Tuple{Vector{Expr}, Any}
-  local defs::Vector{Pair{Symbol, Any}} = Pair{Symbol, Any}[]
-  local current::Any = value
-  local counts::Dict{Expr, Int} = Dict{Expr, Int}()
-  while true
-    empty!(counts)
-    _countSubexpressions!(counts, current)
-    for (_, d) in defs
-      _countSubexpressions!(counts, d)
-    end
-    local best::Union{Nothing, Expr} = nothing
-    local bestSize::Int = 0
-    for (sub, c) in counts
-      c >= 2 || continue
-      local n::Int = _nodeCount(sub)
-      ((c - 1) * (n - 1) > 3 && n > bestSize) || continue
-      (best, bestSize) = (sub, n)
-    end
-    best === nothing && break
+  local counts::DataStructures.OrderedDict{Expr, Int} = DataStructures.OrderedDict{Expr, Int}()
+  _countSubexpressions!(counts, value)
+  local candidates::Vector{Expr} = Expr[sub for (sub, c) in counts if c >= 2]
+  isempty(candidates) && return (Expr[], value)
+  local sizes::Dict{Expr, Int} = Dict{Expr, Int}(sub => _nodeCount(sub) for sub in candidates)
+  sort!(candidates; by = sub::Expr -> sizes[sub], rev = true)
+  local names::Dict{Expr, Symbol} = Dict{Expr, Symbol}()
+  local taken::Vector{Expr} = Expr[]
+  local inner::Dict{Expr, Int} = Dict{Expr, Int}()
+  for best::Expr in candidates
+    local c::Int = counts[best]
+    (c >= 2 && (c - 1) * (sizes[best] - 1) > 3) || continue
     counter[] += 1
-    local name::Symbol = Symbol("_e", counter[])
-    current = _replaceSubexpression(current, best, name)
-    for j::Int in eachindex(defs)
-      defs[j] = first(defs[j]) => _replaceSubexpression(last(defs[j]), best, name)
+    names[best] = Symbol("_e", counter[])
+    push!(taken, best)
+    empty!(inner)
+    _countSubexpressions!(inner, best)
+    for (sub, k) in inner
+      counts[sub] -= (c - 1) * k
     end
-    push!(defs, name => best)
   end
-  return (Expr[:(local $(first(d)) = $(last(d))) for d in _definitionOrder(defs)], current)
+  isempty(taken) && return (Expr[], value)
+  local defs::Vector{Pair{Symbol, Any}} =
+    Pair{Symbol, Any}[names[best] => Expr(best.head, Any[_replaceSubexpressions(y, names) for y in best.args]...)
+                      for best in taken]
+  return (Expr[:(local $(first(d)) = $(last(d))) for d in _definitionOrder(defs)], _replaceSubexpressions(value, names))
 end
 
 """
 The locals `defs` (name => value) in an order where each follows the locals its value reads: a local taken later
 is read by those taken before it (a part of them), and may read one of them (a sum of a part and another value).
+The first one whose reads are defined next (Kahn's order, the smallest index first).
 """
 function _definitionOrder(defs::Vector{Pair{Symbol, Any}})::Vector{Pair{Symbol, Any}}
-  local names::Set{Symbol} = Set{Symbol}(first(d) for d in defs)
-  local reads::Vector{Set{Symbol}} = Set{Symbol}[intersect!(_symbolsIn!(Set{Symbol}(), last(d)), names) for d in defs]
-  local out::Vector{Pair{Symbol, Any}} = Pair{Symbol, Any}[]
-  local done::Set{Symbol} = Set{Symbol}()
-  local left::Vector{Int} = collect(eachindex(defs))
-  while !isempty(left)
-    local at::Int = 0
-    for j::Int in eachindex(left)
-      issubset(reads[left[j]], done) && (at = j; break)
+  local at::Dict{Symbol, Int} = Dict{Symbol, Int}(first(d) => k for (k, d) in enumerate(defs))
+  local names::Set{Symbol} = Set{Symbol}(keys(at))
+  local left::Vector{Int} = zeros(Int, length(defs))
+  local readers::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in defs]
+  for (k::Int, d::Pair{Symbol, Any}) in enumerate(defs)
+    for nm::Symbol in intersect!(_symbolsIn!(Set{Symbol}(), last(d)), names)
+      left[k] += 1
+      push!(readers[at[nm]], k)
     end
-    at == 0 && error("the shared subexpressions read each other")
-    local k::Int = popat!(left, at)
-    push!(out, defs[k])
-    push!(done, first(defs[k]))
   end
+  local ready::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}(Int[k for k in eachindex(defs) if left[k] == 0])
+  local out::Vector{Pair{Symbol, Any}} = Pair{Symbol, Any}[]
+  while !isempty(ready)
+    local k::Int = pop!(ready)
+    push!(out, defs[k])
+    for r::Int in readers[k]
+      left[r] -= 1
+      left[r] == 0 && push!(ready, r)
+    end
+  end
+  length(out) == length(defs) || error("the shared subexpressions read each other")
   return out
 end
 

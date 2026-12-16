@@ -1151,8 +1151,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
                                        useDirectRHS::Bool = OMBackend.DIRECT_RHS_GENERATION[],
                                        earlyInitialAlgorithm::Bool = false)
   RESET_CALLBACKS()
-  empty!(MTK_CodeGenerationUtil.DELAY_CALLS)
-  empty!(MTK_CodeGenerationUtil.SPATIAL_CALLS)
+  MTK_CodeGenerationUtil.resetLoweringCalls!()
   MTK_CodeGenerationUtil.DELAY_MODEL[] = Symbol(modelName)
 
   #= Eval the generated Modelica functions and their @register_symbolic
