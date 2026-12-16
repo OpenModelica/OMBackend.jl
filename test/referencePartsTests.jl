@@ -142,4 +142,26 @@ import OMBackend
     local constrained = P.constrainedBy(IRp.Equation[eq])
     @test Symbol("c[1].T") in constrained.names && :c in constrained.arrays && !(Symbol("c[1].T") in constrained.arrays)
   end
+
+  @testset "an element by an iterator's value; an element of a slice" begin
+    #= MSL BranchingDynamicPipes: `c[i + 1]` of a comprehension at `i = 1` is the variable `c[2]` (kept as `c[1 + 1]`
+       it read the whole array, of eliminated elements); out of the size it stays (a branch not taken) =#
+    local V = IRp.T_ARRAY(IRp.T_REAL(), IRp.Dimension[IRp.DIM_SIZE(3)])
+    local i = IRp.CREF(ref(part(:i, Int[], IRp.T_INTEGER())), IRp.T_INTEGER())
+    local c = (d::Int) -> IRp.CREF(IRp.ComponentRef(IRp.CrefPart[IRp.CrefPart(:c, IRp.Subscript[IRp.INDEX(
+                 IRp.BINARY(i, IRp.ADD, IRp.INTEGER(d), IRp.T_INTEGER()))], V)]), IRp.T_REAL())
+    @test string(P.substituteIterators(c(1), Dict(:i => 1))) == "c[2]"
+    @test string(P.substituteIterators(c(1), Dict(:i => 3))) == "c[(3 + 1)]"
+    @test string(P.substituteIterators(c(-1), Dict(:i => 1))) == "c[(1 + -1)]"
+    #= `w[2:4] = {...}` (a slice, `{2, 3, 4}` or `2:4`): element 1 is `w[2]`, not `w[{2, 3, 4}, 1]`; `w[:]`'s is `w[1]` =#
+    local W = IRp.T_ARRAY(IRp.T_REAL(), IRp.Dimension[IRp.DIM_SIZE(5)])
+    local S = IRp.T_ARRAY(IRp.T_REAL(), IRp.Dimension[IRp.DIM_SIZE(3)])
+    local sliced = (s::IRp.Subscript) -> IRp.CREF(IRp.ComponentRef(IRp.CrefPart[IRp.CrefPart(:w, IRp.Subscript[s], W)]), S)
+    local list = IRp.SLICE(IRp.ARRAY(IRp.Expression[IRp.INTEGER(k) for k in 2:4], IRp.T_ARRAY(IRp.T_INTEGER(), IRp.Dimension[IRp.DIM_SIZE(3)])))
+    local range = IRp.SLICE(IRp.RANGE(IRp.INTEGER(2), nothing, IRp.INTEGER(4), IRp.T_ARRAY(IRp.T_INTEGER(), IRp.Dimension[IRp.DIM_SIZE(3)])))
+    @test string(P.elementOf(sliced(list), [1])) == "w[2]" && string(P.elementOf(sliced(list), [3])) == "w[4]"
+    @test string(P.elementOf(sliced(range), [2])) == "w[3]"
+    @test string(P.elementOf(sliced(IRp.WHOLE()), [5])) == "w[5]"
+    @test string(P.elementOf(IRp.CREF(ref(part(:v, Int[], W)), W), [2])) == "v[2]"
+  end
 end

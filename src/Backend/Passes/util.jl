@@ -191,16 +191,50 @@ end
     substituteIterators(e, values)
 
 `e` with the iterators of `values` (name => value) replaced by their values (`x[i]` with
-`i = 2` is the reference to the variable `x[2]`; `x[i - 1]` stays an expression subscript,
-`foldSubscripts` folds it).
+`i = 2` is the reference to the variable `x[2]`; `x[i + 1]` the reference to `x[3]` where 3 is
+within the size of `x`, `subscriptsInBounds`).
 """
 function substituteIterators(e::IR.Expression, values::Dict{Symbol, Int})::IR.Expression
   isempty(values) && return e
   local replace = (@nospecialize(x::IR.Expression)) -> begin
-    (x isa IR.CREF && length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) || return x
+    x isa IR.CREF || return x
+    IR.hasSubscripts(x.cref) && return subscriptsInBounds(x)
+    (length(x.cref.parts) == 1 && haskey(values, x.cref.name)) || return x
     return IR.INTEGER(values[x.cref.name])
   end
   return IR.mapExp(replace, e)
+end
+
+"""
+    subscriptsInBounds(x)
+
+`x` with each index subscript that is an Integer constant expression folded to its literal
+where the value is within the dimension's known size: `c[i + 1]` of a comprehension at `i = 1`
+is the variable `c[2]`. Kept as an expression, the read named the whole array, an array of
+eliminated elements of no variable (MSL BranchingDynamicPipes' `dps_fg` over
+`crossAreas[i + 1]`). A value out of the size (`x[i - 1]` at `i = 1` in a branch not taken) or
+a dimension of unknown size keeps the subscript.
+"""
+function subscriptsInBounds(x::IR.CREF)::IR.CREF
+  local changed::Bool = false
+  local parts::Vector{IR.CrefPart} = IR.CrefPart[]
+  for p::IR.CrefPart in x.cref.parts
+    local subs::Vector{IR.Subscript} = p.subscripts
+    if p.ty isa IR.T_ARRAY && any(s -> s isa IR.INDEX && !(s.exp isa IR.INTEGER), subs)
+      local dims::Vector{IR.Dimension} = p.ty.dimensions
+      subs = IR.Subscript[k <= length(dims) ? indexInBounds(s, IR.dimensionSize(dims[k])) : s for (k, s) in enumerate(p.subscripts)]
+      changed |= any(k -> subs[k] !== p.subscripts[k], eachindex(subs))
+    end
+    push!(parts, IR.CrefPart(p.name, subs, p.ty))
+  end
+  return changed ? IR.CREF(IR.ComponentRef(parts), x.ty) : x
+end
+
+"The index `s` as a literal where it folds to an Integer within `1:size`; `s` itself otherwise."
+function indexInBounds(s::IR.Subscript, size::Union{Nothing, Int})::IR.Subscript
+  (s isa IR.INDEX && !(s.exp isa IR.INTEGER) && size !== nothing) || return s
+  local v::Union{Nothing, Int} = foldInteger(s.exp)
+  return (v === nothing || !(1 <= v <= size)) ? s : IR.INDEX(IR.INTEGER(v))
 end
 
 """

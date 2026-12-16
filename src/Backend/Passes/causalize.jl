@@ -905,11 +905,57 @@ function elementOf(e::IR.Expression, index::Vector{Int})::IR.Expression
   local subs = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index]
   local ty = elementTypeOf(IR.typeOf(e), length(index))
   if e isa IR.CREF
-    return IR.CREF(IR.appendSubscripts(e.cref, subs), ty)
+    any(p -> any(s -> !(s isa IR.INDEX), p.subscripts), e.cref.parts) || return IR.CREF(IR.appendSubscripts(e.cref, subs), ty)
+    local selected::Union{Nothing, IR.ComponentRef} = sliceElement(e.cref, index)
+    return selected === nothing ? IR.SUBSCRIPTED(e, subs, ty) : IR.CREF(selected, ty)
   end
   local recordTy = IR.typeOf(e)
   (recordTy isa IR.T_RECORD && length(index) == 1 && index[1] <= length(recordTy.fields)) && return fieldByIndex(e, index[1])
   return IR.SUBSCRIPTED(e, subs, ty)
+end
+
+"""
+    sliceElement(cref, index)
+
+The element `index` of the reference `cref` that has slices: each slice, in the order of the
+parts, takes the next index (`x[{2, 3, 4}]`'s element 1 is `x[2]`, `x[2:4]`'s too, `x[:]`'s
+`x[1]`), a scalar index stays, the indices left are appended to the last part. Appended to
+the slice, the index made `x[{2, 3, 4}, 1]`, a second dimension of a vector (MSL
+BranchingDynamicPipes' `Wb_flows[2:n-1] = {...}`). `nothing` where a slice's values are not
+Integer literals.
+"""
+function sliceElement(cref::IR.ComponentRef, index::Vector{Int})::Union{Nothing, IR.ComponentRef}
+  local next::Int = 1
+  local parts::Vector{IR.CrefPart} = IR.CrefPart[]
+  for p::IR.CrefPart in cref.parts
+    local subs::Vector{IR.Subscript} = IR.Subscript[]
+    for s::IR.Subscript in p.subscripts
+      if s isa IR.INDEX
+        push!(subs, s)
+        continue
+      end
+      next <= length(index) || return nothing
+      local k::Int = index[next]
+      next += 1
+      if s isa IR.WHOLE
+        push!(subs, IR.INDEX(IR.INTEGER(k)))
+        continue
+      end
+      local values::Union{Nothing, Vector{Int}} = sliceValues((s::IR.SLICE).exp)
+      (values === nothing || !(1 <= k <= length(values))) && return nothing
+      push!(subs, IR.INDEX(IR.INTEGER(values[k])))
+    end
+    push!(parts, IR.CrefPart(p.name, subs, p.ty))
+  end
+  local rest::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index[next:end]]
+  return IR.appendSubscripts(IR.ComponentRef(parts), rest)
+end
+
+"The values of a slice's Integer literals: a range (`rangeValues`), an array of literals; `nothing` for another."
+function sliceValues(e::IR.Expression)::Union{Nothing, Vector{Int}}
+  e isa IR.RANGE && return rangeValues(e)
+  (e isa IR.ARRAY && all(x -> x isa IR.INTEGER, e.elements)) || return nothing
+  return Int[(x::IR.INTEGER).value for x in e.elements]
 end
 
 """
