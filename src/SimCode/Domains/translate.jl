@@ -84,6 +84,8 @@ function _bindingDeps(g::Gen, v::SimVariable)::Vector{String}
   #= a parameter of no numeric value (a String, a record or external object field) no dependency of its own: the code
      holds no value of it (a String's call: its reads, `_stringCallDeps!`) =#
   local deps::Vector{String} = String[]
+  #= one with fixed = false (`_freeBindings!`): its binding is initial equations, no rule =#
+  v.simVar.name in g.freeParams && return deps
   #= one the start gives (`_startParameters!`): the parameters its initial equation reads =#
   local atStart::Union{Nothing, IR} = get(g.startBindings, v.simVar.name, nothing)
   if atStart !== nothing
@@ -697,6 +699,10 @@ function _stringFoldValue(lookup::Function, e::SC.Exp, seen::Set{String}, reads:
       push!(args, v)
     end
     local name::String = String(e.name)
+    #= String(i, minimumLength, leftJustified) of an Integer or Boolean: as the run computes it (a Real's digits are
+       the run's) =#
+    (name == "String" && length(args) == 3 && args[1] isa Integer && args[2] isa Int && args[3] isa Bool) &&
+      return _OMBACKEND.CodeGeneration.AlgorithmicCodeGeneration.modelica_String(args...)
     local runtime::Union{Nothing, Symbol} =
       get(_OMBACKEND.CodeGeneration.AlgorithmicCodeGeneration.MODELICA_UTILITIES_TO_RUNTIME_C, name, nothing)
     try
@@ -762,17 +768,24 @@ _simVarLookup(g::Gen)::Function = (nm::String) -> (i = get(g.vars, nm, nothing);
 
 """
 The values of the String parameter vector `name` whose binding is an array literal of elements the translation evaluates
-(`_stringFoldValue`: rolled components' `getInstanceName()`, each its own); nothing for another parameter or binding. It
-and the parameters its values read are structural.
+(`_stringFoldValue`: rolled components' `getInstanceName()`, each its own) or an array constructor over one range
+(`{String(i) for i in 1:N}`, ScalableTestSuite's breakers' names: each element the constructor at its index); nothing
+for another parameter or binding. It and the parameters its values read are structural.
 """
 function _stringElementValues(g::Gen, name::String)::Union{Nothing, Vector{String}}
   local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
   (info !== nothing && info.kind == :param && info.vtype == :other && length(info.dims) == 1) || return nothing
   local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
-  (b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1]) || return nothing
+  local elements::Vector{SC.Exp} = if b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1]
+    b.elements
+  elseif b isa SC.REDUCTION && b.reducer === :array && length(b.iterators) == 1
+    SC.Exp[SC.ASUB(b, SC.Exp[SC.ICONST(k)]) for k in 1:info.dims[1]]
+  else
+    return nothing
+  end
   local reads::Set{String} = Set{String}((name,))
   local values::Vector{String} = String[]
-  for x::SC.Exp in b.elements
+  for x::SC.Exp in elements
     local v::Any = _stringFoldValue(_simVarLookup(g), x, Set{String}((name,)), reads)
     v isa String || return nothing
     push!(values, v)
@@ -3529,6 +3542,38 @@ function _startIRs(g::Gen, sv::SC.SIMVAR, fixed::Set{String})::Union{Nothing, Ve
   return nothing
 end
 
+"""
+The Real parameters whose bindings read a parameter with fixed = false (ScalableTestSuite's breakers' `B.Imax = Imax`,
+`Imax` given by initial equations): with fixed = false themselves, each element's binding an initial equation
+(`B.Imax[i] = Imax[i]`), as omc makes them; through the parameters that read those likewise. Their translated values
+(the frontend's, from the free parameters' starts) are the initialization's first guesses.
+"""
+function _freeBindings!(g::Gen)::Nothing
+  local changed::Bool = !isempty(g.freeParams)
+  while changed
+    changed = false
+    for nm::String in sort!(collect(keys(g.vars)))
+      local info::VarInfo = g.vars[nm]
+      (info.kind == :param && info.vtype != :other && !(nm in g.freeParams) && !haskey(g.startBindings, nm)) || continue
+      any((d::String) -> d in g.freeParams, _bindingDeps(g, info.var)) || continue
+      info.vtype == :real || ns("parameter $(nm), not Real, bound to a parameter with fixed = false")
+      nm in g.structural && ns("parameter $(nm), bound to a parameter with fixed = false, used structurally")
+      local binding::ParameterBinding = _parameterBinding(g, nm)
+      binding.kind in (:scalar, :each, :elements) ||
+        ns("the binding of $(nm), which reads a parameter with fixed = false ($(binding.kind))")
+      for (k, t) in enumerate(_elementSubscripts(info.dims))
+        push!(g.initClasses, EqClass(Ref(nm, IR[Lit(i) for i in t], false),
+                                     binding.kind == :elements ? binding.values[k] : binding.values[1], 0, NO_SLOTS, 0,
+                                     "$(info.var.names[k]) = binding"))
+      end
+      push!(g.freeParams, nm)
+      delete!(g.startComputed, nm)
+      changed = true
+    end
+  end
+  return nothing
+end
+
 "Whether a start of `sv` (its `startExps`) reads one of `names`."
 function _startReadsAny(sv::SC.SIMVAR, names::Vector{String})::Bool
   local exps::Union{Nothing, Vector{SC.Exp}} = sv.attributes.startExps
@@ -3737,6 +3782,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
     push!(u0, 0.0); push!(fixedMask, true); push!(stateNamesOrdered, "\$dummy")
     push!(g.classes, EqClass(Ref("\$dummy", IR[], true), Lit(0.0), 0, Matrix{Int}(undef, 0, 1), 0, "der(\$dummy) = 0"))
   end
+  _freeBindings!(g)
   for eq in sc.arrayEquations
     _addEquation!(g, eq, String[], NO_SLOTS)
   end

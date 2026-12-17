@@ -572,6 +572,8 @@ import .ExampleModels
     include("wideReductionTests.jl")
     #= ── 20w10. The initial system's blocks of one level solved in lockstep ── =#
     include("initialLevelTests.jl")
+    #= ── 20w11. A binding that reads a parameter with fixed = false: an initial equation ── =#
+    include("freeBindingTests.jl")
 
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")
