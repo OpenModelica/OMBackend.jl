@@ -675,6 +675,42 @@ end
     @test isapprox(kept.u[end], plain.u[end]; rtol = 1e-9)
   end
 
+  @testset "Calls that share their literal arguments: one function of the others" begin
+    #= MSL Spice3's transistor function, 100 arguments, 99 of them the same literals at each of the 477 calls of
+       Spice3BenchmarkFourBitBinaryAdder: 63 ns and 112 B per call, the literals passed and the vector of voltages
+       built each time; through one function compiled with the literals in it 35.5 ns and no allocation
+       (`_specializedCalls`). Only from 8 shared literals at 32 places on: other code stays as it is =#
+    local G::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local definition = :(const device = (t, a, b, c, d, e, f, g, on, v) -> on ? (t * v[1] + a + b + c + d + e + f + g, v[2] - v[3]) : (0.0, 0.0))
+    local few = :(const gain = (k, x) -> k * x)
+    local calls = Any[:(out[$i] = device(300.15, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, true, [a[$i], 0.5, a[$(i + 1)]])[1]) for i in 1:33]
+    local other = Any[:(y[$i] = device(300.15, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, true, [a[$i], 0.5, a[$(i + 1)]])[2]) for i in 1:3]
+    local small = Any[:(z[$i] = gain(2.0, a[$i])) for i in 1:9]
+    local body = Expr(:block, definition, few, :(function run!(out, y, z, a); $(calls...); $(other...); $(small...); return nothing end))
+    local names::Set{Symbol} = G._definedFunctionNames(Any[definition, few])
+    @test names == Set([:device, :gain])
+    local code::Expr = G._specializedCalls(deepcopy(body), names)
+    local text::String = string(Base.remove_linenums!(deepcopy(code)))
+    #= one function for the 33 calls; the three with another literal and the calls of few literals as they were =#
+    @test count("device__c1(", text) == 34 && !occursin("device__c2", text)
+    @test count("device(300.15", text) == 4 && count("gain(2.0", text) == 9
+    @test occursin("device__c1(a[1], a[2])", text)
+    #= the same values =#
+    local plain::Module = Module(:PlainCalls); local shared::Module = Module(:SharedCalls)
+    Core.eval(plain, body); Core.eval(shared, code)
+    local a::Vector{Float64} = collect(0.1:0.1:3.4)
+    local results = map((plain, shared)) do m
+      local (out, y, z) = (zeros(33), zeros(3), zeros(9))
+      Base.invokelatest(getfield(m, :run!), out, y, z, a)
+      (out, y, z)
+    end
+    @test results[1] == results[2]
+    @test results[2][1][1] == 300.15 * 0.1 + 28.0
+    #= a call with a splat or with literals only is no template =#
+    @test G._callTemplate(:(device(1.0, xs...))) === nothing
+    @test G._callTemplate(:(device(1.0, 2.0))) === nothing
+  end
+
   #= a linear block whose matrix changes with its relations: kept factors only for the relations they were made at.
      The bridge's currents are zero at the start, its loop's solution zero to round-off; the kept factors' solution
      under each new set of relations set them again from round-off signs, and the start did not settle (MSL
