@@ -4632,7 +4632,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
 
     #= The present values of the delay() calls' arguments and delay times at (u, t), into the run's delay state. =#
     function delayNow!(u, p, t)
-      local du = similar(u); local a = similar(u, $nAlg)
+      #= the event code's buffers (`_eventBuffers`): two vectors per call were 84 KB at 10500 algebraic values =#
+      local (du, a) = $(_eventBuffers)(u, p)
       equations!(du, a, u, p, t, $(NO_CROSSINGS), false)
       $(paramLocals...)
       local _now = p.state.delays.now; local _times = p.state.delays.times

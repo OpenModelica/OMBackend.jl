@@ -660,16 +660,52 @@ end
 
 "The delay() arguments at the integrator's point as left limits: a step's end, the state before an event."
 function _delayLeft!(integrator::DiffEqBase.DEIntegrator)::Bool
-  integrator.p.code.delayNow!(integrator.u, integrator.p, integrator.t)
-  recordDelayStepEnd!(integrator.p.state.delays, Float64(integrator.t))
+  local p::ArrayModelParameters = integrator.p
+  local s::DelayState = p.state.delays
+  p.code.delayNow!(integrator.u, p, integrator.t)
+  s.evaluations += 1
+  recordDelayStepEnd!(s, Float64(integrator.t))
+  #= where they were taken, for the recorder after the step's events (`_delayJumps!`) =#
+  local u = integrator.u
+  if u isa Vector{Float64}
+    s.at = Float64(integrator.t)
+    copyto!(resize!(s.u, length(u)), u)
+    _jacobianKey!(s.key, p)
+  else
+    s.at = NaN
+  end
   return false
 end
 
-"After the events of a step: an argument that changed at its end jumped (due again its delay time later)."
+"""
+After the events of a step: an argument that changed at its end jumped (due again its delay time later). The present
+values are those the step's end took (`_delayLeft!`) unless an event moved the state or a value events hold since
+(the time, the state by its bits, the values of `_jacobianKey!`: the discrete values and relations, the parameters,
+the pre() values): each taking is all the equations (`delayNow!`), and a step without an event took them twice (MSL
+CompareLosslessLines: 30 % of its solve in them). An event that leaves all of these as they were leaves the
+arguments too. With the switch OMBACKEND_DELAY_STEP_VALUES off they are taken again.
+"""
 function _delayJumps!(integrator::DiffEqBase.DEIntegrator)::Bool
-  integrator.p.code.delayNow!(integrator.u, integrator.p, integrator.t)
-  recordDelayJumps!(() -> nothing, integrator.p.state.delays, Float64(integrator.t), integrator)
+  local p::ArrayModelParameters = integrator.p
+  local s::DelayState = p.state.delays
+  local u = integrator.u
+  if !(u isa Vector{Float64} && s.at == Float64(integrator.t) && _sameBits(s.u, u) && _sameJacobianKey(s.key, p) &&
+       _OMBACKEND.envSwitch("OMBACKEND_DELAY_STEP_VALUES"))
+    p.code.delayNow!(u, p, integrator.t)
+    s.evaluations += 1
+  end
+  recordDelayJumps!(() -> nothing, s, Float64(integrator.t), integrator)
   return false
+end
+
+"Whether `a` and `b` hold the same values by their bits."
+function _sameBits(a::Vector{Float64}, b::Vector{Float64})::Bool
+  length(a) == length(b) || return false
+  local same::Bool = true
+  @inbounds @simd for i in eachindex(a)
+    same &= reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i])
+  end
+  return same
 end
 
 "At a solve's start, after the other callbacks' initializations: each history's first point."

@@ -2414,6 +2414,24 @@ end DivideInLoop;
       @test sol.retcode == ReturnCode.Success
       @test _values(sol, ["y", "z", "count"]) == expected
     end
+    #= the arguments' present values after a step's events are those its end took unless an event moved the state
+       or a value events hold (`_delayJumps!`): each taking is all the equations, and each step took them twice (MSL
+       CompareLosslessLines: 30 % of its solve). DelayedDecay has no event: one per step; DelayedStep's events take
+       theirs again. With OMBACKEND_DELAY_STEP_VALUES off as before =#
+    for model in ("DelayedDecay", "DelayedStep")
+      local name::String = _translateProgram(delays, model; scalarized = false)
+      local run = (on::Bool) -> withenv("OMBACKEND_DELAY_STEP_VALUES" => string(on)) do
+        local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-8, abstol = 1e-10)
+        @test sol.retcode == ReturnCode.Success
+        (sol, sol.prob.p.state.delays.evaluations)
+      end
+      local (once, evaluationsOnce) = run(true)
+      local (twice, evaluationsTwice) = run(false)
+      @test evaluationsTwice >= 2 * twice.stats.naccept
+      @test evaluationsOnce <= once.stats.naccept + 20
+      @test once.t == twice.t
+      @test isapprox(reduce(vcat, once.u), reduce(vcat, twice.u); rtol = 1e-10)
+    end
   end
 
   @testset "Function arguments and results: arrays as wholes, the first of several outputs, free parameters" begin
