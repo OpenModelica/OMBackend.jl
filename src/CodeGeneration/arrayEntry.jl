@@ -336,6 +336,7 @@ function entryParameters(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real},
                          parameters::AbstractDict)::ArrayModelParameters{C} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
   local d::ArrayParameterData = e.parameters
   local roundoff::Bool = _OMBACKEND.envSwitch("OMBACKEND_LINEAR_ROUNDOFF_STEPS")
+  local keptFactors::Bool = _OMBACKEND.envSwitch("OMBACKEND_LOOP_KEPT_FACTORS")
   #= the overrides of String parameters into the run state's values, the others parameterValues' =#
   local strings::Vector{String} = copy(d.stringValues)
   local numeric::Dict{String, Any} = Dict{String, Any}()
@@ -368,7 +369,7 @@ function entryParameters(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real},
                                                       nominal = d.blockNominals[k], roundoff)
                                           for k in eachindex(d.blockPatterns)],
                               Matrix{Float64}[copy(G) for G in d.loopGuesses],
-                              LoopWork{Float64}[LoopWork{Float64}(size(G, 1)) for G in d.loopGuesses],
+                              LoopWork{Float64}[LoopWork{Float64}(size(G, 1), size(G, 2), keptFactors) for G in d.loopGuesses],
                               InitialPass(false, zeros(d.nInitLoops), zeros(d.nInitLoops)),
                               ArrayRuntimeState(d.nSamples, strings, d.nDelays, d.nWhens), d.model, e.code)
 end

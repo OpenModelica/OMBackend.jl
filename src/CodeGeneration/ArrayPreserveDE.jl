@@ -353,6 +353,13 @@ perturbed point, the step, a kept iterate (the converged one while it is refined
 LU factors (`_luFactor!`) and their pivots. One per family in the parameters for solves on Float64
 (`ArrayModelParameters.loopWork`), so that a right-hand side allocates none; a solve on another number type (a
 solver's dual numbers) makes its own.
+
+    LoopWork{T}(k, members, keep)
+
+With the kept factors of a linear family's members (`keep`; `loopFamilySolve!`): per member the LU factors of its
+matrix and their pivots (`keptF`, `keptPivots`), whether it has them (`kept`: 1, or 2 after one solve in which they
+did not give the solution; 0 none; -1 after that solve until its Jacobian is kept; -2 after a second one: a matrix
+that moves with the states, not tried again at this discrete state), the discrete state they are for (`held`, as a block's: `_holdDiscretes!`), and the Jacobians computed (`jacobians`).
 """
 struct LoopWork{T}
   x::Vector{T}
@@ -363,10 +370,26 @@ struct LoopWork{T}
   J::Matrix{T}
   F::Matrix{T}
   pivots::Vector{Int}
+  keep::Bool
+  keptF::Vector{Matrix{T}}
+  keptPivots::Vector{Vector{Int}}
+  kept::Vector{Int8}
+  held::Vector{Float64}
+  jacobians::Base.RefValue{Int}
 end
 
-LoopWork{T}(k::Int) where {T} = LoopWork{T}(zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k, k),
-                                             zeros(T, k, k), zeros(Int, k))
+LoopWork{T}(k::Int) where {T} = LoopWork{T}(k, 0, false)
+
+"The most entries of kept factors of one loop family (`LoopWork`): k * k * members; a larger family keeps none."
+const KEPT_FACTOR_ENTRIES = 4_000_000
+
+function LoopWork{T}(k::Int, members::Int, keep::Bool) where {T}
+  keep = keep && members > 0 && k * k * members <= KEPT_FACTOR_ENTRIES
+  return LoopWork{T}(zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k, k), zeros(T, k, k),
+                     zeros(Int, k), keep, Matrix{T}[zeros(T, k, k) for _ in 1:(keep ? members : 0)],
+                     Vector{Int}[zeros(Int, k) for _ in 1:(keep ? members : 0)], zeros(Int8, keep ? members : 0),
+                     Float64[], Base.RefValue{Int}(0))
+end
 
 """
     _luFactor!(F, pivots) -> Bool
@@ -717,6 +740,12 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
   #= in Newton's iterations the relations hold their values: no crossing written, none changed =#
   local zHeld::CrossingOut = relations ? NO_CROSSINGS : z
   local modeHeld::Bool = relations ? false : mode
+  #= a linear family's kept factors are for the discrete state they were made at (`_sameDiscretes`): none at another =#
+  local keeps::Bool = linear && w.keep && !p.pass.on
+  if keeps && !_sameDiscretes(w.held, p)
+    fill!(w.kept, Int8(0))
+    _holdDiscretes!(w.held, p)
+  end
   @inbounds for m::Int in members
     if p.pass.on && initial[m] >= 0
       local b::Int = initial[m]
@@ -740,7 +769,45 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
       end
       _setLoopUnknowns!(du, a, x, ids, m, nS)
       residual!(f, r, du, a, u, p, t, zHeld, modeHeld, fire, m)
+      #= the member's kept factors first: a step with them, and the step at the residuals there. Within 1e-8 the
+         matrix has not moved (a circuit's constant resistances: MSL Spice3BenchmarkFourBitBinaryAdder, 36 loops of
+         7 unknowns, 9 residuals and an LU in every right-hand side for a matrix that never changes, 14 us of its
+         85); else the Jacobian as below, and after two such solves at one discrete state the member's matrix moves
+         with the states: its factors are not tried again =#
+      if keeps && w.kept[m] > 0 && all(isfinite, r)
+        copyto!(xs, r)
+        _luSolve!(dx, w.keptF[m], w.keptPivots[m], r)
+        for j::Int in 1:k
+          x[j] -= dx[j]
+        end
+        _setLoopUnknowns!(du, a, x, ids, m, nS)
+        residual!(f, r, du, a, u, p, t, zHeld, modeHeld, fire, m)
+        local again::T = zero(T)
+        if all(isfinite, r)
+          _luSolve!(dx, w.keptF[m], w.keptPivots[m], r)
+          for j::Int in 1:k
+            again = max(again, abs(dx[j]) / (nominal[j, m] + abs(x[j] - dx[j])))
+          end
+        else
+          again = convert(T, Inf)
+        end
+        if again <= 1.0e-8
+          for j::Int in 1:k
+            x[j] -= dx[j]
+          end
+          converged = all(isfinite, x)
+        end
+        if !converged
+          #= back at the guess with its residuals; this member's factors did not give the solution =#
+          for j::Int in 1:k
+            x[j] = G[j, m]
+          end
+          copyto!(r, xs)
+          w.kept[m] = w.kept[m] == 1 ? Int8(-1) : Int8(-2)
+        end
+      end
       for j::Int in 1:k
+        converged && break
         local xj::T = x[j]
         local h::T = max(convert(T, nominal[j, m]), abs(xj))
         x[j] = xj + h
@@ -751,7 +818,8 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
         end
         x[j] = xj
       end
-      if all(isfinite, r) && all(isfinite, J) && _luFactor!(copyto!(F, J), w.pivots)
+      if !converged && all(isfinite, r) && all(isfinite, J) && _luFactor!(copyto!(F, J), w.pivots)
+        w.jacobians[] += 1
         _luSolve!(dx, F, w.pivots, r)
         for j::Int in 1:k
           x[j] -= dx[j]
@@ -765,6 +833,13 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
           refined = max(refined, abs(dx[j]) / (nominal[j, m] + abs(x[j])))
         end
         converged = all(isfinite, x) && refined <= 1.0e-8
+        #= kept for the next solve: the first factors (1), and once more where those missed (-1 to 2); after a
+           second miss (-2) the matrix moves with the states =#
+        if keeps && converged && (w.kept[m] == 0 || w.kept[m] == -1)
+          w.kept[m] = w.kept[m] == 0 ? Int8(1) : Int8(2)
+          copyto!(w.keptF[m], F)
+          copyto!(w.keptPivots[m], w.pivots)
+        end
       end
     end
     #= from the last solution; where that does not converge, again with the step damped (halved until the residuals
@@ -901,8 +976,10 @@ active, whether it initializes and homotopy()'s λ. They change only at events a
 them the matrix of a linear loop (its relations, an `if` on a discrete value): its kept factors are for it while they
 are the same (`_sameDiscretes`).
 """
-function _holdDiscretes!(s::BlockSolver, p::ArrayModelParameters)::Nothing
-  local h::Vector{Float64} = s.held
+_holdDiscretes!(s::BlockSolver, p::ArrayModelParameters)::Nothing = _holdDiscretes!(s.held, p)
+
+"`_holdDiscretes!` into the vector `h` (a block's, a loop family's `LoopWork.held`)."
+function _holdDiscretes!(h::Vector{Float64}, p::ArrayModelParameters)::Nothing
   empty!(h)
   append!(h, p.d); append!(h, p.dpre); append!(h, p.rel); append!(h, p.evv)
   append!(h, p.sampleActive); append!(h, p.initPhase); append!(h, p.homotopy)
@@ -910,8 +987,10 @@ function _holdDiscretes!(s::BlockSolver, p::ArrayModelParameters)::Nothing
 end
 
 "Whether the values `_holdDiscretes!` kept in `s` are those of `p` now (`isequal`): its kept factors are for them."
-function _sameDiscretes(s::BlockSolver, p::ArrayModelParameters)::Bool
-  local h::Vector{Float64} = s.held
+_sameDiscretes(s::BlockSolver, p::ArrayModelParameters)::Bool = _sameDiscretes(s.held, p)
+
+"`_sameDiscretes` of the vector `h` (`_holdDiscretes!`)."
+function _sameDiscretes(h::Vector{Float64}, p::ArrayModelParameters)::Bool
   length(h) == length(p.d) + length(p.dpre) + length(p.rel) + length(p.evv) + length(p.sampleActive) +
                length(p.initPhase) + length(p.homotopy) || return false
   local k::Int = 0

@@ -636,6 +636,45 @@ end
     @test all(iszero, plain.floor) && plain.jacobians >= 11
   end
 
+  @testset "A linear loop family of a constant matrix: its factors kept" begin
+    #= each cell's a[i] and b[i] from two linear equations whose coefficients are parameters: a Jacobian (the
+       unknowns' count of residuals) and an LU in every right-hand side (MSL Spice3BenchmarkFourBitBinaryAdder: 36
+       loops of 7 unknowns, 14 us of a right-hand side of 85); with the factors kept one Jacobian per member and
+       two residuals per solve. der(x) = -(x + 2 time) / 7: x = 14 - 2 time - 13 exp(-time / 7) =#
+    local program = Modelica"""
+      model KeptFactors
+        parameter Integer n = 3;
+        parameter Real c[n] = {2, 2, 2};
+        Real x[n](each start = 1, each fixed = true);
+        Real a[n];
+        Real b[n];
+      equation
+        for i in 1:n loop
+          der(x[i]) = -a[i];
+          a[i] + c[i] * b[i] = x[i];
+          3 * a[i] - b[i] = time;
+        end for;
+      end KeptFactors;
+      """
+    local G::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local name::String = _translateProgram(program, "KeptFactors"; scalarized = false)
+    @test _arrayPathTaken(name)
+    local run = (on::Bool) -> withenv("OMBACKEND_LOOP_KEPT_FACTORS" => string(on)) do
+      local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-8, abstol = 1e-10)
+      @test sol.retcode == ReturnCode.Success
+      @test isapprox(sol.u[end], fill(14.0 - 2.0 - 13.0 * exp(-1.0 / 7.0), 3); rtol = 1e-6)
+      (sol, sum(w.jacobians[] for w in sol.prob.p.loopWork; init = 0), sum(size(g, 2) for g in sol.prob.p.loops; init = 0))
+    end
+    local (kept, jacobiansKept, members) = run(true)
+    local (plain, jacobiansPlain, _) = run(false)
+    #= linear loops solved in the equations: the model has a family =#
+    @test members >= 3
+    #= one Jacobian per member (and those of the start's solves), not one per right-hand side =#
+    @test jacobiansKept <= 4 * members
+    @test jacobiansPlain >= kept.stats.nf
+    @test isapprox(kept.u[end], plain.u[end]; rtol = 1e-9)
+  end
+
   #= a linear block whose matrix changes with its relations: kept factors only for the relations they were made at.
      The bridge's currents are zero at the start, its loop's solution zero to round-off; the kept factors' solution
      under each new set of relations set them again from round-off signs, and the start did not settle (MSL
