@@ -633,6 +633,11 @@ leaving the floor it was reinitialized just below) has no sign change the root f
 end of the step. The discrete values are restored too: this evaluation runs the lifted clusters of discrete equations
 (and computes the discrete unknowns) with the relations as they are now; left in place, pre() at the event that follows
 was the value after it (`when sample() then bs := pre(b)` of `b = time >= 0.2` at the tick at 0.2).
+A model with when-equations evaluates what the event callback's condition does (`crossings!` with the rows of
+`_conditionRows` and the when-conditions, `whenCrossings`), not all its equations: MSL
+Spice3BenchmarkFourBitBinaryAdder, 64 relations of its sources on time, 102.6 us to 0.4 us at each of 55355 steps
+(5.7 s of a simulation of 35 s); the same relations and event values as `equations!` and `whens!` give in 741000
+steps of 23 MSL models with when-equations (20532 changes).
 """
 function relationsChanged(u::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegrator)::Bool
   local p::ArrayModelParameters = integrator.p
@@ -642,7 +647,7 @@ function relationsChanged(u::AbstractVector, t::Real, integrator::DiffEqBase.DEI
   copyto!(resize!(rel0, length(p.rel)), p.rel); copyto!(resize!(w0, length(p.wcond)), p.wcond)
   copyto!(resize!(e0, length(p.evv)), p.evv); copyto!(resize!(d0, length(p.d)), p.d)
   local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
-  if c.crossingsOnly
+  if c.crossingsOnly || (c.whenCrossings && !p.state.forced)
     c.crossings!(du, p.abuf, u, p, t, NO_CROSSINGS, true)
   else
     c.equations!(du, a, u, p, t, NO_CROSSINGS, true)
