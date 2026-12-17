@@ -683,14 +683,13 @@ values are those the step's end took (`_delayLeft!`) unless an event moved the s
 (the time, the state by its bits, the values of `_jacobianKey!`: the discrete values and relations, the parameters,
 the pre() values): each taking is all the equations (`delayNow!`), and a step without an event took them twice (MSL
 CompareLosslessLines: 30 % of its solve in them). An event that leaves all of these as they were leaves the
-arguments too. With the switch OMBACKEND_DELAY_STEP_VALUES off they are taken again.
+arguments too.
 """
 function _delayJumps!(integrator::DiffEqBase.DEIntegrator)::Bool
   local p::ArrayModelParameters = integrator.p
   local s::DelayState = p.state.delays
   local u = integrator.u
-  if !(u isa Vector{Float64} && s.at == Float64(integrator.t) && _sameBits(s.u, u) && _sameJacobianKey(s.key, p) &&
-       _OMBACKEND.envSwitch("OMBACKEND_DELAY_STEP_VALUES"))
+  if !(u isa Vector{Float64} && s.at == Float64(integrator.t) && _sameBits(s.u, u) && _sameJacobianKey(s.key, p))
     p.code.delayNow!(u, p, integrator.t)
     s.evaluations += 1
   end

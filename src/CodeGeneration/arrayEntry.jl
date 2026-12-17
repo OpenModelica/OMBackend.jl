@@ -335,8 +335,6 @@ its code, and with the overrides `parameters` (name => value).
 function entryParameters(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real},
                          parameters::AbstractDict)::ArrayModelParameters{C} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
   local d::ArrayParameterData = e.parameters
-  local roundoff::Bool = _OMBACKEND.envSwitch("OMBACKEND_LINEAR_ROUNDOFF_STEPS")
-  local keptFactors::Bool = _OMBACKEND.envSwitch("OMBACKEND_LOOP_KEPT_FACTORS")
   #= the overrides of String parameters into the run state's values, the others parameterValues' =#
   local strings::Vector{String} = copy(d.stringValues)
   local numeric::Dict{String, Any} = Dict{String, Any}()
@@ -366,10 +364,9 @@ function entryParameters(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real},
                               [1.0], zeros(d.nAlg), zeros(d.nAlg), zeros(nU), zeros(nU),
                               zeros(nU), zeros(d.nAlg),
                               BlockSolver[BlockSolver(d.blockPatterns[k], d.blockColors[k], d.blockGuesses[k], d.blockLinear[k];
-                                                      nominal = d.blockNominals[k], roundoff)
-                                          for k in eachindex(d.blockPatterns)],
+                                                      nominal = d.blockNominals[k]) for k in eachindex(d.blockPatterns)],
                               Matrix{Float64}[copy(G) for G in d.loopGuesses],
-                              LoopWork{Float64}[LoopWork{Float64}(size(G, 1), size(G, 2), keptFactors) for G in d.loopGuesses],
+                              LoopWork{Float64}[LoopWork{Float64}(size(G, 1), size(G, 2), true) for G in d.loopGuesses],
                               InitialPass(false, zeros(d.nInitLoops), zeros(d.nInitLoops)),
                               ArrayRuntimeState(d.nSamples, strings, d.nDelays, d.nWhens), d.model, e.code)
 end
@@ -712,7 +709,7 @@ function entrySimulate(e::ArrayEntry, tspan::Tuple{Real, Real}, solver, paramete
                        starts::Union{Nothing, AbstractDict{String, Float64}}, abstol; kwargs...)
   solver = jacobianCostSolver(solver, e)
   local (ode, callbacks) = entryProblem(e, tspan, parameters, starts;
-                                        forwardJacobian = _OMBACKEND.envSwitch("OMBACKEND_FORWARD_JACOBIAN") && newtonJacobian(solver))
+                                        forwardJacobian = newtonJacobian(solver))
   local prob = _problemFor(ode, solver)
   local initKw = (; _initializeKwargs(prob, kwargs, abstol)...,
                   _stepKwargs(kwargs, tspan, e.parameters.nRelations, e.minDelayTime, e.continuousDelays)...,

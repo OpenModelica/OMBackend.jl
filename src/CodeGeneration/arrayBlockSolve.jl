@@ -93,7 +93,7 @@ function columnColors(S::_SPARSE.SparseMatrixCSC{Float64, Int})::Vector{Int}
 end
 
 """
-    BlockSolver(pattern, colors, guess, linear = false; nominal = ones(length(guess)), roundoff = true)
+    BlockSolver(pattern, colors, guess, linear = false; nominal = ones(length(guess)))
 
 The solver of one large algebraic loop of an array model (`blockSolve!`): the columns of each color of its residuals'
 sparsity in its iteration variables, the Jacobian on that sparsity and its factorization, kept between calls (dense
@@ -110,8 +110,6 @@ converges.
 `floor`: of a linear loop, each unknown's round-off step, of its value (`_measureFloor!`): the steps of its exact
 matrix that stopped contracting, times `FLOOR_MARGIN`; a step within it is converged (`_relativeStep`). Zero until
 measured and after `floorLife` solves with kept factors (`FLOOR_LIFE`), when it is measured again.
-`roundoff`: whether a linear loop takes one matrix per solve and measures those steps (the switch
-OMBACKEND_LINEAR_ROUNDOFF_STEPS at the problem's making; off: a Jacobian in every step, each unknown within 1e-10).
 """
 mutable struct BlockSolver
   const groups::Vector{Vector{Int}}
@@ -135,7 +133,6 @@ mutable struct BlockSolver
   const start::Vector{Float64}
   const floor::Vector{Float64}
   floorLife::Int
-  const roundoff::Bool
   solved::Bool
   rsolved::Float64
   residuals::Int
@@ -153,7 +150,7 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
                                      nothing, s.dense && s.factored, s.rankDeficient, copy(s.y), copy(s.x), copy(s.r),
                                      copy(s.rp), copy(s.xp),
                                      copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), copy(s.start), copy(s.floor), s.floorLife,
-                                     s.roundoff, s.solved, s.rsolved,
+                                     s.solved, s.rsolved,
                                      s.residuals, s.jacobians,
                                      s.failures)
   dict[s] = c
@@ -161,8 +158,7 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
 end
 
 function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vector{Int}, guess::Vector{Float64},
-                     linear::Bool = false; nominal::Vector{Float64} = ones(length(guess)),
-                     roundoff::Bool = true)::BlockSolver
+                     linear::Bool = false; nominal::Vector{Float64} = ones(length(guess)))::BlockSolver
   local n::Int = length(guess)
   length(nominal) == n || throw(DimensionMismatch("$(length(nominal)) nominal values for $(n) unknowns"))
   local groups::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:maximum(colors; init = 0)]
@@ -170,7 +166,7 @@ function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vec
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),
-                     Float64[], copy(nominal), copy(guess), zeros(n), 0, roundoff, false, -1.0, 0, 0, 0)
+                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, -1.0, 0, 0, 0)
 end
 
 "A solve without parameters (the solver's own tests): its residuals read no discrete state (`_holdDiscretes!`)."
@@ -457,8 +453,8 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
   local fresh::Bool = false
   #= a linear loop's Jacobian by differences over the unknowns' size is its matrix: one for the call, also where
      kept factors do not converge (standard differences of a coefficient of 1e-12 beside terms of 1e-3 are round-off) =#
-  differences = (s.linear && s.roundoff && !full) ? :coarse : differences
-  local exact::Bool = s.linear && s.roundoff && differences === :coarse
+  differences = (s.linear && !full) ? :coarse : differences
+  local exact::Bool = s.linear && differences === :coarse
   if full || !s.factored
     _blockJacobian!(s, residual!, args; differences) || return false
     fresh = true

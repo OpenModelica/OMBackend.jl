@@ -626,14 +626,6 @@ end
     #= 40 solves with the kept factors: no Jacobian each, as before =#
     @test s.jacobians - jacobians <= 2
     @test s.failures == 0
-    #= without (OMBACKEND_LINEAR_ROUNDOFF_STEPS off, `roundoff`): nothing measured, a Jacobian in each solve =#
-    local plain::AG.BlockSolver = AG.BlockSolver(S, AG.columnColors(S), zeros(6), true; roundoff = false)
-    for k in 0:10
-      exact = system!(k)
-      AG.blockSolve!(plain, residual!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
-      @test a[1:5] ≈ exact[1:5] rtol = 1e-9
-    end
-    @test all(iszero, plain.floor) && plain.jacobians >= 11
   end
 
   @testset "A linear loop family of a constant matrix: its factors kept" begin
@@ -659,20 +651,16 @@ end
     local G::Module = OMBackend.CodeGeneration.ArrayPreserveDE
     local name::String = _translateProgram(program, "KeptFactors"; scalarized = false)
     @test _arrayPathTaken(name)
-    local run = (on::Bool) -> withenv("OMBACKEND_LOOP_KEPT_FACTORS" => string(on)) do
-      local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-8, abstol = 1e-10)
-      @test sol.retcode == ReturnCode.Success
-      @test isapprox(sol.u[end], fill(14.0 - 2.0 - 13.0 * exp(-1.0 / 7.0), 3); rtol = 1e-6)
-      (sol, sum(w.jacobians[] for w in sol.prob.p.loopWork; init = 0), sum(size(g, 2) for g in sol.prob.p.loops; init = 0))
-    end
-    local (kept, jacobiansKept, members) = run(true)
-    local (plain, jacobiansPlain, _) = run(false)
+    local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-8, abstol = 1e-10)
+    @test sol.retcode == ReturnCode.Success
+    @test isapprox(sol.u[end], fill(14.0 - 2.0 - 13.0 * exp(-1.0 / 7.0), 3); rtol = 1e-6)
+    local jacobians::Int = sum(w.jacobians[] for w in sol.prob.p.loopWork; init = 0)
+    local members::Int = sum(size(g, 2) for g in sol.prob.p.loops; init = 0)
     #= linear loops solved in the equations: the model has a family =#
     @test members >= 3
     #= one Jacobian per member (and those of the start's solves), not one per right-hand side =#
-    @test jacobiansKept <= 4 * members
-    @test jacobiansPlain >= kept.stats.nf
-    @test isapprox(kept.u[end], plain.u[end]; rtol = 1e-9)
+    @test jacobians <= 4 * members
+    @test jacobians < sol.stats.nf
   end
 
   @testset "Calls that share their literal arguments: one function of the others" begin
@@ -2453,20 +2441,12 @@ end DivideInLoop;
     #= the arguments' present values after a step's events are those its end took unless an event moved the state
        or a value events hold (`_delayJumps!`): each taking is all the equations, and each step took them twice (MSL
        CompareLosslessLines: 30 % of its solve). DelayedDecay has no event: one per step; DelayedStep's events take
-       theirs again. With OMBACKEND_DELAY_STEP_VALUES off as before =#
+       theirs again =#
     for model in ("DelayedDecay", "DelayedStep")
       local name::String = _translateProgram(delays, model; scalarized = false)
-      local run = (on::Bool) -> withenv("OMBACKEND_DELAY_STEP_VALUES" => string(on)) do
-        local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-8, abstol = 1e-10)
-        @test sol.retcode == ReturnCode.Success
-        (sol, sol.prob.p.state.delays.evaluations)
-      end
-      local (once, evaluationsOnce) = run(true)
-      local (twice, evaluationsTwice) = run(false)
-      @test evaluationsTwice >= 2 * twice.stats.naccept
-      @test evaluationsOnce <= once.stats.naccept + 20
-      @test once.t == twice.t
-      @test isapprox(reduce(vcat, once.u), reduce(vcat, twice.u); rtol = 1e-10)
+      local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-8, abstol = 1e-10)
+      @test sol.retcode == ReturnCode.Success
+      @test sol.stats.naccept <= sol.prob.p.state.delays.evaluations <= sol.stats.naccept + 20
     end
   end
 
