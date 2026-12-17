@@ -3797,7 +3797,14 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     for (i, (kind, target, value)) in enumerate(w.body)
       local b = branchOf[i] == 0 ? nothing : branchOf[i]
       if kind == :call
-        push!(stmtsOf[b], jl(g, value))
+        #= a call statement (Modelica.Utilities.Streams.print), alone or under an if: once per sweep of the event
+           iteration (p.state.whenMemo), as the body fires once in an instant; the passes rerun a fired body, and each
+           pass printed again (ScalableTestSuite BreakerNetwork_3_Array: 9 lines for its 2 breakers that open). An
+           assert checks every pass's values; a temporary (`setlocal`) is read by the statements after it =#
+        local once::Bool = _hasOp(value, :fcall) &&
+                           !any(op -> _hasOp(value, op), (:setlocal, :assertcall, :structural, :object))
+        push!(stmtsOf[b], once ? :(get!(() -> ($(jl(g, value)); nothing), p.state.whenMemo, ($wi, $i, _col))) :
+                                 jl(g, value))
         continue
       end
       local info = g.vars[target.name]

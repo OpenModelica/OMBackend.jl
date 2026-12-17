@@ -578,6 +578,8 @@ import .ExampleModels
     include("componentFieldSubscriptTests.jl")
     #= ── 20w13. An initial unknown solved far from its zero start (Imax = 1e9) ── =#
     include("largeInitialValueTests.jl")
+    #= ── 20w14. A when body's call statement once per firing (Streams.print) ── =#
+    include("whenCallOnceTests.jl")
 
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")
