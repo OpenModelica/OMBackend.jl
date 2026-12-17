@@ -622,14 +622,20 @@ function matchDerivatives(g::DerivativeGraph)::DerivativeMatching
   end
   local determined::BitVector = falses(n)
   local search::AugmentingSearch = AugmentingSearch(zeros(Int, g.equations), 0, Tuple{Int, Int}[], Tuple{Int, Int}[])
+  #= the equations a failed search visited lead to no free equation while the matching stays as it is: the next
+     search keeps them visited (`fresh` false), a new stamp only after a search that changed the matching or when the
+     allowed edges change (the second phase). F failed searches each walked the edges again (F * E). =#
+  local fresh::Bool = true
   for u::Int in 1:n
-    augmentDerivative!(u, g, unknownOf, matching, determined, pivotsMove, true, search)
+    fresh = augmentDerivative!(u, g, unknownOf, matching, determined, pivotsMove, true, search; fresh)
   end
   for u::Int in 1:n
     determined[u] = matching.edgeOf[u] != 0
   end
+  fresh = true
   for u::Int in 1:n
-    matching.edgeOf[u] == 0 && augmentDerivative!(u, g, unknownOf, matching, determined, pivotsMove, false, search)
+    matching.edgeOf[u] == 0 || continue
+    fresh = augmentDerivative!(u, g, unknownOf, matching, determined, pivotsMove, false, search; fresh)
   end
   return matching
 end
@@ -663,12 +669,13 @@ end
 An augmenting path from the unknown `u` (depth first, with an explicit stack: alias chains can be
 long), over constant edges only or over the edges `matchDerivatives` allows (of an unknown in
 `pivotsMove` the constant ones); the matching (`unknownOf` by equation, `matching`) flipped along it. Whether one was
-found.
+found. `fresh` false: the equations the last search visited stay visited (it failed, the matching and the allowed
+edges are as they were: none of them leads to a free equation).
 """
 function augmentDerivative!(u0::Int, g::DerivativeGraph, unknownOf::Vector{Int}, matching::DerivativeMatching,
                             determined::BitVector, pivotsMove::BitVector, constantOnly::Bool,
-                            search::AugmentingSearch)::Bool
-  search.stamp += 1
+                            search::AugmentingSearch; fresh::Bool = true)::Bool
+  fresh && (search.stamp += 1)
   local stamp::Int = search.stamp
   local visited::Vector{Int} = search.visited
   local stack::Vector{Tuple{Int, Int}} = search.stack
