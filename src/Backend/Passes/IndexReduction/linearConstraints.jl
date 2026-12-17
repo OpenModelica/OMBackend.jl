@@ -425,10 +425,18 @@ end
 """
     maximumMatching(rows, columns) -> Int
 
-The size of a maximum matching of `rows` to `columns` (each row's entries among `columns`): augmenting paths
-searched without recursion (deep paths overflow the stack otherwise), after a greedy start.
+The size of a maximum matching of `rows` to `columns` (each row's entries among `columns`, `matchedColumns`).
 """
-function maximumMatching(rows::Vector{Vector{Int}}, nColumns::Int)::Int
+maximumMatching(rows::Vector{Vector{Int}}, nColumns::Int)::Int = count(!=(0), matchedColumns(rows, nColumns))
+
+"""
+    matchedColumns(rows, columns) -> Vector{Int}
+
+A maximum matching of `rows` to `columns` (each row's entries among `columns`): each row's column, 0 for a row it
+leaves unmatched. Augmenting paths searched without recursion (deep paths overflow the stack otherwise), after a
+greedy start.
+"""
+function matchedColumns(rows::Vector{Vector{Int}}, nColumns::Int)::Vector{Int}
   local rowOf = zeros(Int, nColumns)
   local colOf = zeros(Int, length(rows))
   for (r, cols) in enumerate(rows), c in cols
@@ -478,7 +486,7 @@ function maximumMatching(rows::Vector{Vector{Int}}, nColumns::Int)::Int
       c = previous
     end
   end
-  return count(!=(0), colOf)
+  return colOf
 end
 
 """
@@ -595,7 +603,8 @@ function linearConstraints(model::IR.Model, partition::IR.Partition;
   end
   isempty(rows) && return none
   local unknownEntries = Vector{Int}[Int[v for v in keys(row.coefficients) if !isState[v]] for row in rows]
-  local structural = length(rows) - maximumMatching(unknownEntries, length(names))
+  local matched::Vector{Int} = matchedColumns(unknownEntries, length(names))
+  local structural = length(rows) - count(!=(0), matched)
   local eliminated = eliminate!(rows, isState)
   eliminated === nothing && return none
   local (constraints, cancelled) = eliminated
@@ -605,12 +614,17 @@ function linearConstraints(model::IR.Model, partition::IR.Partition;
      left as written =#
   local hidden = Int[]
   for r in constraints
+    #= one a maximum matching leaves unmatched: without its entries that matching is still one of the same size, the
+       deficiency the same (no matching again per constraint: quadratic in them) =#
+    matched[r] == 0 && continue
     local entries = unknownEntries[r]
     unknownEntries[r] = Int[]
-    local deficiency = length(rows) - maximumMatching(unknownEntries, length(names))
+    local trial::Vector{Int} = matchedColumns(unknownEntries, length(names))
+    local deficiency = length(rows) - count(!=(0), trial)
     if deficiency > structural
       structural = deficiency
       push!(hidden, r)
+      matched = trial
     else
       unknownEntries[r] = entries
     end
