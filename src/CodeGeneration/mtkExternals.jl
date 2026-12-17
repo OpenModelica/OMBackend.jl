@@ -3072,14 +3072,21 @@ function splitInitialValues(reducedSystem, finalInitialValues::AbstractVector,
     local _resolved = Dict{Any, Float64}()
     for _ in 1:6
       local _progress = false
+      #= the seed and what is resolved so far, kept so as each target is tried (a copy per target was quadratic in the
+         unknowns): its own value left out while it is resolved =#
+      local _ivm = Dict{Any, Any}(_seed)
+      for (k, v) in _resolved; _ivm[k] = v; end
       for X in _targets
         haskey(_resolved, X) && continue
-        local _ivm = Dict{Any, Any}(_seed)
-        for (k, v) in _resolved; _ivm[k] = v; end
+        local _had::Bool = haskey(_ivm, X)
+        local _was::Any = _had ? _ivm[X] : nothing
         delete!(_ivm, X)
         local _rv = resolveAliasInitialValue(X, _idxR, _ivm)
         if _rv !== nothing && isfinite(_rv)
           _resolved[X] = _rv; _progress = true
+          _ivm[X] = _rv
+        elseif _had
+          _ivm[X] = _was
         end
       end
       _progress || break
