@@ -574,6 +574,8 @@ import .ExampleModels
     include("initialLevelTests.jl")
     #= ── 20w11. A binding that reads a parameter with fixed = false: an initial equation ── =#
     include("freeBindingTests.jl")
+    #= ── 20w12. A component array's field subscripted on its own dimensions ── =#
+    include("componentFieldSubscriptTests.jl")
 
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")

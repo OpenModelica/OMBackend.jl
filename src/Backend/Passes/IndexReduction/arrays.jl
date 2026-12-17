@@ -1119,9 +1119,11 @@ end
 The reference that `x`, a variable sliced by literals and subscripted again (`T[{2, 3, ..., n}][i]`: the frontend's
 `Ttilde = T[2:n]` as an equation over its elements), reads at the iterators `values`: each slice taken at its outer
 index (`T[i + 1]`), so that the slice is not rebuilt, nor its elements made, at each of its elements (ScalableTestSuite
-SimpleAdvection_N_6400: 12 s and 16 GiB, quadratic in N). `nothing` where a slice is not of Integer literals or a
-range of them, an outer subscript is not known at `values` or out of its slice, or a part before the last has a
-dimension it does not subscript.
+SimpleAdvection_N_6400: 12 s and 16 GiB, quadratic in N). A part before the last with dimensions it does not
+subscript takes each of them whole, at its outer index (a component array's field: ScalableTestSuite
+PowerSystemStepLoad's `generator.T_s_b[{2, 3, 4, 5}][\$i1, \$i2]`, `generator[4]`, is `generator[\$i1].T_s_b[\$i2 + 1]`;
+before, the slice was taken of `generator`'s dimension). `nothing` where a slice is not of Integer literals or a range
+of them, or an outer subscript is not known at `values` or out of its slice.
 """
 function slicedElement(x::IR.SUBSCRIPTED, values::Dict{Symbol, Int})::Union{Nothing, IR.CREF}
   x.exp isa IR.CREF || return nothing
@@ -1136,8 +1138,8 @@ function slicedElement(x::IR.SUBSCRIPTED, values::Dict{Symbol, Int})::Union{Noth
   local used::Int = 0
   local out::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(parts))
   for (n, p) in enumerate(parts)
-    (n < length(parts) && p.ty isa IR.T_ARRAY && length(p.subscripts) < length(p.ty.dimensions)) && return nothing
-    local subs::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, length(p.subscripts))
+    local whole::Int = (n < length(parts) && p.ty isa IR.T_ARRAY) ? max(length(p.ty.dimensions) - length(p.subscripts), 0) : 0
+    local subs::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, length(p.subscripts) + whole)
     for (k, s) in enumerate(p.subscripts)
       if s isa IR.INDEX
         subs[k] = s
@@ -1150,6 +1152,11 @@ function slicedElement(x::IR.SUBSCRIPTED, values::Dict{Symbol, Int})::Union{Noth
       else
         return nothing
       end
+    end
+    for k in (length(p.subscripts) + 1):length(subs)
+      used += 1
+      used <= length(outer) || return nothing
+      subs[k] = IR.INDEX(IR.INTEGER(outer[used]))
     end
     out[n] = IR.CrefPart(p.name, subs, p.ty)
   end
@@ -3431,12 +3438,21 @@ function elementAt(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscr
       (v !== nothing && v.ty isa IR.T_ARRAY && length(IR.dimensions(v.ty)) == length(subscripts)) &&
         return IR.CREF(distributedCref(v, subscripts), x.ty)
     elseif x.exp isa IR.CREF
-      #= an array field of an element of a component array (`c[\$i1].w`, in a for-equation over the components) =#
-      local own::Vector{IR.Subscript} = allSubscripts(x.exp.cref)
+      #= an array field of an element of a component array (`c[\$i1].w`, in a for-equation over the components); an
+         element of the field of every component (`generator.T_s_b[1]`, `[:, 1]`: `allSubscripts`) with the iterators
+         in its whole dimensions first (`generator[\$i1].T_s_b[1]`) =#
+      local own::Vector{IR.Subscript} = copy(allSubscripts(x.exp.cref))
+      local filled::Int = 0
+      for k in eachindex(own)
+        (own[k] isa IR.WHOLE && filled < length(subscripts)) || continue
+        filled += 1
+        own[k] = subscripts[filled]
+      end
+      local rest::Vector{IR.Subscript} = subscripts[(filled + 1):end]
       local w = get(variables, unsubscriptedName(x.exp.cref), nothing)
       (w !== nothing && w.ty isa IR.T_ARRAY && all(s -> s isa IR.INDEX, own) &&
-       length(IR.dimensions(w.ty)) == length(own) + length(subscripts)) &&
-        return IR.CREF(distributedCref(w, vcat(own, subscripts)), x.ty)
+       length(IR.dimensions(w.ty)) == length(own) + length(rest)) &&
+        return IR.CREF(distributedCref(w, vcat(own, rest)), x.ty)
     elseif x.exp isa IR.ARRAY_CONSTRUCTOR && length(subscripts) == 1
       local body = constructorAt(x.exp, only(subscripts))
       body === nothing || return body

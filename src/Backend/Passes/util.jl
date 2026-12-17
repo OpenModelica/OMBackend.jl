@@ -135,8 +135,50 @@ unsubscriptedName(cref::IR.ComponentRef)::Symbol =
 variableNameOf(c::IR.ComponentRef, variables::IR.VariableSet)::Symbol =
   (IR.hasSubscripts(c) && !haskey(variables, c.name)) ? unsubscriptedName(c) : c.name
 
-"The subscripts of all parts of `cref`, in order (`c[2].v[3]`: 2, 3; `IR.partSubscripts`): those of the element of an array variable it names."
-allSubscripts(cref::IR.ComponentRef)::Vector{IR.Subscript} = IR.Subscript[s for p in cref.parts for s in IR.partSubscripts(p)]
+"""
+The subscripts of all parts of `cref`, in order (`c[2].v[3]`: 2, 3; `IR.partSubscripts`): those of the element of an
+array variable it names. The dimensions a part does not subscript before a part that does are whole
+(`generator.T_s_b[1]` of a component array `generator[4]` with `T_s_b[5]` is `[:, 1]`, MLS 10.5: ScalableTestSuite
+PowerSystemStepLoad's component equations; before, `[1]` took `generator[1]`). Not where a part has more subscripts
+than its type has dimensions (`c.p.T[2]`, the passes' field of a record array subscripted at its end; a group member's
+index) or is a slice or a group: all in order then.
+"""
+function allSubscripts(cref::IR.ComponentRef)::Vector{IR.Subscript}
+  local parts::Vector{IR.CrefPart} = cref.parts
+  length(parts) == 1 && return IR.partSubscripts(parts[1])
+  local out::Vector{IR.Subscript} = IR.Subscript[s for p in parts for s in IR.partSubscripts(p)]
+  _wholeBeforeSubscripted(parts) || return out
+  empty!(out)
+  local pending::Int = 0
+  for p::IR.CrefPart in parts
+    local subs::Vector{IR.Subscript} = IR.partSubscripts(p)
+    if !isempty(subs)
+      foreach(_ -> push!(out, IR.WHOLE()), 1:pending)
+      pending = 0
+      append!(out, subs)
+    end
+    pending += length(IR.dimensions(p.ty)) - length(subs)
+  end
+  return out
+end
+
+"""
+Whether a part of `parts` has dimensions it does not subscript before a part that subscripts, each part with at most
+as many subscripts as its type has dimensions and none a slice or a group (`allSubscripts`).
+"""
+function _wholeBeforeSubscripted(parts::Vector{IR.CrefPart})::Bool
+  local open::Bool = false
+  local found::Bool = false
+  for p::IR.CrefPart in parts
+    (p.ty isa IR.T_SLICE || p.ty isa IR.T_COMPONENTS) && return false
+    local n::Int = length(IR.partSubscripts(p))
+    local d::Int = length(IR.dimensions(p.ty))
+    n <= d || return false
+    (open && n > 0) && (found = true)
+    n < d && (open = true)
+  end
+  return found
+end
 
 """
     foldInteger(e)

@@ -245,6 +245,14 @@ function simCrefExp(names::Names, cref::IR.ComponentRef, @nospecialize(ty::IR.Mo
   (base in names.scalars && !any(IR.isSubscripted, @view cref.parts[1:end-1]) &&
    all(s -> IR.literalIndex(s) == 1, last.subscripts)) &&
     return EXP_CREF(SimCref(Symbol(base), Int[], baseCref), simType(ty))
+  #= a field of a component array subscripted on its own dimensions (`generator.T_s_b[1]`, `generator[4]`): the
+     subscripts by the parts' dimensions, the component's whole (`allSubscripts`: `[:, 1]`), not the field's first =#
+  local placed::Bool = base in names.known && !any(IR.isSubscripted, @view cref.parts[1:end-1]) &&
+                       length(allSubscripts(cref)) > length(last.subscripts)
+  if placed
+    return ASUB(EXP_CREF(SimCref(Symbol(base), Int[], baseCref), simType(last.ty)),
+                Exp[subscriptExp(names, s) for s in allSubscripts(cref)])
+  end
   local index::Union{Nothing, Vector{Int}} = IR.literalIndices(last.subscripts)
   index === nothing || return EXP_CREF(SimCref(Symbol(base), index, cref), simType(ty))
   all(IR.isLiteralSubscript, last.subscripts) &&
