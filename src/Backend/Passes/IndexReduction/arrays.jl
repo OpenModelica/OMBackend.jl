@@ -900,10 +900,18 @@ end
 body's dimensions after them (MLS 10.4.1). omc types `array(array(m[\$m1].i[\$i1].xs for \$i1 in 1:2) for \$m1 in 1:3)`,
 `xs` a `Real[1]`, as `Real[3, 2]`: the start of `x[size(a, 1) - 1](start = x_start)` of MSL's TransferFunction in
 `transferFunction[na]` of PowerConverters' Filter in `filter[m]`. Its elements were taken as `{m[1].i[2].xs[1]}`, an
-array, and the start did not evaluate ("the start of filter.transferFunction.x does not evaluate").
+array, and the start did not evaluate ("the start of filter.transferFunction.x does not evaluate"). The same for
+`fill(v, n)` of an array `v`: `fill({1.0}, 20)`, typed `Real[20]`, is a `Real[20, 1]` (the start of
+`mediums.X` of MSL's HeatExchangerSimulation, "the start of HEX.pipe_1.mediums[1].X[1] does not evaluate").
 """
 function withBodyDimensions(@nospecialize(e::IR.Expression))::IR.Expression
   return IR.mapExp(e) do x
+    if x isa IR.CALL && x.name === :fill && x.ty isa IR.T_ARRAY && length(x.ty.dimensions) == length(x.arguments) - 1
+      local filled::IR.ModelicaType = IR.typeOf(x.arguments[1])
+      filled isa IR.T_ARRAY || return x
+      return IR.CALL(x.name, x.arguments, IR.T_ARRAY(x.ty.elementType, vcat(x.ty.dimensions, filled.dimensions)),
+                     x.attributes)
+    end
     (x isa IR.ARRAY_CONSTRUCTOR && x.ty isa IR.T_ARRAY && length(x.ty.dimensions) == length(x.iterators)) || return x
     local body::IR.ModelicaType = IR.typeOf(x.body)
     body isa IR.T_ARRAY || return x

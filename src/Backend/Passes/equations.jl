@@ -108,24 +108,31 @@ end
 """
     freeDependentParameters!(model) -> Model
 
-A scalar parameter whose binding reads a parameter with fixed = false, directly or through other bindings, gets its
-value from the initialization as that one does (OpenModelica's initial system): fixed = false, its binding the initial
-equation `p = binding`. MSL's noise blocks: `actualGlobalSeed = if useGlobalSeed then globalSeed.seed else 0`, the
-seed an initial equation's (GlobalSeed); the array code had the value the translation computed for the binding.
-For the arrays-kept route.
+A scalar or array parameter whose binding reads a parameter with fixed = false, directly or through other bindings,
+gets its value from the initialization as that one does (OpenModelica's initial system): fixed = false, its binding
+the initial equation `p = binding`, and the binding its start where it has none (the guess). MSL's noise blocks:
+`actualGlobalSeed = if useGlobalSeed then globalSeed.seed else 0`, the seed an initial equation's (GlobalSeed); the
+array code had the value the translation computed for the binding. MSL MultiBody's JointUSR (PlanarLoops_analytic):
+`revolute.e = normalizeWithAssert(n)`, n an initial equation's; kept, e was evaluated with n = 0 ("Vector v={0,0,0}
+shall be normalized"); freed without a guess, e = 0 failed the joint's assert in the first evaluation of the initial
+system. For the arrays-kept route.
 """
 function freeDependentParameters!(model::IR.Model)::IR.Model
   local initial::Vector{IR.Equation} = model.continuous[1].initialEquations
   for v::IR.Variable in model.variables
     (v.kind isa IR.PARAMETER && v.binding !== nothing &&
-     v.ty isa IR.NumberType) || continue
+     (v.ty isa IR.NumberType || (v.ty isa IR.T_ARRAY && v.ty.elementType isa IR.NumberType))) || continue
     local fixed::Union{Nothing, IR.Expression} = v.attributes.fixed
     (fixed === nothing || (fixed isa IR.BOOLEAN && fixed.value)) || continue
     IndexReduction.readsFreeParameter(v.binding, model.variables, Set{Symbol}([v.name])) || continue
-    push!(initial, IR.SCALAR_EQUATION(IR.CREF(v.cref, v.ty), v.binding, v.ty, IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
+    if v.ty isa IR.T_ARRAY
+      push!(initial, IR.ARRAY_EQUATION(IR.CREF(v.cref, v.ty), v.binding, v.ty, IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
+    else
+      push!(initial, IR.SCALAR_EQUATION(IR.CREF(v.cref, v.ty), v.binding, v.ty, IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
+    end
     local a::IR.VariableAttributes = v.attributes
-    v.attributes = IR.VariableAttributes(a.start, IR.BOOLEAN(false), a.nominal, a.min, a.max, a.unit, a.displayUnit,
-                                         a.quantity, a.stateSelect)
+    v.attributes = IR.VariableAttributes(a.start === nothing ? v.binding : a.start, IR.BOOLEAN(false), a.nominal,
+                                         a.min, a.max, a.unit, a.displayUnit, a.quantity, a.stateSelect)
     v.binding = nothing
   end
   return model

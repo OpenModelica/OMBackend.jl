@@ -582,6 +582,8 @@ import .ExampleModels
     include("whenCallOnceTests.jl")
     #= ── 20w15. A product c * der(x) whose coefficient is 0; a coarse solve that is no root ── =#
     include("vanishingDerivativeTests.jl")
+    #= ── 20w16. An array parameter bound to one with fixed = false: from the initialization ── =#
+    include("freeArrayParameterTests.jl")
 
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")
