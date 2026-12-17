@@ -659,17 +659,23 @@ const BDF_JACOBIAN_GROUPS = 64
 """
     jacobianCostSolver(solver, e) -> solver
 
-The default solver (`OMBackend.defaultSolver()`, Rodas5P) replaced by FBDF (`OMBackend.daeFallbackSolver()`) for a
+The default solver (`OMBackend.defaultSolver()`, Rodas5P) replaced by QNDF (`manyGroupsSolver`) for a
 model of `e` whose Jacobian's differences take at least `BDF_JACOBIAN_GROUPS` column groups and change from step to
 step (not `constantJacobian`). Rodas5P computes the Jacobian at every step, two right-hand sides per group
-(`ColoredJacobian`); FBDF keeps it over many steps. Any other solver is kept, and so is the default where the switch
-OMBACKEND_BDF_JACOBIAN_GROUPS is off.
+(`ColoredJacobian`); a BDF method keeps it over many steps. Any other solver is kept, and so is the default where the
+switch OMBACKEND_BDF_JACOBIAN_GROUPS is off.
 
 MSL 4.1.0 Spice3BenchmarkFourBitBinaryAdder: 88 groups (the transistors' junction voltages coupled through the
 gates' loops), 176 right-hand sides for each Jacobian and 19425 Jacobians; 634.5 s with Rodas5P, 93.5 s with FBDF
 (1283 Jacobians), the states within 1.1e-4 V. Few groups are no reason: of the 51 MSL models with a simulation over
 3 s on the array route, 13 have 12 to 26 groups, and on 7 of them FBDF stopped (Unstable, MaxIters) and on 5 it
 took longer (CauerLowPassSC, 12 groups and a constant Jacobian: 3.3 s with Rodas5P, 6.7 s with FBDF).
+
+QNDF, not FBDF (2026-12-17, the adder at reltol 1e-6 against its solution at reltol 1e-8 at 2001 times): FBDF 54916
+steps, 1290 Jacobians, 27205 factorizations, 2632 Newton failures, 25.0 s, the states 0.058 V off on average and more
+than 1e-3 V off at 10 to 15 % of the times (volts in the gates' edges); QNDF 33608 steps, 663 Jacobians, 6918
+factorizations, no Newton failure, 18.7 s, 9.7e-6 V off on average and nowhere 1e-3 V. Of 54 MSL models compared
+only the adder has 64 groups.
 """
 function jacobianCostSolver(solver, e::ArrayEntry)
   (solver == _OMBACKEND.defaultSolver() && !e.constantJacobian &&
@@ -678,9 +684,12 @@ function jacobianCostSolver(solver, e::ArrayEntry)
   pattern === nothing && return solver
   local groups::Int = length(columnGroups(pattern))
   groups < BDF_JACOBIAN_GROUPS && return solver
-  @info "[ARRAY: solver] a Jacobian of $(groups) column groups: FBDF instead of the default Rodas5P"
-  return _OMBACKEND.daeFallbackSolver()
+  @info "[ARRAY: solver] a Jacobian of $(groups) column groups: QNDF instead of the default Rodas5P"
+  return manyGroupsSolver()
 end
+
+"QNDF with finite-difference Jacobians: the default solver of a model whose Jacobian takes many column groups (`jacobianCostSolver`)."
+manyGroupsSolver() = _OMBACKEND.OrdinaryDiffEqBDF.QNDF(autodiff = ADTypes.AutoFiniteDiff())
 
 """
     newtonJacobian(solver) -> Bool

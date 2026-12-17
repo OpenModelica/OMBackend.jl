@@ -2573,7 +2573,7 @@ end DivideInLoop;
     end
     local (sq2, aq2, _) = _bothWays("ArrayPath.NonConstantJacobian", ["v"])
     @test occursin("constantJacobian = false", jacCode("ArrayPath.NonConstantJacobian")) && isapprox(sq2, aq2; rtol = 1e-6)
-    #= a Jacobian of 64 column groups that changes from step to step: FBDF instead of the default Rodas5P
+    #= a Jacobian of 64 column groups that changes from step to step: QNDF instead of the default Rodas5P
        (`jacobianCostSolver`); with 8 groups, or with the switch off, Rodas5P =#
     local meanPulled(model::String) = begin
       local name::String = _arrayPathTranslate(model; scalarized = false)
@@ -2583,7 +2583,7 @@ end DivideInLoop;
       @test sol.retcode == ReturnCode.Success && maximum(abs(sol.u[end][i] - (m + (i - m) * exp(-1.0))) for i in 1:n) < 1e-4
       sol.alg
     end
-    @test meanPulled("ArrayPath.MeanPulled") isa OMBackend.OrdinaryDiffEqBDF.FBDF
+    @test meanPulled("ArrayPath.MeanPulled") isa OMBackend.OrdinaryDiffEqBDF.QNDF
     @test meanPulled("ArrayPath.MeanPulled8") isa OMBackend.OrdinaryDiffEq.Rodas5P
     withenv("OMBACKEND_BDF_JACOBIAN_GROUPS" => "false") do
       @test meanPulled("ArrayPath.MeanPulled") isa OMBackend.OrdinaryDiffEq.Rodas5P
@@ -3368,7 +3368,7 @@ end DivideInLoop;
     fwd(J, [1.0e5, 0.01], nothing, 0.0)
     @test isapprox(Matrix(J), [log(0.01) 1.0e7; 1.0 0.02]; rtol = 1e-5)
     @test calls[] == 1 + length(G.columnGroups(dense))
-    @test G.newtonJacobian(OMBackend.daeFallbackSolver())
+    @test G.newtonJacobian(OMBackend.daeFallbackSolver()) && G.newtonJacobian(G.manyGroupsSolver())
     @test !G.newtonJacobian(OMBackend.defaultSolver())
     OMBackend.CodeGeneration._resetRHSError!()
   end
