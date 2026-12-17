@@ -373,7 +373,10 @@ function _unknownReads!(reads::Set{Int}, g::Gen, acc::Vector{Ref}, domain::Matri
       if length(idx) == length(info.dims) && all(i::Int -> 1 <= idx[i] <= info.dims[i], eachindex(idx))
         push!(reads, base + _elementOffset(info, idx, r.name) + 1)
       else
+        #= a subscript that is not known: every element, once (the columns after it add none: they were pushed
+           again for each, n elements times the domain's columns) =#
         foreach(k::Int -> push!(reads, base + k), 1:n)
+        break
       end
     end
   end

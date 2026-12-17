@@ -616,7 +616,9 @@ function readsEarlierTarget(writes::Vector{Tuple{IR.CREF, Union{Nothing, IR.Expr
     hit && return true
     push!(names, target.cref.name)
     push!(bases, elementBase(target.cref))
-    push!(earlier, target.cref)
+    #= only a target of several parts can be longer than a read (the test above): the element writes of one array
+       assignment, of one part each, were all scanned for each read (N writes: N^2 / 2 tests) =#
+    length(target.cref.parts) > 1 && push!(earlier, target.cref)
   end
   return false
 end
