@@ -332,9 +332,10 @@ end
 """
     dropVanishingDerivatives!(model) -> Model
 
-In the continuous partitions' scalar equations, each product `c * der(x)` whose coefficient `c` is 0 with the
-constants (`_collectConstants!`: the variables equations outside if- and when-equations set to literals, arithmetic
-folded with `0 * y` and `0 / y` as 0) replaced by 0, the sums around it folded. A der() that only such products held
+In the continuous partitions' scalar equations, each product `c * der(x)` (scalar, or with an array operand:
+`_PRODUCT_OPS`) whose coefficient `c` is a literal 0 or 0 with the constants (`_collectConstants!`: the variables
+equations outside if- and when-equations set to literals, arithmetic folded with `0 * y` and `0 / y` as 0) replaced
+by 0 of its shape, the sums and products around it folded. A der() that only such products held
 no longer makes its variable a state (`introduceDerivatives!` runs after).
 
 Why: MSL Electrical's NPN with its capacitances 0 (HeatingNPN_NORGate's `CapVal = 0`, Evaluate = true) has
@@ -357,8 +358,8 @@ function dropVanishingDerivatives!(partition::IR.Partition)::Nothing
                                      if eq isa IR.SCALAR_EQUATION && IR.anyExp(_isDerProduct, eq)]
   isempty(products) && return nothing
   local constants::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
-  _collectConstants!(constants, partition.equations) || return nothing
-  any(Evaluation.isZero, values(constants)) || return nothing
+  #= no early exit without constants or zeros among them: a literal coefficient (`0.0 * der(x)`) needs none =#
+  _collectConstants!(constants, partition.equations)
   for i::Int in products
     local eq::IR.SCALAR_EQUATION = partition.equations[i]::IR.SCALAR_EQUATION
     local drop::_DropVanishing = _DropVanishing(constants, false)
@@ -372,13 +373,46 @@ end
 "Whether `e` is a der() call."
 _isDer(@nospecialize(e::IR.Expression))::Bool = IR.isBuiltinCall(e, :der)
 
-"Whether `e` is a product with a der() in a factor."
+"The product operators of `dropVanishingDerivatives!`: the scalar one and those with an array operand."
+const _PRODUCT_OPS = (IR.MUL, IR.MUL_SCALAR_ARRAY, IR.MUL_ARRAY_SCALAR, IR.MUL_VECTOR_MATRIX, IR.MUL_MATRIX_VECTOR,
+                      IR.SCALAR_PRODUCT, IR.MATRIX_PRODUCT)
+
+"Whether `e` is a product (scalar or with an array operand) with a der() in a factor."
 _isDerProduct(@nospecialize(e::IR.Expression))::Bool =
-  e isa IR.BINARY && e.op === IR.MUL && (IR.anyExp(_isDer, e.exp1) || IR.anyExp(_isDer, e.exp2))
+  e isa IR.BINARY && e.op in _PRODUCT_OPS && (IR.anyExp(_isDer, e.exp1) || IR.anyExp(_isDer, e.exp2))
 
 """
-The `mapExp` function of `dropVanishingDerivatives!`: a product of a der() and a coefficient that is 0 with
-`constants` 0 (`changed` set), a sum, difference, product, quotient or negation with a 0 operand folded.
+    _isZeroCoefficient(c, constants) -> Bool
+
+Whether the coefficient `c` is 0: a literal 0 or an array literal of zeros, 0 with `constants`, or a reference to a
+whole array of known shape whose elements are all constants of value 0 (`_collectConstants!` keeps an array's
+elements by their subscripted names: an unconnected frame's `for i in 1:3 loop frame_im.f[i] = 0.0; end for`).
+"""
+function _isZeroCoefficient(@nospecialize(c::IR.Expression), constants::Dict{Symbol, IR.Expression})::Bool
+  Evaluation.isZeroExp(c) && return true
+  local v::Union{Nothing, IR.Expression} = _constantValue(c, constants)
+  (v !== nothing && Evaluation.isZeroExp(v)) && return true
+  (c isa IR.CREF && c.ty isa IR.T_ARRAY && !IR.hasSubscripts(c.cref)) || return false
+  local shape::Union{Nothing, Vector{Int}} = Evaluation.shapeOf(c)
+  (shape === nothing || isempty(shape)) && return false
+  for index::CartesianIndex in CartesianIndices(Tuple(shape))
+    local subs::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in Tuple(index)]
+    local e::Union{Nothing, IR.Expression} = get(constants, IR.appendSubscripts(c.cref, subs).name, nothing)
+    (e !== nothing && Evaluation.isZero(e)) || return false
+  end
+  return true
+end
+
+"""
+The `mapExp` function of `dropVanishingDerivatives!`: a product of a der() and a coefficient that is 0 (a literal,
+or 0 with `constants`) replaced by 0 of the product's shape (`changed` set); a product with an array operand and a
+zero operand (`isZeroExp`) replaced by its zeros; a scalar sum, difference, product, quotient or negation with a 0
+operand folded.
+
+Why the array products: MSL MultiBody's totalPower check (`checkTotalPower = true`) of a rod with mass 0 (JointSSP's
+rod1 in Fourbar_analytic) lowers to `(0.0 * (der(v_CM_0) - g)) * v_CM_0`, a `MUL_SCALAR_ARRAY` inside a
+`SCALAR_PRODUCT`; v_CM_0 stayed a state, and the arrays-kept route stopped on "no unknown left for {0.0, 0.0, 0.0}[1]
+= jointSSP.rod1.v_CM_0[1]".
 """
 mutable struct _DropVanishing
   const constants::Dict{Symbol, IR.Expression}
@@ -390,14 +424,19 @@ function (d::_DropVanishing)(@nospecialize(x::IR.Expression))::IR.Expression
     local b::IR.BINARY = x::IR.BINARY
     for (c::IR.Expression, f::IR.Expression) in ((b.exp1, b.exp2), (b.exp2, b.exp1))
       (IR.anyExp(_isDer, f) && !IR.anyExp(_isDer, c)) || continue
-      local v::Union{Nothing, IR.Expression} = _constantValue(c, d.constants)
-      if v !== nothing && Evaluation.isZero(v)
+      if _isZeroCoefficient(c, d.constants)
+        local z::Union{Nothing, IR.Expression} = Evaluation.zeroOf(x)
+        z === nothing && return x
         d.changed = true
-        return Evaluation.ZERO
+        return z
       end
     end
   end
-  if x isa IR.BINARY && (Evaluation.isZero(x.exp1) || Evaluation.isZero(x.exp2))
+  if x isa IR.BINARY && x.op in _PRODUCT_OPS && x.op !== IR.MUL &&
+     (Evaluation.isZeroExp(x.exp1) || Evaluation.isZeroExp(x.exp2))
+    local z::Union{Nothing, IR.Expression} = Evaluation.zeroOf(x)
+    return z === nothing ? x : z
+  elseif x isa IR.BINARY && (Evaluation.isZero(x.exp1) || Evaluation.isZero(x.exp2))
     return Evaluation.foldScalar(x)
   elseif x isa IR.UNARY && Evaluation.isZero(x.exp)
     return Evaluation.foldScalar(x)
