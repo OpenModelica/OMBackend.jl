@@ -104,7 +104,48 @@ function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{F
                                                z0 ./ scale)
   local sol = NonlinearSolve.solve(prob, NonlinearSolve.TrustRegion(autodiff = ADTypes.AutoFiniteDiff());
                                    abstol = INITIAL_SOLVE_ABSTOL, reltol = 1e-10)
-  return (NonlinearSolve.SciMLBase.successful_retcode(sol), sol.u .* scale, sol.retcode)
+  NonlinearSolve.SciMLBase.successful_retcode(sol) && return (true, sol.u .* scale, sol.retcode)
+  #= a start gives no magnitude where it is 0: the scales again from a Newton step, the solve once more =#
+  local stepped::Vector{Float64} = _stepScale(residual!, z0, r0, scale)
+  stepped == scale && return (false, sol.u .* scale, sol.retcode)
+  return scaledTrustRegionSolve(residual!, z0, stepped)
+end
+
+"""
+    _stepScale(residual!, z0, r0, scale) -> scale
+
+The scales of `scaledTrustRegionSolve`'s unknowns raised to the size of a Newton step from `z0` (`r0` its residual),
+for a solve that failed with them. A zero start has scale 1, and the finite differences step about 1e-8 from it: below
+the rounding of a residual far from 0 (ScalableTestSuite BreakerNetwork: `Imax[1] = 1e9`, `Imax` free and starting at
+0; a step of 1.5e-8 leaves `Imax[1] - 1e9` unchanged, the Jacobian 0, the solve stalled). The step's differences here
+are relative to the residual's size too, so they are above its rounding. `scale` itself where the step has no
+solution (a singular Jacobian, a value that is not finite, a trial point that throws).
+"""
+function _stepScale(@nospecialize(residual!::Function), z0::Vector{Float64}, r0::Vector{Float64},
+                    scale::Vector{Float64})::Vector{Float64}
+  local n::Int = length(z0)
+  local largest::Float64 = maximum(abs, r0)
+  isfinite(largest) || return scale
+  local J::Matrix{Float64} = zeros(n, n)
+  local rp::Vector{Float64} = similar(z0)
+  for k::Int in 1:n
+    local zp::Vector{Float64} = copy(z0)
+    local h::Float64 = 1.0e-7 * max(abs(z0[k]), scale[k], largest)
+    zp[k] += h
+    try
+      residual!(rp, zp)
+    catch err
+      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      return scale
+    end
+    J[:, k] .= (rp .- r0) ./ h
+  end
+  all(isfinite, J) || return scale
+  local f = _LINALG.lu(J; check = false)
+  _LINALG.issuccess(f) || return scale
+  local step::Vector{Float64} = f \ r0
+  all(isfinite, step) || return scale
+  return max.(scale, abs.(step))
 end
 
 "The absolute tolerance of `scaledTrustRegionSolve`'s scaled residual."

@@ -576,6 +576,8 @@ import .ExampleModels
     include("freeBindingTests.jl")
     #= ── 20w12. A component array's field subscripted on its own dimensions ── =#
     include("componentFieldSubscriptTests.jl")
+    #= ── 20w13. An initial unknown solved far from its zero start (Imax = 1e9) ── =#
+    include("largeInitialValueTests.jl")
 
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")
