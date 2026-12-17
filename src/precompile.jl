@@ -378,6 +378,13 @@ function _precompileResidual!(res::AbstractVector, z::AbstractVector)::Nothing
   return nothing
 end
 
+"An initial system of two blocks of one level (z = (1, 2)): `sortedInitialSolve` solves them in lockstep."
+function _precompileLevelResidual!(res::AbstractVector, z::AbstractVector)::Nothing
+  res[1] = z[1] - 1.0
+  res[2] = z[2] - 2.0
+  return nothing
+end
+
 "`_precompileResidual!` as NonlinearSolve calls it (`newtonInitialSolve`), with its parameters."
 _precompileResidual!(res::AbstractVector, z::AbstractVector, ::Any)::Nothing = _precompileResidual!(res, z)
 
@@ -385,7 +392,8 @@ _precompileResidual!(res::AbstractVector, z::AbstractVector, ::Any)::Nothing = _
     _precompileWarmupArrayHelpers() -> Nothing
 
 The array code's helpers that every array model calls, into the image: the initial system's solve
-(`sortedInitialSolve`, `scaledTrustRegionSolve`: NonlinearSolve's TrustRegion over `_ScaledResidual`;
+(`sortedInitialSolve`, `scaledTrustRegionSolve`: NonlinearSolve's TrustRegion over `_ScaledResidual`, a block alone and
+blocks of one level in lockstep;
 `newtonInitialSolve`, with the model's residual function `@nospecialize`: compiled once, for `Function`) and the
 relation search of an event iteration (on the parameters of every translate's model, `ErasedArrayModelCode`). Without
 them, a process's first model with an initial system compiled them (PID_Controller 0.14 s, 2026-11-18).
@@ -395,6 +403,7 @@ function _precompileWarmupArrayHelpers()::Nothing
   for reads::Union{Nothing, Vector{Vector{Int}}} in (nothing, [[1], [1, 2]])
     AG.sortedInitialSolve(_precompileResidual!, [0.0, 0.0], [1.0, 1.0], reads)
   end
+  AG.sortedInitialSolve(_precompileLevelResidual!, [0.0, 0.0], [1.0, 1.0], [[1], [2]])
   AG.newtonInitialSolve(_precompileResidual!, [0.0, 0.0])
   local P::DataType = AG.ArrayModelParameters{AG.ErasedArrayModelCode}
   local V::DataType = Vector{Float64}

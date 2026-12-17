@@ -150,27 +150,19 @@ end
 
 The initial system `residual!(res, z) = 0` solved in its blocks (`initialBlocks`; `reads`: each row's unknowns from the
 structure, `nothing`: from finite differences), each by `scaledTrustRegionSolve` with the unknowns of the blocks
-before it known; solved whole from `z0` where it has one block, is not structurally regular, or a block has no
-solution.
+before it known, a level of blocks at a time (`_blockLevels`, `_solveLevel!`); solved whole from `z0` where it has one
+block, is not structurally regular, or a block has no solution.
 """
 function sortedInitialSolve(@nospecialize(residual!::Function), z0::Vector{Float64}, scale::Vector{Float64},
                             reads::Union{Nothing, Vector{Vector{Int}}})::Tuple{Bool, Vector{Float64}, Any}
-  local blocks::Union{Nothing, Vector{Tuple{Vector{Int}, Vector{Int}}}} = initialBlocks(residual!, z0, scale, reads)
-  if blocks !== nothing
+  local found::Union{Nothing, Tuple{Vector{Tuple{Vector{Int}, Vector{Int}}}, Vector{Vector{Int}}}} =
+    initialBlocks(residual!, z0, scale, reads)
+  if found !== nothing
+    local (blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, incidence::Vector{Vector{Int}}) = found
     local z::Vector{Float64} = copy(z0)
-    local full::Vector{Float64} = similar(z0)
     local solved::Bool = true
-    for (rows::Vector{Int}, cols::Vector{Int}) in blocks
-      local blockResidual::Function = function (res, w)
-        local zz::Vector{Float64} = copy(z)
-        zz[cols] .= w
-        residual!(full, zz)
-        res .= view(full, rows)
-        return nothing
-      end
-      local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols])
-      ok || (solved = false; break)
-      z[cols] .= w
+    for level::Vector{Int} in _blockLevels(blocks, incidence)
+      _solveLevel!(z, residual!, scale, blocks[level]) || (solved = false; break)
     end
     solved && return (true, z, NonlinearSolve.SciMLBase.ReturnCode.Success)
   end
@@ -178,17 +170,192 @@ function sortedInitialSolve(@nospecialize(residual!::Function), z0::Vector{Float
 end
 
 """
-    initialBlocks(residual!, z, scale, structure) -> Union{Nothing, Vector{Tuple{Vector{Int}, Vector{Int}}}}
+    _blockLevels(blocks, reads) -> levels
+
+The blocks of the initial system (indices of `blocks`, in their order) by level: a block's level is one past the
+highest level of the blocks whose unknowns its rows read (`reads`), 1 where it reads none. The blocks of a level read
+none of each other's unknowns, and each reads only blocks of lower levels.
+"""
+function _blockLevels(blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, reads::Vector{Vector{Int}})::Vector{Vector{Int}}
+  local owner::Vector{Int} = zeros(Int, length(reads))
+  for (b::Int, (_, cols)) in enumerate(blocks), c::Int in cols
+    owner[c] = b
+  end
+  local level::Vector{Int} = zeros(Int, length(blocks))
+  local levels::Vector{Vector{Int}} = Vector{Int}[]
+  for (b::Int, (rows, _)) in enumerate(blocks)
+    local l::Int = 1
+    for i::Int in rows, c::Int in reads[i]
+      local o::Int = owner[c]
+      o == b && continue
+      level[o] == 0 && error("the initial system's block $(b) reads block $(o), which comes after it")
+      l = max(l, level[o] + 1)
+    end
+    level[b] = l
+    while length(levels) < l
+      push!(levels, Int[])
+    end
+    push!(levels[l], b)
+  end
+  return levels
+end
+
+"""
+    _solveLevel!(z, residual!, scale, blocks) -> ok
+
+The blocks of one level (`_blockLevels`) solved, `z` holding the unknowns of the lower levels and taking each block's
+solution; `false` where a block has none. One block alone (`_solveBlock!`); more in lockstep, `LOCKSTEP_BLOCKS` at a
+time (`_solveLockstep!`).
+"""
+function _solveLevel!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
+                      blocks::Vector{Tuple{Vector{Int}, Vector{Int}}})::Bool
+  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1])
+  for part in Iterators.partition(eachindex(blocks), LOCKSTEP_BLOCKS)
+    _solveLockstep!(z, residual!, scale, blocks[part]) || return false
+  end
+  return true
+end
+
+"The most blocks of a level `_solveLockstep!` solves together (a coroutine each)."
+const LOCKSTEP_BLOCKS = 256
+
+"""
+    _solveBlock!(z, residual!, scale, (rows, cols)) -> ok
+
+The block's unknowns `cols` solved from `z` (`scaledTrustRegionSolve`) for its residual rows `rows`, the other unknowns
+as in `z`; into `z` where solved.
+"""
+function _solveBlock!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
+                      block::Tuple{Vector{Int}, Vector{Int}})::Bool
+  local (rows::Vector{Int}, cols::Vector{Int}) = block
+  local full::Vector{Float64} = similar(z)
+  local blockResidual::Function = function (res, w)
+    local zz::Vector{Float64} = copy(z)
+    zz[cols] .= w
+    residual!(full, zz)
+    res .= view(full, rows)
+    return nothing
+  end
+  local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols])
+  ok && (z[cols] .= w)
+  return ok
+end
+
+"""
+    _solveLockstep!(z, residual!, scale, blocks) -> ok
+
+Blocks of one level solved together: each by `scaledTrustRegionSolve` as `_solveBlock!`, in a coroutine of its own
+(a task switched to and from with `yieldto`), and each round of their residuals one evaluation of the system, with
+every waiting block's trial unknowns in it (`_evaluateRound!`). A block's rows read none of the others' unknowns
+(`_blockLevels`), so each sees the residuals it sees solved alone, and takes the same solution; the system is evaluated
+once per round, not once per block and round. One block per level each evaluating the system made the initialization
+quadratic in the blocks: ScalableTestSuite's CounterCurrentHeatExchangerEquations_N_1280, 3837 blocks of one state
+each (`TW[i] = 300`), 11 evaluations of 24 us each per block, 1.06 s of the simulation's 1.2 s. `yieldto`, not the
+scheduler: a switch through a `Channel` cost about 10 us, as much as the evaluations it saved.
+"""
+function _solveLockstep!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
+                         blocks::Vector{Tuple{Vector{Int}, Vector{Int}}})::Bool
+  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1])
+  local m::Int = length(blocks)
+  local zz::Vector{Float64} = copy(z)
+  local values::Vector{Any} = Vector{Any}(undef, m)
+  local solutions::Vector{Union{Nothing, Vector{Float64}}} = Union{Nothing, Vector{Float64}}[nothing for _ in 1:m]
+  local errors::Vector{Any} = Any[nothing for _ in 1:m]
+  local coordinator::Task = current_task()
+  local tasks::Vector{Task} =
+    Task[Task(() -> _lockstepBlock!(k, blocks[k], z, zz, scale, values, coordinator, solutions, errors)) for k in 1:m]
+  #= each block runs to its first evaluation (`:wait`) or to its end =#
+  local waiting::Vector{Int} = Int[k for k in 1:m if yieldto(tasks[k]) === :wait]
+  local full::Vector{Float64} = similar(z)
+  while !isempty(waiting)
+    _evaluateRound!(values, waiting, blocks, residual!, zz, z, full)
+    waiting = Int[k for k in waiting if yieldto(tasks[k]) === :wait]
+  end
+  for k::Int in 1:m
+    errors[k] === nothing || throw(errors[k])
+  end
+  any(isnothing, solutions) && return false
+  for k::Int in 1:m
+    z[blocks[k][2]] .= solutions[k]::Vector{Float64}
+  end
+  return true
+end
+
+"""
+One block of `_solveLockstep!` in its coroutine: its residual puts its trial unknowns into `zz`, switches to the
+`coordinator` (`:wait`) for the round's evaluation and reads its rows' values (`values[k]`, or the error it threw);
+`solutions[k]` its solution (`nothing`: none), `errors[k]` an error its solve threw. At its end it switches to the
+coordinator (`:done`) and is not switched to again.
+"""
+function _lockstepBlock!(k::Int, block::Tuple{Vector{Int}, Vector{Int}}, z::Vector{Float64}, zz::Vector{Float64},
+                         scale::Vector{Float64}, values::Vector{Any}, coordinator::Task,
+                         solutions::Vector{Union{Nothing, Vector{Float64}}}, errors::Vector{Any})::Nothing
+  local cols::Vector{Int} = block[2]
+  local blockResidual::Function = function (res, w)
+    zz[cols] .= w
+    yieldto(coordinator, :wait)
+    local v::Any = values[k]
+    v isa Exception && throw(v)
+    res .= v::Vector{Float64}
+    return nothing
+  end
+  try
+    local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols])
+    ok && (solutions[k] = w)
+  catch err
+    errors[k] = err
+  end
+  yieldto(coordinator, :done)
+  return nothing
+end
+
+"""
+    _evaluateRound!(values, waiting, blocks, residual!, zz, z, full)
+
+One round of `_solveLockstep!`: the system at `zz` (the waiting blocks' trial unknowns, the rest as in `z`), each
+waiting block's rows into `values`. Where that throws (a trial point outside a function's domain, an assert), each
+waiting block evaluated alone, its trial unknowns in `z`: its value or its error is what its solve alone would see.
+"""
+function _evaluateRound!(values::Vector{Any}, waiting::Vector{Int}, blocks::Vector{Tuple{Vector{Int}, Vector{Int}}},
+                         @nospecialize(residual!::Function), zz::Vector{Float64}, z::Vector{Float64},
+                         full::Vector{Float64})::Nothing
+  try
+    residual!(full, zz)
+    for k::Int in waiting
+      values[k] = full[blocks[k][1]]
+    end
+    return nothing
+  catch err
+    err isa InterruptException && rethrow()
+  end
+  local alone::Vector{Float64} = similar(z)
+  for k::Int in waiting
+    local (rows::Vector{Int}, cols::Vector{Int}) = blocks[k]
+    copyto!(alone, z)
+    alone[cols] .= view(zz, cols)
+    try
+      residual!(full, alone)
+      values[k] = full[rows]
+    catch err
+      err isa InterruptException && rethrow()
+      values[k] = err
+    end
+  end
+  return nothing
+end
+
+"""
+    initialBlocks(residual!, z, scale, structure) -> Union{Nothing, Tuple{blocks, reads}}
 
 The blocks of the initial system `residual!(res, z) = 0` in the order they are solved: (residual rows, unknowns), from
 a perfect matching of the rows to the unknowns they read (`structure`, the code generation's `InitialSystem`: every
 branch of an if-expression read, as OpenModelica's matching; where it has none `_initialIncidence`) and the strongly
-connected components of the rows (Tarjan: a row's block after the blocks of the unknowns it reads). `nothing` for a
-system without a perfect matching, without an incidence, or of one block.
+connected components of the rows (Tarjan: a row's block after the blocks of the unknowns it reads); with the unknowns
+each row reads. `nothing` for a system without a perfect matching, without an incidence, or of one block.
 """
 function initialBlocks(@nospecialize(residual!::Function), z::Vector{Float64}, scale::Vector{Float64},
                        structure::Union{Nothing, Vector{Vector{Int}}}
-                       )::Union{Nothing, Vector{Tuple{Vector{Int}, Vector{Int}}}}
+                       )::Union{Nothing, Tuple{Vector{Tuple{Vector{Int}, Vector{Int}}}, Vector{Vector{Int}}}}
   local n::Int = length(z)
   n > 1 || return nothing
   local reads::Union{Nothing, Vector{Vector{Int}}} =
@@ -202,7 +369,7 @@ function initialBlocks(@nospecialize(residual!::Function), z::Vector{Float64}, s
   local after::Vector{Vector{Int}} = [Int[rowOfCol[c] for c in reads[i] if c != colOfRow[i]] for i in 1:n]
   local components::Vector{Vector{Int}} = _stronglyConnected(after)
   length(components) > 1 || return nothing
-  return Tuple{Vector{Int}, Vector{Int}}[(rows, colOfRow[rows]) for rows in components]
+  return (Tuple{Vector{Int}, Vector{Int}}[(rows, colOfRow[rows]) for rows in components], reads)
 end
 
 """
