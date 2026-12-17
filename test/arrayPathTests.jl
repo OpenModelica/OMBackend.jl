@@ -585,6 +585,57 @@ end
     @test s.jacobians == 3
   end
 
+  @testset "A linear block with an unknown at round-off: its measured steps, kept factors" begin
+    #= x6 has a coefficient of 1e-12 (a junction's minimal conductance) in an equation of terms of 1e-3: the residuals'
+       round-off, 1e-18, moves it by 1e-6, beyond the test of 1e-10 of the values. Each solve ended only where the steps
+       of a Jacobian of the call stopped contracting: a Jacobian per solve (MSL Spice3BenchmarkFourBitBinaryAdder's
+       loops of 26 unknowns). Those steps measured (`_measureFloor!`), the kept factors converge within them =#
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local SA::Module = OMBackend.CodeGeneration.Symbolics.SparseArrays
+    local S::SA.SparseMatrixCSC{Float64, Int} = SA.sparse(ones(6, 6))
+    local s::AG.BlockSolver = AG.BlockSolver(S, AG.columnColors(S), zeros(6), true)
+    local A::Matrix{Float64} = zeros(6, 6)
+    local b::Vector{Float64} = zeros(6)
+    local residual!(r, y, du, a, u, p, t, z, mode, fire) = (a .= y; r .= A * y .- b; nothing)
+    local (du::Vector{Float64}, a::Vector{Float64}) = (zeros(6), zeros(6))
+    #= the matrix and the right-hand side of call k, moving a little with it (a circuit's, with its states) =#
+    local system!(k::Int)::Vector{BigFloat} = begin
+      for i in 1:5, j in 1:5
+        A[i, j] = i == j ? 2.0e-3 * (1 + 1.0e-4 * k) : 1.0e-4 * (i + j) / 10
+      end
+      A[1:5, 6] .= 0.0; A[6, 1:5] .= 1.0e-3; A[6, 6] = 1.0e-12
+      b .= A * [1.0 + 0.01 * k, 2.0, -1.0, 0.5, 3.0, 1.0]
+      big.(A) \ big.(b)
+    end
+    local exact::Vector{BigFloat} = system!(0)
+    AG.blockSolve!(s, residual!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
+    @test a[1:5] ≈ exact[1:5] rtol = 1e-9
+    @test a[6] ≈ exact[6] rtol = 1e-4
+    #= measured: x6 above the test of 1e-10, the others not =#
+    @test 1.0e-10 < s.floor[6] <= AG.FLOOR_LIMIT
+    @test all(<(1.0e-10), s.floor[1:5])
+    local jacobians::Int = s.jacobians
+    for k in 1:40
+      exact = system!(k)
+      local before::Int = s.residuals
+      AG.blockSolve!(s, residual!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
+      @test a[1:5] ≈ exact[1:5] rtol = 1e-9
+      @test a[6] ≈ exact[6] rtol = 1e-4
+      @test s.residuals - before <= 12
+    end
+    #= 40 solves with the kept factors: no Jacobian each, as before =#
+    @test s.jacobians - jacobians <= 2
+    @test s.failures == 0
+    #= without (OMBACKEND_LINEAR_ROUNDOFF_STEPS off, `roundoff`): nothing measured, a Jacobian in each solve =#
+    local plain::AG.BlockSolver = AG.BlockSolver(S, AG.columnColors(S), zeros(6), true; roundoff = false)
+    for k in 0:10
+      exact = system!(k)
+      AG.blockSolve!(plain, residual!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
+      @test a[1:5] ≈ exact[1:5] rtol = 1e-9
+    end
+    @test all(iszero, plain.floor) && plain.jacobians >= 11
+  end
+
   #= a linear block whose matrix changes with its relations: kept factors only for the relations they were made at.
      The bridge's currents are zero at the start, its loop's solution zero to round-off; the kept factors' solution
      under each new set of relations set them again from round-off signs, and the start did not settle (MSL
