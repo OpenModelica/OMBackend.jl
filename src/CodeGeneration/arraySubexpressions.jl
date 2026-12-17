@@ -40,60 +40,110 @@
    angular velocity (MSL EngineV6's BLOCK_13!: one statement of 4.2k nodes). The same operations on the same values:
    the results are the same to the bit. =#
 
-"""
-Whether `x` is a subexpression `_shareSubexpressions` takes: a call of `_ORDER_FUNCTIONS` (arithmetic, Base's math)
-that reads a value (an element, a local) and is no subscript's integer arithmetic (`_affineForm`).
-"""
-function _isValueCall(@nospecialize(x::Any))::Bool
-  (x isa Expr && x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in _ORDER_FUNCTIONS) || return false
-  _affineForm(x)[1] && return false
-  return _readsValue(x)
+"An argument of a node in the key of `_SubexpressionTable`: the id of an expression argument."
+struct _SubId
+  id::Int
 end
 
-"Whether the code `x` reads a value: an element (`a[...]`), or a symbol that is no loop counter's integer arithmetic."
-function _readsValue(@nospecialize(x::Any))::Bool
-  x isa Expr || return false
-  x.head === :ref && return true
-  for y in @view x.args[2:end]
-    _readsValue(y) && return true
+"""
+A leaf argument of a node in the key of `_SubexpressionTable`, compared as `Expr` equality compares one
+(`Base.isequal_exprarg`: of one type and egal, a `QuoteNode` by its value): a run's table, a vector in the code, equals
+only itself (two tables of equal values are two subexpressions, as `Dict{Expr}` keys); hashed as `Expr`'s hash hashes it.
+"""
+struct _Leaf
+  x::Any
+end
+
+Base.isequal(a::_Leaf, b::_Leaf)::Bool = a.x isa typeof(b.x) && (a.x === b.x || (a.x isa QuoteNode && a.x == b.x))
+Base.hash(a::_Leaf, h::UInt)::UInt = hash(a.x, h)
+
+"""
+The nodes of an assignment's value (`_sharedValues`) by their structure: each `Expr` an id, the same for equal code
+(hash-consing: a node's key is its head and its arguments, an expression argument by its id, a leaf as `Expr` equality
+compares it, `_Leaf`), with its size
+(`_nodeCount`) and whether it reads a value (an element, `a[...]`, among its operands: its arguments after the first),
+all in one pass from the leaves. Comparing, hashing and measuring a subexpression again at each of its ancestors made a
+long fold quadratic: a `sum` of N elements is N - 1 nested `+` (6.8 s for one `sum` of 4096 elements).
+"""
+struct _SubexpressionTable
+  idOf::IdDict{Expr, Int}
+  ids::Dict{Vector{Any}, Int}
+  first::Vector{Expr}
+  size::Vector{Int}
+  reads::Vector{Bool}
+end
+
+_SubexpressionTable() = _SubexpressionTable(IdDict{Expr, Int}(), Dict{Vector{Any}, Int}(), Expr[], Int[], Bool[])
+
+"The id of the node `x` in `t` (`_SubexpressionTable`), its arguments' first; `first[id]` the first node of its structure."
+function _subexpressionId!(t::_SubexpressionTable, x::Expr)::Int
+  local known::Int = get(t.idOf, x, 0)
+  known == 0 || return known
+  local key::Vector{Any} = Any[x.head]
+  local size::Int = 1
+  local reads::Bool = x.head === :ref
+  for (k::Int, y::Any) in enumerate(x.args)
+    if y isa Expr
+      local id::Int = _subexpressionId!(t, y)
+      push!(key, _SubId(id))
+      size += t.size[id]
+      reads |= k >= 2 && t.reads[id]
+    else
+      push!(key, _Leaf(y))
+      size += 1
+    end
   end
-  return false
+  local id::Int = get(t.ids, key, 0)
+  if id == 0
+    push!(t.first, x)
+    push!(t.size, x.head === :loopinfo ? 0 : size)
+    push!(t.reads, reads)
+    id = length(t.first)
+    t.ids[key] = id
+  end
+  t.idOf[x] = id
+  return id
 end
 
-"""
-    _countSubexpressions!(counts, x)
+"Whether `x` calls one of `_ORDER_FUNCTIONS` (arithmetic, Base's math)."
+_isOrderCall(x::Expr)::Bool = x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in _ORDER_FUNCTIONS
 
-The value calls (`_isValueCall`) of at least 4 nodes that `x` evaluates whenever it runs, counted onto `counts`: not
-under `if`, `&&` or `||` (a branch's call may not run), not in the arguments of other calls (a model function's call
-is shared by `_shareCalls` on its plain arguments).
 """
-function _countSubexpressions!(counts::AbstractDict{Expr, Int}, @nospecialize(x::Any))::Nothing
+    _countSubexpressions!(counts, t, x)
+
+The value calls of at least 4 nodes that `x` evaluates whenever it runs, by their ids in `t` (`_SubexpressionTable`),
+counted onto `counts`: calls of `_ORDER_FUNCTIONS` that read a value (so no subscript's integer arithmetic,
+`_affineForm`, which reads none); not under `if`, `&&` or `||` (a branch's call may not run), not in the arguments of
+other calls (a model function's call is shared by `_shareCalls` on its plain arguments).
+"""
+function _countSubexpressions!(counts::AbstractDict{Int, Int}, t::_SubexpressionTable, @nospecialize(x::Any))::Nothing
   x isa Expr || return nothing
   x.head in (:if, :elseif, :&&, :||) && return nothing
   if x.head === :call
-    (x.args[1] isa Symbol && (x.args[1]::Symbol) in _ORDER_FUNCTIONS) || return nothing
-    _isValueCall(x) && _nodeCount(x) >= 4 && (counts[x] = get(counts, x, 0) + 1)
+    _isOrderCall(x) || return nothing
+    local id::Int = t.idOf[x]
+    (t.reads[id] && t.size[id] >= 4) && (counts[id] = get(counts, id, 0) + 1)
     for y in @view x.args[2:end]
-      _countSubexpressions!(counts, y)
+      _countSubexpressions!(counts, t, y)
     end
     return nothing
   end
   for y in x.args
-    _countSubexpressions!(counts, y)
+    _countSubexpressions!(counts, t, y)
   end
   return nothing
 end
 
-"`x` with the occurrences that `_countSubexpressions!` counts of the keys of `names` replaced by their names."
-function _replaceSubexpressions(@nospecialize(x::Any), names::Dict{Expr, Symbol})::Any
+"`x` with the occurrences that `_countSubexpressions!` counts of the ids of `names` (in `t`) replaced by their names."
+function _replaceSubexpressions(@nospecialize(x::Any), names::Dict{Int, Symbol}, t::_SubexpressionTable)::Any
   x isa Expr || return x
   x.head in (:if, :elseif, :&&, :||) && return x
   if x.head === :call
-    (x.args[1] isa Symbol && (x.args[1]::Symbol) in _ORDER_FUNCTIONS) || return x
-    local name::Union{Nothing, Symbol} = get(names, x, nothing)
+    _isOrderCall(x) || return x
+    local name::Union{Nothing, Symbol} = get(names, t.idOf[x], nothing)
     name === nothing || return name
   end
-  return Expr(x.head, Any[_replaceSubexpressions(y, names) for y in x.args]...)
+  return Expr(x.head, Any[_replaceSubexpressions(y, names, t) for y in x.args]...)
 end
 
 """
@@ -102,7 +152,7 @@ end
 The code `value` (an assignment's right side) with each subexpression it evaluates more than once
 (`_countSubexpressions!`) once into a local (`_eN`, `counter` numbering them), the largest first; the locals in an
 order where each follows those it reads. Taken where it saves nodes: `(c - 1) * (n - 1) > 3` for `c` occurrences of
-`n` nodes.
+`n` nodes. Subexpressions are compared by their ids (`_SubexpressionTable`), made once.
 
 The counts are taken once. A taken subexpression of `c` occurrences becomes one (its local's value): each of its own
 subexpressions loses `c - 1` times its occurrences in it. A larger one that holds it occurs once (else it would have
@@ -111,32 +161,35 @@ candidates are visited once, the largest first (equal sizes in the order the val
 never in one taken later (smaller), so all are replaced in one pass at the end.
 """
 function _sharedValues(@nospecialize(value::Any), counter::Base.RefValue{Int})::Tuple{Vector{Expr}, Any}
-  local counts::DataStructures.OrderedDict{Expr, Int} = DataStructures.OrderedDict{Expr, Int}()
-  _countSubexpressions!(counts, value)
-  local candidates::Vector{Expr} = Expr[sub for (sub, c) in counts if c >= 2]
+  value isa Expr || return (Expr[], value)
+  local t::_SubexpressionTable = _SubexpressionTable()
+  _subexpressionId!(t, value)
+  local counts::DataStructures.OrderedDict{Int, Int} = DataStructures.OrderedDict{Int, Int}()
+  _countSubexpressions!(counts, t, value)
+  local candidates::Vector{Int} = Int[sub for (sub, c) in counts if c >= 2]
   isempty(candidates) && return (Expr[], value)
-  local sizes::Dict{Expr, Int} = Dict{Expr, Int}(sub => _nodeCount(sub) for sub in candidates)
-  sort!(candidates; by = sub::Expr -> sizes[sub], rev = true)
-  local names::Dict{Expr, Symbol} = Dict{Expr, Symbol}()
-  local taken::Vector{Expr} = Expr[]
-  local inner::Dict{Expr, Int} = Dict{Expr, Int}()
-  for best::Expr in candidates
+  sort!(candidates; by = sub::Int -> t.size[sub], rev = true)
+  local names::Dict{Int, Symbol} = Dict{Int, Symbol}()
+  local taken::Vector{Int} = Int[]
+  local inner::DataStructures.OrderedDict{Int, Int} = DataStructures.OrderedDict{Int, Int}()
+  for best::Int in candidates
     local c::Int = counts[best]
-    (c >= 2 && (c - 1) * (sizes[best] - 1) > 3) || continue
+    (c >= 2 && (c - 1) * (t.size[best] - 1) > 3) || continue
     counter[] += 1
     names[best] = Symbol("_e", counter[])
     push!(taken, best)
     empty!(inner)
-    _countSubexpressions!(inner, best)
+    _countSubexpressions!(inner, t, t.first[best])
     for (sub, k) in inner
       counts[sub] -= (c - 1) * k
     end
   end
   isempty(taken) && return (Expr[], value)
   local defs::Vector{Pair{Symbol, Any}} =
-    Pair{Symbol, Any}[names[best] => Expr(best.head, Any[_replaceSubexpressions(y, names) for y in best.args]...)
+    Pair{Symbol, Any}[names[best] => Expr(t.first[best].head,
+                                          Any[_replaceSubexpressions(y, names, t) for y in t.first[best].args]...)
                       for best in taken]
-  return (Expr[:(local $(first(d)) = $(last(d))) for d in _definitionOrder(defs)], _replaceSubexpressions(value, names))
+  return (Expr[:(local $(first(d)) = $(last(d))) for d in _definitionOrder(defs)], _replaceSubexpressions(value, names, t))
 end
 
 """
