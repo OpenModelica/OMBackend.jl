@@ -568,6 +568,8 @@ import .ExampleModels
 
     #= ── 20w8. An array equal to a slice of another: each element read from the slice at once ── =#
     include("sliceElementTests.jl")
+    #= ── 20w9. A sum of more than MAX_ELEMENT_TERMS elements on the array route ── =#
+    include("wideReductionTests.jl")
 
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")

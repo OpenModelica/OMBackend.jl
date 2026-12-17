@@ -458,7 +458,7 @@ for each iterator value (the iterator replaced by it), the terms folded (MSL Boo
 `sum(if {u[1], u[2]}[i] then 1 else 0 for i in 1:2)`); over an empty range an Integer or Real sum 0, product 1
 (Buildings' MultiLayer, `T[sum(layers.nSta[k] for k in 1:(i-1)) + j]` of its first layer; Case600FF). NotSupported for
 an array constructor (`:array`), another reduction over an empty range (min, max; an array or record body), and more
-than `Passes.MAX_ELEMENT_TERMS` terms.
+than `Passes.MAX_REDUCTION_TERMS` terms.
 """
 function _reductionIRx(g::Gen, e::SC.REDUCTION, ctx::Ctx)::IR
   local fold::Symbol = e.reducer === :sum ? :+ : e.reducer === :product ? :* :
@@ -485,7 +485,7 @@ function _reductionTerms!(out::Vector{SC.Exp}, g::Gen, body::SC.Exp, iterators::
     local rest::Vector{SC.Iterator} =
       SC.Iterator[SC.Iterator(r.name, _withIterator(r.range, it.name, v)) for r in @view iterators[2:end]]
     _reductionTerms!(out, g, _withIterator(body, it.name, v), rest, ctx)
-    length(out) <= Passes.MAX_ELEMENT_TERMS || ns("a reduction of more than $(Passes.MAX_ELEMENT_TERMS) terms")
+    length(out) <= Passes.MAX_REDUCTION_TERMS || ns("a reduction of more than $(Passes.MAX_REDUCTION_TERMS) terms")
   end
   return out
 end
@@ -1719,7 +1719,7 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
       local integer::Bool = argType isa SC.TYPE_ARRAY && argType.elementType isa SC.TYPE_INTEGER
       return Lit(fname == "sum" ? (integer ? 0 : 0.0) : (integer ? 1 : 1.0))
     end
-    (0 < prod(dims) <= Passes.MAX_ELEMENT_TERMS) || ns("$(fname) of $(_str(args[1]))")
+    (0 < prod(dims) <= Passes.MAX_REDUCTION_TERMS) || ns("$(fname) of $(_str(args[1]))")
     #= an element is the argument indexed: an impure call in it would be called once per element =#
     SC.anyExp((x::SC.Exp) -> x isa SC.CALL && x.kind == SC.CALL_IMPURE_FUNCTION, args[1]) &&
       ns("$(fname) of an impure call's result: $(_str(args[1]))")
