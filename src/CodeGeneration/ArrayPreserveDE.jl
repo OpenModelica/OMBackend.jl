@@ -1443,9 +1443,11 @@ function _jacobianKey!(key::Vector{Float64}, p::ArrayModelParameters)::Nothing
 end
 
 """
-    ColoredJacobian(rhs, pattern, constant = false)
+    ColoredJacobian(rhs, pattern, constant = false, forward = false)
 
-The Jacobian of an array model's right-hand side `rhs` by central differences in the sparsity `pattern`: the columns
+The Jacobian of an array model's right-hand side `rhs` by central differences (`_coloredDifferences!`), or with
+`forward` by forward ones (`_forwardDifferences!`, half the right-hand sides; for a solver that uses the Jacobian in
+its Newton iteration only, `newtonJacobian`), in the sparsity `pattern`: the columns
 that share no row perturbed together (`columnGroups`), each state by its own step, `JACOBIAN_STEP * max(|u[j]|, 1)`.
 `constant` (`_constantJacobian`): a Jacobian that does not change between events, kept with the values it is fixed
 by and given again while they stay (`_sameJacobianKey`), as long as all its entries are finite: MSL CauerLowPassSC, 12
@@ -1465,15 +1467,17 @@ struct ColoredJacobian{F} <: Function
   below::Vector{Float64}
   base::Vector{Float64}
   constant::Bool
+  forward::Bool
   #= a constant Jacobian's entries (`kept`), and the values they are fixed by (`_jacobianKey!`) =#
   kept::Base.RefValue{Bool}
   entries::Vector{Float64}
   key::Vector{Float64}
 end
 
-function ColoredJacobian(rhs::F, pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, constant::Bool = false) where {F}
+function ColoredJacobian(rhs::F, pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, constant::Bool = false,
+                         forward::Bool = false) where {F}
   local n::Int = size(pattern, 2)
-  return ColoredJacobian{F}(rhs, columnGroups(pattern), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), constant,
+  return ColoredJacobian{F}(rhs, columnGroups(pattern), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), constant, forward,
                             Base.RefValue{Bool}(false), Float64[], Float64[])
 end
 
@@ -1484,7 +1488,7 @@ function (c::ColoredJacobian)(J::_SPARSE.SparseMatrixCSC{Float64, Int}, u::Abstr
     copyto!(values, c.entries)
     return nothing
   end
-  _coloredDifferences!(c, J, rows, values, u, p, t)
+  (c.forward && _forwardDifferences!(c, J, rows, values, u, p, t)) || _coloredDifferences!(c, J, rows, values, u, p, t)
   if c.constant
     c.kept[] = all(isfinite, values)
     if c.kept[]
@@ -1494,6 +1498,50 @@ function (c::ColoredJacobian)(J::_SPARSE.SparseMatrixCSC{Float64, Int}, u::Abstr
     end
   end
   return nothing
+end
+
+"""
+    _forwardDifferences!(c, J, rows, values, u, p, t) -> Bool
+
+The forward differences of `ColoredJacobian` `c` into `values`, the entries of `J` (`rows` their rows): the right-hand
+side at `u` once, then once per column group, one more than half the central differences' (`_coloredDifferences!`).
+Their truncation error is of the step's size (`JACOBIAN_STEP`): a Newton iteration converges with it, a Rosenbrock
+method's stages do not keep their order (`newtonJacobian`). MSL Spice3BenchmarkFourBitBinaryAdder (FBDF, 88 groups):
+the Jacobians 17.2 s to 7.7 s, the simulation 47.5 s to 40.9 s, its states within 8.9e-5 V of omc's (1.2e-4 V
+central). A group whose right-hand side fails above `u` takes the difference below it. False, `values` not written, where the right-hand side
+fails at `u` itself: then the central differences.
+"""
+function _forwardDifferences!(c::ColoredJacobian, J::_SPARSE.SparseMatrixCSC{Float64, Int}, rows::Vector{Int},
+                              values::Vector{Float64}, u::AbstractVector{Float64}, p, t)::Bool
+  local (steps::Vector{Float64}, point::Vector{Float64}) = (c.steps, c.point)
+  local (above::Vector{Float64}, base::Vector{Float64}) = (c.above, c.base)
+  copyto!(point, u)
+  c.rhs(base, point, p, t)
+  all(isfinite, base) || return false
+  for group::Vector{Int} in c.groups
+    for j::Int in group
+      steps[j] = JACOBIAN_STEP * max(abs(u[j]), 1.0)
+      point[j] = u[j] + steps[j]
+    end
+    c.rhs(above, point, p, t)
+    local sign::Float64 = 1.0
+    if !all(isfinite, above)
+      for j::Int in group
+        point[j] = u[j] - steps[j]
+      end
+      c.rhs(above, point, p, t)
+      sign = -1.0
+    end
+    for j::Int in group
+      point[j] = u[j]
+    end
+    for j::Int in group
+      for k::Int in _SPARSE.nzrange(J, j)
+        values[k] = sign * (above[rows[k]] - base[rows[k]]) / steps[j]
+      end
+    end
+  end
+  return true
 end
 
 "The central differences of `ColoredJacobian` `c` into `values`, the entries of `J` (`rows` their rows)."

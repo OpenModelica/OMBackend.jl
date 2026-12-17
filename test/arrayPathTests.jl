@@ -3310,6 +3310,15 @@ end DivideInLoop;
     jac(J, [1.0e5, 1.0e-7], nothing, 0.0)
     @test all(isfinite, J.nzval)
     @test J[1, 2] > 1.0e9
+    #= forward differences (a BDF solver's: `newtonJacobian`), the right-hand side at the point once and once per group =#
+    local calls = Ref(0)
+    local counted! = (du, u, p, t) -> (calls[] += 1; rhs!(du, u, p, t))
+    local fwd = G.ColoredJacobian(G.StepRejectingRHS(counted!), dense, false, true)
+    fwd(J, [1.0e5, 0.01], nothing, 0.0)
+    @test isapprox(Matrix(J), [log(0.01) 1.0e7; 1.0 0.02]; rtol = 1e-5)
+    @test calls[] == 1 + length(G.columnGroups(dense))
+    @test G.newtonJacobian(OMBackend.daeFallbackSolver())
+    @test !G.newtonJacobian(OMBackend.defaultSolver())
     OMBackend.CodeGeneration._resetRHSError!()
   end
 

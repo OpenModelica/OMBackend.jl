@@ -589,14 +589,14 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
 end
 
 """
-    entryProblem(e, tspan, parameters, starts) -> (ODEProblem, callbacks)
+    entryProblem(e, tspan, parameters, starts; forwardJacobian = false) -> (ODEProblem, callbacks)
 
 The problem of the model of `e` over `tspan` and its event callbacks, as getMTKProblem returns them: one type for every
 model (a translate's `Model` function): the right-hand side, its time derivative and the Jacobian's differences
-wrapped, the callbacks erased.
+wrapped, the callbacks erased. The Jacobian by forward differences with `forwardJacobian` (`ColoredJacobian`).
 """
 function entryProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, parameters::AbstractDict,
-                      starts::Union{Nothing, AbstractDict{String, Float64}}
+                      starts::Union{Nothing, AbstractDict{String, Float64}}; forwardJacobian::Bool = false
                       )::Tuple{SciMLBase.ODEProblem, Any} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
   local (p::ArrayModelParameters{C}, u0::AbstractVector, cbs::Vector{Any}) = entryProblemParts(e, tspan, parameters, starts)
   local fs::F = e.functions
@@ -607,7 +607,8 @@ function entryProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, parameters:
   #= a domain error or an assert in the right-hand side rejects the step (the solver retries smaller), as in the
      scalar path (MSL DifferenceAmplifier's x^y of a negative x at a trial point); its type erased =#
   local rhs::StepRejectingRHS{Function} = StepRejectingRHS{Function}(fs.rhs!)
-  local jac = jacPattern === nothing ? nothing : wrap(ColoredJacobian(rhs, jacPattern, e.constantJacobian), (jacPattern, u0, p, t0))
+  local jac = jacPattern === nothing ? nothing : wrap(ColoredJacobian(rhs, jacPattern, e.constantJacobian, forwardJacobian),
+                                                              (jacPattern, u0, p, t0))
   #= with a Jacobian given and no ForwardDiff, DiffEqBase leaves the right-hand side as it is (`promote_f`: its wrap
      path needs `f.jac === nothing`): the model's own function type in the problem compiled the solver again for each
      model (3 s each; the package tests 27 min for 15). Wrapped here then, as DiffEqBase wraps it; the time derivative
@@ -680,6 +681,16 @@ function jacobianCostSolver(solver, e::ArrayEntry)
 end
 
 """
+    newtonJacobian(solver) -> Bool
+
+Whether `solver` uses the Jacobian in its Newton iteration only (the BDF methods FBDF, QNDF, DFBDF), where forward
+differences do as well as central ones (`ColoredJacobian`). A Rosenbrock method (Rodas5P) builds its stages and its
+error estimate on the Jacobian: MSL IMC_DOL took 9145 steps with forward differences, 6537 with central ones.
+"""
+newtonJacobian(solver)::Bool =
+  solver isa Union{_OMBACKEND.OrdinaryDiffEqBDF.FBDF, _OMBACKEND.OrdinaryDiffEqBDF.QNDF, _OMBACKEND.OrdinaryDiffEqBDF.DFBDF}
+
+"""
     entrySimulate(e, tspan, solver, parameters, starts, abstol; kwargs...) -> solution
 
 The simulation of the model of `e` over `tspan` with `solver` (a translate's `simulate`; the default solver as
@@ -688,7 +699,8 @@ The simulation of the model of `e` over `tspan` with `solver` (a translate's `si
 function entrySimulate(e::ArrayEntry, tspan::Tuple{Real, Real}, solver, parameters::AbstractDict,
                        starts::Union{Nothing, AbstractDict{String, Float64}}, abstol; kwargs...)
   solver = jacobianCostSolver(solver, e)
-  local (ode, callbacks) = entryProblem(e, tspan, parameters, starts)
+  local (ode, callbacks) = entryProblem(e, tspan, parameters, starts;
+                                        forwardJacobian = _OMBACKEND.envSwitch("OMBACKEND_FORWARD_JACOBIAN") && newtonJacobian(solver))
   local prob = _problemFor(ode, solver)
   local initKw = (; _initializeKwargs(prob, kwargs, abstol)...,
                   _stepKwargs(kwargs, tspan, e.parameters.nRelations, e.minDelayTime, e.continuousDelays)...,
