@@ -204,6 +204,16 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     s.x .= s.y
     ok = _blockAttempt!(s, residual!, args, s.solved ? :kept : :full)
   end
+  #= a linear loop whose kept factors failed: differences over the unknowns' size (exact for it) before the standard
+     ones, whose round-off times a bad condition leaves no contraction (below). MSL Spice3BenchmarkFourBitBinaryAdder's
+     loops of 26 unknowns (a gate's nodes, its transistors' junctions states): :full and :fine failed after 51
+     Jacobians each and :coarse solved, in 7200 of 37800 right-hand sides; the simulation 93 s to 50 s, its states
+     within 1.2e-4 V of omc's (9.9e-4 V before) =#
+  local linearFirst::Bool = s.linear && !(ok && !s.rankDeficient)
+  if linearFirst
+    s.x .= s.y
+    ok = _blockAttempt!(s, residual!, args, :coarse)
+  end
   if !(ok && !s.rankDeficient) && s.solved
     s.x .= s.y
     ok = _blockAttempt!(s, residual!, args, :full)
@@ -214,7 +224,7 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     s.x .= s.y
     ok = _blockAttempt!(s, residual!, args, :fine)
   end
-  if !(ok && !s.rankDeficient)
+  if !(ok && !s.rankDeficient) && !linearFirst
     #= a loop linear in its unknowns and badly conditioned (ideal switches: both thyristors of a commutating pair
        conducting for a pass of the event iteration, 1e-5 ohm against 1e5): the forward differences' round-off,
        1e-8 of the Jacobian, times the condition leaves Newton's method no contraction. Differences over a step of
