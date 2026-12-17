@@ -831,16 +831,19 @@ function dynamicSets(s::Structure, level::Int, rows::Vector{Int}, columns::Vecto
   #= an entry that vanishes at the generic point that keeps the explicit relations is zero on the trajectories
      (MSL ActuatorWithNoise: a rotor angle's, the machine's and its controller's angles tied, gamma = gammaC) =#
   generic[] === nothing && (generic[] = propagatedValues(s, partition, differentiated, functions, values, natural))
+  #= the dummies as a set: the membership tests below ran over the vector per entry =#
+  local dummySet::Set{Int} = Set{Int}(dummies)
   for k::Int in unique(Int[classes[c] for c in dummies])
     local group::Vector{Int} = sort(Int[c for c in columns if classes[c] == k && !(c in eliminated)])
+    local groupSet::Set{Int} = Set{Int}(group)
     #= the rows whose remaining dummies are all of class k: a one-row part of them reads no other class's dummy,
        so the block's determinant is its pivot times the other rows' by their dummies, whatever those rows read
        (MSL UniversalConstraint: the rotation constraint by the angles; the translations' rows by the positions
-       and the angles) =#
-    local classRows::Vector{Int} = Int[i for i in remaining if all(c -> !haskey(M[i], c) || classes[c] == k, dummies)]
+       and the angles); tested by the row's entries, not by every dummy =#
+    local classRows::Vector{Int} = Int[i for i in remaining if all(c -> !(c in dummySet) || classes[c] == k, keys(M[i]))]
     for i in classRows
       local magnitudes::Dict{Int, Float64} =
-        Dict{Int, Float64}(c => abs(something(evaluate(e, something(generic[])), Inf)) for (c, e) in M[i] if c in group)
+        Dict{Int, Float64}(c => abs(something(evaluate(e, something(generic[])), Inf)) for (c, e) in M[i] if c in groupSet)
       local scale::Float64 = maximum((x for (_, x) in magnitudes if isfinite(x)); init = 0.0)
       for (c, x) in magnitudes
         (isfinite(x) && x <= 1e-10 * scale) && delete!(M[i], c)
@@ -848,7 +851,7 @@ function dynamicSets(s::Structure, level::Int, rows::Vector{Int}, columns::Vecto
     end
     local reads::Dict{Int, Vector{Int}} = Dict{Int, Vector{Int}}(i => Int[c for c in group if haskey(M[i], c)] for i in classRows)
     for (partRows, partColumns) in components(classRows, group, reads)
-      local partDummies::Vector{Int} = filter(c -> c in dummies, partColumns)
+      local partDummies::Vector{Int} = filter(c -> c in dummySet, partColumns)
       (length(partRows) == 1 && length(partDummies) == 1 && length(partColumns) >= 2) || continue
       all(c -> s.antiderivative[c] != 0 && s.antiderivative[s.antiderivative[c]] == 0, partColumns) || continue
       local candidates::Vector{Int} = sort(partColumns)

@@ -279,10 +279,12 @@ function rollGroup!(model::IR.Model, g::ComponentGroup)::Bool
   partition.equations = equations
   partition.initialEquations = initial
   local unknowns::Vector{Symbol} = Symbol[]
+  #= the names pushed, for the membership test (a test on the vector was quadratic in the unknowns) =#
+  local seen::Set{Symbol} = Set{Symbol}()
   for u in partition.unknowns
     local name::Symbol = ((haskey(crefOf, u) && memberReference(crefOf[u], memberOf) !== nothing) || haskey(names.auxiliary, u)) ?
       rolledName(u, crefOf, memberOf, names) : u
-    name in unknowns || push!(unknowns, name)
+    name in seen || (push!(seen, name); push!(unknowns, name))
   end
   empty!(partition.unknowns); append!(partition.unknowns, unknowns)
   @info "[index reduction] components $(join(String.(g.members), ", ")) rolled: $(length(newVariables)) arrays, $(rolledCount) for-equations"

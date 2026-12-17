@@ -1278,6 +1278,9 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
      variables). =#
   local irreducibleSyms = collectIrreducibleSymbols(simCode, CONDITIONAL_EQUATIONS,
                                                     stateVariables, algebraicVariables)
+  #= its names as a set, for the membership tests of the additions below (a test on the vector per name was
+     quadratic in the variables); the vector keeps the order the generated code lists them in =#
+  local irreducibleSet::Set{Symbol} = Set{Symbol}(irreducibleSyms)
 
   #= Heuristic for initialization:
      - If any state variable has an explicit start value, assume the system has algebraic
@@ -1316,7 +1319,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
      is zero into a constant unless it is irreducible (11.45 does; 11.21 kept
      it). The condition discretes are among them. =#
   for _s in discreteVariablesSym
-    _s in irreducibleSyms || push!(irreducibleSyms, _s)
+    _s in irreducibleSet || (push!(irreducibleSet, _s); push!(irreducibleSyms, _s))
   end
   #= Parameters have no module-global symbolic binding (they live in the local
      @parameters block and the pars dict), so a relay must never collapse a
@@ -1350,6 +1353,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
     algebraicVariablesSym = filter(s -> s ∉ _drop, algebraicVariablesSym)
     algebraicVariables = filter(s -> s ∉ _dropStr, algebraicVariables)
     irreducibleSyms = filter(s -> s ∉ _drop, irreducibleSyms)
+    irreducibleSet = Set{Symbol}(irreducibleSyms)
     local _keepPair = eq -> begin
       local inner = _unwrapBlock(eq)
       if inner isa Expr && inner.head === :call && length(inner.args) == 3 && inner.args[1] === :(=>)
@@ -1398,7 +1402,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
   local _declared = OrderedSet{Symbol}(vcat(stateVariablesSym, algebraicVariablesSym))
   for _n in NAMED_STATE_LOOKUPS
     local _s = Symbol(_n)
-    _s in _declared && !(_s in irreducibleSyms) && push!(irreducibleSyms, _s)
+    _s in _declared && !(_s in irreducibleSet) && (push!(irreducibleSet, _s); push!(irreducibleSyms, _s))
   end
   EQUATIONS = vcat(EQUATIONS,
                    DISCRETE_DUMMY_EQUATIONS,
@@ -1409,7 +1413,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
      ModelingToolkit turns such a state into a parameter unless it is
      irreducible (11.45 does; 11.21 kept it). =#
   for _s in zeroDerivativeSymbols(EQUATIONS)
-    _s in irreducibleSyms || push!(irreducibleSyms, _s)
+    _s in irreducibleSet || (push!(irreducibleSet, _s); push!(irreducibleSyms, _s))
   end
   local _seenMtkEquationExprs = OrderedSet{String}()
   local _dedupedMtkEquations = Expr[]
