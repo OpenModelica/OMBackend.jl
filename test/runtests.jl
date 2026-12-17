@@ -584,6 +584,8 @@ import .ExampleModels
     include("vanishingDerivativeTests.jl")
     #= ── 20w16. An array parameter bound to one with fixed = false: from the initialization ── =#
     include("freeArrayParameterTests.jl")
+    #= ── 20w17. The small elements of a solved derivative array that is not small: kept ── =#
+    include("mixedSmallElementsTests.jl")
 
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")

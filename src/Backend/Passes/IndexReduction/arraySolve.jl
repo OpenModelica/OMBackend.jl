@@ -455,8 +455,9 @@ end
 The solution `whole` with the elements `kept` not put in (`withKept`), the solved derivatives small in it
 (`smallTargets`) and the templates' values (`resolvedTemplates`); into `rolled` the arrays of `rolling` rolled
 (`rolledTemplate!`), the references `rolling` names read through them (`pieces`). A piece that is not small is kept
-too, and an array that does not roll (their elements added to `kept`, the array's references out of `pieces`), then
-all again: more kept leaves the others' values as small as they were.
+too, the small elements of an array that is not (`mixedSmallElements`), and an array that does not roll (their
+elements added to `kept`, the array's references out of `pieces`), then all again: more kept leaves the others'
+values as small as they were.
 """
 function rolledSolution(whole::DerivativeSolution, kept::Set{Symbol}, templates::Dict{Symbol, SolvedTemplate},
                         namesOf::Dict{Symbol, Vector{Symbol}}, pieceOf::Dict{Symbol, Symbol}, pieces::PieceReads,
@@ -472,6 +473,7 @@ function rolledSolution(whole::DerivativeSolution, kept::Set{Symbol}, templates:
     local solution::DerivativeSolution = withKept(whole, kept)
     local small::Set{Symbol} = smallTargets(templates, namesOf, kept, solution, E)
     local grown::Vector{Symbol} = Symbol[d for (d, p) in pieceOf if !(d in kept) && !(p in small)]
+    append!(grown, mixedSmallElements(templates, namesOf, kept, small, solution, E.elements))
     local arrays::Vector{Symbol} = rolledArrays(rolling)
     if !isempty(grown) && isempty(arrays)
       union!(kept, grown)
@@ -487,6 +489,29 @@ function rolledSolution(whole::DerivativeSolution, kept::Set{Symbol}, templates:
       union!(kept, E.elements[a])
     end
   end
+end
+
+"""
+    mixedSmallElements(templates, namesOf, kept, small, solution, elements) -> Vector{Symbol}
+
+The elements, not `kept`, whose values in `solution` are small, of the solved derivative arrays (`templates`, not
+pieces: `namesOf`) that are not `small`: the element view puts an element's value in where it is small
+(`substituteDerivatives!`), the array form an array's where all its elements' are (`smallTargets`). Kept, neither
+puts them in. MSL PlanarLoops_analytic: of the derivative of JointUSR's `rRod_a = resolve2(R, rRod_0)`, element 3 is
+small (`R.T[3, :] * der(rRod_0)`), 1 and 2 are not; the element view had element 3's value in `body1.z_a[1]`, the
+array form its reference, and the check refused the array form.
+"""
+function mixedSmallElements(templates::Dict{Symbol, SolvedTemplate}, namesOf::Dict{Symbol, Vector{Symbol}},
+                            kept::Set{Symbol}, small::Set{Symbol}, solution::DerivativeSolution,
+                            elements::Dict{Symbol, Vector{Symbol}})::Vector{Symbol}
+  local mixed::Vector{Symbol} = Symbol[]
+  for target::Symbol in keys(templates)
+    (haskey(namesOf, target) || target in small || !haskey(elements, target)) && continue
+    for d::Symbol in elements[target]
+      (!(d in kept) && haskey(solution.resolved, d) && !valueIsLarge(solution.resolved[d])) && push!(mixed, d)
+    end
+  end
+  return mixed
 end
 
 "The name of the template of the array `a` rolled from its one-element pieces (`rolledTemplate!`)."
