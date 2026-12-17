@@ -305,16 +305,19 @@ end
 
 The partial derivative of the first equation of `class` by its `k`-th reference (`partialDerivative`; the equation's
 type, source and attributes those of `eq`, one of the class) for the class's equations to take renamed
-(`partialDerivative!`); `missing` where they do not: the class reads `time`, takes a part of a value
-(`IR.SUBSCRIPTED`, `IR.RECORD_ELEMENT`, `IR.TUPLE_ELEMENT`), reads a whole array or record (a shape does not tell
-whether another of its names is an element or field of it: `f(a) + b.T` and `f(r) + r.T` are one shape, their
-derivatives by the field are not one another renamed), or the derivative reads a reference the class does not name.
+(`partialDerivative!`); `missing` where they do not: the class reads `time`, takes a part of a reference's value
+(`IR.SUBSCRIPTED`, `IR.RECORD_ELEMENT`, `IR.TUPLE_ELEMENT` of an `IR.CREF`), reads a whole array or record (a shape
+does not tell whether another of its names is an element or field of it: `f(a) + b.T` and `f(r) + r.T` are one
+shape, their derivatives by the field are not one another renamed), or the derivative reads a reference the class
+does not name. A part of another value (a call's result: MSL Spice3's `bjtNoBypassCode(...)[k]`, 2160 equations of
+Spice3BenchmarkFourBitBinaryAdder differentiated one by one, 7.9 s) names no reference of its own.
 """
 function sharedPartial(class::ShapeClass, k::Int, eq::IR.SCALAR_EQUATION,
                        functions::Dict{Symbol, IR.ModelicaFunction})::ShapePartial
   IR.shapePosition(class.names, :time) != 0 && return missing
   local part::Function = (@nospecialize(x::IR.Expression)) ->
-    x isa Union{IR.SUBSCRIPTED, IR.RECORD_ELEMENT, IR.TUPLE_ELEMENT} || (x isa IR.CREF && x.ty isa Union{IR.T_ARRAY, IR.T_RECORD})
+    (x isa Union{IR.SUBSCRIPTED, IR.RECORD_ELEMENT, IR.TUPLE_ELEMENT} && x.exp isa IR.CREF) ||
+    (x isa IR.CREF && x.ty isa Union{IR.T_ARRAY, IR.T_RECORD})
   (IR.anyExp(part, class.lhs) || IR.anyExp(part, class.rhs)) && return missing
   local d::Union{Nothing, IR.Expression} =
     partialDerivative(IR.SCALAR_EQUATION(class.lhs, class.rhs, eq.ty, eq.source, eq.attributes), class.names[k], functions)
