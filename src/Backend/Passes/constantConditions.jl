@@ -328,3 +328,79 @@ function _resolveIfsForAll(body::Vector{IR.Equation}, constants::Dict{Symbol, IR
   end
   return (out, changed)
 end
+
+"""
+    dropVanishingDerivatives!(model) -> Model
+
+In the continuous partitions' scalar equations, each product `c * der(x)` whose coefficient `c` is 0 with the
+constants (`_collectConstants!`: the variables equations outside if- and when-equations set to literals, arithmetic
+folded with `0 * y` and `0 / y` as 0) replaced by 0, the sums around it folded. A der() that only such products held
+no longer makes its variable a state (`introduceDerivatives!` runs after).
+
+Why: MSL Electrical's NPN with its capacitances 0 (HeatingNPN_NORGate's `CapVal = 0`, Evaluate = true) has
+`Capcjc = 0.0` and `cbc = 0.0 / (NR * vt_t) * exlin2(...) + Capcjc`: cbc is 0, but `C.i = ... - cbc * der(vbc) - iS`
+kept vbc (and vbe) states. Two transistors with joined collectors and emitters then have a constraint among these
+states (vbc[1] - vbe[1] = vbc[2] - vbe[2]) the structure called singular, on both routes; OpenModelica's backend
+folds the products away. The switch `OMBACKEND_VANISHING_DERIVATIVES` (on by default).
+"""
+function dropVanishingDerivatives!(model::IR.Model)::IR.Model
+  envSwitch("OMBACKEND_VANISHING_DERIVATIVES") || return model
+  for p::IR.Partition in model.continuous
+    dropVanishingDerivatives!(p)
+  end
+  return model
+end
+
+"`dropVanishingDerivatives!` of one partition."
+function dropVanishingDerivatives!(partition::IR.Partition)::Nothing
+  local products::Vector{Int} = Int[i for (i::Int, eq::IR.Equation) in enumerate(partition.equations)
+                                     if eq isa IR.SCALAR_EQUATION && IR.anyExp(_isDerProduct, eq)]
+  isempty(products) && return nothing
+  local constants::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
+  _collectConstants!(constants, partition.equations) || return nothing
+  any(Evaluation.isZero, values(constants)) || return nothing
+  for i::Int in products
+    local eq::IR.SCALAR_EQUATION = partition.equations[i]::IR.SCALAR_EQUATION
+    local drop::_DropVanishing = _DropVanishing(constants, false)
+    local lhs::IR.Expression = IR.mapExp(drop, eq.lhs)
+    local rhs::IR.Expression = IR.mapExp(drop, eq.rhs)
+    drop.changed && (partition.equations[i] = IR.SCALAR_EQUATION(lhs, rhs, eq.ty, eq.source, eq.attributes))
+  end
+  return nothing
+end
+
+"Whether `e` is a der() call."
+_isDer(@nospecialize(e::IR.Expression))::Bool = IR.isBuiltinCall(e, :der)
+
+"Whether `e` is a product with a der() in a factor."
+_isDerProduct(@nospecialize(e::IR.Expression))::Bool =
+  e isa IR.BINARY && e.op === IR.MUL && (IR.anyExp(_isDer, e.exp1) || IR.anyExp(_isDer, e.exp2))
+
+"""
+The `mapExp` function of `dropVanishingDerivatives!`: a product of a der() and a coefficient that is 0 with
+`constants` 0 (`changed` set), a sum, difference, product, quotient or negation with a 0 operand folded.
+"""
+mutable struct _DropVanishing
+  const constants::Dict{Symbol, IR.Expression}
+  changed::Bool
+end
+
+function (d::_DropVanishing)(@nospecialize(x::IR.Expression))::IR.Expression
+  if _isDerProduct(x)
+    local b::IR.BINARY = x::IR.BINARY
+    for (c::IR.Expression, f::IR.Expression) in ((b.exp1, b.exp2), (b.exp2, b.exp1))
+      (IR.anyExp(_isDer, f) && !IR.anyExp(_isDer, c)) || continue
+      local v::Union{Nothing, IR.Expression} = _constantValue(c, d.constants)
+      if v !== nothing && Evaluation.isZero(v)
+        d.changed = true
+        return Evaluation.ZERO
+      end
+    end
+  end
+  if x isa IR.BINARY && (Evaluation.isZero(x.exp1) || Evaluation.isZero(x.exp2))
+    return Evaluation.foldScalar(x)
+  elseif x isa IR.UNARY && Evaluation.isZero(x.exp)
+    return Evaluation.foldScalar(x)
+  end
+  return x
+end

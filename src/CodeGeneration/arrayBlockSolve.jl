@@ -221,6 +221,8 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
        the unknowns' size are exact for a linear loop (`coarse`) =#
     s.x .= s.y
     ok = _blockAttempt!(s, residual!, args, :coarse)
+    #= of a nonlinear loop, a solution only where it is one by the local slopes (`_localRoot!`) =#
+    (ok && !s.rankDeficient && !s.linear) && (ok = _localRoot!(s, residual!, args))
   end
   if !(ok && !s.rankDeficient)
     #= a loop whose full Newton steps overshoot (a pipe's flow, the root of the pressure difference, at zero flow:
@@ -281,6 +283,39 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     end
   end
   return nothing
+end
+
+"""
+    _localRoot!(s, residual!, args) -> Bool
+
+Whether the iterate `s.x` of Newton with differences over the unknowns' size (`:coarse`) is a solution of a nonlinear
+loop: the Newton step there with standard differences (`_blockJacobian!`) within 1e-5 of the values (as
+`_blockNewton!`'s steps that stop contracting); the last evaluation is at `s.x`. Such differences are secants over the
+unknowns' size, exact for an affine loop only: across an exponential they are many times its slope at the iterate, and
+the steps they give shrink to zero where the residuals do not. MSL HeatingNPN_NORGate and HeatingPNP_NORGate (their
+capacitances 0): a transistor's junction temperature at 219 K and its collector at -9.2 V of a -6 V supply, the
+residuals 4.05 after 28 contracting steps (2.75 at the guess); the run went on from there (the heat capacitor's
+temperature 178 K at the end, omc 332 K). The Jacobian evaluated here is kept as the block's (a least-norm one is not).
+"""
+function _localRoot!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R <: Function}
+  try
+    local near::Bool = _blockJacobian!(s, residual!, args)
+    if near
+      _blockStep!(s)
+      near = _relativeStep(s.x, s.dx, s.nominal) <= 1.0e5
+    end
+    if s.rankDeficient
+      s.rankDeficient = false
+      s.factored = false
+    end
+    residual!(s.r, s.x, args...)
+    s.residuals += 1
+    return near && all(isfinite, s.r)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    _OMBACKEND.CodeGeneration.LAST_RHS_ERROR[] = err
+    return false
+  end
 end
 
 """

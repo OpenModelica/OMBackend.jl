@@ -580,6 +580,8 @@ import .ExampleModels
     include("largeInitialValueTests.jl")
     #= ── 20w14. A when body's call statement once per firing (Streams.print) ── =#
     include("whenCallOnceTests.jl")
+    #= ── 20w15. A product c * der(x) whose coefficient is 0; a coarse solve that is no root ── =#
+    include("vanishingDerivativeTests.jl")
 
     #= ── 20x. An observed filter and the observations injected after it ── =#
     include("observedFilterTests.jl")

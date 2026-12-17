@@ -75,6 +75,7 @@ const PIPELINE = Pair{String, Base.Function}[
   "deduplicateEquations" => deduplicateEquations!,
   "addBindingEquations" => addBindingEquations!,
   "foldConstantConditions" => foldConstantConditions!,
+  "dropVanishingDerivatives" => dropVanishingDerivatives!,
   "booleanizeWhenConditions" => booleanizeWhenConditions!,
   "liftDiscreteEquations" => liftDiscreteEquations!,
   "hoistIfEquationAsserts" => hoistIfEquationAsserts!,
