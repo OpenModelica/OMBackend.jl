@@ -2039,6 +2039,12 @@ _rollCode(x::Expr)::Expr = x.head === :let ? x.args[2] : x
 "Whether `x` is the operator of a subscript's integer arithmetic."
 _isIndexArithmetic(x::Expr)::Bool = x.head === :call && length(x.args) >= 2 && x.args[1] in (:+, :-, :*)
 
+"""
+Whether `x` is a call of a relation (`_rel`, `_timeRel`): its number (the call's fourth argument, the relation's slot in
+p.rel and in the crossing functions) varies in a run as a subscript's.
+"""
+_isRelationCall(x::Expr)::Bool = x.head === :call && length(x.args) == 8 && (x.args[1] === _rel || x.args[1] === _timeRel)
+
 "Whether `x` is a comparison of two operands (`i == 3`): an integer literal operand of it varies in a run as a subscript's."
 _isComparison(x::Expr)::Bool =
   x.head === :call && length(x.args) == 3 && x.args[1] in (:(==), :(!=), :<, :<=, :>, :>=)
@@ -2047,8 +2053,8 @@ _isComparison(x::Expr)::Bool =
     _indexShape!(ints, x, inIndex) -> shape
 
 The shape of the code `x`: the integer literals of its subscripts (`a[2569]`, `P[1, 2]`, `a[13821 + (_col - 1)]`, the
-operands of their `+`, `-`, `*`) and the integer literal operands of its comparisons (`i == 3`: the element an
-assignment at a computed subscript selects) replaced by `:_INT` and pushed to `ints` in order, line numbers dropped.
+operands of their `+`, `-`, `*`), the integer literal operands of its comparisons (`i == 3`: the element an
+assignment at a computed subscript selects) and of its relations' numbers (`_isRelationCall`) replaced by `:_INT` and pushed to `ints` in order, line numbers dropped.
 Other literals (an exponent, a function's argument) stay in the shape: their values decide the code's types or methods.
 """
 function _indexShape!(ints::Vector{Int}, @nospecialize(x::Any), inIndex::Bool)::Any
@@ -2064,6 +2070,8 @@ function _indexShape!(ints::Vector{Int}, @nospecialize(x::Any), inIndex::Bool)::
   elseif _isComparison(x)
     push!(args, x.args[1])
     for y in @view x.args[2:end]; push!(args, _indexShape!(ints, y, y isa Int)); end
+  elseif _isRelationCall(x)
+    for (j, y) in enumerate(x.args); push!(args, _indexShape!(ints, y, j == 5)); end
   else
     for y in x.args; y isa LineNumberNode || push!(args, _indexShape!(ints, y, false)); end
   end
@@ -2085,6 +2093,8 @@ function _withIndexInts(@nospecialize(x::Any), subs::Vector{Any}, at::Base.RefVa
     return Expr(x.head, x.args[1], Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]]...)
   elseif _isComparison(x)
     return Expr(x.head, x.args[1], Any[_withIndexInts(y, subs, at, y isa Int) for y in @view x.args[2:end]]...)
+  elseif _isRelationCall(x)
+    return Expr(x.head, Any[_withIndexInts(y, subs, at, j == 5) for (j, y) in enumerate(x.args)]...)
   end
   return Expr(x.head, Any[_withIndexInts(y, subs, at, false) for y in x.args]...)
 end
@@ -2335,6 +2345,29 @@ function _irReadNames!(out::Set{String}, x::IR)::Set{String}
   elseif x isa EvFn
     _irReadNames!(out, x.arg)
   end
+  return out
+end
+
+"""
+    _joinedRanges(deps, condRanges) -> ranges
+
+The condition elements of the when classes `deps` (in increasing order; `condRanges[wj]`: class wj's first and last
+element in p.wnew) as ranges `(lo, hi, name)`, a class's range joined with the next one's where they adjoin. `name`: the
+class's number for one class (the hold's `_pend3`), the first and the last class's for several (`_pend3_9`).
+"""
+function _joinedRanges(deps::Vector{Int}, condRanges::Vector{Tuple{Int, Int}})::Vector{Tuple{Int, Int, String}}
+  local out::Vector{Tuple{Int, Int, String}} = Tuple{Int, Int, String}[]
+  local (first::Int, last::Int, lo::Int, hi::Int) = (0, 0, 0, 0)
+  for wj::Int in deps
+    local (l::Int, h::Int) = condRanges[wj]
+    if first != 0 && l == hi + 1
+      (last, hi) = (wj, h)
+      continue
+    end
+    first != 0 && push!(out, (lo, hi, first == last ? string(first) : string(first, "_", last)))
+    (first, last, lo, hi) = (wj, wj, l, h)
+  end
+  first != 0 && push!(out, (lo, hi, first == last ? string(first) : string(first, "_", last)))
   return out
 end
 
@@ -3740,13 +3773,18 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
      clusters, a pass each =#
   local whenDeps::Vector{Vector{Int}} = _whenDependencies(g)
   local influencers::Vector{Int} = sort!(unique!(reduce(vcat, whenDeps; init = Int[])))
+  #= per when class, its dependencies' condition elements (p.wnew's numbering) as ranges, those of consecutive classes
+     joined (`_joinedRanges`): one test over each range, not one per class (ScalableTestSuite's scalarized
+     ManyEventsManyConditions: the when on e[1..N] waits for the N whens of the e[i], 2N locals) =#
+  local condRanges::Vector{Tuple{Int, Int}} =
+    Tuple{Int, Int}[(whenCondBases[wj] + 1, whenCondBases[wj] + length(_condElements(w.cond)) * size(w.domain, 2))
+                    for (wj, w) in enumerate(g.whens)]
+  local holdRanges::Vector{Vector{Tuple{Int, Int, String}}} =
+    Vector{Tuple{Int, Int, String}}[_joinedRanges(deps, condRanges) for deps in whenDeps]
   local pendCode = Any[]
-  for wj in influencers
-    local wjc::WhenClass = g.whens[wj]
-    local n::Int = length(_condElements(wjc.cond)) * size(wjc.domain, 2)
-    local base::Int = whenCondBases[wj]
-    push!(pendCode, :(local $(Symbol("_pend", wj)) = $(_pending)(p, $(base + 1), $(base + n))))
-    push!(pendCode, :(local $(Symbol("_ran", wj)) = $(_ranIn)(p, $(base + 1), $(base + n))))
+  for (lo::Int, hi::Int, name::String) in sort!(unique!(reduce(vcat, holdRanges; init = Tuple{Int, Int, String}[])))
+    push!(pendCode, :(local $(Symbol("_pend", name)) = $(_pending)(p, $lo, $hi)))
+    push!(pendCode, :(local $(Symbol("_ran", name)) = $(_ranIn)(p, $lo, $hi)))
   end
   #= the when-bodies' calls that read an external object, one entry per branch that has any: its when-equation and the
      calls (`objectCall!`, `replayObjects!`) =#
@@ -3856,8 +3894,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
          sources =#
       #= it waits while one of them is about to run, and after one ran until a pass changed nothing (`quiet`) =#
       local hold = isempty(whenDeps[wi]) ? nothing :
-        :($(_orAll(Any[Symbol("_pend", wj) for wj in whenDeps[wi]])) ||
-          !p.state.quiet && $(_orAll(Any[Symbol("_ran", wj) for wj in whenDeps[wi]])))
+        :($(_orAll(Any[Symbol("_pend", r[3]) for r in holdRanges[wi]])) ||
+          !p.state.quiet && $(_orAll(Any[Symbol("_ran", r[3]) for r in holdRanges[wi]])))
       local guard = w.everyEvent ? :(mode || p.state.forced) :
                     hold === nothing ? :(fire && ($(rises[b]))) :
                     :(fire && ($(rises[b])) && !($hold && (p.state.deferred = true)))
@@ -4181,7 +4219,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                  local fire::Bool = false; local _fired::Bool = false
                                  @inbounds begin
                                    $(condStmts...)
-                                   $((whenCrossings ? Any[copy(c) for c in whenConds] : Any[])...)
+                                   $((whenCrossings ? _rollRuns(Any[copy(c) for c in whenConds]; tables = false,
+                                                                regroup = false) : Any[])...)
                                  end
                                  return nothing
                                end)
@@ -4596,9 +4635,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         $(paramLocals...)
         local _fired = false
         @inbounds begin
-          $(whenConds...)
+          $(_rollRuns(whenConds; regroup = false)...)
           $(pendCode...)
-          $(whenBody...)
+          $(_rollRuns(whenBody; regroup = false)...)
         end
         return _fired
       end

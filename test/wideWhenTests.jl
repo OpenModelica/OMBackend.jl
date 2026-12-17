@@ -8,6 +8,10 @@ import OMFrontend
 "The number of `||` nodes in `ex`."
 _orNodes(@nospecialize(ex))::Int = ex isa Expr ? (ex.head === :||) + sum(_orNodes, ex.args; init = 0) : 0
 
+"The number of calls of the function `f` in `ex`."
+_callNodes(@nospecialize(ex), f::Function)::Int =
+  ex isa Expr ? (ex.head === :call && ex.args[1] === f) + sum(y -> _callNodes(y, f), ex.args; init = 0) : 0
+
 @testset "A when on a vector of conditions" begin
   local program = OMFrontend.OpenModelicaParser.Modelica"""
     package WideWhen
@@ -37,6 +41,10 @@ _orNodes(@nospecialize(ex))::Int = ex isa Expr ? (ex.head === :||) + sum(_orNode
     end WideWhen;
   """
   local scode = OMFrontend.translateToSCode(program)
+  #= scalarized: per N, the calls of relations (`_rel`) and of the hold's tests (`_pending`) in the code. The N whens
+     of one shape roll into loops (their conditions too: a relation's number varies as a subscript), and the hold tests
+     the N others' range at once: as many calls at N = 40 as at N = 10 =#
+  local calls = Dict{Int, Tuple{Int, Int}}()
   #= e[i] rises at t = (N + 1 - i) / M: 9 rises before 0.95, one at a time; v counts them =#
   #= kept arrays: one when on e[N] (its rise test); scalarized: N whens and the one on e[1], ..., e[N], which waits for
      the N others (`_whenDependencies`: its hold test, a `||` over N) =#
@@ -49,8 +57,11 @@ _orNodes(@nospecialize(ex))::Int = ex isa Expr ? (ex.head === :||) + sum(_orNode
     local code = OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[name][1]
     #= the narrow condition keeps its `||` of 10 elements; the wide one has none of 40 =#
     @test wide ? _orNodes(code) < 10 : _orNodes(code) >= 9
+    scalar && (calls[wide ? 40 : 10] = (_callNodes(code, OMBackend.CodeGeneration.ArrayPreserveDE._rel),
+                                         _callNodes(code, OMBackend.CodeGeneration.ArrayPreserveDE._pending)))
     local sol = OMBackend.simulate(name; tspan = (0.0, 0.95))
     @test string(sol.retcode) == "Success"
     @test OMBackend.variableValues(sol, "v")[end] == 9
   end
+  @test calls[40] == calls[10]
 end
