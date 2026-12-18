@@ -326,14 +326,15 @@ end
 `eq` with its calls of `functions` inlined where their algorithms run into one expression (`IndexReduction.inlineCalls`;
 scalar, array, if- and for-equations, a for-equation's body): MultiBody's `planarRotation(e, phi, w)[1][2, 1]` as
 `e[2] * e[1] + (-(e[2] * e[1])) * cos(phi) - e[3] * sin(phi)`, no call and no array built per element (each element of
-a record result called the function again). Other kinds, and an equation without such a call, as they are (inlining
+a record result called the function again). A function with a derivative annotation inlines too (`differentiated`:
+index reduction took its derivatives before this). Other kinds, and an equation without such a call, as they are (inlining
 also writes a subscripted reference on its parts: `observed.offset[\$i1]` of a record variable's array field, whose
 elements are variables, then read as a variable of its own).
 """
 function inlinedEquation(eq::IR.Equation, functions::Dict{Symbol, IR.ModelicaFunction})::IR.Equation
   IR.anyExp((x::IR.Expression) -> x isa IR.CALL && haskey(functions, x.name), eq) || return eq
   (eq isa IR.SCALAR_EQUATION || eq isa IR.ARRAY_EQUATION || eq isa IR.IF_EQUATION) &&
-    return IndexReduction.inlineEquation(eq, functions; noEvents = true)
+    return IndexReduction.inlineEquation(eq, functions; noEvents = true, differentiated = true)
   eq isa IR.FOR_EQUATION &&
     return IR.FOR_EQUATION(eq.iterator, IR.Equation[inlinedEquation(e, functions) for e in eq.body], eq.source, eq.attributes)
   return eq

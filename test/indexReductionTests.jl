@@ -283,6 +283,16 @@ end
     @test !_IRM.anyExp(e -> e isa _IRM.CALL && !e.attributes.builtin, inlinedRhs("FunctionConstraint"))
     local kept = inlinedRhs("InlinedRecordDerivative")
     @test kept isa _IRM.CALL && kept.name === Symbol("IndexReduction.wrapped")
+    #= after index reduction no derivative is taken of it any more (`differentiated`, Passes.inlineAfterIndexReduction!):
+       it inlines too, the record's call the one call left (MSL IF97's rho_ph and T_ph of one point each computed
+       waterBaseProp_ph again: BatchPlant_StandardWater's five loops 16 of them in their residuals, 7 inlined) =#
+    local reduced = let m = _irUnreduced("InlinedRecordDerivative")
+      _IRd.inlineCalls(_irEquationOf(m.continuous[1].equations, :x2).rhs,
+                       Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in m.functions); differentiated = true)
+    end
+    local userCalls::Vector{Symbol} = Symbol[]
+    _IRM.anyExp(e -> (e isa _IRM.CALL && !e.attributes.builtin && push!(userCalls, e.name); false), reduced)
+    @test unique(userCalls) == [Symbol("IndexReduction.auxOf")]
     #= solving for derivative unknowns: a derivative function is linear in its derivative inputs, so its partial by
        one is the call with that input's derivative (`derivativeFunctionCall`; R134a's rho_ph_der by der(p)) =#
     local fs = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in _irUnreduced("InlinedRecordDerivative").functions)
