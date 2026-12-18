@@ -98,7 +98,7 @@ import ...SimCode.Domains: DomainSystem, InstanceTable, EqClass, EvFn, Gen, IR, 
 
 const SII = ModelingToolkit.SymbolicIndexingInterface
 import ..CodeGeneration: NonlinearSolve, ADTypes, DiffEqBase, SciMLBase, OrdinaryDiffEq, LinearSolve, SciMLLogging,
-  LAST_RHS_ERROR, _resetRHSError!
+  LAST_RHS_ERROR, _resetRHSError!, DataStructures
 
 "Where crossing functions are written (`CrossingOut`): nowhere, a view of the callback's output, or a vector."
 const CrossingTarget = Union{Nothing, SubArray{Float64, 1, Vector{Float64}, Tuple{UnitRange{Int}}, true}, Vector{Float64}}
@@ -128,6 +128,7 @@ include("arraySharedCalls.jl")
 include("arrayStatementOrder.jl")
 include("arraySubexpressions.jl")
 include("arrayAliasCopies.jl")
+include("arraySpecializedCalls.jl")
 
 """
 The array model's ODE `prob` (mass matrix I: its algebraic loops are solved in the right-hand side) as the problem
@@ -181,12 +182,30 @@ function _stepKwargs(kwargs::Base.Pairs, tspan::Tuple{Real, Real}, nRelations::I
 end
 
 """
-    RootLogEntry
+    RootLog()
 
-The algebraic loops' roots at a time of a run (`ArrayRuntimeState.rootLog`): the time, each loop family's guesses
-(`ArrayModelParameters.loops`) and each large block's (`BlockSolver.y`) as the last solve left them.
+The algebraic loops' roots at the times of a run (`ArrayRuntimeState.rootLog`), flat: entry `k` at `times[k]`, its
+values from `data[starts[k]]` on, each loop family's guesses (`ArrayModelParameters.loops`, by column) and then each
+large block's (`BlockSolver.y`) as the last solve left them. An entry equal to the one before it is not logged
+(`_logRoots!`): a read at its time takes that one, the same roots.
 """
-const RootLogEntry = Tuple{Float64, Vector{Matrix{Float64}}, Vector{Vector{Float64}}}
+struct RootLog
+  times::Vector{Float64}
+  starts::Vector{Int}
+  data::Vector{Float64}
+end
+RootLog() = RootLog(Float64[], Int[], Float64[])
+Base.length(log::RootLog) = length(log.times)
+Base.isempty(log::RootLog) = isempty(log.times)
+
+"The first `n` entries of `log` kept (a solve restarted from its start, `_restoreStart!`)."
+function _truncateRootLog!(log::RootLog, n::Int)::Nothing
+  n >= length(log) && return nothing
+  resize!(log.data, log.starts[n + 1] - 1)
+  resize!(log.times, n)
+  resize!(log.starts, n)
+  return nothing
+end
 
 """
 A parameter rule of an array model (`PARAMETER_RULES`, in dependency order): the parameter, the parameters its
@@ -269,7 +288,7 @@ mutable struct ArrayRuntimeState
   strings::Vector{String}
   leftLimit::Tuple{Float64, Vector{Float64}}
   atStart::Union{Nothing, ArrayStartState}
-  rootLog::Vector{RootLogEntry}
+  rootLog::RootLog
   forced::Bool   #= the buffered relations hold a combination being tried (`_searchRelations!`) =#
   delays::DelayState   #= the histories of the delay() calls' arguments, one per instance (`delayedValue`, delays.jl) =#
   terminal::Bool   #= the terminal event, after the solve: terminal() is true (`_terminalEvent!`) =#
@@ -287,12 +306,14 @@ mutable struct ArrayRuntimeState
   whenFired::Vector{Bool}
   deferred::Bool
   quiet::Bool
+  #= `relationsChanged`'s copies of rel, wcond, evv and d, restored after its evaluation (reused at every step) =#
+  afterStep::Tuple{Vector{Bool}, Vector{Bool}, Vector{Float64}, Vector{Float64}}
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
-                    nothing, RootLogEntry[], false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
-                    fill(false, nWhens), false, false)
+                    nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
+                    fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]))
 
 """
     InitialPass(on, x, r)
@@ -333,6 +354,13 @@ perturbed point, the step, a kept iterate (the converged one while it is refined
 LU factors (`_luFactor!`) and their pivots. One per family in the parameters for solves on Float64
 (`ArrayModelParameters.loopWork`), so that a right-hand side allocates none; a solve on another number type (a
 solver's dual numbers) makes its own.
+
+    LoopWork{T}(k, members, keep)
+
+With the kept factors of a linear family's members (`keep`; `loopFamilySolve!`): per member the LU factors of its
+matrix and their pivots (`keptF`, `keptPivots`), whether it has them (`kept`: 1, or 2 after one solve in which they
+did not give the solution; 0 none; -1 after that solve until its Jacobian is kept; -2 after a second one: a matrix
+that moves with the states, not tried again at this discrete state), the discrete state they are for (`held`, as a block's: `_holdDiscretes!`), and the Jacobians computed (`jacobians`).
 """
 struct LoopWork{T}
   x::Vector{T}
@@ -343,10 +371,26 @@ struct LoopWork{T}
   J::Matrix{T}
   F::Matrix{T}
   pivots::Vector{Int}
+  keep::Bool
+  keptF::Vector{Matrix{T}}
+  keptPivots::Vector{Vector{Int}}
+  kept::Vector{Int8}
+  held::Vector{Float64}
+  jacobians::Base.RefValue{Int}
 end
 
-LoopWork{T}(k::Int) where {T} = LoopWork{T}(zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k, k),
-                                             zeros(T, k, k), zeros(Int, k))
+LoopWork{T}(k::Int) where {T} = LoopWork{T}(k, 0, false)
+
+"The most entries of kept factors of one loop family (`LoopWork`): k * k * members; a larger family keeps none."
+const KEPT_FACTOR_ENTRIES = 4_000_000
+
+function LoopWork{T}(k::Int, members::Int, keep::Bool) where {T}
+  keep = keep && members > 0 && k * k * members <= KEPT_FACTOR_ENTRIES
+  return LoopWork{T}(zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k, k), zeros(T, k, k),
+                     zeros(Int, k), keep, Matrix{T}[zeros(T, k, k) for _ in 1:(keep ? members : 0)],
+                     Vector{Int}[zeros(Int, k) for _ in 1:(keep ? members : 0)], zeros(Int8, keep ? members : 0),
+                     Float64[], Base.RefValue{Int}(0))
+end
 
 """
     _luFactor!(F, pivots) -> Bool
@@ -697,6 +741,12 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
   #= in Newton's iterations the relations hold their values: no crossing written, none changed =#
   local zHeld::CrossingOut = relations ? NO_CROSSINGS : z
   local modeHeld::Bool = relations ? false : mode
+  #= a linear family's kept factors are for the discrete state they were made at (`_sameDiscretes`): none at another =#
+  local keeps::Bool = linear && w.keep && !p.pass.on
+  if keeps && !_sameDiscretes(w.held, p)
+    fill!(w.kept, Int8(0))
+    _holdDiscretes!(w.held, p)
+  end
   @inbounds for m::Int in members
     if p.pass.on && initial[m] >= 0
       local b::Int = initial[m]
@@ -720,7 +770,45 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
       end
       _setLoopUnknowns!(du, a, x, ids, m, nS)
       residual!(f, r, du, a, u, p, t, zHeld, modeHeld, fire, m)
+      #= the member's kept factors first: a step with them, and the step at the residuals there. Within 1e-8 the
+         matrix has not moved (a circuit's constant resistances: MSL Spice3BenchmarkFourBitBinaryAdder, 36 loops of
+         7 unknowns, 9 residuals and an LU in every right-hand side for a matrix that never changes, 14 us of its
+         85); else the Jacobian as below, and after two such solves at one discrete state the member's matrix moves
+         with the states: its factors are not tried again =#
+      if keeps && w.kept[m] > 0 && all(isfinite, r)
+        copyto!(xs, r)
+        _luSolve!(dx, w.keptF[m], w.keptPivots[m], r)
+        for j::Int in 1:k
+          x[j] -= dx[j]
+        end
+        _setLoopUnknowns!(du, a, x, ids, m, nS)
+        residual!(f, r, du, a, u, p, t, zHeld, modeHeld, fire, m)
+        local again::T = zero(T)
+        if all(isfinite, r)
+          _luSolve!(dx, w.keptF[m], w.keptPivots[m], r)
+          for j::Int in 1:k
+            again = max(again, abs(dx[j]) / (nominal[j, m] + abs(x[j] - dx[j])))
+          end
+        else
+          again = convert(T, Inf)
+        end
+        if again <= 1.0e-8
+          for j::Int in 1:k
+            x[j] -= dx[j]
+          end
+          converged = all(isfinite, x)
+        end
+        if !converged
+          #= back at the guess with its residuals; this member's factors did not give the solution =#
+          for j::Int in 1:k
+            x[j] = G[j, m]
+          end
+          copyto!(r, xs)
+          w.kept[m] = w.kept[m] == 1 ? Int8(-1) : Int8(-2)
+        end
+      end
       for j::Int in 1:k
+        converged && break
         local xj::T = x[j]
         local h::T = max(convert(T, nominal[j, m]), abs(xj))
         x[j] = xj + h
@@ -731,7 +819,8 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
         end
         x[j] = xj
       end
-      if all(isfinite, r) && all(isfinite, J) && _luFactor!(copyto!(F, J), w.pivots)
+      if !converged && all(isfinite, r) && all(isfinite, J) && _luFactor!(copyto!(F, J), w.pivots)
+        w.jacobians[] += 1
         _luSolve!(dx, F, w.pivots, r)
         for j::Int in 1:k
           x[j] -= dx[j]
@@ -745,6 +834,13 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
           refined = max(refined, abs(dx[j]) / (nominal[j, m] + abs(x[j])))
         end
         converged = all(isfinite, x) && refined <= 1.0e-8
+        #= kept for the next solve: the first factors (1), and once more where those missed (-1 to 2); after a
+           second miss (-2) the matrix moves with the states =#
+        if keeps && converged && (w.kept[m] == 0 || w.kept[m] == -1)
+          w.kept[m] = w.kept[m] == 0 ? Int8(1) : Int8(2)
+          copyto!(w.keptF[m], F)
+          copyto!(w.keptPivots[m], w.pivots)
+        end
       end
     end
     #= from the last solution; where that does not converge, again with the step damped (halved until the residuals
@@ -873,6 +969,31 @@ _discreteState(p::ArrayModelParameters)::Tuple{Vector{Float64}, Vector{Float64},
   (copy(p.d), copy(p.dpre), copy(p.rel), copy(p.evv))
 
 """
+    _keepDiscreteState!(s, p) -> typeof(s)
+
+The discrete state of `p` (`_discreteState`) into the vectors of `s` where they have its lengths, `s` returned; a new
+one otherwise (before the first step). The asserts' check takes it after every accepted step (`_assertStep`): four new
+vectors a step were 98.8 kB of MSL Rectifier12pulseFFT's 111.7 kB a step, 10.8 kB of EngineV6's 14.4 kB.
+"""
+function _keepDiscreteState!(s::Tuple{Vector{Float64}, Vector{Float64}, Vector{Bool}, Vector{Float64}},
+                             p::ArrayModelParameters)::Tuple{Vector{Float64}, Vector{Float64}, Vector{Bool}, Vector{Float64}}
+  (length(s[1]) == length(p.d) && length(s[2]) == length(p.dpre) && length(s[3]) == length(p.rel) &&
+   length(s[4]) == length(p.evv)) || return _discreteState(p)
+  copyto!(s[1], p.d); copyto!(s[2], p.dpre); copyto!(s[3], p.rel); copyto!(s[4], p.evv)
+  return s
+end
+
+"""
+    _assertDerivatives(u, p) -> AbstractVector
+
+The buffer the asserts' check evaluates the state derivatives into at the state `u` (`checkAsserts`,
+`assertCrossings!`): the event code's on Float64 states (`ArrayModelParameters.edu`, `_eventBuffers`: the check runs
+between the event code's functions, none of them holds values in it then), a new one of u's number type otherwise.
+"""
+_assertDerivatives(::Vector{Float64}, p::ArrayModelParameters)::Vector{Float64} = p.edu
+_assertDerivatives(u::AbstractVector, ::ArrayModelParameters)::AbstractVector = similar(u)
+
+"""
     _holdDiscretes!(s, p)
 
 What the residuals of the loop of `s` read besides its unknowns, the states, time and the parameters, kept in
@@ -881,8 +1002,10 @@ active, whether it initializes and homotopy()'s λ. They change only at events a
 them the matrix of a linear loop (its relations, an `if` on a discrete value): its kept factors are for it while they
 are the same (`_sameDiscretes`).
 """
-function _holdDiscretes!(s::BlockSolver, p::ArrayModelParameters)::Nothing
-  local h::Vector{Float64} = s.held
+_holdDiscretes!(s::BlockSolver, p::ArrayModelParameters)::Nothing = _holdDiscretes!(s.held, p)
+
+"`_holdDiscretes!` into the vector `h` (a block's, a loop family's `LoopWork.held`)."
+function _holdDiscretes!(h::Vector{Float64}, p::ArrayModelParameters)::Nothing
   empty!(h)
   append!(h, p.d); append!(h, p.dpre); append!(h, p.rel); append!(h, p.evv)
   append!(h, p.sampleActive); append!(h, p.initPhase); append!(h, p.homotopy)
@@ -890,8 +1013,10 @@ function _holdDiscretes!(s::BlockSolver, p::ArrayModelParameters)::Nothing
 end
 
 "Whether the values `_holdDiscretes!` kept in `s` are those of `p` now (`isequal`): its kept factors are for them."
-function _sameDiscretes(s::BlockSolver, p::ArrayModelParameters)::Bool
-  local h::Vector{Float64} = s.held
+_sameDiscretes(s::BlockSolver, p::ArrayModelParameters)::Bool = _sameDiscretes(s.held, p)
+
+"`_sameDiscretes` of the vector `h` (`_holdDiscretes!`)."
+function _sameDiscretes(h::Vector{Float64}, p::ArrayModelParameters)::Bool
   length(h) == length(p.d) + length(p.dpre) + length(p.rel) + length(p.evv) + length(p.sampleActive) +
                length(p.initPhase) + length(p.homotopy) || return false
   local k::Int = 0
@@ -1032,9 +1157,28 @@ end
 The loops' roots of the run at time `t` logged (`ArrayRuntimeState.rootLog`): after the initialization and at each
 accepted step. Nothing for a model without algebraic loops.
 """
-function _logRoots!(p::ArrayModelParameters, t::Real)::Nothing
-  (isempty(p.loops) && isempty(p.blocks)) && return nothing
-  push!(p.state.rootLog, (Float64(t), map(copy, p.loops), Vector{Float64}[copy(b.y) for b in p.blocks]))
+_logRoots!(p::ArrayModelParameters, t::Real)::Nothing = _logRoots!(p.state.rootLog, p.loops, p.blocks, t)
+
+"`_logRoots!` onto `log` from the loop families' guesses `loops` and the blocks' (each `b.y` of `blocks`)."
+function _logRoots!(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real)::Nothing
+  (isempty(loops) && isempty(blocks)) && return nothing
+  local start::Int = length(log.data) + 1
+  for G in loops
+    append!(log.data, G)
+  end
+  for b in blocks
+    append!(log.data, b.y)
+  end
+  if !isempty(log)
+    local before::Int = log.starts[end]
+    if start - before == length(log.data) - start + 1 &&
+       view(log.data, before:(start - 1)) == view(log.data, start:length(log.data))
+      resize!(log.data, start - 1)
+      return nothing
+    end
+  end
+  push!(log.times, Float64(t))
+  push!(log.starts, start)
   return nothing
 end
 
@@ -1048,16 +1192,23 @@ guesses set to that entry's too; the current ones where nothing is logged. A rea
 from the run's last roots: at t = 0, after a run that ended on the other side of a quaternion's `Q * Q = 1`, on the
 other root.
 """
-function _rootsAt(p::ArrayModelParameters, t::Real, right::Bool)::Vector{Matrix{Float64}}
-  local log::Vector{RootLogEntry} = p.state.rootLog
-  isempty(log) && return map(copy, p.loops)
-  local at::Int = right ? searchsortedlast(log, (Float64(t),); by = first) :
-                          searchsortedfirst(log, (Float64(t),); by = first) - 1
-  local entry::RootLogEntry = log[clamp(at, 1, length(log))]
-  for (b, y) in zip(p.blocks, entry[3])
-    b.y .= y
+_rootsAt(p::ArrayModelParameters, t::Real, right::Bool)::Vector{Matrix{Float64}} = _rootsAt(p.state.rootLog, p.loops, p.blocks, t, right)
+
+"`_rootsAt` from `log`, of the loop families' guesses `loops` (their shapes), the blocks' (`b.y` of `blocks`) set."
+function _rootsAt(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real, right::Bool)::Vector{Matrix{Float64}}
+  isempty(log) && return map(copy, loops)
+  local at::Int = right ? searchsortedlast(log.times, Float64(t)) : searchsortedfirst(log.times, Float64(t)) - 1
+  local o::Int = log.starts[clamp(at, 1, length(log))]
+  local out::Vector{Matrix{Float64}} = Vector{Matrix{Float64}}(undef, length(loops))
+  for (k, G) in enumerate(loops)
+    out[k] = copyto!(similar(G), 1, log.data, o, length(G))
+    o += length(G)
   end
-  return map(copy, entry[2])
+  for b in blocks
+    copyto!(b.y, 1, log.data, o, length(b.y))
+    o += length(b.y)
+  end
+  return out
 end
 
 """
@@ -1100,7 +1251,7 @@ function _restoreStart!(p::ArrayModelParameters)::Nothing
   for (b, y) in zip(p.blocks, s.blocks)
     b.y .= y
   end
-  resize!(p.state.rootLog, s.nRootLog)
+  _truncateRootLog!(p.state.rootLog, s.nRootLog)
   fill!(p.sampleActive, false)
   p.state.terminal = false
   p.state.pending = (NaN, Float64[]); p.state.leftLimit = (NaN, Float64[]); p.state.terminated = nothing
@@ -1140,6 +1291,16 @@ time the final ones; `right` takes the values after an event instant (the second
 """
 _dlogIndex(times, t, tend, right::Bool = false) =
   (right || t >= tend || t <= times[1]) ? max(1, searchsortedlast(times, t)) : max(1, searchsortedfirst(times, t) - 1)
+
+"""
+`_dlogIndex` of the log itself (not empty), searched by its entries' times: a read per point without the log's times
+collected for it (O(log E), not O(E)).
+"""
+function _dlogIndex(log::Vector{Tuple{Float64, Vector{Float64}}}, t::Real, tend::Float64, right::Bool = false)::Int
+  local key::Tuple{Float64} = (Float64(t),)
+  return (right || t >= tend || t <= first(log[1])) ? max(1, searchsortedlast(log, key; by = first)) :
+                                                      max(1, searchsortedfirst(log, key; by = first) - 1)
+end
 
 const _OMBACKEND = parentmodule(parentmodule(@__MODULE__))
 
@@ -1188,10 +1349,214 @@ with 1e-10 (724 steps); IMC_DOL's currents before its switch closes. omc's DASSL
 const DEFAULT_ABSTOL = 1.0e-10
 
 """
-    ColoredJacobian(rhs, pattern)
+The dependence of an expression of the array code for `_constantJacobian`, ordered: on parameters, slots, held
+discrete values and relations only (`_JC_CONST`), on time as well (`_JC_TIME`), affine in the continuous unknowns
+(states, their derivatives, algebraic variables) with coefficients of the first kind (`_JC_AFFINE`), any other
+(`_JC_OTHER`).
+"""
+const _JC_CONST = 0
+const _JC_TIME = 1
+const _JC_AFFINE = 2
+const _JC_OTHER = 3
 
-The Jacobian of an array model's right-hand side `rhs` by central differences in the sparsity `pattern`: the columns
+"""
+    _jcKind(g, x) -> Int
+
+The dependence of `x` (`_JC_CONST` ... `_JC_OTHER`). A relation and an event-generating function hold their values
+between events (the right-hand side runs with `mode` false), as do pre() and the discrete variables (a relation
+under noEvent is an operation, `Op(:<)`, not a `Rel`); a subscript that is not constant, an impure call and an
+external object are of the last kind. Through +, -, negation, noEvent and homotopy the largest of the arguments'; a
+product affine where one factor is and the others are constant; a quotient where the numerator is and the denominator
+constant; an if-expression of a constant condition the larger of its branches'; any other operation the largest of
+its arguments' where that is at most time, else the last kind.
+"""
+function _jcKind(g::Gen, x::IR, held::Set{String})::Int
+  (x isa Lit || x isa Slot || x isa Rel || x isa EvFn) && return _JC_CONST
+  #= pre(a[k]) with a subscript of the unknowns reads another element as they change =#
+  x isa Pre && return any(s::IR -> _jcKind(g, s, held) != _JC_CONST, x.ref.subs) ? _JC_OTHER : _JC_CONST
+  x isa TimeIR && return _JC_TIME
+  if x isa Ref
+    any(s::IR -> _jcKind(g, s, held) != _JC_CONST, x.subs) && return _JC_OTHER
+    local kind::Symbol = g.vars[x.name].kind
+    return (kind == :param || kind == :discrete || (kind == :alg && x.name in held)) ? _JC_CONST : _JC_AFFINE
+  end
+  x isa Op || return _JC_OTHER
+  #= a delay's history changes at its own time events, which the key does not see =#
+  (x.op == :object || x.op == :delay) && return _JC_OTHER
+  (x.op == :fcall && String((x.args[1]::Lit).v) in g.impure) && return _JC_OTHER
+  local kinds::Vector{Int} = Int[_jcKind(g, a, held) for a in x.args]
+  local top::Int = maximum(kinds; init = _JC_CONST)
+  (top == _JC_CONST || top == _JC_OTHER) && return top
+  if x.op in (:+, :-, :neg, :noEvent, :homotopy)
+    return top
+  elseif x.op == :*
+    local affine::Int = count(==(_JC_AFFINE), kinds)
+    affine == 0 && return top
+    return (affine == 1 && count(==(_JC_TIME), kinds) == 0) ? _JC_AFFINE : _JC_OTHER
+  elseif x.op == :/
+    length(kinds) == 2 || return _JC_OTHER
+    kinds[2] == _JC_CONST && return kinds[1]
+    return (kinds[2] == _JC_TIME && kinds[1] != _JC_AFFINE) ? _JC_TIME : _JC_OTHER
+  elseif x.op == :if
+    length(kinds) == 3 || return _JC_OTHER
+    kinds[1] == _JC_CONST && return max(kinds[2], kinds[3])
+    return top <= _JC_TIME ? _JC_TIME : _JC_OTHER
+  end
+  return top <= _JC_TIME ? top : _JC_OTHER
+end
+
+"""
+    _constantJacobian(g, el, needed) -> Bool
+
+Whether the Jacobian of the right-hand side in the states is constant between events: every equation the state
+derivatives need (`needed`) affine in the continuous unknowns with coefficients of parameters, slots and the values
+events hold (`_jcKind`), so that the derivatives are A u + b(t) with A fixed by those values (a linear circuit of
+ideal switches: MSL CauerLowPassSC). Not with an algorithm among them, a dynamic state set's switch (its states change
+at an event without a discrete value telling) or a structural change; not with the kill switch
+OMBACKEND_CONSTANT_JACOBIAN off. `ColoredJacobian` then keeps its differences while the values it reads stay
+(`_sameJacobianKey`).
+"""
+function _constantJacobian(g::Gen, el::InstanceTable, matchRow::Vector{Int}, needed::BitVector)::Bool
+  _OMBACKEND.envSwitch("OMBACKEND_CONSTANT_JACOBIAN") || return false
+  isempty(g.structuralChanges) || return false
+  any(w::WhenClass -> any(e -> e[1] == :switch, w.body), g.whens) && return false
+  local trace::Bool = _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE")
+  #= first with every algebraic variable counted as held: a row of another kind then rejects the model before the
+     fixed point of `_heldAlgebraics` runs (a large nonlinear model) =#
+  local allAlg::Set{String} = Set{String}(name for (name, info) in g.vars if info.kind == :alg)
+  local checked::Dict{Int, Bool} = Dict{Int, Bool}()
+  for r::Int in eachindex(needed)
+    needed[r] || continue
+    local ci::Int = el.class[r]
+    ci <= 0 && (trace && println("[arraycode] Jacobian not constant: an algorithm"); return false)
+    local ok::Bool = get!(checked, ci) do
+      local c::EqClass = g.classes[ci]
+      max(_jcKind(g, c.lhs, allAlg), _jcKind(g, c.rhs, allAlg)) <= _JC_AFFINE
+    end
+    ok || (trace && println("[arraycode] Jacobian not constant: ", g.classes[ci].text); return false)
+  end
+  local held::Set{String} = _heldAlgebraics(g, el, matchRow)
+  empty!(checked)
+  for r::Int in eachindex(needed)
+    needed[r] || continue
+    local ci::Int = el.class[r]
+    if ci <= 0
+      trace && println("[arraycode] Jacobian not constant: an algorithm")
+      return false
+    end
+    local ok::Bool = get!(checked, ci) do
+      local c::EqClass = g.classes[ci]
+      max(_jcKind(g, c.lhs, held), _jcKind(g, c.rhs, held)) <= _JC_AFFINE
+    end
+    if !ok
+      trace && println("[arraycode] Jacobian not constant: ", g.classes[ci].text)
+      return false
+    end
+  end
+  return true
+end
+
+"""
+    _heldAlgebraics(g, el, matchRow) -> Set{String}
+
+The algebraic variables whose every element is given by an equation `v = e` (or `e = v`) whose `e` is constant
+between events (`_jcKind` `_JC_CONST`, these variables counted as constant): an if-expression's lifted value
+(`ifEq_tmp = if rel then Goff else 1`, MSL Analog's ideal switches), a coefficient of parameters. To a fixed point:
+one such variable can define the next.
+"""
+function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int})::Set{String}
+  local nS::Int = g.nStates
+  #= the algebraic unknowns' variable names, by their number after the states =#
+  local nameOf::Vector{String} = fill("", g.nAlg)
+  for (name::String, info::VarInfo) in g.vars
+    info.kind == :alg || continue
+    for k::Int in (info.offset + 1):(info.offset + prod(info.dims; init = 1))
+      1 <= k <= g.nAlg && (nameOf[k] = name)
+    end
+  end
+  local held::Set{String} = Set{String}()
+  while true
+    local defining::Dict{String, Bool} = Dict{String, Bool}()
+    for r::Int in eachindex(matchRow)
+      local u::Int = matchRow[r] - nS
+      (1 <= u <= g.nAlg) || continue
+      local v::String = nameOf[u]
+      (isempty(v) || v in held || get(defining, v, true) == false) && continue
+      local ci::Int = el.class[r]
+      local ok::Bool = false
+      if ci > 0
+        local c::EqClass = g.classes[ci]
+        ok = (c.lhs isa Ref && (c.lhs::Ref).name == v && !(c.lhs::Ref).der && _jcKind(g, c.rhs, held) == _JC_CONST &&
+              all(s::IR -> _jcKind(g, s, held) == _JC_CONST, (c.lhs::Ref).subs)) ||
+             (c.rhs isa Ref && (c.rhs::Ref).name == v && !(c.rhs::Ref).der && _jcKind(g, c.lhs, held) == _JC_CONST &&
+              all(s::IR -> _jcKind(g, s, held) == _JC_CONST, (c.rhs::Ref).subs))
+      end
+      defining[v] = ok
+    end
+    local added::Bool = false
+    for (v::String, ok::Bool) in defining
+      ok && (push!(held, v); added = true)
+    end
+    added || return held
+  end
+end
+
+"""
+    _sameJacobianKey(key, p) -> Bool
+
+Whether the values of `p` a constant Jacobian (`_constantJacobian`) is fixed by are those `key` holds
+(`_jacobianKey!`): the discrete values and their pre() values, the event-generating functions' values (a coefficient
+`floor(time)`: at its event the states can be as they were), the relations, the samples, the initialization's phase
+and homotopy parameter, the parameters, and the states' and algebraic variables' pre() values, one after the other.
+"""
+function _sameJacobianKey(key::Vector{Float64}, p::ArrayModelParameters)::Bool
+  local k::Int = 0
+  for part in (p.d, p.dpre, p.evv, p.homotopy, p.values, p.upre, p.aleft)
+    k = _samePart(key, k, part)
+    k < 0 && return false
+  end
+  for part in (p.rel, p.sampleActive, p.initPhase)
+    k = _samePart(key, k, part)
+    k < 0 && return false
+  end
+  return k == length(key)
+end
+
+"The position in `key` after `part` where it holds `part`'s values from `k + 1` on; -1 where it does not (`_sameJacobianKey`)."
+function _samePart(key::Vector{Float64}, k::Int, part::AbstractVector)::Int
+  k + length(part) <= length(key) || return -1
+  for v in part
+    k += 1
+    #= isequal: a NaN kept is the same value =#
+    isequal(key[k], Float64(v)) || return -1
+  end
+  return k
+end
+
+"`key` holding the values a constant Jacobian is fixed by (`_sameJacobianKey`)."
+function _jacobianKey!(key::Vector{Float64}, p::ArrayModelParameters)::Nothing
+  empty!(key)
+  for part in (p.d, p.dpre, p.evv, p.homotopy, p.values, p.upre, p.aleft)
+    append!(key, part)
+  end
+  for part in (p.rel, p.sampleActive, p.initPhase)
+    for v in part
+      push!(key, Float64(v))
+    end
+  end
+  return nothing
+end
+
+"""
+    ColoredJacobian(rhs, pattern, constant = false, forward = false)
+
+The Jacobian of an array model's right-hand side `rhs` by central differences (`_coloredDifferences!`), or with
+`forward` by forward ones (`_forwardDifferences!`, half the right-hand sides; for a solver that uses the Jacobian in
+its Newton iteration only, `newtonJacobian`), in the sparsity `pattern`: the columns
 that share no row perturbed together (`columnGroups`), each state by its own step, `JACOBIAN_STEP * max(|u[j]|, 1)`.
+`constant` (`_constantJacobian`): a Jacobian that does not change between events, kept with the values it is fixed
+by and given again while they stay (`_sameJacobianKey`), as long as all its entries are finite: MSL CauerLowPassSC, 12
+column groups (24 right-hand sides, 66 us of the step's 100), 7.98 s to 3.55 s, its states within 1.6e-12.
 Left to the solver, a sparse prototype takes one step for every state, from
 the norm of the whole state vector (DifferentiationInterface's pushforward): beside a pressure of 1e5 Pa a mass
 fraction of 0.01 was moved by 0.61, and the medium's `log` of a negative fraction rejected every first step (MSL
@@ -1206,16 +1571,87 @@ struct ColoredJacobian{F} <: Function
   above::Vector{Float64}
   below::Vector{Float64}
   base::Vector{Float64}
+  constant::Bool
+  forward::Bool
+  #= a constant Jacobian's entries (`kept`), and the values they are fixed by (`_jacobianKey!`) =#
+  kept::Base.RefValue{Bool}
+  entries::Vector{Float64}
+  key::Vector{Float64}
 end
 
-function ColoredJacobian(rhs::F, pattern::_SPARSE.SparseMatrixCSC{Float64, Int}) where {F}
+function ColoredJacobian(rhs::F, pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, constant::Bool = false,
+                         forward::Bool = false) where {F}
   local n::Int = size(pattern, 2)
-  return ColoredJacobian{F}(rhs, columnGroups(pattern), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n))
+  return ColoredJacobian{F}(rhs, columnGroups(pattern), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), constant, forward,
+                            Base.RefValue{Bool}(false), Float64[], Float64[])
 end
 
 function (c::ColoredJacobian)(J::_SPARSE.SparseMatrixCSC{Float64, Int}, u::AbstractVector{Float64}, p, t)::Nothing
   local rows::Vector{Int} = _SPARSE.rowvals(J)
   local values::Vector{Float64} = _SPARSE.nonzeros(J)
+  if c.constant && c.kept[] && length(c.entries) == length(values) && _sameJacobianKey(c.key, p)
+    copyto!(values, c.entries)
+    return nothing
+  end
+  (c.forward && _forwardDifferences!(c, J, rows, values, u, p, t)) || _coloredDifferences!(c, J, rows, values, u, p, t)
+  if c.constant
+    c.kept[] = all(isfinite, values)
+    if c.kept[]
+      resize!(c.entries, length(values))
+      copyto!(c.entries, values)
+      _jacobianKey!(c.key, p)
+    end
+  end
+  return nothing
+end
+
+"""
+    _forwardDifferences!(c, J, rows, values, u, p, t) -> Bool
+
+The forward differences of `ColoredJacobian` `c` into `values`, the entries of `J` (`rows` their rows): the right-hand
+side at `u` once, then once per column group, one more than half the central differences' (`_coloredDifferences!`).
+Their truncation error is of the step's size (`JACOBIAN_STEP`): a Newton iteration converges with it, a Rosenbrock
+method's stages do not keep their order (`newtonJacobian`). MSL Spice3BenchmarkFourBitBinaryAdder (FBDF, 88 groups):
+the Jacobians 17.2 s to 7.7 s, the simulation 47.5 s to 40.9 s, its states within 8.9e-5 V of omc's (1.2e-4 V
+central). A group whose right-hand side fails above `u` takes the difference below it. False, `values` not written, where the right-hand side
+fails at `u` itself: then the central differences.
+"""
+function _forwardDifferences!(c::ColoredJacobian, J::_SPARSE.SparseMatrixCSC{Float64, Int}, rows::Vector{Int},
+                              values::Vector{Float64}, u::AbstractVector{Float64}, p, t)::Bool
+  local (steps::Vector{Float64}, point::Vector{Float64}) = (c.steps, c.point)
+  local (above::Vector{Float64}, base::Vector{Float64}) = (c.above, c.base)
+  copyto!(point, u)
+  c.rhs(base, point, p, t)
+  all(isfinite, base) || return false
+  for group::Vector{Int} in c.groups
+    for j::Int in group
+      steps[j] = JACOBIAN_STEP * max(abs(u[j]), 1.0)
+      point[j] = u[j] + steps[j]
+    end
+    c.rhs(above, point, p, t)
+    local sign::Float64 = 1.0
+    if !all(isfinite, above)
+      for j::Int in group
+        point[j] = u[j] - steps[j]
+      end
+      c.rhs(above, point, p, t)
+      sign = -1.0
+    end
+    for j::Int in group
+      point[j] = u[j]
+    end
+    for j::Int in group
+      for k::Int in _SPARSE.nzrange(J, j)
+        values[k] = sign * (above[rows[k]] - base[rows[k]]) / steps[j]
+      end
+    end
+  end
+  return true
+end
+
+"The central differences of `ColoredJacobian` `c` into `values`, the entries of `J` (`rows` their rows)."
+function _coloredDifferences!(c::ColoredJacobian, J::_SPARSE.SparseMatrixCSC{Float64, Int}, rows::Vector{Int},
+                              values::Vector{Float64}, u::AbstractVector{Float64}, p, t)::Nothing
   local (steps::Vector{Float64}, point::Vector{Float64}) = (c.steps, c.point)
   local (above::Vector{Float64}, below::Vector{Float64}) = (c.above, c.below)
   local based::Bool = false
@@ -1473,10 +1909,7 @@ function SII.observed(sys::ArraySystem, x)
   end
   kind == :param && return (_, p, _) -> p.values[i]
   i in _equationDiscretes(model) && return (u, p, t) -> (Base.@invokelatest model.pointValues(u, p, t))[2][i]
-  return (_, p, t) -> begin
-    local times = first.(p.dlog)
-    isempty(times) ? NaN : p.dlog[_dlogIndex(times, t, p.tend[1])][2][i]
-  end
+  return (_, p, t) -> isempty(p.dlog) ? NaN : p.dlog[_dlogIndex(p.dlog, t, p.tend[1])][2][i]
 end
 SII.observed(sys::ArraySystem, x::ArrayVar) = invoke(SII.observed, Tuple{ArraySystem, Any}, sys, x)
 SII.all_variable_symbols(sys::ArraySystem) =
@@ -1713,7 +2146,7 @@ compiled at LLVM level 0, where inference is most of their compile.
 const COLD_CHUNK_NODES = Base.RefValue(5_000)
 
 "The number of expression nodes of `x`."
-_nodeCount(x)::Int = x isa Expr ? 1 + sum(_nodeCount, x.args; init = 0) : 1
+_nodeCount(x)::Int = x isa Expr ? (x.head === :loopinfo ? 0 : 1 + sum(_nodeCount, x.args; init = 0)) : 1
 
 "Every symbol in `x`, into `out`."
 function _symbolsIn!(out::Set{Symbol}, @nospecialize(x::Any))::Set{Symbol}
@@ -1760,11 +2193,22 @@ _rollCode(x::Expr)::Expr = x.head === :let ? x.args[2] : x
 _isIndexArithmetic(x::Expr)::Bool = x.head === :call && length(x.args) >= 2 && x.args[1] in (:+, :-, :*)
 
 """
+Whether `x` is a call of a relation (`_rel`, `_timeRel`): its number (the call's fourth argument, the relation's slot in
+p.rel and in the crossing functions) varies in a run as a subscript's.
+"""
+_isRelationCall(x::Expr)::Bool = x.head === :call && length(x.args) == 8 && (x.args[1] === _rel || x.args[1] === _timeRel)
+
+"Whether `x` is a comparison of two operands (`i == 3`): an integer literal operand of it varies in a run as a subscript's."
+_isComparison(x::Expr)::Bool =
+  x.head === :call && length(x.args) == 3 && x.args[1] in (:(==), :(!=), :<, :<=, :>, :>=)
+
+"""
     _indexShape!(ints, x, inIndex) -> shape
 
 The shape of the code `x`: the integer literals of its subscripts (`a[2569]`, `P[1, 2]`, `a[13821 + (_col - 1)]`, the
-operands of their `+`, `-`, `*`) replaced by `:_INT` and pushed to `ints` in order, line numbers dropped. Other literals
-(an exponent, a function's argument) stay in the shape: their values decide the code's types or methods.
+operands of their `+`, `-`, `*`), the integer literal operands of its comparisons (`i == 3`: the element an
+assignment at a computed subscript selects) and of its relations' numbers (`_isRelationCall`) replaced by `:_INT` and pushed to `ints` in order, line numbers dropped.
+Other literals (an exponent, a function's argument) stay in the shape: their values decide the code's types or methods.
 """
 function _indexShape!(ints::Vector{Int}, @nospecialize(x::Any), inIndex::Bool)::Any
   inIndex && x isa Int && (push!(ints, x); return :_INT)
@@ -1776,6 +2220,11 @@ function _indexShape!(ints::Vector{Int}, @nospecialize(x::Any), inIndex::Bool)::
   elseif inIndex && _isIndexArithmetic(x)
     push!(args, x.args[1])
     for y in @view x.args[2:end]; push!(args, _indexShape!(ints, y, true)); end
+  elseif _isComparison(x)
+    push!(args, x.args[1])
+    for y in @view x.args[2:end]; push!(args, _indexShape!(ints, y, y isa Int)); end
+  elseif _isRelationCall(x)
+    for (j, y) in enumerate(x.args); push!(args, _indexShape!(ints, y, j == 5)); end
   else
     for y in x.args; y isa LineNumberNode || push!(args, _indexShape!(ints, y, false)); end
   end
@@ -1795,6 +2244,10 @@ function _withIndexInts(@nospecialize(x::Any), subs::Vector{Any}, at::Base.RefVa
                 Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]]...)
   elseif inIndex && _isIndexArithmetic(x)
     return Expr(x.head, x.args[1], Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]]...)
+  elseif _isComparison(x)
+    return Expr(x.head, x.args[1], Any[_withIndexInts(y, subs, at, y isa Int) for y in @view x.args[2:end]]...)
+  elseif _isRelationCall(x)
+    return Expr(x.head, Any[_withIndexInts(y, subs, at, j == 5) for (j, y) in enumerate(x.args)]...)
   end
   return Expr(x.head, Any[_withIndexInts(y, subs, at, false) for y in x.args]...)
 end
@@ -1901,7 +2354,7 @@ end
 const ROLL_PERIOD = 8
 
 """
-    _rollRuns(stmts; tables = true) -> stmts
+    _rollRuns(stmts; tables = true, regroup = true) -> stmts
 
 Runs of classes of one column (`_isOneColumn`) and of classes' column loops (`_isColumnLoop`) as loops, in their order.
 A run is a group of up to `ROLL_PERIOD` consecutive statements repeated at least twice, each repetition's code
@@ -1920,9 +2373,10 @@ one with the statements of a shape next to each other where their dependencies a
 code kept: grouping can part a run of a longer period into runs too short to roll. `equations!`, `invariants!` and
 `assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps (`RHS!`, `crossings!`, the torn
 blocks' `BLOCK_k!`) take `tables = false`: only runs whose literals are all affine, as there a table's reads cost more
-than the code saves; affine loops cost nothing there.
+than the code saves; affine loops cost nothing there. `regroup = false`: in the statements' order only (a when-branch's
+body, `_rollWhenBody`).
 """
-function _rollRuns(given::Vector{Any}; tables::Bool = true)::Vector{Any}
+function _rollRuns(given::Vector{Any}; tables::Bool = true, regroup::Bool = true)::Vector{Any}
   local stmts::Vector{Any} = Any[_foldIndices(s) for s in given]
   local n::Int = length(stmts)
   local ids::Vector{Int} = zeros(Int, n)
@@ -1935,19 +2389,166 @@ function _rollRuns(given::Vector{Any}; tables::Bool = true)::Vector{Any}
     nodes[i] = _nodeCount(stmts[i])
   end
   local plain::Vector{Any} = _rolled(stmts, ids, ints, nodes, tables)
+  regroup || return plain
   local order::Vector{Int} = _groupedOrder(stmts, ids)
   order == 1:n && return plain
   local grouped::Vector{Any} = _rolled(stmts[order], ids[order], ints[order], nodes[order], tables)
   return sum(_nodeCount, grouped; init = 0) < sum(_nodeCount, plain; init = 0) ? grouped : plain
 end
 
+"""
+    _branchCallMemos(g, body, entries, b, wi) -> IdDict(call => local)
+
+The calls of pure functions (`Op(:fcall)`, not in `g.impure`, no external object) that the assignments of branch `b` of
+when-equation `wi` make more than once (equal by their key, `irKey`), each call object with the local that holds its
+value from its first use on (`Op(:memo)`, `_withCallMemos`): where no entry of the branch assigns a variable the call
+reads, its value is the same at each use. A tuple assignment in an algorithm's when is one assignment per target and
+element (`Passes.tupleAssignElements`), each with the call: MSL RealFFT's `(info, abs, arg) := realFFT(buf, nf)`
+called `realFFT` (7 ms) 803 times at the terminal event, 11.5 s of Rectifier6pulseFFT's 13 s. None in a branch with a
+dynamic state set's switch (it writes the states). A call object's key is made once (a call shared by the elements'
+assignments: one key of its 4000-element argument, not 803).
+"""
+function _branchCallMemos(g::Gen, body::Vector{Tuple{Symbol, Ref, IR}}, entries::Vector{Int}, b::Int,
+                          wi::Int)::IdDict{Op, Symbol}
+  local memos::IdDict{Op, Symbol} = IdDict{Op, Symbol}()
+  local writes::Set{String} = Set{String}()
+  local keyOf::IdDict{Op, String} = IdDict{Op, String}()
+  local counts::Dict{String, Int} = Dict{String, Int}()
+  local calls::Dict{String, Op} = Dict{String, Op}()
+  for i::Int in entries
+    local (kind::Symbol, target::Ref, value::IR) = body[i]
+    kind == :switch && return memos
+    kind == :call || push!(writes, target.name)
+    (kind == :assign && !_callOfParameters(g, value)) || continue
+    for c::Op in _pureCalls!(Op[], g, value)
+      local k::String = get!(() -> SimCode.Domains.irKey(c), keyOf, c)
+      counts[k] = get(counts, k, 0) + 1
+      calls[k] = c
+    end
+  end
+  local localOf::Dict{String, Symbol} = Dict{String, Symbol}()
+  for k::String in sort!(collect(keys(counts)))
+    counts[k] >= 2 || continue
+    any(nm::String -> nm in writes, _irReadNames!(Set{String}(), calls[k])) && continue
+    localOf[k] = Symbol("_call", wi, "_", b, "_", length(localOf) + 1)
+  end
+  for (c::Op, k::String) in keyOf
+    haskey(localOf, k) && (memos[c] = localOf[k])
+  end
+  return memos
+end
+
+"""
+    _branchOfEntries(starts, n) -> branches
+
+For each of a when body's `n` entries, its branch: the last of `starts` (where each branch's body begins) at or before
+it, as `findlast(st -> st <= i, starts)`, 0 for none. One sweep over the starts in their order of position.
+"""
+function _branchOfEntries(starts::Vector{Int}, n::Int)::Vector{Int}
+  local out::Vector{Int} = zeros(Int, n)
+  local order::Vector{Int} = sortperm(starts)
+  local best::Int = 0
+  local k::Int = 1
+  for i::Int in 1:n
+    while k <= length(order) && starts[order[k]] <= i
+      best = max(best, order[k])
+      k += 1
+    end
+    out[i] = best
+  end
+  return out
+end
+
+"The calls of pure functions in `x` (`_branchCallMemos`), through its operations' arguments, into `out`."
+function _pureCalls!(out::Vector{Op}, g::Gen, x::IR)::Vector{Op}
+  x isa Op || return out
+  if x.op == :fcall && !(String((x.args[1]::Lit).v) in g.impure) && !_hasOp(x, :object)
+    push!(out, x)
+  end
+  foreach(a::IR -> _pureCalls!(out, g, a), x.args)
+  return out
+end
+
+"""
+`x` with the calls of `memos` (`_branchCallMemos`, the call objects of `x`) as `Op(:memo)` of their local, through its
+operations' arguments; an operation without one is `x` itself.
+"""
+function _withCallMemos(x::IR, memos::IdDict{Op, Symbol})::IR
+  (isempty(memos) || !(x isa Op)) && return x
+  if x.op == :fcall
+    local m::Union{Nothing, Symbol} = get(memos, x, nothing)
+    m === nothing || return Op(:memo, IR[Lit(m), x])
+  end
+  local args::Vector{IR} = IR[_withCallMemos(a, memos) for a in x.args]
+  return all(k::Int -> args[k] === x.args[k], eachindex(args)) ? x : Op(x.op, args)
+end
+
+"The names of the variables `x` reads, into `out`: not through pre() (a body's assignment leaves a pre() value)."
+function _irReadNames!(out::Set{String}, x::IR)::Set{String}
+  if x isa Ref
+    push!(out, x.name)
+    foreach(s::IR -> _irReadNames!(out, s), x.subs)
+  elseif x isa Pre
+    foreach(s::IR -> _irReadNames!(out, s), x.ref.subs)
+  elseif x isa Op
+    foreach(a::IR -> _irReadNames!(out, a), x.args)
+  elseif x isa Rel
+    _irReadNames!(out, x.lhs)
+    _irReadNames!(out, x.rhs)
+  elseif x isa EvFn
+    _irReadNames!(out, x.arg)
+  end
+  return out
+end
+
+"""
+    _joinedRanges(deps, condRanges) -> ranges
+
+The condition elements of the when classes `deps` (in increasing order; `condRanges[wj]`: class wj's first and last
+element in p.wnew) as ranges `(lo, hi, name)`, a class's range joined with the next one's where they adjoin. `name`: the
+class's number for one class (the hold's `_pend3`), the first and the last class's for several (`_pend3_9`).
+"""
+function _joinedRanges(deps::Vector{Int}, condRanges::Vector{Tuple{Int, Int}})::Vector{Tuple{Int, Int, String}}
+  local out::Vector{Tuple{Int, Int, String}} = Tuple{Int, Int, String}[]
+  local (first::Int, last::Int, lo::Int, hi::Int) = (0, 0, 0, 0)
+  for wj::Int in deps
+    local (l::Int, h::Int) = condRanges[wj]
+    if first != 0 && l == hi + 1
+      (last, hi) = (wj, h)
+      continue
+    end
+    first != 0 && push!(out, (lo, hi, first == last ? string(first) : string(first, "_", last)))
+    (first, last, lo, hi) = (wj, wj, l, h)
+  end
+  first != 0 && push!(out, (lo, hi, first == last ? string(first) : string(first, "_", last)))
+  return out
+end
+
+"Kill switch of `_rollWhenBody`: false leaves a when-branch's body one statement per element."
+const ROLL_WHEN_BODIES = Base.RefValue{Bool}(true)
+
+"""
+    _rollWhenBody(stmts) -> stmts
+
+The statements of a when-branch's body with their runs as loops (`_rollRuns`), in their order (a body's statements
+read what the ones before them assigned: not regrouped). An assignment to an element at a computed subscript
+(`buf[iTick] := u`, MSL's RealFFT: one statement per element of `buf`, each with its element's number compared) and
+an array a function returns assigned element by element are such runs.
+"""
+function _rollWhenBody(stmts::Vector{Any})::Vector{Any}
+  (length(stmts) < 4 || !ROLL_WHEN_BODIES[]) && return stmts
+  local rolled::Vector{Any} = _rollRuns(Any[Expr(:let, Expr(:block), s) for s in stmts]; regroup = false)
+  return Any[_isOneColumn(s) ? (s::Expr).args[2] : s for s in rolled]
+end
+
 "The statements `stmts` with their runs as loops (`_bestRun`, `_runLoop`): `_rollRuns` in the statements' order."
 function _rolled(stmts::Vector{Any}, ids::Vector{Int}, ints::Vector{Vector{Int}}, nodes::Vector{Int},
                  tables::Bool)::Vector{Any}
   local out::Vector{Any} = Any[]
+  local reps::Matrix{Int} = _runLengths(ids, ints, !tables)
   local i::Int = 1
   while i <= length(stmts)
-    local (p::Int, r::Int) = _bestRun(nodes, ids, ints, i, !tables)
+    local (p::Int, r::Int) = _bestRun(nodes, ids, ints, reps, i)
     if p == 0
       push!(out, stmts[i])
       i += 1
@@ -1960,18 +2561,18 @@ function _rolled(stmts::Vector{Any}, ids::Vector{Int}, ints::Vector{Vector{Int}}
 end
 
 """
-    _bestRun(nodes, ids, ints, i, affine) -> (period, repetitions)
+    _bestRun(nodes, ids, ints, reps, i) -> (period, repetitions)
 
 The run `_rollRuns` takes at statement `i`: of the periods up to `ROLL_PERIOD`, the one whose run covers the most
 statements (the shortest of equal ones), with at least two repetitions, a subscript literal, and a loop smaller than the
 statements by at least 64 nodes. `nodes`: the statements' sizes; `ids`: their shapes (`0`: not rollable, `_isRollable`); `ints`:
-their literals. `affine`: only as far as every literal is affine in the repetition. `(0, 0)`: no run.
+their literals; `reps`: the repetitions of each period from each statement (`_runLengths`). `(0, 0)`: no run.
 """
-function _bestRun(nodes::Vector{Int}, ids::Vector{Int}, ints::Vector{Vector{Int}}, i::Int, affine::Bool)::Tuple{Int, Int}
+function _bestRun(nodes::Vector{Int}, ids::Vector{Int}, ints::Vector{Vector{Int}}, reps::Matrix{Int}, i::Int)::Tuple{Int, Int}
   local best::Tuple{Int, Int} = (0, 0)
   ids[i] == 0 && return best
   for p::Int in 1:ROLL_PERIOD
-    local r::Int = _runLength(ids, ints, i, p, affine)
+    local r::Int = reps[p, i]
     (r >= 2 && p * r > best[1] * best[2]) || continue
     local size::Int = 0
     local literals::Int = 0
@@ -1986,32 +2587,41 @@ function _bestRun(nodes::Vector{Int}, ids::Vector{Int}, ints::Vector{Vector{Int}
 end
 
 """
-    _runLength(ids, ints, i, p, affine) -> repetitions
+    _runLengths(ids, ints, affine) -> reps
 
-How often the `p` statements from `i` repeat in a row: the same shapes (`ids`, all one column), with `affine` only as
-long as each of their literals stays affine in the repetition (`_affineAt`).
+`reps[p, i]`: how often the `p` statements from `i` repeat in a row: the same shapes (`ids`, all one column), with
+`affine` only as long as each of their literals stays affine in the repetition. In one pass from the end per period:
+`c` repetitions after the first need each statement `j` of the first `c` periods to have its shape again at `j + p`
+(`same`), and with `affine` each of the first `c - 1` periods' literals the same step to `j + p` as to `j + 2p`
+(`step`): a run of `same` from `i` of length `s` gives `1 + s ÷ p` repetitions, one of `step` of length `a` at most
+`2 + a ÷ p`.
 """
-function _runLength(ids::Vector{Int}, ints::Vector{Vector{Int}}, i::Int, p::Int, affine::Bool)::Int
-  local r::Int = 1
-  while i + (r + 1) * p - 1 <= length(ids)
-    local same::Bool = true
-    for k::Int in 0:(p - 1)
-      if ids[i + k] == 0 || ids[i + r * p + k] != ids[i + k] || (affine && r >= 2 && !_affineAt(ints, i + k, p, r))
-        same = false
-        break
-      end
+function _runLengths(ids::Vector{Int}, ints::Vector{Vector{Int}}, affine::Bool)::Matrix{Int}
+  local n::Int = length(ids)
+  local reps::Matrix{Int} = ones(Int, ROLL_PERIOD, n)
+  local same::Vector{Int} = zeros(Int, n + 1)
+  local step::Vector{Int} = zeros(Int, n + 1)
+  for p::Int in 1:ROLL_PERIOD
+    same[n + 1] = 0
+    step[n + 1] = 0
+    for j::Int in n:-1:1
+      same[j] = (ids[j] != 0 && j + p <= n && ids[j + p] == ids[j]) ? same[j + 1] + 1 : 0
+      affine || continue
+      step[j] = (j + 2 * p <= n && _sameStep(ints[j], ints[j + p], ints[j + 2 * p])) ? step[j + 1] + 1 : 0
     end
-    same || break
-    r += 1
+    for i::Int in 1:n
+      local r::Int = 1 + same[i] ÷ p
+      reps[p, i] = affine ? min(r, 2 + step[i] ÷ p) : r
+    end
   end
-  return r
+  return reps
 end
 
-"Whether the literals of statement `i + c * p` continue those of `i` and `i + p` affinely (`c >= 2`)."
-function _affineAt(ints::Vector{Vector{Int}}, i::Int, p::Int, c::Int)::Bool
-  local (first::Vector{Int}, second::Vector{Int}, at::Vector{Int}) = (ints[i], ints[i + p], ints[i + c * p])
-  for row::Int in eachindex(first)
-    at[row] == first[row] + (second[row] - first[row]) * c || return false
+"Whether the literals `c` continue `a` and `b` affinely: `c - b == b - a`, row by row."
+function _sameStep(a::Vector{Int}, b::Vector{Int}, c::Vector{Int})::Bool
+  length(a) == length(b) == length(c) || return false
+  for row::Int in eachindex(a)
+    c[row] - b[row] == b[row] - a[row] || return false
   end
   return true
 end
@@ -2569,6 +3179,8 @@ function jl(g::Gen, x::IR)
     x.op == :probed && return Expr(:block, args[2], args[1])
     #= a temporary's value (a tuple equation's call) =#
     x.op == :setlocal && return Expr(:(=), args...)
+    #= a when-branch's call made once, at its first use (`_branchCallMemos`) =#
+    x.op == :memo && return :($(args[1]) === nothing ? ($(args[1]) = $(args[2])) : $(args[1]))
     x.op == :assertcall && return :(($(args[1])) || $(_assertFailed)(p, $(args[3]), ($(args[3]), _col), t, $(args[2])))
     x.op == :terminate && return :(_terminate!(p, $(args[1])))
     #= OMJL's structural change k with its new value (`_structuralChange!`) =#
@@ -2735,7 +3347,7 @@ function _stmtCode(g::Gen, stmts::Vector{Stmt}, condBase::Int, nwhen::Int; inWhe
       local ex = nothing
       for i in length(st.branches):-1:1
         local blk = Expr(:block, _stmtCode(g, st.branches[i][2], condBase, nwhen; inWhen = true)..., :(_fired = true))
-        local cond = foldl((x, y) -> :($x || $y), [:($v && !p.wcond[$k]) for (v, k) in zip(cs[i], ks[i])])
+        local cond = _orAll(Any[:($v && !p.wcond[$k]) for (v, k) in zip(cs[i], ks[i])])
         ex = ex === nothing ? Expr(:if, cond, blk) : Expr(:elseif, cond, blk, ex)
       end
       ex = Expr(:if, ex.args...)
@@ -2780,6 +3392,38 @@ end
 _oneColumn(body::Expr)::Expr = Expr(:let, Expr(:block), _foldSlots(body, Dict{Symbol, Int}(:_col => 1)))
 
 """
+A when-condition of more elements than this (a `when e then` on a vector `e`): its rise test is `any` over the
+elements' range and its `whenFired` marks a loop, not one `||` and one statement per element. The nested `||` of N
+elements is an expression N deep, whose lowering and compilation grew faster than N (ScalableTestSuite's
+ManyEventsManyConditions: N = 4000, 4.7 s of compilation).
+"""
+const WIDE_WHEN_CONDITION = 16
+
+"""
+`x1 || x2 || ...` of the expressions `xs`; over `WIDE_WHEN_CONDITION` of them flat, `any((x1, x2, ...))`, for operands
+without side effects (locals, reads of the buffers): the same value. The nested `||` is one level deeper per operand,
+and its lowering grew faster than its size (ManyEventsManyConditions scalarized, a when waiting for N others: the
+module's evaluation 7.4 s at N = 250).
+"""
+_orAll(xs::Vector)::Any = length(xs) > WIDE_WHEN_CONDITION ? :(any(($(xs...),))) : foldl((x, y) -> :($x || $y), xs)
+
+"Whether a when-condition element in `lo:hi` rose: true now (`p.wnew`), false at the sweep's start (`p.wcond`)."
+_rose(p::ArrayModelParameters, lo::Int, hi::Int)::Bool = any(k -> p.wnew[k] && !p.wcond[k], lo:hi)
+
+"Whether a when-condition element in `lo:hi` is about to fire: it rose and its body has not run in this settle."
+_pending(p::ArrayModelParameters, lo::Int, hi::Int)::Bool = any(k -> p.wnew[k] && !p.wcond[k] && !p.state.whenFired[k], lo:hi)
+
+"Whether the body of a when-condition element in `lo:hi` ran in the current settle."
+_ranIn(p::ArrayModelParameters, lo::Int, hi::Int)::Bool = any(k -> p.state.whenFired[k], lo:hi)
+
+"""
+`_oneColumn` of a block of statements, with their runs as loops (`_rollWhenBody`, on the folded statements): a
+when-condition's elements, one statement each.
+"""
+_rolledColumn(body::Expr)::Expr =
+  Expr(:let, Expr(:block), Expr(:block, _rollWhenBody(Any[_foldSlots(s, Dict{Symbol, Int}(:_col => 1)) for s in body.args])...))
+
+"""
     _inlineIndexSlots(x, codes, inIndex) -> x
 
 `x` with the slots `codes` (symbol => its affine code over the loop's counter) replaced by their code where they are
@@ -2805,11 +3449,24 @@ function _affineIndex(a::Int, b::Int, k::Symbol)::Any
 end
 
 """
+The loop metadata that keeps LLVM from unrolling a loop over a class's columns (`_loopCode`), the last statement of
+its body. The loops of a torn block over a few columns each were unrolled in full, and their compilation grew with
+the block (ScalableTestSuite DistributionSystemModelicaActiveLoads_N_160_M_10: five `BLOCK_1!` chunks of 142 loops of
+8 columns, 27 s of the translation's 30 s; 1.75 s not unrolled). The operations and their order stay: the same results.
+"""
+_noUnroll()::Expr = Expr(:loopinfo, (Symbol("llvm.loop.unroll.disable"),))
+
+"`_noUnroll` in Julia source (an exported model, `exportModel`): source has no syntax for the metadata itself."
+macro noUnroll()
+  return esc(_noUnroll())
+end
+
+"""
 A loop over the domain columns `cols` of a class running `body` with the slots (and _col, the column) bound: an
 affine range when the columns allow it, else a table. Slots with one value over the columns are folded into `body`
 (`_foldSlots`): a single column's code has no slot left. In an affine range a varying slot's code is put into the
 subscripts that read it (`_inlineIndexSlots`, `_foldIndices`); a `local` only for a slot read elsewhere. A table loop
-binds only the slots `body` reads.
+binds only the slots `body` reads. Neither is unrolled (`_noUnroll`).
 """
 function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Expr)
   local M = vcat(domain[:, cols], reshape(cols, 1, :))
@@ -2828,11 +3485,28 @@ function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Ex
     local folded::Any = _foldIndices(_inlineIndexSlots(_foldSlots(body, fixed), varying, false))
     local used::Set{Symbol} = _symbolsIn!(Set{Symbol}(), folded)
     local sets = [:(local $(syms[k]) = $(varying[syms[k]])) for k in 1:rows if b[k] != 0 && syms[k] in used]
-    return :(for _k in 0:$(m - 1); $(sets...); $folded; end)
+    return _withNoUnroll(:(for _k in 0:$(m - 1); $(sets...); $folded; end))
   end
   local read::Set{Symbol} = _symbolsIn!(Set{Symbol}(), body)
   local sets = [:(local $(syms[k]) = $M[$k, _c]) for k in 1:rows if syms[k] in read]
-  return :(for _c in 1:$m; $(sets...); $body; end)
+  return _withNoUnroll(:(for _c in 1:$m; $(sets...); $body; end))
+end
+
+"""
+The loop `loop` with `_noUnroll` as its body's last statement: in the body's last code where that is a block (the
+loop printed and its size, `_nodeCount`, as without it).
+"""
+function _withNoUnroll(loop::Expr)::Expr
+  local body::Expr = loop.args[2]
+  local k::Int = findlast(x -> !(x isa LineNumberNode), body.args)
+  local last::Any = body.args[k]
+  local args::Vector{Any} = copy(body.args)
+  if last isa Expr && last.head === :block
+    args[k] = Expr(:block, last.args..., _noUnroll())
+  else
+    push!(args, _noUnroll())
+  end
+  return Expr(:for, loop.args[1], Expr(:block, args...))
 end
 
 """
@@ -3252,14 +3926,18 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
      clusters, a pass each =#
   local whenDeps::Vector{Vector{Int}} = _whenDependencies(g)
   local influencers::Vector{Int} = sort!(unique!(reduce(vcat, whenDeps; init = Int[])))
+  #= per when class, its dependencies' condition elements (p.wnew's numbering) as ranges, those of consecutive classes
+     joined (`_joinedRanges`): one test over each range, not one per class (ScalableTestSuite's scalarized
+     ManyEventsManyConditions: the when on e[1..N] waits for the N whens of the e[i], 2N locals) =#
+  local condRanges::Vector{Tuple{Int, Int}} =
+    Tuple{Int, Int}[(whenCondBases[wj] + 1, whenCondBases[wj] + length(_condElements(w.cond)) * size(w.domain, 2))
+                    for (wj, w) in enumerate(g.whens)]
+  local holdRanges::Vector{Vector{Tuple{Int, Int, String}}} =
+    Vector{Tuple{Int, Int, String}}[_joinedRanges(deps, condRanges) for deps in whenDeps]
   local pendCode = Any[]
-  for wj in influencers
-    local wjc::WhenClass = g.whens[wj]
-    local n::Int = length(_condElements(wjc.cond)) * size(wjc.domain, 2)
-    local base::Int = whenCondBases[wj]
-    push!(pendCode, :(local $(Symbol("_pend", wj)) =
-                        any(k -> p.wnew[k] && !p.wcond[k] && !p.state.whenFired[k], $(base + 1):$(base + n))))
-    push!(pendCode, :(local $(Symbol("_ran", wj)) = any(k -> p.state.whenFired[k], $(base + 1):$(base + n))))
+  for (lo::Int, hi::Int, name::String) in sort!(unique!(reduce(vcat, holdRanges; init = Tuple{Int, Int, String}[])))
+    push!(pendCode, :(local $(Symbol("_pend", name)) = $(_pending)(p, $lo, $hi)))
+    push!(pendCode, :(local $(Symbol("_ran", name)) = $(_ranIn)(p, $lo, $hi)))
   end
   #= the when-bodies' calls that read an external object, one entry per branch that has any: its when-equation and the
      calls (`objectCall!`, `replayObjects!`) =#
@@ -3289,20 +3967,35 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
     local branchConds = (w.cond isa Op && w.cond.op == :elsewhen) ? w.cond.args : IR[w.cond]
     local stmtsOf = [Any[] for _ in branchConds]
+    #= the branch of each entry of the body (`_branchOfEntries`), and the entries of each branch, once =#
+    local branchOf::Vector{Int} = _branchOfEntries(w.starts, length(w.body))
+    local entriesOf::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in branchConds]
+    for (i::Int, b::Int) in enumerate(branchOf)
+      b in eachindex(entriesOf) && push!(entriesOf[b], i)
+    end
     #= per branch: the number of its object calls (0: none) and the calls =#
     local callIds::Vector{Int} = zeros(Int, length(branchConds))
     for b in eachindex(branchConds)
-      local reads::Vector{Any} = Any[jl(g, value) for (i, (kind, _, value)) in enumerate(w.body)
-                                     if findlast(st -> st <= i, w.starts) == b && kind != :reinit && kind != :switch &&
-                                        _hasOp(value, :object)]
+      local reads::Vector{Any} = Any[jl(g, w.body[i][3]) for i in entriesOf[b]
+                                     if w.body[i][1] != :reinit && w.body[i][1] != :switch && _hasOp(w.body[i][3], :object)]
       isempty(reads) && continue
       push!(objectCalls, (wi, Expr(:block, reads...)))
       callIds[b] = length(objectCalls)
     end
+    #= per branch: its pure calls made in more than one of its assignments, each once (`_branchCallMemos`) =#
+    local memosOf::Vector{IdDict{Op, Symbol}} =
+      IdDict{Op, Symbol}[_branchCallMemos(g, w.body, entriesOf[b], b, wi) for b in eachindex(branchConds)]
     for (i, (kind, target, value)) in enumerate(w.body)
-      local b = findlast(st -> st <= i, w.starts)
+      local b = branchOf[i] == 0 ? nothing : branchOf[i]
       if kind == :call
-        push!(stmtsOf[b], jl(g, value))
+        #= a call statement (Modelica.Utilities.Streams.print), alone or under an if: once per sweep of the event
+           iteration (p.state.whenMemo), as the body fires once in an instant; the passes rerun a fired body, and each
+           pass printed again (ScalableTestSuite BreakerNetwork_3_Array: 9 lines for its 2 breakers that open). An
+           assert checks every pass's values; a temporary (`setlocal`) is read by the statements after it =#
+        local once::Bool = _hasOp(value, :fcall) &&
+                           !any(op -> _hasOp(value, op), (:setlocal, :assertcall, :structural, :object))
+        push!(stmtsOf[b], once ? :(get!(() -> ($(jl(g, value)); nothing), p.state.whenMemo, ($wi, $i, _col))) :
+                                 jl(g, value))
         continue
       end
       local info = g.vars[target.name]
@@ -3323,7 +4016,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
            settled. A pure one gives the same value. =#
         push!(stmtsOf[b], :(p.d[$(_linear(info, idx))] = Float64(get!(() -> $(jl(g, value)), p.state.whenMemo, ($wi, $i, _col)))))
       else
-        push!(stmtsOf[b], :(p.d[$(_linear(info, idx))] = Float64($(jl(g, value)))))
+        push!(stmtsOf[b], :(p.d[$(_linear(info, idx))] = Float64($(jl(g, _withCallMemos(value, memosOf[b]))))))
       end
     end
     local elems = _condElements(w.cond)
@@ -3335,28 +4028,33 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local rises = Any[]
     for bc in branchConds
       local n = length(_condElements(bc))
-      push!(rises, foldl((x, y) -> :($x || $y), [:(p.wnew[$k] && !p.wcond[$k]) for k in ks[pos:(pos + n - 1)]]))
+      #= the first element that rose, in the elements' order (`any` stops there as `||` does) =#
+      push!(rises, n > WIDE_WHEN_CONDITION ? :($(_rose)(p, $(ks[pos]), $(ks[pos + n - 1]))) :
+                   foldl((x, y) -> :($x || $y), [:(p.wnew[$k] && !p.wcond[$k]) for k in ks[pos:(pos + n - 1)]]))
       pos += n
     end
     for b in length(branchConds):-1:1
       local logged::Vector{Any} = callIds[b] == 0 ? Any[] :
         Any[:(push!(p.state.objectLog, (Float64(t), $(callIds[b]), _col))),
             :(p.state.objectAt = length(p.state.objectLog))]
-      local blk = Expr(:block, logged..., stmtsOf[b]..., :(_fired = true),
-                       (wi in influencers ? [:(p.state.whenFired[$k] = true) for k in ks] : Any[])...)
+      local memoLocals::Vector{Any} = Any[:(local $(m) = nothing) for m in sort!(unique(values(memosOf[b])))]
+      local blk = Expr(:block, logged..., memoLocals..., _rollWhenBody(stmtsOf[b])..., :(_fired = true),
+                       (!(wi in influencers) ? Any[] : length(ks) > WIDE_WHEN_CONDITION ?
+                          Any[:(for _wk in ($(ks[1])):($(ks[end])); p.state.whenFired[_wk] = true; end)] :
+                          Any[:(p.state.whenFired[$k] = true) for k in ks])...)
       #= a lifted cluster of discrete equations (`everyEvent`): wherever the discrete equations run in event mode, at
          every pass of every event and of the start's iteration (pre() the initial values), its conditions the events'
          sources =#
       #= it waits while one of them is about to run, and after one ran until a pass changed nothing (`quiet`) =#
       local hold = isempty(whenDeps[wi]) ? nothing :
-        :($(foldl((x, y) -> :($x || $y), [Symbol("_pend", wj) for wj in whenDeps[wi]])) ||
-          !p.state.quiet && $(foldl((x, y) -> :($x || $y), [Symbol("_ran", wj) for wj in whenDeps[wi]])))
+        :($(_orAll(Any[Symbol("_pend", r[3]) for r in holdRanges[wi]])) ||
+          !p.state.quiet && $(_orAll(Any[Symbol("_ran", r[3]) for r in holdRanges[wi]])))
       local guard = w.everyEvent ? :(mode || p.state.forced) :
                     hold === nothing ? :(fire && ($(rises[b]))) :
                     :(fire && ($(rises[b])) && !($hold && (p.state.deferred = true)))
       inst = inst === nothing ? Expr(:if, guard, blk) : Expr(b == 1 ? :if : :elseif, guard, blk, inst)
     end
-    push!(whenConds, w.nslots == 0 ? _oneColumn(cond) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), cond))
+    push!(whenConds, w.nslots == 0 ? _rolledColumn(cond) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), cond))
     push!(whenBody, w.nslots == 0 ? _oneColumn(inst) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), inst))
   end
   #= the object calls of one logged firing: its entry `_id`, its instance `_which` =#
@@ -3518,9 +4216,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     nm in g.structural && ns("parameter $(nm) with fixed = false used structurally")
     haskey(layoutOf, nm) || continue
   end
+  local freeSyms::Set{Symbol} = Set{Symbol}(g.paramSyms[f] for f in g.freeParams if haskey(g.paramSyms, f))
   for (_, deps, _) in rules
-    any(d -> d in Symbol[g.paramSyms[f] for f in g.freeParams if haskey(g.paramSyms, f)], deps) &&
-      ns("a parameter binding depends on a parameter with fixed = false")
+    any(d -> d in freeSyms, deps) && ns("a parameter binding depends on a parameter with fixed = false")
   end
   local initStates = Int[k for k in initUnknowns if 0 < k <= g.nStates]
   local initParams = Int[layoutOf[freeCols[k - g.nStates][1]][1] + freeCols[k - g.nStates][2] for k in initUnknowns if k > g.nStates]
@@ -3623,6 +4321,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   end
   local jacProto::Union{Nothing, Expr} = pattern === nothing ? nothing :
     :(Symbolics.SparseArrays.sparse($(pattern[1]), $(pattern[2]), ones($(length(pattern[1]))), $nStates, $nStates, $(_keepFirst)))
+  #= the Jacobian constant between events: kept by `ColoredJacobian` while the values it is fixed by stay =#
+  local constantJacobian::Bool = pattern !== nothing && _constantJacobian(g, el, matchRow, needed)
+  (constantJacobian && _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE")) && println("[arraycode] Jacobian constant between events")
   local paramsType::UnionAll = ArrayModelParameters
   #= the model's functions the common entry code calls, by the fields of `ArrayEntryFunctions` =#
   local entryFunctions::Dict{Symbol, Any} = Dict{Symbol, Any}(
@@ -3671,7 +4372,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                  local fire::Bool = false; local _fired::Bool = false
                                  @inbounds begin
                                    $(condStmts...)
-                                   $((whenCrossings ? Any[copy(c) for c in whenConds] : Any[])...)
+                                   $((whenCrossings ? _rollRuns(Any[copy(c) for c in whenConds]; tables = false,
+                                                                regroup = false) : Any[])...)
                                  end
                                  return nothing
                                end)
@@ -3924,7 +4626,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= The asserts at (u, t) during a solve: the rows they need first (assertRows!, on p.abuf with its time-invariant
        values; the algorithms' asserts checked there). =#
     function checkAsserts(u, p, t)
-      local du = similar(u); local a = p.abuf
+      local du = $(_assertDerivatives)(u, p); local a = p.abuf
       p.checking[1] = true
       try
         assertRows!(du, a, u, p, t)
@@ -3943,7 +4645,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
            ends: a violation that starts and ends within a step is found where it starts. =#
         function assertCrossings!(out, u, t, integrator)
           local p = integrator.p
-          local du = similar(u); local a = p.abuf
+          local du = $(_assertDerivatives)(u, p); local a = p.abuf
           assertRows!(du, a, u, p, t)
           $(paramLocals...)
           @inbounds begin
@@ -3956,7 +4658,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
 
     #= The present values of the delay() calls' arguments and delay times at (u, t), into the run's delay state. =#
     function delayNow!(u, p, t)
-      local du = similar(u); local a = similar(u, $nAlg)
+      #= the event code's buffers (`_eventBuffers`): two vectors per call were 84 KB at 10500 algebraic values =#
+      local (du, a) = $(_eventBuffers)(u, p)
       equations!(du, a, u, p, t, $(NO_CROSSINGS), false)
       $(paramLocals...)
       local _now = p.state.delays.now; local _times = p.state.delays.times
@@ -4007,8 +4710,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
        from there, the others the log's =#
     function pointValues(u, p, t, right::Bool = false)
       local a = similar(u, $nAlg)
-      local times = first.(p.dlog)
-      local k = isempty(times) ? 0 : $(_dlogIndex)(times, t, p.tend[1], right)
+      local k = isempty(p.dlog) ? 0 : $(_dlogIndex)(p.dlog, t, p.tend[1], right)
       local entry = k == 0 ? vcat(p.d, Float64.(p.rel), p.evv) : p.dlog[k][2]
       local nD = length(p.d); local nR = length(p.rel)
       local d = entry[1:nD]
@@ -4020,7 +4722,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                               zeros($nAlg), copy(p.aleft), p.tgradAfter, p.tgradBefore, p.edu, p.ebuf, p.blocks, $(_rootsAt)(p, t, right), p.loopWork, p.pass, p.state,
                               p.model, p.code)
       $(isempty(g.startObjects) ? nothing : :(startObjects!(p) && (p.state.objectAt = 0)))
-      POSITIONS_OBJECTS && k > 0 && q.code.replayObjects!(u, q, times[k])
+      POSITIONS_OBJECTS && k > 0 && q.code.replayObjects!(u, q, first(p.dlog[k]))
       local delays::$(DelayState) = p.state.delays
       local limit::$(DelayLimit) = delays.limit
       delays.limit = right ? $(DELAY_RIGHT) : $(DELAY_LEFT)
@@ -4087,9 +4789,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         $(paramLocals...)
         local _fired = false
         @inbounds begin
-          $(whenConds...)
+          $(_rollRuns(whenConds; regroup = false)...)
           $(pendCode...)
-          $(whenBody...)
+          $(_rollRuns(whenBody; regroup = false)...)
         end
         return _fired
       end
@@ -4229,7 +4931,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       hasInitialAlgorithms = $(!isempty(initAlgBody)), hasFreeStarts = $(!isempty(freeStartStmts)),
       hasInitialAsserts = $(!isempty(initAssertBody)), hasAsserts = !isempty(ASSERTS) || FUNCTION_ASSERTS,
       nDiscreteUnknowns = N_DISCRETE_UNKNOWNS, nAssertCrossings = $(nCross), minDelayTime = Float64(MIN_DELAY_TIME),
-      continuousDelays = CONTINUOUS_DELAYS)
+      continuousDelays = CONTINUOUS_DELAYS, constantJacobian = $(constantJacobian))
 
     #= The problem and its event callbacks, as getMTKProblem returns them: one type for every model. `starts`: a mode's
        start values at a structural change (`entryProblemParts`). =#
@@ -4258,6 +4960,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   _OMBACKEND.envSwitch("OMBACKEND_ARRAY_ALIAS_COPIES") &&
     (code = _withoutAliasCopies(code, Set{Symbol}(Symbol[_functionName(d) for d in modelFunctions])))
   _dropUnusedParameterLocals!(code, Set{Symbol}(Symbol[_localName(l) for l in paramLocals]))
+  #= calls of a model function that share their literal arguments: one function of the others (`_specializedCalls`) =#
+  code = _specializedCalls(code, _definedFunctionNames(functionDefs))
   return Expr(:module, true, Symbol(modelName), stripBeginBlocks(code))
 end
 
@@ -4408,6 +5112,15 @@ function _searchRelations!(du::AbstractVector, a::AbstractVector, u::AbstractVec
   return _searchCombinations!(du, a, u, p, t, fire, rel0, d0, wider)
 end
 
+"The most relations `_searchCombinations!` tries the combinations of (2^12 = 4096)."
+const MAX_SEARCH_SLOTS = 12
+
+"""
+The combinations of n relations (`_searchCombinations!`) for n = 1 to `MAX_SEARCH_SLOTS`: the bit masks of 0 to
+2^n - 1, fewest set bits first. Made once: the search at an event sorted up to 4096 masks.
+"""
+const SEARCH_MASKS = Vector{Int}[sort!(collect(0:((1 << n) - 1)); by = count_ones) for n in 1:MAX_SEARCH_SLOTS]
+
 """
     _searchCombinations!(du, a, u, p, t, fire, rel0, d0, slots) -> Bool
 
@@ -4419,21 +5132,22 @@ function _searchCombinations!(du::AbstractVector, a::AbstractVector, u::Abstract
                               slots::Vector{Int})::Bool
   local trace::Bool = _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE")
   trace && _traceLine("[arraycode] relation search at t = ", t, ": relations ", _vectorText(slots))
-  (isempty(slots) || length(slots) > 12) && return false
-  local masks::Vector{Int} = sort!(collect(0:((1 << length(slots)) - 1)); by = count_ones)
-  for mask::Int in masks
+  (isempty(slots) || length(slots) > MAX_SEARCH_SLOTS) && return false
+  local candidate::Vector{Bool} = similar(p.rel)
+  local dBefore::Vector{Float64} = similar(p.d)
+  for mask::Int in SEARCH_MASKS[length(slots)]
     p.rel .= rel0
     p.d .= d0
     for (k::Int, slot::Int) in enumerate(slots)
       (mask >> (k - 1)) & 1 == 1 && (p.rel[slot] = !rel0[slot])
     end
-    local candidate::Vector{Bool} = copy(p.rel)
+    copyto!(candidate, p.rel)
     #= the discrete variables of these relations: a loop cut at one reads its last value, so until they stay =#
     local stable::Bool = false
     p.state.forced = true
     try
       for _ in 1:6
-        local dBefore::Vector{Float64} = copy(p.d)
+        copyto!(dBefore, p.d)
         p.code.equations!(du, a, u, p, t, NO_CROSSINGS, false, fire)
         p.code.whens!(du, a, u, p, t, NO_CROSSINGS, false, false)
         if dBefore == p.d
@@ -4575,15 +5289,40 @@ function _initAlgPlan(g::Gen)::Tuple{Vector{AlgClass}, BitVector}
   local refresh::BitVector = falses(n)
   #= before the first evaluation of the equations each computed variable holds its start =#
   local stale::Set{String} = copy(computed)
+  #= Kahn's counters: the algorithms each one still waits for, and those it still waits for of its assigners; the
+     ready ones in min-heaps, so the first ready one is the smallest index (a done one leaves them lazily) =#
+  local left::Vector{Int} = Int[length(w) for w in waitsFor]
+  local leftAssigners::Vector{Int} = Int[length(a) for a in assigners]
+  local waiters::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:n]
+  local assigned::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:n]
+  for i::Int in 1:n
+    foreach(j::Int -> push!(waiters[j], i), waitsFor[i])
+    foreach(j::Int -> push!(assigned[j], i), assigners[i])
+  end
+  local readyHeap::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}(Int[i for i in 1:n if left[i] == 0])
+  local assignedHeap::DataStructures.BinaryMinHeap{Int} =
+    DataStructures.BinaryMinHeap{Int}(Int[i for i in 1:n if leftAssigners[i] == 0])
+  local firstLeft::Int = 1
   while length(order) < n
-    local ready::Union{Nothing, Int} = findfirst(i::Int -> !done[i] && all(j::Int -> done[j], waitsFor[i]), 1:n)
+    local k::Int = _firstReady!(readyHeap, done)
     #= a cycle: the first whose assigners have run. What an assignment reaches through the equations is every
        variable of an equation its target is in, also one that does not depend on it: `tNext = k * len` reached `m`
        of `y = m - tNext + len`, so `k = integer(m / len) + 1` waited for it and it for k; as written, tNext took
        k's start (Buildings' ConvertTime: the calendar time a period off) =#
-    ready === nothing && (ready = findfirst(i::Int -> !done[i] && all(j::Int -> done[j], assigners[i]), 1:n))
-    local k::Int = ready === nothing ? findfirst(!, done) : ready
+    k == 0 && (k = _firstReady!(assignedHeap, done))
+    while done[firstLeft]
+      firstLeft += 1
+    end
+    k == 0 && (k = firstLeft)
     done[k] = true
+    for i::Int in waiters[k]
+      left[i] -= 1
+      left[i] == 0 && push!(readyHeap, i)
+    end
+    for i::Int in assigned[k]
+      leftAssigners[i] -= 1
+      leftAssigners[i] == 0 && push!(assignedHeap, i)
+    end
     push!(order, algs[k])
     if !isdisjoint(reads[k], stale)
       refresh[length(order)] = true

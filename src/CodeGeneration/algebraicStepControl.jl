@@ -283,14 +283,34 @@ function _startStepControl!(c::AlgebraicStepControl, integrator)
 end
 
 """
+The absolute tolerance of an algebraic unknown that a solve controlling the error of its states only leaves out
+(mtkCodeGeneration.jl `defaultToleranceKwargs`, OMBACKEND_STATES_ERROR_CONTROL): the step's error estimate divides
+by it, which makes the unknown's entry 0, as Inf would. Told apart from the Inf of a derivative unknown: the checks
+of the algebraic unknowns here and at events (`_scaledNorm`, `_jumpFold!`) take the solve's own tolerance for it
+(`_abstolAt`). With Inf they took none: the step control's cap, its projection's check and the event re-solve's
+tolerance test were off.
+"""
+const STATES_ONLY_ABSTOL = 1.0e300
+
+"""
+    _abstolAt(abstol, k, solveAbstol) -> tolerance
+
+The absolute tolerance of unknown `k` in the checks of the algebraic unknowns: `solveAbstol` (`_solveAbstol`) for one
+the error control on the states leaves out (`STATES_ONLY_ABSTOL`), else the solve's.
+"""
+_abstolAt(abstol::Number, k::Int, solveAbstol) = abstol
+_abstolAt(abstol::AbstractVector, k::Int, solveAbstol) = (local a = abstol[k]; a == STATES_ONLY_ABSTOL ? solveAbstol : a)
+
+"""
 The tolerance-scaled RMS norm of a correction of the algebraic unknowns at u.
 """
 function _scaledNorm(rows::Vector{Int}, integrator, correction, u)
   local abstol = integrator.opts.abstol
   local reltol = integrator.opts.reltol
+  local solveAbstol = _solveAbstol(integrator)
   local total = zero(real(eltype(u)))
   for (i, k) in enumerate(rows)
-    local scale = (abstol isa Number ? abstol : abstol[k]) + (reltol isa Number ? reltol : reltol[k]) * abs(u[k])
+    local scale = _abstolAt(abstol, k, solveAbstol) + (reltol isa Number ? reltol : reltol[k]) * abs(u[k])
     total += (correction[i] / scale)^2
   end
   return sqrt(total / length(rows))
@@ -581,7 +601,8 @@ function _jumpFold!(c::AlgebraicStepControl, w::AlgebraicWork, integrator)::Bool
   local move = y .- c.runStart
   local abstol = integrator.opts.abstol
   local reltol = integrator.opts.reltol
-  local weight = [1 / ((abstol isa Number ? abstol : abstol[k]) + (reltol isa Number ? reltol : reltol[k]) * abs(y[i]))^2
+  local solveAbstol = _solveAbstol(integrator)
+  local weight = [1 / (_abstolAt(abstol, k, solveAbstol) + (reltol isa Number ? reltol : reltol[k]) * abs(y[i]))^2
                   for (i, k) in enumerate(rows)]
   local length2 = sum(i -> weight[i] * move[i]^2, eachindex(move))
   (isfinite(length2) && length2 > 0) || return false

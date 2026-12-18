@@ -2374,42 +2374,91 @@ end
 
 """
 `equationsByVariable`: the observed equations of each variable (`_observedEquationsByVariable`).
+
+The states in their order, pass by pass, as long as one is resolved, as if each pass tried every unmatched state: a
+state that was not resolved is tried again only when a state of one of its equations was resolved since (its
+equations read nothing else new), in the same pass when that state comes before it, else in the next one. The known
+values are one copy of `hardValueMap` (`known`); a state's own name's values leave it while the state is tried
+(`_resolveObservedAffineInitialValue`).
 """
 function _propagateObservedAliasInitialValues!(u0, states, matchedSet::OrderedSet{String},
                                                hardValueMap::Dict{Any, Float64},
                                                observedEquations; equationsByVariable::Dict{String, Vector{Int}})
-  local aliasMatched = 0
-  local progressed = true
-  while progressed
-    progressed = false
-    for (i, st) in enumerate(states)
-      local stStr::Union{Nothing, String} = variableName(st)
+  local aliasMatched::Int = 0
+  local n::Int = length(states)
+  local names::Vector{Union{Nothing, String}} = Union{Nothing, String}[variableName(st) for st in states]
+  local statesOf::Dict{String, Vector{Int}} = Dict{String, Vector{Int}}()
+  for (i::Int, nm::Union{Nothing, String}) in enumerate(names)
+    nm === nothing || push!(get!(Vector{Int}, statesOf, nm), i)
+  end
+  local namesOf::Vector{Vector{String}} = Vector{String}[String[] for _ in observedEquations]
+  for (nm::String, eqs::Vector{Int}) in equationsByVariable, e::Int in eqs
+    push!(namesOf[e], nm)
+  end
+  local known::Dict{Any, Any} = Dict{Any, Any}(hardValueMap)
+  local keysByName::Dict{Union{Nothing, String}, Vector{Any}} = Dict{Union{Nothing, String}, Vector{Any}}()
+  for k in keys(known)
+    push!(get!(Vector{Any}, keysByName, variableName(k)), k)
+  end
+  local now::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}(collect(1:n))
+  local next::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}()
+  local inNow::BitVector = trues(n)
+  local inNext::BitVector = falses(n)
+  while !isempty(now)
+    while !isempty(now)
+      local i::Int = pop!(now)
+      inNow[i] = false
+      local stStr::Union{Nothing, String} = names[i]
       stStr in matchedSet && continue
-      local resolved::Union{Nothing, Float64} = _resolveObservedAffineInitialValue(st, observedEquations, hardValueMap, equationsByVariable)
+      local st = states[i]
+      local resolved::Union{Nothing, Float64} =
+        _resolveObservedAffineInitialValue(st, observedEquations, known, equationsByVariable, keysByName)
       resolved === nothing && continue
       u0[i] = resolved
       hardValueMap[st] = resolved
+      haskey(known, st) || push!(get!(Vector{Any}, keysByName, stStr), st)
+      known[st] = resolved
       push!(matchedSet, stStr)
       aliasMatched += 1
-      progressed = true
+      for e::Int in get(equationsByVariable, stStr, Int[]), nm::String in namesOf[e], j::Int in get(statesOf, nm, Int[])
+        names[j] in matchedSet && continue
+        if j > i
+          inNow[j] || (push!(now, j); inNow[j] = true)
+        else
+          inNext[j] || (push!(next, j); inNext[j] = true)
+        end
+      end
     end
+    (now, next) = (next, now)
+    (inNow, inNext) = (inNext, inNow)
   end
   return aliasMatched
 end
 
+"""
+    _resolveObservedAffineInitialValue(target, observedEquations, known, equationsByVariable, keysByName) -> value
 
-function _resolveObservedAffineInitialValue(target, observedEquations, hardValueMap::Dict{Any, Float64},
-                                            equationsByVariable::Dict{String, Vector{Int}} =
-                                              _observedEquationsByVariable(observedEquations))
+The value of `target` from the first of its observed equations that is affine in it once the values of `known` are
+in, without the values of `target`'s own name (`keysByName`: the keys of `known` by name), which leave `known` while
+it is tried.
+"""
+function _resolveObservedAffineInitialValue(target, observedEquations, known::Dict{Any, Any},
+                                            equationsByVariable::Dict{String, Vector{Int}},
+                                            keysByName::Dict{Union{Nothing, String}, Vector{Any}})
   local targetName::Union{Nothing, String} = variableName(target)
-  local knownValues = nothing
-  for i in get(equationsByVariable, targetName, Int[])
-    knownValues === nothing &&
-      (knownValues = Dict{Any, Any}(k => v for (k, v) in hardValueMap if variableName(k) != targetName))
-    local resolved::Union{Nothing, Float64} = _resolveAffineInitialValue(target, observedEquations[i], knownValues)
-    resolved === nothing || return resolved
+  local eqs::Vector{Int} = get(equationsByVariable, targetName, Int[])
+  isempty(eqs) && return nothing
+  local own::Vector{Pair{Any, Any}} = Pair{Any, Any}[k => known[k] for k in get(keysByName, targetName, Any[])]
+  foreach(kv::Pair{Any, Any} -> delete!(known, first(kv)), own)
+  try
+    for i in eqs
+      local resolved::Union{Nothing, Float64} = _resolveAffineInitialValue(target, observedEquations[i], known)
+      resolved === nothing || return resolved
+    end
+    return nothing
+  finally
+    foreach(kv::Pair{Any, Any} -> (known[first(kv)] = last(kv)), own)
   end
-  return nothing
 end
 
 

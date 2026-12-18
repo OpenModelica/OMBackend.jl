@@ -143,6 +143,14 @@ function selectElement(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Su
       return IR.CREF(IR.ComponentRef(parts), ty)
     end
   end
+  #= a reference with slices, its slices take the indices (`Wb_flows[{2, ..., 20}][19]` is `Wb_flows[20]`, MSL
+     HeatExchangerSimulation's `Wb_flows[2:n-1] = ...` as elements; left subscripted, the scalar model read the
+     array `Wb_flows`, which it has as elements only: UndefVarError) =#
+  if e isa IR.CREF && any(p -> any(s -> s isa IR.SLICE, p.subscripts), e.cref.parts) &&
+     all(s -> IR.literalIndex(s) !== nothing, subscripts)
+    local selected::Union{Nothing, IR.ComponentRef} = sliceElement(e.cref, Int[IR.literalIndex(s)::Int for s in subscripts])
+    selected === nothing || return IR.CREF(selected, ty)
+  end
   local k::Union{Nothing, Int} = IR.literalIndex(subscripts[1])
   if k !== nothing
     local record = asRecord(e)

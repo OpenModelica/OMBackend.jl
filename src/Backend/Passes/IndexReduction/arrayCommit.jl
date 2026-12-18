@@ -597,19 +597,44 @@ function zeroVariables(equations::Vector{IR.Equation}, variables::IR.VariableSet
                        defining::Set{Int})::Tuple{Set{Symbol}, Dict{Int, Symbol}}
   local givenZero::Set{Symbol} = copy(known)
   local giving::Dict{Int, Symbol} = Dict{Int, Symbol}()
-  local grew::Bool = true
-  while grew
-    grew = false
-    for (k::Int, eq::IR.Equation) in enumerate(equations)
-      (eq isa IR.SCALAR_EQUATION && !haskey(giving, k) && !(k in defining)) || continue
+  #= passes over the equations in their order, as long as one gives a variable, as if each pass tried every equation:
+     an equation that gave none is tried again only when a variable it reads was given since (`readers`: its result
+     depends on nothing else), in the same pass when that came before it, else in the next one =#
+  local n::Int = length(equations)
+  local readers::Dict{Symbol, Vector{Int}} = Dict{Symbol, Vector{Int}}()
+  local now::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}()
+  local next::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}()
+  local inNow::BitVector = falses(n)
+  local inNext::BitVector = falses(n)
+  for (k::Int, eq::IR.Equation) in enumerate(equations)
+    (eq isa IR.SCALAR_EQUATION && !(k in defining)) || continue
+    push!(now, k)
+    inNow[k] = true
+    foreach(name::Symbol -> push!(get!(Vector{Int}, readers, name), k), variableReads(eq, variables))
+  end
+  while !isempty(now)
+    while !isempty(now)
+      local k::Int = pop!(now)
+      inNow[k] = false
+      haskey(giving, k) && continue
+      local eq::IR.SCALAR_EQUATION = equations[k]::IR.SCALAR_EQUATION
       local folded::IR.SCALAR_EQUATION =
         isempty(givenZero) ? eq : withoutZeroVariables(eq, variables, givenZero, nothing)
       local name::Union{Nothing, Symbol} = zeroVariable(folded, variables)
       (name === nothing || name in givenZero) && continue
       push!(givenZero, name)
       giving[k] = name
-      grew = true
+      for j::Int in get(readers, name, Int[])
+        haskey(giving, j) && continue
+        if j > k
+          inNow[j] || (push!(now, j); inNow[j] = true)
+        else
+          inNext[j] || (push!(next, j); inNext[j] = true)
+        end
+      end
     end
+    (now, next) = (next, now)
+    (inNow, inNext) = (inNext, inNow)
   end
   return (givenZero, giving)
 end
@@ -1127,9 +1152,12 @@ mutable struct PendingSplits
   equations::Vector{Int}
   touched::Set{Symbol}
   containers::Set{Symbol}
+  #= the variables of each family (`familyBase`), made at the first split: one pass over the variables, not one per
+     split =#
+  families::Dict{Symbol, Vector{Symbol}}
 end
 
-PendingSplits() = PendingSplits("", Symbol[], Int[], Set{Symbol}(), Set{Symbol}())
+PendingSplits() = PendingSplits("", Symbol[], Int[], Set{Symbol}(), Set{Symbol}(), Dict{Symbol, Vector{Symbol}}())
 
 "The split `err` (`needsSplit`) added to `pending`, and the variables the splits change with it (of `variables`)."
 function addSplit!(pending::PendingSplits, err::NotHandled, variables::IR.VariableSet)::Nothing
@@ -1138,10 +1166,17 @@ function addSplit!(pending::PendingSplits, err::NotHandled, variables::IR.Variab
   append!(pending.equations, err.equations)
   local bases::Set{Symbol} = Set{Symbol}(familyBase(a, variables) for a in err.arrays)
   isempty(bases) && return nothing
-  for v::IR.Variable in variables
-    familyBase(v.name, variables) in bases && push!(pending.touched, v.name)
+  if isempty(pending.families)
+    for v::IR.Variable in variables
+      push!(get!(Vector{Symbol}, pending.families, familyBase(v.name, variables)), v.name)
+    end
   end
-  pending.containers = arrayContainers(pending.touched)
+  local added::Set{Symbol} = Set{Symbol}()
+  for b::Symbol in bases, name::Symbol in get(pending.families, b, Symbol[])
+    name in pending.touched || (push!(pending.touched, name); push!(added, name))
+  end
+  #= the containers of the names added: those of the others are in already =#
+  union!(pending.containers, arrayContainers(added))
   return nothing
 end
 
@@ -1542,6 +1577,6 @@ function commitPlan!(model::IR.Model, view::Scalarized, p::Plan, c::ArrayCommit)
   local stateText = isempty(states) ? "" : ", states $(join(first(states, 8), ", "))"
   local setText = c.sets == 0 ? "" : ", $(c.sets) dynamic state set$(c.sets == 1 ? "" : "s")"
   local solvedText = isempty(solved) ? "" : "; $(length(solved)) derivatives solved for"
-  @info "[index reduction] $(model.name): $(reduced ? "" : "of index 1, ")in array form, $(length(c.equations)) equations added$(stateText)$(setText)$(solvedText)"
+  @debug "[index reduction] $(model.name): $(reduced ? "" : "of index 1, ")in array form, $(length(c.equations)) equations added$(stateText)$(setText)$(solvedText)"
   return reduced
 end

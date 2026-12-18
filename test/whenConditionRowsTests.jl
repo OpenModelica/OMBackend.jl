@@ -89,6 +89,14 @@ import OMFrontend
          of b and c: six elements); none without =#
       @test writesOf(code, :whens!, :wnew) == 6
       @test writesOf(code, :crossings!, :wnew) == (on ? 6 : 0)
+      #= the check after a step (`relationsChanged`, with crossings! too): a relation with another value than the
+         stored one is found (x = 1 against x = 0.1: `x < 0.25` and `v < 1` differ), the discrete values stay =#
+      local G::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+      local integ = G.DiffEqBase.init(sol.prob, OMBackend.defaultSolver())
+      local discrete::Vector{Float64} = copy(integ.p.d)
+      #= the model's module is newer than this function's world =#
+      @test Base.invokelatest(G.relationsChanged, [1.0], 0.0, integ) != Base.invokelatest(G.relationsChanged, [0.1], 0.0, integ)
+      @test integ.p.d == discrete
       (sol.t, [copy(u) for u in sol.u], [OMBackend.variableValues(sol, v)[end] for v in ("n", "m", "tv", "w", "v")])
     finally
       OMBackend.forgetModel(name)

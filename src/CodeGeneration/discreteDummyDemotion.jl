@@ -379,25 +379,20 @@ equations — keep them algebraic and let MTK tear the loop.
 """
 function _collectCyclicSCCDiscretes(simCode::SC.SIM_CODE, whenAssignedSet::OrderedSet{String})::OrderedSet{String}
   local cyclic = OrderedSet{String}()
-  try
-    local (sccs, eqToVar) = SC.residualComponents(simCode)
-    for scc in sccs
-      length(scc) > 1 || continue
-      for eqIdx in scc
-        1 <= eqIdx <= length(eqToVar) || continue
-        local varName = eqToVar[eqIdx]
-        isempty(varName) && continue
-        varName in whenAssignedSet && continue
-        local entry = get(simCode.stringToSimVarHT, varName, nothing)
-        entry === nothing && continue
-        if entry[2].varKind isa SC.DISCRETE
-          push!(cyclic, varName)
-        end
+  local (sccs, eqToVar) = SC.residualComponents(simCode)
+  for scc in sccs
+    length(scc) > 1 || continue
+    for eqIdx in scc
+      1 <= eqIdx <= length(eqToVar) || continue
+      local varName = eqToVar[eqIdx]
+      isempty(varName) && continue
+      varName in whenAssignedSet && continue
+      local entry = get(simCode.stringToSimVarHT, varName, nothing)
+      entry === nothing && continue
+      if entry[2].varKind isa SC.DISCRETE
+        push!(cyclic, varName)
       end
     end
-  catch err
-    #= Cyclic SCC demotion skipped (the structure changes). =#
-    OMBackend._fallback(err, :cyclicDiscreteDemotion; impact = :result)
   end
   return cyclic
 end
@@ -658,7 +653,9 @@ function planDemotions(simCode::SC.SIM_CODE,
      count, take the most-mentioned ones up to `excess`. =#
   if excess > 0
     local residualDefined = _residualDefinedDiscretes(equations, discreteSet)
-    local eqStrings = [string(eq) for eq in equations]
+    local eqStrings::Vector{String} = String[string(eq) for eq in equations]
+    #= the equations each name is a whole token of: one pass over the strings, not one per discrete =#
+    local mentionCounts::Dict{String, Int} = _nameTokenCounts(eqStrings)
     local mentions = Tuple{String, Int}[]
     for dv in discreteVariables
       dv in toDemote && continue
@@ -667,7 +664,8 @@ function planDemotions(simCode::SC.SIM_CODE,
          is merely an input strands it with no equation (under-determination). =#
       local dvSym = string(Symbol(dv))
       dvSym in residualDefined || continue
-      local n = count(s -> equationMentionsVariableName(s, dvSym), eqStrings)
+      local n::Int = all(_isCodegenNameChar, dvSym) ? get(mentionCounts, dvSym, 0) :
+        count(s -> equationMentionsVariableName(s, dvSym), eqStrings)
       n > 0 && push!(mentions, (dv, n))
     end
     sort!(mentions; by = t -> -t[2])

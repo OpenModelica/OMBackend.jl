@@ -999,6 +999,24 @@ non-finite entry (_nudgeZeroGuesses!).
 _flatZeroUnknowns(J::AbstractMatrix{Float64}, u0::AbstractVector{Float64}, var_idx::AbstractVector{Int}, nudged::Set{Int})::Vector{Int} =
   Int[var_idx[k] for k in eachindex(var_idx) if iszero(u0[var_idx[k]]) && !(var_idx[k] in nudged) && all(iszero, @view J[:, k])]
 
+"""
+    _trialResidual(du, rhsFunc, u, p_vec, eq_idx, targets, extraRes, nRows) -> Vector{Float64}
+
+The residual at a trial point `u` of a phase's line search; `nRows` NaNs where the model's code
+throws there (a medium's validity assert: IF97's T < 273.15 K at a step past its region), a
+rejected trial whose step is halved, as a non-finite residual. Thrown on, it ended the phase, the
+homotopy and the build: MSL HeatExchangerSimulation, p2-anchored's first full step at 239 K.
+"""
+function _trialResidual(du, rhsFunc, u, p_vec, eq_idx, targets, extraRes, nRows::Int)::Vector{Float64}
+  try
+    rhsFunc(du, u, p_vec, 0.0)
+    return _initResidualVec(du, u, eq_idx, targets, extraRes)
+  catch e
+    OMBackend._fallback(e, :initPhaseTrial; impact = :result)
+    return fill(NaN, nRows)
+  end
+end
+
 function _solveDAEPhase!(u0, rhsFunc, p_vec, eq_idx, var_idx; targets=zeros(Float64, length(eq_idx)), maxiter=50, tol=1e-10, anchorVals=nothing, anchorWeight=1e-2, extraRes=nothing, phaseLabel::String="")
   local nVar = length(var_idx)
   local du = similar(u0)
@@ -1139,8 +1157,7 @@ function _solveDAEPhase!(u0, rhsFunc, p_vec, eq_idx, var_idx; targets=zeros(Floa
       for (jcol, jstate) in enumerate(var_idx)
         u_trial[jstate] -= alpha * delta[jcol]
       end
-      rhsFunc(du_trial, u_trial, p_vec, 0.0)
-      local trial_res = _initResidualVec(du_trial, u_trial, eq_idx, targets, extraRes)
+      local trial_res = _trialResidual(du_trial, rhsFunc, u_trial, p_vec, eq_idx, targets, extraRes, nRows)
       local trial_raw = maximum(abs, trial_res)
       local phi_t = scaledNorm(trial_res, u_trial)
       if (isfinite(trial_raw) && trial_raw < tol) ||
@@ -1163,8 +1180,7 @@ function _solveDAEPhase!(u0, rhsFunc, p_vec, eq_idx, var_idx; targets=zeros(Floa
       for (jcol, jstate) in enumerate(var_idx)
         u_trial[jstate] -= alphaFB * delta[jcol]
       end
-      rhsFunc(du_trial, u_trial, p_vec, 0.0)
-      local fb_res = _initResidualVec(du_trial, u_trial, eq_idx, targets, extraRes)
+      local fb_res = _trialResidual(du_trial, rhsFunc, u_trial, p_vec, eq_idx, targets, extraRes, nRows)
       local phi_fb = scaledNorm(fb_res, u_trial)
       if isfinite(phi_fb) && phi_fb <= 1.0e3 * phiEntry
         copyto!(u0, u_trial)

@@ -62,9 +62,7 @@ import OMRuntimeExternalC
 
 const SC = SimCode
 
-#= ==================================================================================== =#
-#= Conditions                                                                           =#
-#= ==================================================================================== =#
+#= Conditions =#
 
 """
     expToJuliaBoolMTK(cond, simCode; cachedChange = false)
@@ -127,8 +125,8 @@ function _preValueLookup(arg::SC.Exp, simCode::SC.SIM_CODE; cachedChange::Bool =
   local entry = get(simCode.stringToSimVarHT, SC.crefName(arg.cref), nothing)
   (entry === nothing || SC.isScalarParameter(last(entry))) && return expToJuliaExpMTK(arg, simCode)
   local name = last(entry).name
-  cachedChange && return :(get(_changePreValues, Symbol($(name)), integrator.u[lookuptableStates[Symbol($(name))]]))
-  return :(integrator.uprev[lookuptableStates[Symbol($(name))]])
+  cachedChange && return :(get(_changePreValues, $(QuoteNode(Symbol(name))), integrator.u[lookuptableStates[$(QuoteNode(Symbol(name)))]]))
+  return :(integrator.uprev[lookuptableStates[$(QuoteNode(Symbol(name)))]])
 end
 
 """
@@ -267,9 +265,7 @@ function _literalConditionExpr(cond::SC.Exp, simCode::SC.SIM_CODE, obsKws::Vecto
   return nothing
 end
 
-#= ==================================================================================== =#
-#= State of the lowering                                                                =#
-#= ==================================================================================== =#
+#= State of the lowering =#
 
 #= The spatialDistribution() calls of the model being generated (spatialDistributions.jl), as (key, arguments): its
    arguments as scalar Julia expressions (in0, in1, x, positiveVelocity as 1.0 or 0.0, the initial points, the
@@ -283,12 +279,22 @@ const SPATIAL_CALLS = Tuple{String, Vector{Any}}[]
    kept under. Both reset at the start of each model's (or structural mode's) generation. =#
 const DELAY_CALLS = Tuple{String, Any, Any}[]
 const DELAY_MODEL = Ref{Symbol}(:none)
+#= The position of each key in DELAY_CALLS and SPATIAL_CALLS: reset with them (`resetLoweringCalls!`) =#
+const DELAY_INDEX = Dict{String, Int}()
+const SPATIAL_INDEX = Dict{String, Int}()
+
+"Empties DELAY_CALLS and SPATIAL_CALLS with their indices, at the start of a model's (or structural mode's) generation."
+function resetLoweringCalls!()::Nothing
+  empty!(DELAY_CALLS); empty!(DELAY_INDEX)
+  empty!(SPATIAL_CALLS); empty!(SPATIAL_INDEX)
+  return nothing
+end
 
 function _delayIndex!(key::String, x, delayTime)::Int
-  local k = findfirst(c -> first(c) == key, DELAY_CALLS)
-  k === nothing || return k
-  push!(DELAY_CALLS, (key, x, delayTime))
-  return length(DELAY_CALLS)
+  return get!(DELAY_INDEX, key) do
+    push!(DELAY_CALLS, (key, x, delayTime))
+    length(DELAY_CALLS)
+  end
 end
 
 #= The argument of a when body the event iteration runs (codeGen.jl: the relation whens of
@@ -378,9 +384,7 @@ or nothing.
 """
 _whenBodyCall(call::SC.Exp)::Union{Nothing, Symbol} = call isa SC.CALL ? get(WHEN_BODY_CALLS[], call, nothing) : nothing
 
-#= ==================================================================================== =#
-#= Expressions                                                                          =#
-#= ==================================================================================== =#
+#= Expressions =#
 
 """
     expToJuliaExpMTK(e, simCode)
@@ -593,7 +597,7 @@ function expToJuliaExpMTK(e::SC.RSUB, simCode::SC.SIM_CODE)::Expr
      `Euler.getPeak(...).V_flow` of the pressure curve's parameters: FieldError on a Num) =#
   if ix >= 1 && e.exp isa SC.CALL && e.exp.kind !== SC.CALL_BUILTIN && !(e.fieldName in ("re", "im"))
     local fnName = String(e.exp.name)
-    local i = findfirst(f -> f.name == fnName, simCode.functions)
+    local i::Union{Nothing, Int} = get(modelFunctionIndex(simCode), fnName, nothing)
     #= one output, the record (its fields' names share the head): with more, TSUB's index would pick an output =#
     if i !== nothing && _oneOutput(simCode.functions[i])
       return expToJuliaExpMTK(SC.TSUB(e.exp, ix, e.ty), simCode)
@@ -767,9 +771,7 @@ end
 
 expToJuliaExpMTK(e::SC.Exp, ::SC.SIM_CODE)::Expr = OMBackend.unsupported("expression", e)
 
-#= ==================================================================================== =#
-#= References                                                                           =#
-#= ==================================================================================== =#
+#= References =#
 
 """
     _variableExpr(c, simCode)
@@ -1113,9 +1115,7 @@ function _knownValues(names::AbstractArray{String}, simCode::SC.SIM_CODE)::Union
   return table
 end
 
-#= ==================================================================================== =#
-#= Arrays                                                                               =#
-#= ==================================================================================== =#
+#= Arrays =#
 
 """
 An expression of literals only (no variable, no call).
@@ -1205,9 +1205,7 @@ call, not a `let` in the generated code: a scope per literal made the lowering o
 """
 stackRows(rows::AbstractVector) = ndims(first(rows)) >= 2 ? stack(rows; dims = 1) : Matrix(transpose(stack(rows)))
 
-#= ==================================================================================== =#
-#= Calls                                                                                =#
-#= ==================================================================================== =#
+#= Calls =#
 
 """
     _builtinCallMTK(e, simCode)
@@ -1297,8 +1295,10 @@ function _spatialDistributionExpr(call::SC.CALL, k::Int, simCode::SC.SIM_CODE)::
   local args = Any[lower(a[1]), lower(a[2]), lower(a[3]), :(ifelse($(lower(a[4])), 1.0, 0.0)),
                    map(lower, points)..., map(lower, values)...]
   local key = string(call)
-  local i = findfirst(c -> first(c) == key, SPATIAL_CALLS)
-  i === nothing && (push!(SPATIAL_CALLS, (key, args)); i = length(SPATIAL_CALLS))
+  local i::Int = get!(SPATIAL_INDEX, key) do
+    push!(SPATIAL_CALLS, (key, args))
+    length(SPATIAL_CALLS)
+  end
   return :(OMBackend.CodeGeneration.spatialLookup($(QuoteNode(DELAY_MODEL[])), $i, $k, t, $(args...)))
 end
 
@@ -1443,14 +1443,12 @@ function getIdxForLookupMTK(crefAsStr::String, simCode::SC.SIM_CODE)
   crefAsStr == "time" && return :t
   local simVar = last(simCode.stringToSimVarHT[crefAsStr])
   if !SC.isScalarParameter(simVar)
-    return Expr(:call, getindex, :x, Expr(:call, :getindex, :lookuptableStates, :(Symbol($(crefAsStr)))))
+    return Expr(:call, getindex, :x, Expr(:call, :getindex, :lookuptableStates, QuoteNode(Symbol(crefAsStr))))
   end
-  return Expr(:call, getindex, :(integrator.p), Expr(:call, :getindex, :lookuptableParams, :(Symbol($(crefAsStr)))))
+  return Expr(:call, getindex, :(integrator.p), Expr(:call, :getindex, :lookuptableParams, QuoteNode(Symbol(crefAsStr))))
 end
 
-#= ==================================================================================== =#
-#= Values at the build                                                                  =#
-#= ==================================================================================== =#
+#= Values at the build =#
 
 """
     _evalInCodeGeneration(ex)
@@ -1641,9 +1639,7 @@ function _seedInitialAlgValues!(valMap::Dict{Symbol, Float64}, simCode::SC.SIM_C
   return valMap
 end
 
-#= ==================================================================================== =#
-#= The t0 value map                                                                     =#
-#= ==================================================================================== =#
+#= The t0 value map =#
 
 #= One-entry memo: the map is requested once per if-equation branch but only depends on the
    simCode object, and the forward-evaluation sweep is not free. Fields: (the simCode, valMap,
@@ -1761,11 +1757,23 @@ end
 
 _buildT0ValueMap(simCode::SC.SIM_CODE)::Dict{Symbol, Float64} = first(_buildT0ValueMapAndExplicit(simCode))
 
+"The t0 map of `simCode` as cached (`_T0_MAP_CACHE`), shared: read only, not to be changed."
+function _t0ValueMapShared(simCode::SC.SIM_CODE)::Dict{Symbol, Float64}
+  _t0MapCachedFor(simCode) || _buildT0ValueMapAndExplicit(simCode)
+  return _T0_MAP_CACHE[][2]
+end
+
+"The names of `simCode`'s t0 map with an explicit value as cached (`_T0_MAP_CACHE`), shared: read only."
+function _t0ExplicitShared(simCode::SC.SIM_CODE)::Set{Symbol}
+  _t0MapCachedFor(simCode) || _buildT0ValueMapAndExplicit(simCode)
+  return _T0_MAP_CACHE[][3]
+end
+
 """
 True when every variable-position Symbol of the expression is explicit. Call heads and
 qualified references are code, not variables.
 """
-function _exprSymbolsExplicit(@nospecialize(e), explicit::Set{Symbol})::Bool
+function _exprSymbolsExplicit(@nospecialize(e), explicit::Union{Set{Symbol}, T0ExplicitOverlay})::Bool
   e isa Symbol && return e in explicit
   e isa Expr || return true
   e.head == :. && return true
@@ -1778,16 +1786,28 @@ end
 
 """
 Whole Float64 literals in index position fault plain numeric evaluation (the lowering
-emits `x[3.0]`): Int literals.
+emits `x[3.0]`; `_substituteExprValues` makes every number a Float64): Int literals. Index
+positions: a reference's subscripts, the output index of `tupleElementCall` and
+`tupleArrayElementAt` (MultiBody Fourbar_analytic: 96 MethodErrors of
+`tupleArrayElementAt(:planarRotation, 1.0, ...)` at t0).
 """
 _intifyFloatIndices(@nospecialize(x)) = x
 function _intifyFloatIndices(x::Expr)
   if x.head == :ref && length(x.args) >= 2
-    return Expr(x.head, _intifyFloatIndices(x.args[1]),
-                (i isa Float64 && isinteger(i) ? Int(i) : _intifyFloatIndices(i) for i in x.args[2:end])...)
+    return Expr(x.head, _intifyFloatIndices(x.args[1]), (_intIndex(i) for i in x.args[2:end])...)
+  end
+  if x.head == :call && length(x.args) >= 3 && _takesOutputIndex(x.args[1])
+    return Expr(:call, x.args[1], x.args[2], _intIndex(x.args[3]), (_intifyFloatIndices(a) for a in x.args[4:end])...)
   end
   return Expr(x.head, (_intifyFloatIndices(a) for a in x.args)...)
 end
+
+_intIndex(@nospecialize(i)) = i isa Float64 && isinteger(i) ? Int(i) : _intifyFloatIndices(i)
+
+"Whether the callee `f` is a function whose second argument is an output index (`OMBackend.CodeGeneration.f`)."
+_takesOutputIndex(@nospecialize(f))::Bool =
+  f isa Expr && f.head === :. && length(f.args) == 2 && f.args[2] isa QuoteNode &&
+  f.args[2].value in (:tupleElementCall, :tupleArrayElementAt)
 
 """
     evalCausalRHSAtT0(rhsExpr, valMap, explicit = Set{Symbol}())
@@ -1796,8 +1816,8 @@ A causalized right-hand side evaluated at the t0 value map; nothing where it is 
 statically evaluable or reads a variable without an explicit value (a seed contaminated by
 0.0 defaults can pull the consistent-initial-conditions solve to a wrong root).
 """
-function evalCausalRHSAtT0(@nospecialize(rhsExpr), valMap::Dict{Symbol, Float64},
-                           explicit::Set{Symbol} = Set{Symbol}())::Union{Float64, Nothing}
+function evalCausalRHSAtT0(@nospecialize(rhsExpr), valMap::Union{Dict{Symbol, Float64}, T0Overlay},
+                           explicit::Union{Set{Symbol}, T0ExplicitOverlay} = Set{Symbol}())::Union{Float64, Nothing}
   OMBackend.evaluationRejected(parentmodule(@__MODULE__)) && return nothing
   _exprSymbolsExplicit(rhsExpr, explicit) || return nothing
   local numExpr = _intifyFloatIndices(_substituteExprValues(rhsExpr, valMap))
@@ -1888,8 +1908,9 @@ function evalInitialCondition(mtkCond::Expr, simCode::SC.SIM_CODE; closedBoundar
                               extraVals::Union{Nothing, AbstractDict{Symbol, Float64}} = nothing)::Bool
   #= under another package's precompile, eval would mutate this closed module's bindings =#
   OMBackend.evaluationRejected(parentmodule(@__MODULE__)) && return true
-  local valMap = _buildT0ValueMap(simCode)
-  extraVals === nothing || merge!(valMap, extraVals)
+  #= the cached map read, not copied (one copy per condition per round was O(variables) each); `extraVals` over it =#
+  local base::Dict{Symbol, Float64} = _t0ValueMapShared(simCode)
+  local valMap::Union{Dict{Symbol, Float64}, T0Overlay} = extraVals === nothing ? base : T0Overlay(extraVals, base)
   local numExpr = _substituteExprValues(_extractZeroCrossingLHS(mtkCond), valMap)
   local value = try
     _numberOf(_evalInCodeGeneration(numExpr))
@@ -1919,9 +1940,7 @@ function _extractZeroCrossingLHS(expr::Expr)
   return expr
 end
 
-#= ==================================================================================== =#
-#= Tuple equations                                                                      =#
-#= ==================================================================================== =#
+#= Tuple equations =#
 
 """
     _tupleEquationTargets(lhs, rhs)
@@ -2457,9 +2476,7 @@ end
 _attributeNumber(e::Union{Nothing, SC.Exp}, simCode::SC.SIM_CODE)::Union{Float64, Nothing} =
   _isEvaluableConstant(e) ? _t0Number(() -> evalConstant(e, simCode)) : nothing
 
-#= ==================================================================================== =#
-#= If-equations                                                                         =#
-#= ==================================================================================== =#
+#= If-equations =#
 
 """
 True when every variable reference in `condition` is a DISCRETE simvar or a PARAMETER (no
@@ -2593,9 +2610,7 @@ function deCausalize(eq::SC.RESIDUAL_EQUATION, simCode::SC.SIM_CODE)::Tuple{Any,
   return (expToJuliaExpMTK(e.exp2, simCode), expToJuliaExpMTK(e.exp1, simCode))
 end
 
-#= ==================================================================================== =#
-#= Eager branches                                                                       =#
-#= ==================================================================================== =#
+#= Eager branches =#
 
 function _singleBlockPayload(@nospecialize(e))
   while e isa Expr && e.head === :block
@@ -2626,9 +2641,7 @@ function _guardNonIntegerPowerBasesForEagerBranch(@nospecialize(e))
   return Expr(e.head, args...)
 end
 
-#= ==================================================================================== =#
-#= The system                                                                           =#
-#= ==================================================================================== =#
+#= The system =#
 
 """
     performStructuralSimplify(; observedFilter = nothing, split = !DIRECT_RHS_GENERATION[], indexReduced = false,

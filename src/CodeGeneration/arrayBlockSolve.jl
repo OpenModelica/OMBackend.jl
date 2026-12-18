@@ -58,6 +58,17 @@ costs one evaluation per color, Newton with a kept one about eight in all (MSL E
 const LINEAR_DIRECT_COLORS = 4
 
 """
+The margin of a linear loop's tolerance over its measured round-off steps (`BlockSolver.floor`, `_measureFloor!`).
+"""
+const FLOOR_MARGIN = 4.0
+
+"The largest tolerance a measured round-off step gives (of the value): the bound of the steps that stop contracting."
+const FLOOR_LIMIT = 1.0e-5
+
+"The solves with kept factors a linear loop's measured round-off steps are used for, before they are measured again."
+const FLOOR_LIFE = 50
+
+"""
     columnColors(S) -> Vector{Int}
 
 A greedy coloring of the columns of the sparse pattern `S`: columns that share no row get one color, so one residual
@@ -87,8 +98,8 @@ end
 The solver of one large algebraic loop of an array model (`blockSolve!`): the columns of each color of its residuals'
 sparsity in its iteration variables, the Jacobian on that sparsity and its factorization, kept between calls (dense
 up to `DENSE_BLOCK_SIZE` variables: the factors in place with their pivots; else sparse), the last solution (the next
-call's guess; the start values until a solve succeeded), the largest of its residuals (`rsolved`; -1 before the
-first) and counters (residual evaluations, Jacobians, failed solves).
+call's guess; the start values until a solve succeeded), the size of each of its residuals there (`rsolved`; -1
+before the first) and counters (residual evaluations, Jacobians, failed solves).
 `rankDeficient`: the dense Jacobian was singular and `factors` holds its pseudo-inverse (`_blockJacobian!`).
 `linear`: the residuals are affine in the iteration variables (`_affineIn` of the explicit solutions and residuals).
 `held`: of a linear loop, the discrete state at its last Jacobian (`_holdDiscretes!`), which its kept factors are for.
@@ -96,6 +107,9 @@ first) and counters (residual evaluations, Jacobians, failed solves).
 and the varied starts below 1 in size: as in OpenModelica's solvers, max(nominal, |x|) where the scale was max(1, |x|).
 `start`: the start values (the guess the solver was made with), the last guess where none from the last solution
 converges.
+`floor`: of a linear loop, each unknown's round-off step, of its value (`_measureFloor!`): the steps of its exact
+matrix that stopped contracting, times `FLOOR_MARGIN`; a step within it is converged (`_relativeStep`). Zero until
+measured and after `floorLife` solves with kept factors (`FLOOR_LIFE`), when it is measured again.
 """
 mutable struct BlockSolver
   const groups::Vector{Vector{Int}}
@@ -117,8 +131,10 @@ mutable struct BlockSolver
   const held::Vector{Float64}
   const nominal::Vector{Float64}
   const start::Vector{Float64}
+  const floor::Vector{Float64}
+  floorLife::Int
   solved::Bool
-  rsolved::Float64
+  const rsolved::Vector{Float64}
   residuals::Int
   jacobians::Int
   failures::Int
@@ -133,7 +149,8 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
   local c::BlockSolver = BlockSolver(Vector{Int}[copy(g) for g in s.groups], copy(s.J), s.dense, s.linear, copy(s.factors), copy(s.pivots),
                                      nothing, s.dense && s.factored, s.rankDeficient, copy(s.y), copy(s.x), copy(s.r),
                                      copy(s.rp), copy(s.xp),
-                                     copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), copy(s.start), s.solved, s.rsolved,
+                                     copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), copy(s.start), copy(s.floor), s.floorLife,
+                                     s.solved, copy(s.rsolved),
                                      s.residuals, s.jacobians,
                                      s.failures)
   dict[s] = c
@@ -149,7 +166,7 @@ function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vec
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),
-                     Float64[], copy(nominal), copy(guess), false, -1.0, 0, 0, 0)
+                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, fill(-1.0, n), 0, 0, 0)
 end
 
 "A solve without parameters (the solver's own tests): its residuals read no discrete state (`_holdDiscretes!`)."
@@ -198,11 +215,22 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
   #= of concrete type: an abstract `Tuple` boxed it (208 B per call) and made each residual call a dynamic one =#
   local args::Tuple{typeof(du), typeof(a), typeof(u), typeof(p), typeof(t), CrossingOut, Bool, Bool} =
     (du, a, u, p, t, NO_CROSSINGS, false, fire)
+  local before::Int = s.residuals
   s.x .= s.y
   local ok::Bool = s.linear && length(s.groups) <= LINEAR_DIRECT_COLORS && _blockAttempt!(s, residual!, args, :linear)
   if !(ok && !s.rankDeficient)
     s.x .= s.y
     ok = _blockAttempt!(s, residual!, args, s.solved ? :kept : :full)
+  end
+  #= a linear loop whose kept factors failed: differences over the unknowns' size (exact for it) before the standard
+     ones, whose round-off times a bad condition leaves no contraction (below). MSL Spice3BenchmarkFourBitBinaryAdder's
+     loops of 26 unknowns (a gate's nodes, its transistors' junctions states): :full and :fine failed after 51
+     Jacobians each and :coarse solved, in 7200 of 37800 right-hand sides; the simulation 93 s to 50 s, its states
+     within 1.2e-4 V of omc's (9.9e-4 V before) =#
+  local linearFirst::Bool = s.linear && !(ok && !s.rankDeficient)
+  if linearFirst
+    s.x .= s.y
+    ok = _blockAttempt!(s, residual!, args, :coarse)
   end
   if !(ok && !s.rankDeficient) && s.solved
     s.x .= s.y
@@ -214,13 +242,15 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     s.x .= s.y
     ok = _blockAttempt!(s, residual!, args, :fine)
   end
-  if !(ok && !s.rankDeficient)
+  if !(ok && !s.rankDeficient) && !linearFirst
     #= a loop linear in its unknowns and badly conditioned (ideal switches: both thyristors of a commutating pair
        conducting for a pass of the event iteration, 1e-5 ohm against 1e5): the forward differences' round-off,
        1e-8 of the Jacobian, times the condition leaves Newton's method no contraction. Differences over a step of
        the unknowns' size are exact for a linear loop (`coarse`) =#
     s.x .= s.y
     ok = _blockAttempt!(s, residual!, args, :coarse)
+    #= of a nonlinear loop, a solution only where it is one by the local slopes (`_localRoot!`) =#
+    (ok && !s.rankDeficient && !s.linear) && (ok = _localRoot!(s, residual!, args))
   end
   if !(ok && !s.rankDeficient)
     #= a loop whose full Newton steps overshoot (a pipe's flow, the root of the pressure difference, at zero flow:
@@ -262,7 +292,12 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
   if ok
     s.y .= s.x
     s.solved = true
-    s.rsolved = maximum(abs, s.r; init = 0.0)
+    s.rsolved .= abs.(s.r)
+    #= a linear loop's measured round-off steps: for `FLOOR_LIFE` solves that iterated =#
+    if s.floorLife > 0 && s.residuals > before + 1
+      s.floorLife -= 1
+      s.floorLife == 0 && fill!(s.floor, 0.0)
+    end
   else
     s.failures += 1
     fill!(s.x, NaN)
@@ -281,6 +316,39 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     end
   end
   return nothing
+end
+
+"""
+    _localRoot!(s, residual!, args) -> Bool
+
+Whether the iterate `s.x` of Newton with differences over the unknowns' size (`:coarse`) is a solution of a nonlinear
+loop: the Newton step there with standard differences (`_blockJacobian!`) within 1e-5 of the values (as
+`_blockNewton!`'s steps that stop contracting); the last evaluation is at `s.x`. Such differences are secants over the
+unknowns' size, exact for an affine loop only: across an exponential they are many times its slope at the iterate, and
+the steps they give shrink to zero where the residuals do not. MSL HeatingNPN_NORGate and HeatingPNP_NORGate (their
+capacitances 0): a transistor's junction temperature at 219 K and its collector at -9.2 V of a -6 V supply, the
+residuals 4.05 after 28 contracting steps (2.75 at the guess); the run went on from there (the heat capacitor's
+temperature 178 K at the end, omc 332 K). The Jacobian evaluated here is kept as the block's (a least-norm one is not).
+"""
+function _localRoot!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R <: Function}
+  try
+    local near::Bool = _blockJacobian!(s, residual!, args)
+    if near
+      _blockStep!(s)
+      near = _relativeStep(s.x, s.dx, s.nominal) <= 1.0e5
+    end
+    if s.rankDeficient
+      s.rankDeficient = false
+      s.factored = false
+    end
+    residual!(s.r, s.x, args...)
+    s.residuals += 1
+    return near && all(isfinite, s.r)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    _OMBACKEND.CodeGeneration.LAST_RHS_ERROR[] = err
+    return false
+  end
 end
 
 """
@@ -366,9 +434,16 @@ calls with ten), else a Jacobian at the current iterate. Within 1e-10 of their v
 absolute near zero) the steps go on while they contract at least twofold, to round-off (1e-15): a solve's last digits
 then do not depend on its guess (a relation on a loop's unknown flipped back and forth between the passes of an event
 iteration and the checks after the steps, its hysteresis 1e-12 at a tolerance of 1e-8, below the loop's 1e-10). The
-guess is kept when its first step is at round-off already, or within 1e-8 with its residuals no larger than at the
-solution last accepted (`rsolved`: a solve from its own solution returns it); the steps of a Jacobian of this call that stop
-contracting end within 1e-5 (EngineV6's forces of 1e9 cancel to zero only that far).
+guess is kept when its first step is at round-off already, or within 1e-8 with each of its residuals no larger than
+at the solution last accepted (`rsolved`, `_withinSolved`: a solve from its own solution returns it); the steps of a
+Jacobian of this call that stop contracting end within 1e-5 (EngineV6's forces of 1e9 cancel to zero only that far).
+A linear loop (`s.linear`): its Jacobian by differences over the unknowns' size (`:coarse`) is its matrix, so one for
+the call, also where kept factors do not converge (not one per step: MSL Spice3BenchmarkFourBitBinaryAdder's `:coarse`
+solves took 4.1 Jacobians each; a guess of 1e25 from a trial point of the solver still takes the steps its round-off
+needs); the steps of that matrix that stop contracting are the loop's round-off steps (`_measureFloor!`), the
+tolerance of each unknown in the solves after it (`_relativeStep`), which then converge with the kept factors: the
+adder's linear loops 11.2 Jacobians to 2.0 per right-hand side, 603 to 96 per Jacobian of the model; its simulation
+29.6 s to 25.0 s, the states within 8.7e-7 V of those before at reltol 1e-8.
 """
 function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
                        differences::Symbol = :standard)::Bool where {R <: Function}
@@ -376,16 +451,24 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
   residual!(r, x, args...)
   s.residuals += 1
   local fresh::Bool = false
+  #= a linear loop's Jacobian by differences over the unknowns' size is its matrix: one for the call, also where
+     kept factors do not converge (standard differences of a coefficient of 1e-12 beside terms of 1e-3 are round-off) =#
+  differences = (s.linear && !full) ? :coarse : differences
+  local exact::Bool = s.linear && differences === :coarse
   if full || !s.factored
     _blockJacobian!(s, residual!, args; differences) || return false
     fresh = true
   end
   local maxiters::Int = full ? 50 : 10 + length(s.groups)
   local previous::Float64 = Inf
+  #= the steps taken with an exact matrix of this call; the one before the last, its sizes, in s.xp (`_measureFloor!`) =#
+  local exactSteps::Int = 0
+  local slow::Bool = false
   for iteration in 1:maxiters
     all(isfinite, r) || return false
+    (exact && fresh && exactSteps > 0) && (s.xp .= abs.(dx))
     _blockStep!(s)
-    local step::Float64 = _relativeStep(x, dx, s.nominal)
+    local step::Float64 = _relativeStep(x, dx, s.nominal, s.floor)
     #= EngineV6's piston speed at top dead center, zero to round-off, flipped a relation in every pass of the event
        iteration while each solve stepped again. A badly conditioned loop's step at its solution is round-off times
        the condition, beyond 1e-15 of the values: a guess whose residuals are no larger than those at the solution
@@ -394,8 +477,9 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
        1e-10 back and forth, a thyristor's `s < 0` at s = +-1.1e-10 flipped in every pass. Only where the step is
        within 1e-8 of the values (`step <= 100`): DC_Drive's are up to 10; a guess far from the solution whose
        residuals are small for the loop's scale was kept as well (MSL ThyristorBridge2mPulse_R: steps up to 7e14, the
-       mean values off from the first period) =#
-    if iteration == 1 && (step <= 1.0e-5 || (step <= 100.0 && maximum(abs, r; init = 0.0) <= s.rsolved))
+       mean values off from the first period). Each residual against its own size there, not the largest of all
+       (`_withinSolved`) =#
+    if iteration == 1 && (step <= 1.0e-5 || (step <= 100.0 && _withinSolved(r, s.rsolved)))
       #= a Jacobian of this call evaluated last at its perturbed points (the equations' du and a there): back at the
          iterate =#
       if fresh
@@ -410,19 +494,33 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
     s.residuals += 1
     local rate::Float64 = step / previous
     previous = step
+    (exact && fresh) && (exactSteps += 1)
     (step <= 1.0e-5 || (step <= 1.0 && rate > 0.5)) && return all(isfinite, r)
     step <= 1.0 && continue
-    (rate >= 1.0 && fresh && step <= 1.0e5) && return all(isfinite, r)
+    if rate >= 1.0 && fresh && _relativeStep(x, dx, s.nominal) <= 1.0e5
+      all(isfinite, r) || return false
+      exact && _measureFloor!(s, exactSteps >= 2)
+      return true
+    end
     if full
-      _blockJacobian!(s, residual!, args; differences) || return false
+      exact || _blockJacobian!(s, residual!, args; differences) || return false
     elseif rate > 0.5 || step * rate^(maxiters - iteration) > 1.0
       #= diverging with a Jacobian of this call: the full Newton's; slow with one: on with it =#
       (fresh && rate >= 1.0) && return false
       if !fresh
-        _blockJacobian!(s, residual!, args; differences) || return false
-        fresh = true
-        previous = Inf
+        #= a linear loop's kept factors, one step whose rate does not reach the tolerance in the iterations left: the
+           rates of an iteration with a fixed matrix are not one number (an unknown that follows the others' errors
+           1e9 times over: 0.5 in one step, 1e-3 in the next); a Jacobian after the second such step =#
+        if exact && rate < 1.0 && !slow
+          slow = true
+        else
+          _blockJacobian!(s, residual!, args; differences) || return false
+          fresh = true
+          previous = Inf
+        end
       end
+    else
+      slow = false
     end
   end
   #= the iterations used up while polishing: within 1e-10 =#
@@ -457,13 +555,13 @@ function _blockLinear!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R
     s.residuals += 1
     all(isfinite, r) || return false
     _blockStep!(s)
-    _relativeStep(x, dx, s.nominal) <= 1.0 && return true
+    _relativeStep(x, dx, s.nominal, s.floor) <= 1.0 && return true
   end
   (_blockJacobian!(s, residual!, args; differences = :coarse) && !s.rankDeficient) || return false
   for iteration in 1:3
     _blockStep!(s)
     #= a refinement step within 1e-10: the solution as the last step left it =#
-    iteration > 1 && _relativeStep(x, dx, s.nominal) <= 1.0 && return true
+    iteration > 1 && _relativeStep(x, dx, s.nominal, s.floor) <= 1.0 && return true
     x .-= dx
     all(isfinite, x) || return false
     residual!(r, x, args...)
@@ -472,6 +570,26 @@ function _blockLinear!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R
   end
   #= refinement that does not converge (a badly conditioned loop): the general attempts =#
   return false
+end
+
+"""
+    _withinSolved(r, rsolved) -> Bool
+
+Whether each of the residuals `r` at a guess is no larger than it was at the solution last accepted (`rsolved`, their
+sizes there; -1 before the first solve). Each against its own: a loop's equations have units of their own, and the
+largest of all hid one that grew. MSL BatchPlant_StandardWater's loop of a tank's port, a valve and a pipe (unknowns:
+two pressures of 1e5 Pa): the port's pressure equation left 4.7e-6 Pa at a solution, the valve's flow equation
+2.8e-11 kg/s; at the next time of the event location (the valve's opening on a ramp) the flow equation's residual was
+1.3e-7 kg/s, below 4.7e-6, and the guess was kept with a flow of -1.13e-6 kg/s where it is -1.00e-6. The crossing
+function of `m_flow < -1e-6` was constant over the bracket, the crossing was placed where the flow is -5.2e-7, the
+check after the step took it back, and the run did not pass t = 1.0000000018 (an event at every second step of
+2.2e-16 s).
+"""
+function _withinSolved(r::Vector{Float64}, rsolved::Vector{Float64})::Bool
+  for i in eachindex(r, rsolved)
+    abs(r[i]) <= rsolved[i] || return false
+  end
+  return true
 end
 
 """
@@ -484,6 +602,37 @@ function _relativeStep(x::Vector{Float64}, dx::Vector{Float64}, nominal::Vector{
     step = max(step, abs(dx[i]) / (1.0e-10 * (nominal[i] + abs(x[i]))))
   end
   return step
+end
+
+"""
+`_relativeStep` with each unknown's tolerance at least its measured round-off step `floor` (of its value, `BlockSolver.floor`):
+the largest component of `dx` in units of its tolerance.
+"""
+function _relativeStep(x::Vector{Float64}, dx::Vector{Float64}, nominal::Vector{Float64}, floor::Vector{Float64})::Float64
+  local step::Float64 = 0.0
+  for i in eachindex(x)
+    step = max(step, abs(dx[i]) / (max(1.0e-10, floor[i]) * (nominal[i] + abs(x[i]))))
+  end
+  return step
+end
+
+"""
+    _measureFloor!(s, two)
+
+The round-off steps of the linear loop of `s` from the steps of its exact matrix that stopped contracting at `s.x`: the
+last one (`s.dx`) and, with `two`, the one before (its sizes in `s.xp`), of the values, times `FLOOR_MARGIN`, at most
+`FLOOR_LIMIT`; used for `FLOOR_LIFE` solves with kept factors. An unknown with a coefficient of 1e-12 (a junction's
+minimal conductance) in an equation of terms of 1e-3 has steps of 1e-7 of its value from the residuals' round-off:
+the test of 1e-10 was out of reach, a solve ended only where the steps of a Jacobian of the call stopped contracting,
+and each solve took a Jacobian (MSL Spice3BenchmarkFourBitBinaryAdder's loops of 26 unknowns: 2 per solve).
+"""
+function _measureFloor!(s::BlockSolver, two::Bool)::Nothing
+  for i in eachindex(s.x)
+    local sample::Float64 = two ? max(abs(s.dx[i]), s.xp[i]) : abs(s.dx[i])
+    s.floor[i] = min(FLOOR_MARGIN * sample / (s.nominal[i] + abs(s.x[i])), FLOOR_LIMIT)
+  end
+  s.floorLife = FLOOR_LIFE
+  return nothing
 end
 
 """
@@ -518,8 +667,7 @@ function _blockDamped!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R
     x0 .= x
     for _ in 1:13
       x .= x0 .- scale .* dx
-      residual!(r, x, args...)
-      s.residuals += 1
+      _trialResiduals!(s, residual!, args)
       if all(isfinite, r) && sum(abs2, r) < (1.0 - 1.0e-4 * scale) * before
         lower = true
         break
@@ -529,6 +677,26 @@ function _blockDamped!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R
     lower || return false
   end
   return false
+end
+
+"""
+    _trialResiduals!(s, residual!, args) -> Nothing
+
+The residuals `s.r` at a shortened step's trial point `s.x` (`_blockDamped!`); NaN where the residuals throw there (a
+domain error, a function's assert: `_RHS_STEP_ERRORS`), a trial that does not lower them, the step halved again.
+Thrown on, it ended the attempt at the full step: MSL HeatExchangerSimulation (20 cells per pipe), the start's loop,
+IF97's `T < 273.15 K` at 139 K, the array model did not start.
+"""
+function _trialResiduals!(s::BlockSolver, residual!::R, args::Tuple)::Nothing where {R <: Function}
+  s.residuals += 1
+  try
+    residual!(s.r, s.x, args...)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    _OMBACKEND.CodeGeneration.LAST_RHS_ERROR[] = err
+    fill!(s.r, NaN)
+  end
+  return nothing
 end
 
 "The Newton step `s.dx` for the residuals `s.r` with the kept factorization (the least-norm one with a pseudo-inverse)."

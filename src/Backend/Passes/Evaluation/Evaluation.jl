@@ -47,6 +47,7 @@ module Evaluation
 
 import ..OMJLIR
 import ..expressionLargerThan
+import ..sliceElement
 import ...isTunableParameter
 const IR = OMJLIR
 

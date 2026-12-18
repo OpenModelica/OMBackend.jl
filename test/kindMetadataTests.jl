@@ -26,6 +26,13 @@ end
     @test !isempty(mtkMade) && all(n -> endswith(n, "ˍt"), mtkMade)
     @test Set(CG.variableName(v) for v in CG.mtkDerivativeVariables(sys) if any(u -> isequal(u, v), unknowns)) == Set(mtkMade)
     @test all(u -> (local k::Union{Nothing, OMBackend.CodeGeneration.SimCodeKind} = CG.simCodeKind(u); k === nothing || String(k.name) == CG.variableName(u)), unknowns)
+    #= Rodas5P: every algebraic row left out of the error control (MTK's derivatives at Inf, the others at
+       STATES_ONLY_ABSTOL) =#
+    local mm = sol.prob.f.mass_matrix
+    local rodas::NamedTuple = CG.defaultToleranceKwargs(sol.prob, (; abstol = 1.0e-7), CG.OrdinaryDiffEq.Rodas5P())
+    @test Set(i for i in eachindex(unknowns) if rodas.abstol[i] > 1.0) == Set(i for i in eachindex(unknowns) if mm[i, i] == 0)
+    @test Set(CG.variableName(unknowns[i]) for i in eachindex(unknowns) if isinf(rodas.abstol[i])) == Set(mtkMade)
+    #= without a solver (FBDF too): the derivative unknowns only =#
     local tol::NamedTuple = CG.defaultToleranceKwargs(sol.prob, (; abstol = 1.0e-7))
     @test Set(CG.variableName(unknowns[i]) for i in eachindex(unknowns) if isinf(tol.abstol[i])) == Set(mtkMade)
   end

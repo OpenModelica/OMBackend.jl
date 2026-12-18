@@ -377,10 +377,10 @@ function clearCaches!(; models::Bool=true,
   implementations && (empty!(CodeGeneration.MODELICA_FUNCTION_IMPLS); empty!(CodeGeneration.MODELICA_FUNCTION_OWNERS);
                       empty!(CodeGeneration.MODEL_FUNCTIONS); empty!(CodeGeneration.COMPILED_CODE_SIZES);
                       empty!(CodeGeneration.COMPILED_BODIES);
-                      #= the calling task's memos of the calls and the failed eager evaluations (another
-                         task's go with it) =#
+                      #= the calling task's memo of the calls (another task's goes with it) and the
+                         failed eager evaluations =#
                       delete!(task_local_storage(), :ombackendCallMemo);
-                      delete!(task_local_storage(), :ombackendEagerFailures);
+                      @lock(CodeGeneration.EAGER_FAILURES_LOCK, empty!(CodeGeneration.EAGER_FAILURES));
                       push!(cleared, "implementations"))
   wrappers        && (empty!(CodeGeneration.MODELICA_FUNCTION_WRAPPERS); push!(cleared, "wrappers"))
   extractors      && (empty!(CodeGeneration.ELEM_FUNC_CACHE); empty!(CodeGeneration.TUPLE_ELEM_FUNC_CACHE);
@@ -733,7 +733,7 @@ function reducedArrayModel(lower::Function, name::String)::Union{Nothing, OMJLIR
         @BACKEND_PERFLOG "[backendAPI] reduceIndexArrays! (rolled)" reduction.reduceIndexArrays!(model)
       catch err
         err isa reduction.NotHandled || rethrow()
-        @info "[index reduction] $(name): rolled components not taken ($(sprint(showerror, err))), as declared"
+        @debug "[index reduction] $(name): rolled components not taken ($(sprint(showerror, err))), as declared"
         model = Passes.runPassesKeepingArrays!(lower())
         reduction.reduceIndexArrays!(model; arrays = own)
       end
@@ -904,6 +904,8 @@ function _arrayModuleCodeOf(reduced::OMJLIR.Model, moduleName::String, owner::St
   local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working; shared, forms)
   Passes.arrayCodeForm!(solved)
   local sc::SimCode.SIM_CODE = @BACKEND_PERFLOG "[backendAPI] array simulation code" SimCode.lowerArraySystem(solved; shared)
+  #= the functions' parts that read their calls' constant arguments only: computed once =#
+  sc = SimCode.specializeConstantArguments(sc; parametersConstant = FIXED_PARAMETERS[])
   #= the observed filter's parameters (a validation's reference signals) held by the array code (`domainSystem`) =#
   observedFilter === nothing || (sc = SimCode.update(sc; observedFilter = _observedFilterStrings(observedFilter)))
   return @BACKEND_PERFLOG "[backendAPI] array code (after index reduction)" CodeGeneration.ArrayPreserveDE.generateArrayPreserveDECode(sc, moduleName; owner)
@@ -1141,7 +1143,7 @@ function generateIMTKTargetCode(simCode::SimCode.SIM_CODE)::Tuple{String, Expr}
      freed by forgetBuild); its simulate throws the build's error (BUILD_ERRORS). =#
   (modelName::String, modelCode::Expr) = IMTKGen.generateIMTKCode(simCode)
   local codeHash = hash(modelCode)
-  @info "[IMTK GEN] generated target code" model=modelName codeHash=codeHash
+  @debug "[IMTK GEN] generated target code" model=modelName codeHash=codeHash
   local cname = canonicalName(modelName)
   local structural::Bool = SimCode.hasStructuralTransitions(simCode) || SimCode.hasSubModels(simCode)
   COMPILED_MODELS_MTK[modelName] = (modelCode, structural || !haskey(IMTKGen.BUILT, cname), codeHash)
@@ -1378,6 +1380,24 @@ function withTunableParameters(f::Function, names)
   local canon = Set{String}(canonicalName(_elementSubscripts(String(n))) for n in names)
   return Base.ScopedValues.with(f, TUNABLE_PARAMETERS => canon)
 end
+
+"""
+    withFixedParameters(f)
+
+Run `f()` (a `translate`) for a model that is simulated with the parameters it has, not again with other values: a
+test of a library's models, each translated and simulated once. The translation then takes a parameter as a constant
+where it gains from one: the part of a function that reads only constant arguments of a call is computed once, when
+the model's module is evaluated, also where an argument is a parameter. `parameters` of [`simulate`](@ref) for such
+a parameter has no effect on what was computed from it. Off by default: without it only literals and constants are
+taken so.
+
+```julia
+OMBackend.withFixedParameters() do
+  OM.translate("PumpingSystem", "Modelica.Fluid.Examples")
+end
+```
+"""
+withFixedParameters(f::Function) = Base.ScopedValues.with(f, FIXED_PARAMETERS => true)
 
 """
     isTunable(modelName, names) -> Bool

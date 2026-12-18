@@ -191,9 +191,9 @@ function _precompileSolveAsModels(prob::ModelingToolkit.SciMLBase.AbstractODEPro
   prob = CodeGeneration.withProblemCallbacks(prob, buildCallbacks, callbacks)
   prob = ModelingToolkit.SciMLBase.remake(prob; callback = CodeGeneration._eraseCallbackSet(get(prob.kwargs, :callback, nothing)))
   local initKw = CodeGeneration.defaultInitializeKwargs(prob, (;), false)
-  local tolKw = CodeGeneration.defaultToleranceKwargs(prob, (;))
   for solver in (defaultSolver(), daeFallbackSolver())
-    solve(prob, CodeGeneration.defaultSolverFor(solver, prob, prob.f.sys, Set{Symbol}(), false); initKw..., tolKw...)
+    local chosen = CodeGeneration.defaultSolverFor(solver, prob, prob.f.sys, Set{Symbol}(), false)
+    solve(prob, chosen; initKw..., CodeGeneration.defaultToleranceKwargs(prob, (;), chosen)...)
   end
   return nothing
 end
@@ -378,6 +378,13 @@ function _precompileResidual!(res::AbstractVector, z::AbstractVector)::Nothing
   return nothing
 end
 
+"An initial system of two blocks of one level (z = (1, 2)): `sortedInitialSolve` solves them in lockstep."
+function _precompileLevelResidual!(res::AbstractVector, z::AbstractVector)::Nothing
+  res[1] = z[1] - 1.0
+  res[2] = z[2] - 2.0
+  return nothing
+end
+
 "`_precompileResidual!` as NonlinearSolve calls it (`newtonInitialSolve`), with its parameters."
 _precompileResidual!(res::AbstractVector, z::AbstractVector, ::Any)::Nothing = _precompileResidual!(res, z)
 
@@ -385,21 +392,33 @@ _precompileResidual!(res::AbstractVector, z::AbstractVector, ::Any)::Nothing = _
     _precompileWarmupArrayHelpers() -> Nothing
 
 The array code's helpers that every array model calls, into the image: the initial system's solve
-(`sortedInitialSolve`, `scaledTrustRegionSolve`: NonlinearSolve's TrustRegion over `_ScaledResidual`;
+(`sortedInitialSolve`, `scaledTrustRegionSolve`: NonlinearSolve's TrustRegion over `_ScaledResidual`, a block alone and
+blocks of one level in lockstep;
 `newtonInitialSolve`, with the model's residual function `@nospecialize`: compiled once, for `Function`) and the
 relation search of an event iteration (on the parameters of every translate's model, `ErasedArrayModelCode`). Without
 them, a process's first model with an initial system compiled them (PID_Controller 0.14 s, 2026-11-18).
+Also the functions that make a function's variant for a call's constant arguments (SimCode constantArguments).
 """
 function _precompileWarmupArrayHelpers()::Nothing
   local AG::Module = CodeGeneration.ArrayPreserveDE
   for reads::Union{Nothing, Vector{Vector{Int}}} in (nothing, [[1], [1, 2]])
     AG.sortedInitialSolve(_precompileResidual!, [0.0, 0.0], [1.0, 1.0], reads)
   end
+  AG.sortedInitialSolve(_precompileLevelResidual!, [0.0, 0.0], [1.0, 1.0], [[1], [2]])
   AG.newtonInitialSolve(_precompileResidual!, [0.0, 0.0])
   local P::DataType = AG.ArrayModelParameters{AG.ErasedArrayModelCode}
   local V::DataType = Vector{Float64}
   precompile(AG._searchRelations!, (V, V, V, P, Float64, Bool, Vector{Bool}, V, BitVector, Vector{Int},
                                     BitVector))
+  #= the variants of functions for their calls' constant arguments (SimCode constantArguments): the pass runs for
+     every model with its arrays kept, but no model of the workload has such a call =#
+  local S::Module = SimCode
+  precompile(S.variantOfCall, (S.CALL, S.ConstantArguments))
+  precompile(S.constantLocalsOf, (S.MODELICA_FUNCTION, Set{String}))
+  precompile(S.withConstantArguments, (S.MODELICA_FUNCTION, String, Vector{Union{Nothing, S.Exp}}, Vector{String}))
+  precompile(S.constantArgument, (S.Exp, S.OrderedDict{String, Tuple{Int, S.SIMVAR}}, Bool))
+  precompile(S.writeConstant, (IOBuffer, S.Exp))
+  precompile(CodeGeneration.AlgorithmicCodeGeneration._overConstants, (Vector{S.FunctionVariable}, Expr))
   return nothing
 end
 

@@ -50,10 +50,8 @@ import LinearAlgebra
 import Printf
 import Symbolics
 
-#= ============================================================================
-   Mapping table: Modelica function name -> Julia function
-   Used by the code generator to resolve Modelica built-in function calls.
-   ============================================================================ =#
+#= Mapping table: Modelica function name -> Julia function
+   Used by the code generator to resolve Modelica built-in function calls. =#
 
 """
     MODELICA_BUILTIN_FUNCTIONS
@@ -211,9 +209,7 @@ _integralAsInt(x::Bool) = Int(x)
 _integralAsInt(x) = x
 
 
-#= ============================================================================
-   Mathematical functions (scalar)
-   ============================================================================ =#
+#= Mathematical functions (scalar) =#
 
 modelica_abs(x) = abs(x)
 modelica_sign(x) = sign(x)
@@ -244,9 +240,7 @@ modelica_mod(x, y) = mod(x, y)
 modelica_rem(x, y) = rem(x, y)
 
 
-#= ============================================================================
-   Trigonometric functions
-   ============================================================================ =#
+#= Trigonometric functions =#
 
 modelica_sin(x)  = sin(x)
 modelica_cos(x)  = cos(x)
@@ -260,19 +254,15 @@ modelica_cosh(x) = cosh(x)
 modelica_tanh(x) = tanh(x)
 
 
-#= ============================================================================
-   Exponential and logarithmic functions
-   ============================================================================ =#
+#= Exponential and logarithmic functions =#
 
 modelica_exp(x)   = exp(x)
 modelica_log(x)   = log(x)
 modelica_log10(x) = log10(x)
 
 
-#= ============================================================================
-   Array/matrix constructors
-   Modelica semantics differ from Julia for several of these.
-   ============================================================================ =#
+#= Array/matrix constructors
+   Modelica semantics differ from Julia for several of these. =#
 
 """
     modelica_identity(n)
@@ -349,9 +339,7 @@ Julia: cat(dims=k, A, B, ...).
 modelica_cat(dim, arrays...) = cat(arrays...; dims=dim)
 
 
-#= ============================================================================
-   Array/matrix operations
-   ============================================================================ =#
+#= Array/matrix operations =#
 
 """
     modelica_transpose(A)
@@ -441,9 +429,7 @@ function modelica_promote(A, n::Int)
 end
 
 
-#= ============================================================================
-   Array reductions
-   ============================================================================ =#
+#= Array reductions =#
 
 """Modelica's sum: 0 for an empty array, of any element type (`sum(Any[])` has no zero to start from)."""
 modelica_sum(a) = isempty(a) ? (eltype(a) <: Number ? zero(eltype(a)) : 0) : sum(a)
@@ -459,9 +445,7 @@ modelica_max(a) = maximum(a)
 modelica_max(a, b) = max(a, b)
 
 
-#= ============================================================================
-   Array shape/query functions
-   ============================================================================ =#
+#= Array shape/query functions =#
 
 modelica_size(a) = size(a)
 modelica_size(a, dim) = size(a, dim)
@@ -504,9 +488,7 @@ function modelica_matrix(a)
 end
 
 
-#= ============================================================================
-   Event and state functions
-   ============================================================================ =#
+#= Event and state functions =#
 
 """
     modelica_smooth(p, expr)

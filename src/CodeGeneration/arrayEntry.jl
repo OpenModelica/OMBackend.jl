@@ -53,9 +53,15 @@ central differences of the step the solver's own take away from t = 0 (relative 
 run: the solver's step 6e-6 there spans all of MSL DifferenceAmplifier's sources (a damped 0.2 GHz sine, ramps of 1 ns),
 and its steps shrank to 1e-25. At most a thousandth of the run times that: a step relative to |t| grew with the run,
 and its truncation error with its square (MSL Machines SMEE_Generator at t = 22 s: a step of 1.3e-4 s, 3e-4 off the
-50 Hz sources' derivative; Rosenbrock's steps shrank from 5e-3 to 1.5e-4 s over the run, 619000 for 30 s). Divided by
-the difference of the two times as represented. An error in the right-hand side is recorded as the step-rejecting
-RHS's (`StepRejectingRHS`).
+50 Hz sources' derivative; Rosenbrock's steps shrank from 5e-3 to 1.5e-4 s over the run, 619000 for 30 s). Of the
+times as represented (their differences, not the step). One-sided, from t on, where t - h is before the last event at or
+before t (`_lastEventTime`): there the right-hand side is the one of before the event where it reads what is not held
+(a table's value call at a time before its event: ModelicaTest CombiTimeTable Test10, `y` 0 instead of 1 at 1 - 1.2e-8
+in the step after the event at 1; the integrator of `(y - step.y)^2` took 3.7e-24, and `err.y <= 0` failed). There of
+second order, from t, t + h and t + 2h, of the same step and error order as the central difference: a first-order
+difference of that step was 1.6e-6 off a 1000 rad/s sine's derivative (MSL SimpleTriacCircuit stopped at MaxIters), and
+a smaller step is no cure, as time is rounded relative to |t| inside the right-hand side. An error
+in the right-hand side is recorded as the step-rejecting RHS's (`StepRejectingRHS`).
 """
 struct SharedTgrad{F <: Function} <: Function
   rhs!::F
@@ -64,12 +70,17 @@ end
 
 function (g::SharedTgrad)(dT::AbstractVector, u::AbstractVector, p::ArrayModelParameters, t::Real)::Nothing
   local tend::Float64 = abs(p.tend[1])
-  local h::Float64 = cbrt(eps(Float64)) * max(min(abs(Float64(t)), 1.0e-3 * tend), 1.0e-9 * tend, floatmin(Float64))
+  local scale::Float64 = max(min(abs(Float64(t)), 1.0e-3 * tend), 1.0e-9 * tend, floatmin(Float64))
+  local h::Float64 = cbrt(eps(Float64)) * scale
   local (tAfter::Float64, tBefore::Float64) = (Float64(t) + h, Float64(t) - h)
+  local oneSided::Bool = tBefore < _lastEventTime(p, Float64(t))
+  local tFar::Float64 = oneSided ? Float64(t) + 2.0 * h : Float64(t)
+  oneSided && (tBefore = Float64(t))
   local after::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradAfter : similar(dT)
   local before::Vector{eltype(dT)} = eltype(dT) === Float64 ? p.tgradBefore : similar(dT)
   try
     g.rhs!(after, u, p, tAfter)
+    oneSided && g.rhs!(dT, u, p, tFar) #= dT holds the right-hand side at t + 2h until the combination below =#
     g.rhs!(before, u, p, tBefore)
   catch err
     err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
@@ -77,8 +88,32 @@ function (g::SharedTgrad)(dT::AbstractVector, u::AbstractVector, p::ArrayModelPa
     fill!(dT, NaN)
     return nothing
   end
-  dT .= (after .- before) ./ (tAfter - tBefore)
+  if oneSided
+    #= the three-point formula at t of the times as represented, (-3 f0 + 4 f1 - f2) / 2h for equal spacings, as
+       c1 (f1 - f0) + c2 (f2 - f0) (c0 = -(c1 + c2)): its weights are 1/h, 1e14 near t = 0, and their sum as rounded
+       is not 0, so a right-hand side that does not depend on time got a derivative of a hundredth of its values =#
+    local (d1::Float64, d2::Float64) = (tAfter - tBefore, tFar - tBefore)
+    local (c1::Float64, c2::Float64) = (d2 / (d1 * (d2 - d1)), -d1 / (d2 * (d2 - d1)))
+    dT .= c1 .* (after .- before) .+ c2 .* (dT .- before)
+  else
+    dT .= (after .- before) ./ (tAfter - tBefore)
+  end
   return nothing
+end
+
+"""
+    _lastEventTime(p, t) -> Float64
+
+The time of the last event at or before `t` (the start counts as one): the last entry of the discrete values' log
+(`p.dlog`, an entry from each event on) at or before `t`; -Inf where none is.
+"""
+function _lastEventTime(p::ArrayModelParameters, t::Float64)::Float64
+  local log::Vector{Tuple{Float64, Vector{Float64}}} = p.dlog
+  for k::Int in length(log):-1:1
+    local te::Float64 = log[k][1]
+    te <= t && return te
+  end
+  return -Inf
 end
 
 """
@@ -247,16 +282,18 @@ struct ArrayEntry{C <: ArrayModelCode, F <: ArrayEntryFunctions}
   nAssertCrossings::Int
   minDelayTime::Float64
   continuousDelays::Bool
+  #= the Jacobian is constant between events (`_constantJacobian`): kept by `ColoredJacobian` =#
+  constantJacobian::Bool
 end
 
 function ArrayEntry(code::C, functions::F; parameters::ArrayParameterData, startsAtEachStart::Bool, usesHomotopy::Bool,
                     usesInitial::Bool, usesTerminal::Bool, hasParameterAlgorithms::Bool, hasInitialAlgorithms::Bool,
                     hasFreeStarts::Bool, hasInitialAsserts::Bool, hasAsserts::Bool, nDiscreteUnknowns::Int,
-                    nAssertCrossings::Int, minDelayTime::Float64,
-                    continuousDelays::Bool)::ArrayEntry{C, F} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
+                    nAssertCrossings::Int, minDelayTime::Float64, continuousDelays::Bool,
+                    constantJacobian::Bool = false)::ArrayEntry{C, F} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
   return ArrayEntry{C, F}(code, functions, parameters, startsAtEachStart, usesHomotopy, usesInitial, usesTerminal,
                           hasParameterAlgorithms, hasInitialAlgorithms, hasFreeStarts, hasInitialAsserts, hasAsserts,
-                          nDiscreteUnknowns, nAssertCrossings, minDelayTime, continuousDelays)
+                          nDiscreteUnknowns, nAssertCrossings, minDelayTime, continuousDelays, constantJacobian)
 end
 
 "The entry of a translate's module: one type for every model."
@@ -276,7 +313,8 @@ function specialized(e::ArrayEntry)::ArrayEntry
                     hasInitialAlgorithms = e.hasInitialAlgorithms, hasFreeStarts = e.hasFreeStarts,
                     hasInitialAsserts = e.hasInitialAsserts, hasAsserts = e.hasAsserts,
                     nDiscreteUnknowns = e.nDiscreteUnknowns, nAssertCrossings = e.nAssertCrossings,
-                    minDelayTime = e.minDelayTime, continuousDelays = e.continuousDelays)
+                    minDelayTime = e.minDelayTime, continuousDelays = e.continuousDelays,
+                    constantJacobian = e.constantJacobian)
 end
 
 """
@@ -328,7 +366,7 @@ function entryParameters(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real},
                               BlockSolver[BlockSolver(d.blockPatterns[k], d.blockColors[k], d.blockGuesses[k], d.blockLinear[k];
                                                       nominal = d.blockNominals[k]) for k in eachindex(d.blockPatterns)],
                               Matrix{Float64}[copy(G) for G in d.loopGuesses],
-                              LoopWork{Float64}[LoopWork{Float64}(size(G, 1)) for G in d.loopGuesses],
+                              LoopWork{Float64}[LoopWork{Float64}(size(G, 1), size(G, 2), true) for G in d.loopGuesses],
                               InitialPass(false, zeros(d.nInitLoops), zeros(d.nInitLoops)),
                               ArrayRuntimeState(d.nSamples, strings, d.nDelays, d.nWhens), d.model, e.code)
 end
@@ -551,14 +589,14 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
 end
 
 """
-    entryProblem(e, tspan, parameters, starts) -> (ODEProblem, callbacks)
+    entryProblem(e, tspan, parameters, starts; forwardJacobian = false) -> (ODEProblem, callbacks)
 
 The problem of the model of `e` over `tspan` and its event callbacks, as getMTKProblem returns them: one type for every
 model (a translate's `Model` function): the right-hand side, its time derivative and the Jacobian's differences
-wrapped, the callbacks erased.
+wrapped, the callbacks erased. The Jacobian by forward differences with `forwardJacobian` (`ColoredJacobian`).
 """
 function entryProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, parameters::AbstractDict,
-                      starts::Union{Nothing, AbstractDict{String, Float64}}
+                      starts::Union{Nothing, AbstractDict{String, Float64}}; forwardJacobian::Bool = false
                       )::Tuple{SciMLBase.ODEProblem, Any} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
   local (p::ArrayModelParameters{C}, u0::AbstractVector, cbs::Vector{Any}) = entryProblemParts(e, tspan, parameters, starts)
   local fs::F = e.functions
@@ -569,7 +607,8 @@ function entryProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, parameters:
   #= a domain error or an assert in the right-hand side rejects the step (the solver retries smaller), as in the
      scalar path (MSL DifferenceAmplifier's x^y of a negative x at a trial point); its type erased =#
   local rhs::StepRejectingRHS{Function} = StepRejectingRHS{Function}(fs.rhs!)
-  local jac = jacPattern === nothing ? nothing : wrap(ColoredJacobian(rhs, jacPattern), (jacPattern, u0, p, t0))
+  local jac = jacPattern === nothing ? nothing : wrap(ColoredJacobian(rhs, jacPattern, e.constantJacobian, forwardJacobian),
+                                                              (jacPattern, u0, p, t0))
   #= with a Jacobian given and no ForwardDiff, DiffEqBase leaves the right-hand side as it is (`promote_f`: its wrap
      path needs `f.jac === nothing`): the model's own function type in the problem compiled the solver again for each
      model (3 s each; the package tests 27 min for 15). Wrapped here then, as DiffEqBase wraps it; the time derivative
@@ -601,7 +640,7 @@ function entrySpecializedProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, 
   local jacPattern::JacobianPattern = fs.jacobianPattern()
   local rhs = StepRejectingRHS(fs.rhs!)
   local f = SciMLBase.ODEFunction{true, SciMLBase.FullSpecialize}(
-    rhs; jac_prototype = jacPattern, jac = jacPattern === nothing ? nothing : ColoredJacobian(rhs, jacPattern),
+    rhs; jac_prototype = jacPattern, jac = jacPattern === nothing ? nothing : ColoredJacobian(rhs, jacPattern, e.constantJacobian),
     tgrad = SharedTgrad{typeof(fs.rhs!)}(fs.rhs!))
   local cb = isempty(cbs) ? nothing : SciMLBase.CallbackSet(cbs...)
   #= a terminate() or a structural change at the initialization: the problem ends at its start =#
@@ -610,13 +649,67 @@ function entrySpecializedProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, 
 end
 
 """
+The column groups from which a Jacobian that changes from step to step makes FBDF the default solver
+(`jacobianCostSolver`).
+"""
+const BDF_JACOBIAN_GROUPS = 64
+
+"""
+    jacobianCostSolver(solver, e) -> solver
+
+The default solver (`OMBackend.defaultSolver()`, Rodas5P) replaced by QNDF (`manyGroupsSolver`) for a
+model of `e` whose Jacobian's differences take at least `BDF_JACOBIAN_GROUPS` column groups and change from step to
+step (not `constantJacobian`). Rodas5P computes the Jacobian at every step, two right-hand sides per group
+(`ColoredJacobian`); a BDF method keeps it over many steps. Any other solver is kept, and so is the default where the
+switch OMBACKEND_BDF_JACOBIAN_GROUPS is off.
+
+MSL 4.1.0 Spice3BenchmarkFourBitBinaryAdder: 88 groups (the transistors' junction voltages coupled through the
+gates' loops), 176 right-hand sides for each Jacobian and 19425 Jacobians; 634.5 s with Rodas5P, 93.5 s with FBDF
+(1283 Jacobians), the states within 1.1e-4 V. Few groups are no reason: of the 51 MSL models with a simulation over
+3 s on the array route, 13 have 12 to 26 groups, and on 7 of them FBDF stopped (Unstable, MaxIters) and on 5 it
+took longer (CauerLowPassSC, 12 groups and a constant Jacobian: 3.3 s with Rodas5P, 6.7 s with FBDF).
+
+QNDF, not FBDF (2026-12-17, the adder at reltol 1e-6 against its solution at reltol 1e-8 at 2001 times): FBDF 54916
+steps, 1290 Jacobians, 27205 factorizations, 2632 Newton failures, 25.0 s, the states 0.058 V off on average and more
+than 1e-3 V off at 10 to 15 % of the times (volts in the gates' edges); QNDF 33608 steps, 663 Jacobians, 6918
+factorizations, no Newton failure, 18.7 s, 9.7e-6 V off on average and nowhere 1e-3 V. Of 54 MSL models compared
+only the adder has 64 groups.
+"""
+function jacobianCostSolver(solver, e::ArrayEntry)
+  (solver == _OMBACKEND.defaultSolver() && !e.constantJacobian &&
+   _OMBACKEND.envSwitch("OMBACKEND_BDF_JACOBIAN_GROUPS")) || return solver
+  local pattern::JacobianPattern = e.functions.jacobianPattern()
+  pattern === nothing && return solver
+  local groups::Int = length(columnGroups(pattern))
+  groups < BDF_JACOBIAN_GROUPS && return solver
+  @info "[ARRAY: solver] a Jacobian of $(groups) column groups: QNDF instead of the default Rodas5P"
+  return manyGroupsSolver()
+end
+
+"QNDF with finite-difference Jacobians: the default solver of a model whose Jacobian takes many column groups (`jacobianCostSolver`)."
+manyGroupsSolver() = _OMBACKEND.OrdinaryDiffEqBDF.QNDF(autodiff = ADTypes.AutoFiniteDiff())
+
+"""
+    newtonJacobian(solver) -> Bool
+
+Whether `solver` uses the Jacobian in its Newton iteration only (the BDF methods FBDF, QNDF, DFBDF), where forward
+differences do as well as central ones (`ColoredJacobian`). A Rosenbrock method (Rodas5P) builds its stages and its
+error estimate on the Jacobian: MSL IMC_DOL took 9145 steps with forward differences, 6537 with central ones.
+"""
+newtonJacobian(solver)::Bool =
+  solver isa Union{_OMBACKEND.OrdinaryDiffEqBDF.FBDF, _OMBACKEND.OrdinaryDiffEqBDF.QNDF, _OMBACKEND.OrdinaryDiffEqBDF.DFBDF}
+
+"""
     entrySimulate(e, tspan, solver, parameters, starts, abstol; kwargs...) -> solution
 
-The simulation of the model of `e` over `tspan` with `solver` (a translate's `simulate`).
+The simulation of the model of `e` over `tspan` with `solver` (a translate's `simulate`; the default solver as
+`jacobianCostSolver` chooses).
 """
 function entrySimulate(e::ArrayEntry, tspan::Tuple{Real, Real}, solver, parameters::AbstractDict,
                        starts::Union{Nothing, AbstractDict{String, Float64}}, abstol; kwargs...)
-  local (ode, callbacks) = entryProblem(e, tspan, parameters, starts)
+  solver = jacobianCostSolver(solver, e)
+  local (ode, callbacks) = entryProblem(e, tspan, parameters, starts;
+                                        forwardJacobian = newtonJacobian(solver))
   local prob = _problemFor(ode, solver)
   local initKw = (; _initializeKwargs(prob, kwargs, abstol)...,
                   _stepKwargs(kwargs, tspan, e.parameters.nRelations, e.minDelayTime, e.continuousDelays)...,

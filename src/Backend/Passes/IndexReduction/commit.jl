@@ -713,6 +713,6 @@ function reduceIndex!(model::IR.Model)::IR.Model
   local sets = isempty(p.sets) ? "" : "; dynamic state sets $(join(("{" * join(String.(p.structure.variables[[p.structure.antiderivative[c] for c in vcat(set.candidates, set.linked...)]]), ", ") * "}" for set in p.sets), ", "))"
   local aliasText = (aliases === nothing || aliases.substituted == 0) ? "" : "$(aliases.substituted) aliases substituted; "
   local exposedText = isempty(exposed) ? "" : "$(length(exposed)) hidden linear constraints exposed; "
-  @info "[index reduction] $(model.name): $(exposedText)$(aliasText)$(length(p.dummies)) dummy derivatives, states $(join(first(String.(p.structure.variables[selectedStates(p.structure, p.dummies)]), 8), ", "))$(sets)$(isempty(solved) ? "" : "; $(length(solved)) derivatives solved for")"
+  @debug "[index reduction] $(model.name): $(exposedText)$(aliasText)$(length(p.dummies)) dummy derivatives, states $(join(first(String.(p.structure.variables[selectedStates(p.structure, p.dummies)]), 8), ", "))$(sets)$(isempty(solved) ? "" : "; $(length(solved)) derivatives solved for")"
   return model
 end

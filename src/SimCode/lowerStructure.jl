@@ -35,9 +35,7 @@
 
 #= The structure of the simulation code: the irreducible variables, the if-equations' branches. =#
 
-#= ==================================================================================== =#
-#= Irreducible variables                                                                =#
-#= ==================================================================================== =#
+#= Irreducible variables =#
 
 """
     irreducibleVariables(names, ifEquations, whens, vars, ht)
@@ -213,9 +211,7 @@ function whenStatementExps(s::IF)::Vector{Exp}
 end
 whenStatementExps(::Statement)::Vector{Exp} = Exp[]
 
-#= ==================================================================================== =#
-#= If-equations                                                                         =#
-#= ==================================================================================== =#
+#= If-equations =#
 
 """
     constructIfEquations(names, ifEquations)

@@ -255,6 +255,22 @@ package IndexReduction "Models for OMBackend's index reduction step by step (Pas
     z = c * y + x;
   end KnownValues;
 
+  model KnownValuesWhen "KnownValues with a when-equation that reads k and c: the fold keeps it as written (the
+    structure reads its target only)"
+    parameter Real k = 0;
+    Real x;
+    Real y(start = 0, fixed = true);
+    Real c;
+    discrete Real d(start = 1, fixed = true);
+  equation
+    der(y) = 1;
+    x = k * y;
+    c = 0;
+    when y > 0.5 then
+      d = k * c + pre(d) * y;
+    end when;
+  end KnownValuesWhen;
+
   model Partials "equations to differentiate by x and y at the start values (x = 0.5, y = 2)"
     Real x(start = 0.5);
     Real y(start = 2);

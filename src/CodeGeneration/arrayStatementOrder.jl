@@ -113,7 +113,8 @@ end
 Adds what the code `x` reads and writes to `acc`, its `for` loops over known ranges enumerated with their counters in
 `env`; `values`: the locals of a value (not an index). Known: arithmetic and `_ORDER_FUNCTIONS` of literals, `t`, the
 parameter locals (`P_...`, views of `p.values`, never written here), tables, buffer elements at known subscripts, under
-assignments to buffer elements (not `p.values`), `let` and `begin` blocks, `local`s, `if`, `&&`, `||` and `for`.
+assignments to buffer elements (not `p.values`), `let` and `begin` blocks, `local`s, `if`, `&&`, `||`, `for` and a
+loop's metadata (`:loopinfo`, no access).
 """
 function _accesses!(acc::StatementAccess, @nospecialize(x::Any), env::Dict{Symbol, Int}, values::Set{Symbol})::Bool
   (x isa Number || x isa LineNumberNode || x isa String || x isa Array{Int}) && return true
@@ -174,6 +175,9 @@ function _accesses!(acc::StatementAccess, @nospecialize(x::Any), env::Dict{Symbo
       inner[spec.args[1]::Symbol] = k
       _accesses!(acc, x.args[2], inner, copy(values)) || return false
     end
+    return true
+  elseif h === :loopinfo
+    #= a loop's metadata (`_noUnroll`): no access =#
     return true
   end
   return false
@@ -246,14 +250,18 @@ function _dependencies(stmts::Vector{Any})::Vector{Vector{Int}}
   return Vector{Int}[unique!(sort!(p)) for p in preds]
 end
 
-"Inserts `k` into the sorted vector `v`."
-_insertSorted!(v::Vector{Int}, k::Int)::Vector{Int} = insert!(v, searchsortedfirst(v, k), k)
+"""
+    _firstReady!(heap, taken) -> k
 
-"Removes `k` from the sorted vector `v`, where it is."
-function _removeSorted!(v::Vector{Int}, k::Int)::Vector{Int}
-  local at::Int = searchsortedfirst(v, k)
-  (at <= length(v) && v[at] == k) && deleteat!(v, at)
-  return v
+The smallest index of `heap` not yet `taken`, 0 if none; taken indices on its top are popped (lazy deletion).
+"""
+function _firstReady!(heap::DataStructures.BinaryMinHeap{Int}, taken::BitVector)::Int
+  while !isempty(heap)
+    local k::Int = first(heap)
+    taken[k] || return k
+    pop!(heap)
+  end
+  return 0
 end
 
 """
@@ -271,26 +279,29 @@ function _groupedOrder(stmts::Vector{Any}, ids::Vector{Int})::Vector{Int}
   for k::Int in 1:n, j::Int in preds[k]
     push!(succs[j], k)
   end
-  local ready::Vector{Int} = Int[k for k in 1:n if waiting[k] == 0]
-  local readyOf::Dict{Int, Vector{Int}} = Dict{Int, Vector{Int}}()
-  for k::Int in ready
-    ids[k] == 0 || push!(get!(readyOf, ids[k], Int[]), k)
+  #= ready statements in min-heaps, all and per shape; a taken one leaves them lazily (`_firstReady!`) =#
+  local ready::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}(Int[k for k in 1:n if waiting[k] == 0])
+  local readyOf::Dict{Int, DataStructures.BinaryMinHeap{Int}} = Dict{Int, DataStructures.BinaryMinHeap{Int}}()
+  for k::Int in 1:n
+    (waiting[k] == 0 && ids[k] != 0) || continue
+    push!(get!(DataStructures.BinaryMinHeap{Int}, readyOf, ids[k]), k)
   end
+  local taken::BitVector = falses(n)
   local order::Vector{Int} = Int[]
   sizehint!(order, n)
   local shape::Int = 0
-  while !isempty(ready)
-    local same::Vector{Int} = shape == 0 ? Int[] : get(readyOf, shape, Int[])
-    local k::Int = isempty(same) ? ready[1] : same[1]
-    _removeSorted!(ready, k)
-    ids[k] == 0 || _removeSorted!(readyOf[ids[k]], k)
+  while true
+    local k::Int = shape == 0 || !haskey(readyOf, shape) ? 0 : _firstReady!(readyOf[shape], taken)
+    k == 0 && (k = _firstReady!(ready, taken))
+    k == 0 && break
+    taken[k] = true
     push!(order, k)
     shape = ids[k]
     for s::Int in succs[k]
       waiting[s] -= 1
       waiting[s] == 0 || continue
-      _insertSorted!(ready, s)
-      ids[s] == 0 || _insertSorted!(get!(readyOf, ids[s], Int[]), s)
+      push!(ready, s)
+      ids[s] == 0 || push!(get!(DataStructures.BinaryMinHeap{Int}, readyOf, ids[s]), s)
     end
   end
   length(order) == n || error("the statements' dependencies have a cycle")

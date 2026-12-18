@@ -48,9 +48,7 @@ function fromOMJLIR(model::IR.Model)::SIM_CODE
   return lowerStructuralModes(model)
 end
 
-#= ==================================================================================== =#
-#= Structural modes                                                                     =#
-#= ==================================================================================== =#
+#= Structural modes =#
 
 """
     lowerStructuralModes(model)
@@ -99,9 +97,7 @@ function sharedModeVariables(model::IR.Model)::Vector{String}
   return vcat(common, String[inMode(v) for v in model.variables if v.kind isa Union{IR.StateOrAlgebraic, IR.DISCRETE}])
 end
 
-#= ==================================================================================== =#
-#= The system                                                                           =#
-#= ==================================================================================== =#
+#= The system =#
 
 """
     lowerSystem(model, variables, partition; name = model.name, functions)
@@ -253,9 +249,7 @@ function systemNames(vars::Vector{IR.Variable})::Names
   return names
 end
 
-#= ==================================================================================== =#
-#= Equations                                                                            =#
-#= ==================================================================================== =#
+#= Equations =#
 
 "The equations of a partition by what the simulation code makes of them."
 struct ClassifiedEquations
@@ -425,9 +419,7 @@ function splitTupleEquation(eq::EQUATION, ht::HT)::Union{Nothing, Vector{Equatio
   return eqs
 end
 
-#= ==================================================================================== =#
-#= Asserts                                                                              =#
-#= ==================================================================================== =#
+#= Asserts =#
 
 """
     lowerAsserts(names, ht, asserts, initialEquations)
@@ -515,6 +507,32 @@ function inlineParameters(@nospecialize(e::Exp), ht::OrderedDict{String, Tuple{I
   return current
 end
 
+"The last variable table (weakly) with its length and `subscriptedVariables`."
+const SUBSCRIPTED_VARIABLES = Base.RefValue{Any}(nothing)
+
+"""
+    subscriptedVariables(ht) -> Dict((parts, name) => keys)
+
+The keys of the variables of `ht` whose reference's last part is subscripted, by the number of parts and the last
+part's name, in `ht`'s order: the candidates of `elementIndex` for an array reference. Made once per table (and
+length), not per reference.
+"""
+function subscriptedVariables(ht::OrderedDict{String, Tuple{Int, SIMVAR}})::Dict{Tuple{Int, Symbol}, Vector{String}}
+  local cached::Any = SUBSCRIPTED_VARIABLES[]
+  if cached isa Tuple{WeakRef, Int, Dict{Tuple{Int, Symbol}, Vector{String}}} && cached[1].value === ht &&
+     cached[2] == length(ht)
+    return cached[3]
+  end
+  local index::Dict{Tuple{Int, Symbol}, Vector{String}} = Dict{Tuple{Int, Symbol}, Vector{String}}()
+  for (key::String, (_, sv::SIMVAR)) in ht
+    local ref::Union{Nothing, IR.ComponentRef} = sv.ref
+    (ref === nothing || isempty(ref.parts) || isempty(ref.parts[end].subscripts)) && continue
+    push!(get!(Vector{String}, index, (length(ref.parts), ref.parts[end].name)), key)
+  end
+  SUBSCRIPTED_VARIABLES[] = (WeakRef(ht), length(ht), index)
+  return index
+end
+
 """
     scalarizedArrayParameter(x, ht)
 
@@ -526,15 +544,19 @@ function scalarizedArrayParameter(x::EXP_CREF, ht::OrderedDict{String, Tuple{Int
   (haskey(ht, crefName(x.cref)) || x.cref.ref === nothing || !isempty(x.cref.subs)) && return nothing
   local array::IR.ComponentRef = x.cref.ref
   local entries = Tuple{Vector{Int}, Exp}[]
-  for (_, (_, sv)) in ht
-    sv.ref === nothing && continue
+  local lastPart::IR.CrefPart = array.parts[end]
+  for key::String in get(subscriptedVariables(ht), (length(array.parts), lastPart.name), String[])
+    local sv::SIMVAR = ht[key][2]
     local index::Union{Nothing, Vector{Int}} = elementIndex(sv.ref, array)
     index === nothing && continue
     hasBindingExp(sv) || continue
     push!(entries, (index, sv.varKind.bindExp))
   end
   isempty(entries) && return nothing
-  local element = idx -> (local k = findfirst(x -> x[1] == idx, entries); k === nothing ? RCONST(0.0) : entries[k][2])
+  #= the first binding of each index =#
+  local bindings::Dict{Vector{Int}, Exp} = Dict{Vector{Int}, Exp}()
+  foreach(((index, bind),) -> get!(bindings, index, bind), entries)
+  local element = idx -> get(bindings, idx, RCONST(0.0))
   local nDims = length(entries[1][1])
   if nDims == 1
     local n = maximum(x -> x[1][1], entries)
@@ -572,9 +594,7 @@ function elementsBySubscript(e::ASUB, ht::OrderedDict{String, Tuple{Int, SIMVAR}
   return ASUB(ARRAY_EXP(TYPE_ARRAY(elementTy, Int[length(elements)]), true, elements), e.subs)
 end
 
-#= ==================================================================================== =#
-#= When-equations                                                                       =#
-#= ==================================================================================== =#
+#= When-equations =#
 
 """
     substituteSampleTriggers(whens, equations)
@@ -861,9 +881,7 @@ function lowerStructuralTransition(names::Names, w::IR.WHEN_EQUATION)::Structura
   return IMPLICIT_STRUCTURAL_TRANSITION(stmts, simSource(w.source), EQ_ATTR_DEFAULT)
 end
 
-#= ==================================================================================== =#
-#= Statements                                                                           =#
-#= ==================================================================================== =#
+#= Statements =#
 
 "The statements in the simulation code."
 simStatements(names::Names, body::Vector{IR.Statement})::Vector{Statement} = Statement[simStatement(names, s) for s in body]

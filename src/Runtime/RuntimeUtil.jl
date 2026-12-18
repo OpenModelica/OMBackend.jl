@@ -118,12 +118,14 @@ function getUnknowns(integrator)
   return [u for u in ModelingToolkit.unknowns(integrator.f.sys)]
 end
 
+"""
+The value of the observed variable `os` at the solution's last saved point (`nothing` before any), read at that point
+only, not as its whole series. An array variable has no one value (its series' last entry is an array).
+"""
 function _resolveObservedValue(integrator, os)
-  local raw = integrator.sol[os]
-  if raw isa AbstractArray
-    isempty(raw) && return nothing
-    return Float64(last(raw))
-  end
+  isempty(integrator.sol.t) && return nothing
+  local raw = integrator.sol[os, lastindex(integrator.sol.t)]
+  raw isa AbstractArray && throw(ArgumentError("$(os) is an array variable"))
   return Float64(raw)
 end
 
@@ -159,9 +161,11 @@ function createLookupTable(integrator)::Dict{String, Float64}
   return values
 end
 
+"The unknowns' values at the solution's last saved point, each read at that point only, not as its whole series."
 function getValuesForUnknowns(integrator)
   local uSyms = [uEq for uEq in ModelingToolkit.unknowns(integrator.f.sys)]
-  local vals::Vector{Float64} = Float64[last(integrator.sol[u]) for u in uSyms]
+  local last::Int = lastindex(integrator.sol.t)
+  local vals::Vector{Float64} = Float64[integrator.sol[u, last] for u in uSyms]
   return vals
 end
 

@@ -74,18 +74,19 @@ end
         u[1 + _k] = f(u[1 + _k]) + f(u[1 + _k])                   #= writes the buffer it reads: none shared =#
       end),
     :(for _k = 0:1
-        a[1 + _k] += f(u[1]) + f(u[1]) + f(u[1 + _k])             #= f(u[1]) once a pass; u is the loop's above =#
+        a[1 + _k] += f(u[1]) + f(u[1]) + f(u[1 + _k])             #= f(u[1]) once, before the loop (no pass writes u) =#
       end),
     :(for _k = 1:length(u)
         a[_k] += f(u[_k]) + f(u[_k])                              #= a range that is no literal: stays =#
       end)]
   local sharedLoops::Vector{Any} = APDE._shareCalls(loops, Set{Symbol}([:f]), Base.RefValue{Int}(0))
-  @test sharedLoops[2] == loops[2] && sharedLoops[3] == loops[3] && sharedLoops[5] == loops[5]
+  @test sharedLoops[2] == loops[2] && sharedLoops[3] == loops[3] && sharedLoops[6] == loops[5]
+  @test sharedLoops[4] isa Expr && sharedLoops[4].head === :local
   local (plainLoopA::Vector{Float64}, plainLoopCalls::Int) = _runStatements(loops)
   local (sharedLoopA::Vector{Float64}, sharedLoopCalls::Int) = _runStatements(sharedLoops)
   @test sharedLoopA == plainLoopA
-  #= 8 + 2 + 4 + 6 + 4 calls; shared 2 + 2 + 4 + 4 + 4 =#
-  @test (plainLoopCalls, sharedLoopCalls) == (24, 16)
+  #= 8 + 2 + 4 + 6 + 4 calls; shared 2 + 2 + 4 + (1 + 2) + 4 =#
+  @test (plainLoopCalls, sharedLoopCalls) == (24, 15)
   #= a loop inside a loop with the same counter, and a `let` that binds the counter: the outer pass's value is not theirs =#
   local nested::Vector{Any} = Any[
     :(for _k = 0:1
@@ -155,6 +156,34 @@ end
   local (sharedTabledA::Vector{Float64}, sharedTabledCalls::Int) = _runStatements(sharedTabled)
   @test sharedTabledA == plainTabledA
   @test (plainTabledCalls, sharedTabledCalls) == (4, 2)
+  #= rolled runs of a record's fields (MSL Spice3BenchmarkFourBitBinaryAdder: `bjtNoBypassCode(..., [a[i], ...])[1 + _run]`,
+     the BJT model once per field): an array argument of plain elements is plain; the call the same in every pass made
+     once before the loop; a period's call in each pass once, its writes at other elements of the pass; not before a
+     loop one of whose passes writes what it reads =#
+  local runH = (ss::Vector{Any}) -> begin
+    local calls::Base.RefValue{Int} = Base.RefValue{Int}(0)
+    local h::Function = (x::Vector{Float64}) -> (calls[] += 1; [x[1] + x[2], x[1] * x[2], x[1] - x[2]])
+    local fn::Function = Core.eval(Main, :((a, u, h) -> begin $(ss...); a end))
+    (Base.invokelatest(fn, zeros(8), [1.0, 2.0], h), calls[])
+  end
+  local runs::Vector{Any} = Any[
+    :(for _run = 0:2
+        a[1 + _run] = h([u[1], u[2]])[1 + _run]              #= one call, before the loop =#
+      end),
+    :(for _run = 0:1
+        a[4 + -2 * _run] = h([u[1 + _run], u[2]])[1]          #= a period of two: one call a pass =#
+        a[5 + -2 * _run] = h([u[1 + _run], u[2]])[2]
+      end),
+    :(for _run = 0:1
+        a[6 + _run] = h([a[7], u[1]])[1 + _run]               #= its second pass writes a[7], which it reads: stays =#
+      end)]
+  local sharedRuns::Vector{Any} = APDE._shareCalls(runs, Set{Symbol}([:h]), Base.RefValue{Int}(0))
+  @test sharedRuns[end] == runs[3]
+  local (plainRunA::Vector{Float64}, plainRunCalls::Int) = runH(runs)
+  local (sharedRunA::Vector{Float64}, sharedRunCalls::Int) = runH(sharedRuns)
+  @test sharedRunA == plainRunA
+  #= 3 + 4 + 2 calls; shared 1 + 2 + 2 =#
+  @test (plainRunCalls, sharedRunCalls) == (9, 5)
   #= a loop family's residuals (`_loopResidualFunction`): a call at literal subscripts once for its rows, one at an
      instance's column (`_col`) in each row =#
   local residuals::Expr = APDE._loopResidualFunction(1, Expr(:block,

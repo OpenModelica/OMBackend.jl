@@ -305,16 +305,19 @@ end
 
 The partial derivative of the first equation of `class` by its `k`-th reference (`partialDerivative`; the equation's
 type, source and attributes those of `eq`, one of the class) for the class's equations to take renamed
-(`partialDerivative!`); `missing` where they do not: the class reads `time`, takes a part of a value
-(`IR.SUBSCRIPTED`, `IR.RECORD_ELEMENT`, `IR.TUPLE_ELEMENT`), reads a whole array or record (a shape does not tell
-whether another of its names is an element or field of it: `f(a) + b.T` and `f(r) + r.T` are one shape, their
-derivatives by the field are not one another renamed), or the derivative reads a reference the class does not name.
+(`partialDerivative!`); `missing` where they do not: the class reads `time`, takes a part of a reference's value
+(`IR.SUBSCRIPTED`, `IR.RECORD_ELEMENT`, `IR.TUPLE_ELEMENT` of an `IR.CREF`), reads a whole array or record (a shape
+does not tell whether another of its names is an element or field of it: `f(a) + b.T` and `f(r) + r.T` are one
+shape, their derivatives by the field are not one another renamed), or the derivative reads a reference the class
+does not name. A part of another value (a call's result: MSL Spice3's `bjtNoBypassCode(...)[k]`, 2160 equations of
+Spice3BenchmarkFourBitBinaryAdder differentiated one by one, 7.9 s) names no reference of its own.
 """
 function sharedPartial(class::ShapeClass, k::Int, eq::IR.SCALAR_EQUATION,
                        functions::Dict{Symbol, IR.ModelicaFunction})::ShapePartial
   IR.shapePosition(class.names, :time) != 0 && return missing
   local part::Function = (@nospecialize(x::IR.Expression)) ->
-    x isa Union{IR.SUBSCRIPTED, IR.RECORD_ELEMENT, IR.TUPLE_ELEMENT} || (x isa IR.CREF && x.ty isa Union{IR.T_ARRAY, IR.T_RECORD})
+    (x isa Union{IR.SUBSCRIPTED, IR.RECORD_ELEMENT, IR.TUPLE_ELEMENT} && x.exp isa IR.CREF) ||
+    (x isa IR.CREF && x.ty isa Union{IR.T_ARRAY, IR.T_RECORD})
   (IR.anyExp(part, class.lhs) || IR.anyExp(part, class.rhs)) && return missing
   local d::Union{Nothing, IR.Expression} =
     partialDerivative(IR.SCALAR_EQUATION(class.lhs, class.rhs, eq.ty, eq.source, eq.attributes), class.names[k], functions)
@@ -427,7 +430,7 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
     local numeric = numericChoice(s, rows, order, classes, partition, differentiated, functions, point; forced)
     numeric === nothing || return numeric
   end
-  order = vcat(forced, filter(c -> !(c in forced), order))
+  order = let isForced = Set{Int}(forced); vcat(forced, filter(c -> !(c in isForced), order)) end
   return structuralChoice(s, rows, order)
 end
 
@@ -831,16 +834,19 @@ function dynamicSets(s::Structure, level::Int, rows::Vector{Int}, columns::Vecto
   #= an entry that vanishes at the generic point that keeps the explicit relations is zero on the trajectories
      (MSL ActuatorWithNoise: a rotor angle's, the machine's and its controller's angles tied, gamma = gammaC) =#
   generic[] === nothing && (generic[] = propagatedValues(s, partition, differentiated, functions, values, natural))
+  #= the dummies as a set: the membership tests below ran over the vector per entry =#
+  local dummySet::Set{Int} = Set{Int}(dummies)
   for k::Int in unique(Int[classes[c] for c in dummies])
     local group::Vector{Int} = sort(Int[c for c in columns if classes[c] == k && !(c in eliminated)])
+    local groupSet::Set{Int} = Set{Int}(group)
     #= the rows whose remaining dummies are all of class k: a one-row part of them reads no other class's dummy,
        so the block's determinant is its pivot times the other rows' by their dummies, whatever those rows read
        (MSL UniversalConstraint: the rotation constraint by the angles; the translations' rows by the positions
-       and the angles) =#
-    local classRows::Vector{Int} = Int[i for i in remaining if all(c -> !haskey(M[i], c) || classes[c] == k, dummies)]
+       and the angles); tested by the row's entries, not by every dummy =#
+    local classRows::Vector{Int} = Int[i for i in remaining if all(c -> !(c in dummySet) || classes[c] == k, keys(M[i]))]
     for i in classRows
       local magnitudes::Dict{Int, Float64} =
-        Dict{Int, Float64}(c => abs(something(evaluate(e, something(generic[])), Inf)) for (c, e) in M[i] if c in group)
+        Dict{Int, Float64}(c => abs(something(evaluate(e, something(generic[])), Inf)) for (c, e) in M[i] if c in groupSet)
       local scale::Float64 = maximum((x for (_, x) in magnitudes if isfinite(x)); init = 0.0)
       for (c, x) in magnitudes
         (isfinite(x) && x <= 1e-10 * scale) && delete!(M[i], c)
@@ -848,7 +854,7 @@ function dynamicSets(s::Structure, level::Int, rows::Vector{Int}, columns::Vecto
     end
     local reads::Dict{Int, Vector{Int}} = Dict{Int, Vector{Int}}(i => Int[c for c in group if haskey(M[i], c)] for i in classRows)
     for (partRows, partColumns) in components(classRows, group, reads)
-      local partDummies::Vector{Int} = filter(c -> c in dummies, partColumns)
+      local partDummies::Vector{Int} = filter(c -> c in dummySet, partColumns)
       (length(partRows) == 1 && length(partDummies) == 1 && length(partColumns) >= 2) || continue
       all(c -> s.antiderivative[c] != 0 && s.antiderivative[s.antiderivative[c]] == 0, partColumns) || continue
       local candidates::Vector{Int} = sort(partColumns)

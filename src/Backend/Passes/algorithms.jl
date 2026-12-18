@@ -280,9 +280,7 @@ function realStartValues(variables::IR.VariableSet)::Dict{Symbol, IR.Expression}
   return out
 end
 
-#= ==================================================================================== =#
-#= The statements of a body as assignments                                              =#
-#= ==================================================================================== =#
+#= The statements of a body as assignments =#
 
 """
     temporary!(temps, key, ty) -> CREF
@@ -618,7 +616,9 @@ function readsEarlierTarget(writes::Vector{Tuple{IR.CREF, Union{Nothing, IR.Expr
     hit && return true
     push!(names, target.cref.name)
     push!(bases, elementBase(target.cref))
-    push!(earlier, target.cref)
+    #= only a target of several parts can be longer than a read (the test above): the element writes of one array
+       assignment, of one part each, were all scanned for each read (N writes: N^2 / 2 tests) =#
+    length(target.cref.parts) > 1 && push!(earlier, target.cref)
   end
   return false
 end
@@ -896,9 +896,7 @@ function tupleAssignElements(targets::Vector{IR.Expression}, rhs::IR.Expression)
   return vcat(plain, readBack)
 end
 
-#= ==================================================================================== =#
-#= When-equations from regular algorithm sections                                       =#
-#= ==================================================================================== =#
+#= When-equations from regular algorithm sections =#
 
 """
     liftAlgorithmWhens(algorithms, known)
@@ -1457,9 +1455,7 @@ function discreteInputs(ops::Vector{IR.Statement}, assigned::Set{Symbol})::Vecto
   return out
 end
 
-#= ==================================================================================== =#
-#= Residuals and asserts from regular algorithm sections                                =#
-#= ==================================================================================== =#
+#= Residuals and asserts from regular algorithm sections =#
 
 """
     residualsOfAlgorithms(algorithms, constrained, whenLifted, realStarts)

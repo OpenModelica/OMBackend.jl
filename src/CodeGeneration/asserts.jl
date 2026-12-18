@@ -59,6 +59,27 @@ Base.showerror(io::IO, e::ModelicaAssertionError) =
   print(io, "ModelicaAssertionError: assertion violated at time ", e.time, ": ", e.message, "\n  condition: ", e.condition)
 
 """
+The message of a violated assert of level warning at the time `t` of a simulation, as a warning. Generated code calls
+it: `@warn` there expands to about 140 expression nodes per assert, compiled with each model.
+"""
+function assertWarningAt(t::Real, message)::Nothing
+  @warn string("Assertion violated at time ", t, ": ", message)
+  return nothing
+end
+
+"The message of a violated assert of level warning at the initialization, as a warning (`assertWarningAt`)."
+function assertWarningAtInitialization(message)::Nothing
+  @warn string("Assertion violated at the initialization: ", message)
+  return nothing
+end
+
+"The message of a terminate() reached in an event, as information. Generated code calls it (`assertWarningAt`)."
+function terminateReached(message)::Nothing
+  @info "Modelica terminate() reached" message
+  return nothing
+end
+
+"""
     solveStoppedAtStart(prob, solver, message; kwargs...)
 
 The solve of a model that reached a `terminate()` at the initialization (its `message`): it ends at its start

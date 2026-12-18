@@ -364,9 +364,7 @@ function getFixedStartConstraintsMTK(vars::Vector, simCode::SC.SIM_CODE)::Vector
   return result
 end
 
-#= ==================================================================================== =#
-#= Initial algorithms                                                                   =#
-#= ==================================================================================== =#
+#= Initial algorithms =#
 
 """
 The names an initial algorithm's statement assigns (`lhs`; a for loop's iterator too) and
@@ -475,7 +473,7 @@ arms were left out where a model had a section: a table's first next event (MSL 
 at the start was read with it (ArrayPath.TableSection: k(0) = 0 for -1).
 """
 function _earlyInitialAlgorithms(simCode::SC.SIM_CODE)::Vector{SC.INITIAL_ALGORITHM}
-  local late = _lateSections(simCode)
+  local late = Base.IdSet{SC.INITIAL_ALGORITHM}(_lateSections(simCode))
   local early = filter(ia -> !(ia in late), simCode.initialAlgorithms)
   return any(_readsDerivative, early) ? filter(!_readsDerivative, early) : early
 end
@@ -565,7 +563,7 @@ function _fixedStartForInitialAlgorithm(name::String, sv::SC.SIMVAR, simCode::SC
   _readsTunableParameter(start, simCode) &&
     throw(ArgumentError("the start value of $(name), read by an initial algorithm, reads a tunable parameter; " *
                         "the initial algorithm is evaluated when the model is compiled, so it would keep its compiled value"))
-  local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(start, simCode), nothing, :initAlgStart)
+  local v = SC.tryEvalNumeric(start, simCode)
   v === nothing || return v
   local folded = _foldParameterBindStatic(start, simCode)
   folded === nothing || return folded
@@ -586,7 +584,7 @@ that evaluates (`start = x0`, a parameter); else its literal start (0.0 without 
 function _initAlgStartValue(sv::SC.SIMVAR, simCode::SC.SIM_CODE)::Float64
   local start = sv.attributes.start
   start === nothing && return 0.0
-  local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(start, simCode), nothing, :initAlgStart)
+  local v = SC.tryEvalNumeric(start, simCode)
   return v === nothing ? _readStartAttributeAsLiteral(sv) : v
 end
 
@@ -830,7 +828,7 @@ function _initialWhenOpToJulia(wStmt::SC.Statement, simCode::SC.SIM_CODE,
     local cond = lowerAlg(wStmt.condition)
     local msg = lowerAlg(wStmt.message)
     local violated = AlgorithmicCodeGeneration.isWarningAssertionLevel(wStmt.level) ?
-      :(@warn string("Assertion violated at the initialization: ", $(msg))) :
+      :(OMBackend.CodeGeneration.assertWarningAtInitialization($(msg))) :
       :(throw(OMBackend.CodeGeneration.ModelicaAssertionError(LATEST_PROBLEM.tspan[1], string($(msg)), $(string(wStmt.condition)))))
     return :(if !($cond); $(violated); end; nothing)
   elseif wStmt isa SC.TERMINATE
@@ -1091,8 +1089,17 @@ function _collectBoolRhsCrefs!(names::OrderedSet{String}, op::SC.Statement)::Ord
 end
 
 "Whether the runtime initial algorithm (`generateInitialAlgorithmFunction`) has a `terminate()`."
-_initialTerminates(simCode::SC.SIM_CODE)::Bool =
-  any(ia -> (!ia.section || ia in _lateSections(simCode)) && any(_hasTerminate, ia.statements), simCode.initialAlgorithms)
+function _initialTerminates(simCode::SC.SIM_CODE)::Bool
+  #= the late sections once, not per section =#
+  local late::Union{Nothing, Base.IdSet{SC.INITIAL_ALGORITHM}} = nothing
+  for ia in simCode.initialAlgorithms
+    any(_hasTerminate, ia.statements) || continue
+    ia.section || return true
+    late === nothing && (late = Base.IdSet{SC.INITIAL_ALGORITHM}(_lateSections(simCode)))
+    ia in late && return true
+  end
+  return false
+end
 
 _hasTerminate(s::SC.Statement)::Bool =
   s isa SC.TERMINATE ||
@@ -1114,7 +1121,7 @@ function generateInitialAlgorithmFunction(simCode::SC.SIM_CODE)::Expr
       return Dict{Any, Any}()
     end
   end
-  local late = _lateSections(simCode)
+  local late = Base.IdSet{SC.INITIAL_ALGORITHM}(_lateSections(simCode))
   local whenAlgorithms = filter(ia -> !ia.section || ia in late, simCode.initialAlgorithms)
   isempty(whenAlgorithms) && return noRuntimePass
   local lhsNames = OrderedSet{String}()

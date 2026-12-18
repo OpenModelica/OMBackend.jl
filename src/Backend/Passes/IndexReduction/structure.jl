@@ -427,10 +427,16 @@ function expandDerivatives!(equations::Vector{IR.Equation}, continuous::Set{Symb
       local shape::Union{Nothing, EquationShape} = shapeOf!(shapes, eq)
       (shape !== nothing && !hasDerivative!(shape.class)) && continue
     end
+    #= a when-equation without der(): nothing to expand, and rebuilding it costs its size (MSL Rectifier12pulseFFT's
+       realFFT at terminal(), 6.4 M nodes) =#
+    (eq isa IR.WHEN_EQUATION && !IR.anyExp(_isDerCall, eq)) && continue
     IR.mapEquation!(expand, eq)
   end
   return derived
 end
+
+"Whether `e` is a call of der()."
+_isDerCall(@nospecialize(e::IR.Expression))::Bool = e isa IR.CALL && e.attributes.builtin && e.name === :der
 
 """
     DerivativeTemplates()
@@ -778,9 +784,15 @@ record, which MSL does not give, was needed. Other annotated functions inline (M
 `noDerivative = R`, reads the frame's variables): kept, the Jacobian entries of EngineV6 were calls of the
 derivative functions nested in each other's arguments, and its choice of states ran past 8 minutes (10 s
 inlined).
+`differentiated`: no derivative is taken of the result any more (after index reduction,
+`Passes.inlineAfterIndexReduction!`), so such a call inlines as any other. Kept there, MSL IF97's `rho_ph(p, h)` and
+`T_ph(p, h)` at one point each computed `waterBaseProp_ph(p, h)` again, the inversion of the properties, beside the
+one the derivative functions' inlined bodies share (`sharedPartial`): MSL BatchPlant_StandardWater's loops of a
+valve and a pipe, 16 of them in the five loops' residuals, 7 inlined.
 """
 function inlineCalls(e::IR.Expression, functions::Dict{Symbol, IR.ModelicaFunction};
-                     active::Vector{Symbol} = Symbol[], noEvents::Bool = false)::IR.Expression
+                     active::Vector{Symbol} = Symbol[], noEvents::Bool = false,
+                     differentiated::Bool = false)::IR.Expression
   return IR.mapExp(e) do @nospecialize(x::IR.Expression)
     if x isa IR.CALL && !x.attributes.builtin
       local f = get(functions, x.name, nothing)
@@ -788,9 +800,10 @@ function inlineCalls(e::IR.Expression, functions::Dict{Symbol, IR.ModelicaFuncti
       local body = inlineBody(f, x)
       body === nothing && return x
       push!(active, x.name)
-      local inlined = inlineCalls(body, functions; active, noEvents)
+      local inlined = inlineCalls(body, functions; active, noEvents, differentiated)
       pop!(active)
-      (any(d -> d.order == 1, f.derivatives) && IR.anyExp(y -> opaqueCall(y, functions), inlined)) && return x
+      (!differentiated && any(d -> d.order == 1, f.derivatives) && IR.anyExp(y -> opaqueCall(y, functions), inlined)) &&
+        return x
       return noEvents ? withoutEvents(inlined, x.ty, f) : inlined
     elseif x isa IR.SUBSCRIPTED
       return subscriptedReference(foldTree(selectElement(x.exp, x.subscripts, x.ty)))
@@ -893,28 +906,30 @@ end
 A scalar, array or if-equation with its calls inlined (`inlineCalls`): the form the structure reads
 and index reduction differentiates, so both see the same dependencies. Other kinds as they are. `noEvents`: the
 relations of an inlined body under noEvent (`withoutEvents`: the equations the array code computes).
+`differentiated`: as `inlineCalls`'.
 """
 function inlineEquation(eq::IR.SCALAR_EQUATION, functions::Dict{Symbol, IR.ModelicaFunction};
-                        noEvents::Bool = false)::IR.Equation
-  local lhs::IR.Expression = inlineCalls(eq.lhs, functions; noEvents)
-  return IR.SCALAR_EQUATION(lhs, inlineCalls(eq.rhs, functions; noEvents), eq.ty, eq.source, eq.attributes)
+                        noEvents::Bool = false, differentiated::Bool = false)::IR.Equation
+  local lhs::IR.Expression = inlineCalls(eq.lhs, functions; noEvents, differentiated)
+  return IR.SCALAR_EQUATION(lhs, inlineCalls(eq.rhs, functions; noEvents, differentiated), eq.ty, eq.source, eq.attributes)
 end
 
 function inlineEquation(eq::IR.ARRAY_EQUATION, functions::Dict{Symbol, IR.ModelicaFunction};
-                        noEvents::Bool = false)::IR.Equation
-  local lhs::IR.Expression = inlineCalls(eq.lhs, functions; noEvents)
-  return IR.ARRAY_EQUATION(lhs, inlineCalls(eq.rhs, functions; noEvents), eq.ty, eq.source, eq.attributes)
+                        noEvents::Bool = false, differentiated::Bool = false)::IR.Equation
+  local lhs::IR.Expression = inlineCalls(eq.lhs, functions; noEvents, differentiated)
+  return IR.ARRAY_EQUATION(lhs, inlineCalls(eq.rhs, functions; noEvents, differentiated), eq.ty, eq.source, eq.attributes)
 end
 
 function inlineEquation(eq::IR.IF_EQUATION, functions::Dict{Symbol, IR.ModelicaFunction};
-                        noEvents::Bool = false)::IR.Equation
-  local inlined = (e::IR.Equation) -> inlineEquation(e, functions; noEvents)
+                        noEvents::Bool = false, differentiated::Bool = false)::IR.Equation
+  local inlined = (e::IR.Equation) -> inlineEquation(e, functions; noEvents, differentiated)
   local branches = IR.EquationBranch[IR.EquationBranch(b.condition, IR.Equation[inlined(e) for e in b.equations])
                                       for b in eq.branches]
   return IR.IF_EQUATION(branches, IR.Equation[inlined(e) for e in eq.elseEquations], eq.source, eq.attributes)
 end
 
-inlineEquation(eq::IR.Equation, ::Dict{Symbol, IR.ModelicaFunction}; noEvents::Bool = false)::IR.Equation = eq
+inlineEquation(eq::IR.Equation, ::Dict{Symbol, IR.ModelicaFunction}; noEvents::Bool = false,
+               differentiated::Bool = false)::IR.Equation = eq
 
 """
     positionEquations(eq, k) -> Vector{Equation}

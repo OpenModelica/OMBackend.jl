@@ -399,9 +399,7 @@ function augment!(name::String, seen::Set{Int}, incidence::Dict{String, Vector{A
   return false
 end
 
-#= ==================================================================================== =#
-#= The attributes of the eliminated aliases                                             =#
-#= ==================================================================================== =#
+#= The attributes of the eliminated aliases =#
 
 """
     attributesGiven(elementType, a)
@@ -479,9 +477,7 @@ function mergeAliasAttributes(rep::SimVarAttributes, @nospecialize(repType::STyp
                         max = hasRep ? orElse(base.max, hi) : hi)
 end
 
-#= ==================================================================================== =#
-#= Unknowns equal to one expression                                                    =#
-#= ==================================================================================== =#
+#= Unknowns equal to one expression =#
 
 "`e` without one unary minus, and whether it had one."
 withoutMinus(e::Exp)::Tuple{Exp, Bool} = e isa UNARY && e.op === OP_UMINUS ? (e.exp, true) : (e, false)

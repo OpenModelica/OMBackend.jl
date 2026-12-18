@@ -283,6 +283,16 @@ end
     @test !_IRM.anyExp(e -> e isa _IRM.CALL && !e.attributes.builtin, inlinedRhs("FunctionConstraint"))
     local kept = inlinedRhs("InlinedRecordDerivative")
     @test kept isa _IRM.CALL && kept.name === Symbol("IndexReduction.wrapped")
+    #= after index reduction no derivative is taken of it any more (`differentiated`, Passes.inlineAfterIndexReduction!):
+       it inlines too, the record's call the one call left (MSL IF97's rho_ph and T_ph of one point each computed
+       waterBaseProp_ph again: BatchPlant_StandardWater's five loops 16 of them in their residuals, 7 inlined) =#
+    local reduced = let m = _irUnreduced("InlinedRecordDerivative")
+      _IRd.inlineCalls(_irEquationOf(m.continuous[1].equations, :x2).rhs,
+                       Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in m.functions); differentiated = true)
+    end
+    local userCalls::Vector{Symbol} = Symbol[]
+    _IRM.anyExp(e -> (e isa _IRM.CALL && !e.attributes.builtin && push!(userCalls, e.name); false), reduced)
+    @test unique(userCalls) == [Symbol("IndexReduction.auxOf")]
     #= solving for derivative unknowns: a derivative function is linear in its derivative inputs, so its partial by
        one is the call with that input's derivative (`derivativeFunctionCall`; R134a's rho_ph_der by der(p)) =#
     local fs = Dict{Symbol, _IRM.ModelicaFunction}(f.name => f for f in _irUnreduced("InlinedRecordDerivative").functions)
@@ -343,6 +353,20 @@ end
     @test zero(_irEquationOf(folded.equations, :z).rhs)
     #= the model is not changed =#
     @test !zero(_irEquationOf(model.continuous[1].equations, :x).rhs)
+    #= a when-equation kept as written: the structure reads its target only (`discreteTargets`), the fold of its
+       expressions was the cost of large ones (MSL Rectifier12pulseFFT's realFFT at terminal(), 1.1 s a fold) =#
+    local withWhen = _irUnreduced("KnownValuesWhen")
+    local foldedWhen = _Ev.withKnownValues(withWhen, withWhen.continuous[1])
+    local whenOf = (eqs::Vector) -> only(filter(e -> isassigned(eqs, e) && eqs[e] isa _IRM.WHEN_EQUATION, eachindex(eqs)))
+    local w = whenOf(foldedWhen.equations)
+    @test w == whenOf(withWhen.continuous[1].equations)
+    @test string(foldedWhen.equations[w]) == string(withWhen.continuous[1].equations[w])
+    @test occursin("k", string(foldedWhen.equations[w])) && zero(_irEquationOf(foldedWhen.equations, :x).rhs)
+    #= and simulated: d = pre(d) * y at y > 0.5 (k * c = 0), y = time =#
+    local (fmw, fw) = _irFlat("KnownValuesWhen")
+    OMBackend.translate(fmw; functionList = fw)
+    local solw = OMBackend.simulate(OMBackend.canonicalName("IndexReduction.KnownValuesWhen"); tspan = (0.0, 1.0))
+    @test solw.retcode == ReturnCode.Success && isapprox(OMBackend.variableValues(solw, "d")[end], 0.5; atol = 1e-3)
   end
 
   @testset "copyEquation: the copy mapped in place, the original kept" begin
@@ -589,6 +613,48 @@ end
       _IRd.reduceIndex!(model)
       @test (string.(model.continuous[1].equations), [string(v.name, nameof(typeof(v.kind))) for v in model.variables]) == before
     end
+  end
+
+  @testset "an array constructor typed without its body's dimensions (omc's)" begin
+    #= omc's start of m.i.x (Real[3, 2, 1]): {m[$m1].i[$i1].xs for $i1 in 1:2, $m1 in 1:3} typed Real[3, 2], xs a Real[1]
+       (MSL ThyristorBridge2mPulse_DC_Drive's Filter): each element's start the element of xs, not an array of it =#
+    local program = Modelica"""
+      package Nested
+        model Inner
+          parameter Real xs[1] = {1};
+          Real x[1](start = xs, each fixed = true);
+        equation
+          der(x) = -x;
+        end Inner;
+        model Mid
+          Inner i[2];
+        end Mid;
+        model Top
+          Mid m[3];
+        end Top;
+      end Nested;
+    """
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("Nested.Top", OMFrontend.translateToSCode(program); scalarize = false)
+    local model = OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache))
+    local v = model.variables[Symbol("m.i.x")]
+    local written = v.attributes.start::_IRM.CREF
+    local ps = written.cref.parts
+    local int = n -> _IRM.CREF(_IRM.ComponentRef(n, _IRM.T_INTEGER()), _IRM.T_INTEGER())
+    local over = (n, k) -> _IRM.Iterator(n, _IRM.RANGE(_IRM.INTEGER(1), nothing, _IRM.INTEGER(k),
+                                                       _IRM.T_ARRAY(_IRM.T_INTEGER(), _IRM.Dimension[_IRM.DIM_SIZE(k)])))
+    local body = _IRM.CREF(_IRM.ComponentRef(_IRM.CrefPart[
+      _IRM.CrefPart(ps[1].name, _IRM.Subscript[_IRM.INDEX(int(Symbol("\$m1")))], ps[1].ty),
+      _IRM.CrefPart(ps[2].name, _IRM.Subscript[_IRM.INDEX(int(Symbol("\$i1")))], ps[2].ty), ps[3]]), written.ty)
+    local omcStart = _IRM.ARRAY_CONSTRUCTOR(body, _IRM.Iterator[over(Symbol("\$i1"), 2), over(Symbol("\$m1"), 3)],
+                                            _IRM.T_ARRAY(_IRM.T_REAL(), _IRM.Dimension[_IRM.DIM_SIZE(3), _IRM.DIM_SIZE(2)]))
+    local a = v.attributes
+    local omcVariable = _IRM.Variable(v.cref, v.ty, v.kind, v.binding,
+                                      _IRM.VariableAttributes(omcStart, a.fixed, a.nominal, a.min, a.max, a.unit, a.displayUnit,
+                                                              a.quantity, a.stateSelect),
+                                      v.direction, v.isProtected, v.connector, v.source, v.origin)
+    local E = _IRd.elements(model.variables)
+    @test [_IRM.toString(e.attributes.start) for e in _IRd.elementVariables(omcVariable, E)] ==
+          ["m[$j].i[$k].xs[1]" for j in 1:3 for k in 1:2]
   end
 
   @testset "solved derivatives in a cycle stay unknowns; withIterator" begin

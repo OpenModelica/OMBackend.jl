@@ -27,6 +27,16 @@ function _at(sol, var::String, ts::Vector{Float64})::Vector{Float64}
   return [v[findlast(<=(t + 1e-12), sol.t)] for t in ts]
 end
 
+#= TODO (an issue to open, OMFrontend): a model with a for loop in an algorithm section takes 28 s and 19 GB of
+   allocations in `OMFrontend.instantiateSCodeToFM(...; scalarize = true)` (OMFrontend 4.0.4, 2026-12-18; 0.01 s with its
+   arrays kept; the loops here have two passes). The three such models below raised the suite's process from 4.4 GB
+   to 12.2 GB, and the Linux CI job was terminated at the third (OpenModelica/OMBackend.jl runs 50216603428 and
+   50309548008). Not run on the scalarizing route, shown as broken, until that is fixed. =#
+const SCALARIZED_SKIPPED = ("AlgAssertFor", "AlgTermFor", "EnumDefaultStart")
+
+"The model's test on this route is skipped (`SCALARIZED_SKIPPED`)."
+_routeSkipped(model::String, scalarized::Bool)::Bool = scalarized && model in SCALARIZED_SKIPPED
+
 @testset "Array path: both routes" begin
   @testset "terminate() in if-branches, outside when-equations, in if-equations of when-equations" begin
     #= each on the routes of ROUTES =#
@@ -40,8 +50,10 @@ end
         @test sol.t[end] ≈ stop atol = 1e-6
       end
     end
-    #= in an if-equation of a when-equation (OpenModelica fails to build it): the fourth tick, 0.35 =#
-    for sol in runs("TerminateInWhenIf")
+    #= in an if-equation of a when-equation (OpenModelica fails to build it): the fourth tick, 0.35. The function
+       `report`'s assert of level warning prints its message (modelicaAssertWarning) =#
+    for scalarized in ROUTES
+      local sol = @test_logs (:warn, "n reached 3") match_mode = :any _routeRun("TerminateInWhenIf", scalarized)
       @test sol.retcode == ReturnCode.Terminated
       @test sol.t[end] ≈ 0.35 atol = 1e-9
       @test OMBackend.variableValues(sol, "n")[end] == 4.0
@@ -149,11 +161,19 @@ end
       @test _routeRun("AlgAssertTopReassigned", scalarized).retcode == ReturnCode.Success
       for (model, time) in (("AlgAssertReassigned", 0.7), ("AlgAssertFor", 0.4), ("AssertBoolAlg", 0.6), ("AssertReinit", 0.5),
                             ("AssertReinitDiscrete", 0.5))
+        if _routeSkipped(model, scalarized)
+          @test_skip _routeFailure(model, scalarized) isa OMBackend.CodeGeneration.ModelicaAssertionError
+          continue
+        end
         local err = _routeFailure(model, scalarized)
         @test err isa OMBackend.CodeGeneration.ModelicaAssertionError && abs(err.time - time) < 1e-5
       end
-      local tf = _routeRun("AlgTermFor", scalarized)
-      @test tf.retcode == ReturnCode.Terminated && abs(tf.t[end] - 0.3) < 1e-5
+      if _routeSkipped("AlgTermFor", scalarized)
+        @test_skip _routeRun("AlgTermFor", scalarized).retcode == ReturnCode.Terminated
+      else
+        local tf = _routeRun("AlgTermFor", scalarized)
+        @test tf.retcode == ReturnCode.Terminated && abs(tf.t[end] - 0.3) < 1e-5
+      end
       #= the guard reads the discrete n (its value inlined, the operand landed on the threshold: never fired) =#
       local td = _routeRun("TermDiscreteGuard", scalarized)
       @test td.retcode == ReturnCode.Terminated && abs(td.t[end] - 0.5) < 1e-5
@@ -263,6 +283,10 @@ end
     end
     #= an enumeration without a start starts at its first literal (MLS 4.9.5; omc 1.27.1: 0, an assertion) =#
     for scalarized in ROUTES
+      if _routeSkipped("EnumDefaultStart", scalarized)
+        @test_skip _at(_routeRun("EnumDefaultStart", scalarized), "i[1]", [0.1, 0.7]) == [10.0, 30.0]
+        continue
+      end
       local ed = _routeRun("EnumDefaultStart", scalarized)
       @test _at(ed, "i[1]", [0.1, 0.7]) == [10.0, 30.0] && _at(ed, "i[2]", [0.1, 0.7]) == [10.0, 20.0]
     end

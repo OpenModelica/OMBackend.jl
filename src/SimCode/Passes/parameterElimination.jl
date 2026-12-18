@@ -35,9 +35,7 @@
 
 #= Parameters of literal values folded; observation-only variables and dead parameters dropped. =#
 
-#= ==================================================================================== =#
-#= The names the passes must keep                                                       =#
-#= ==================================================================================== =#
+#= The names the passes must keep =#
 
 "The names the `start`, `fixed`, `min`, `max` and `nominal` attributes read: the code generators read them by name."
 function attributeNames!(names::OrderedSet{String}, ht::HT; dynamic::Union{Nothing, Set{Symbol}} = nothing)::OrderedSet{String}
@@ -163,9 +161,7 @@ function requestedNames(simCode::SIM_CODE)::OrderedSet{String}
   return names
 end
 
-#= ==================================================================================== =#
-#= Parameters of literal values                                                         =#
-#= ==================================================================================== =#
+#= Parameters of literal values =#
 
 """
     elementName(e)
@@ -407,9 +403,7 @@ function whenWithValues(w::WHEN_STMTS, x::F)::WHEN_STMTS where {F}
   return WHEN_STMTS(x(w.condition), mapStatementExps(x, w.body), w.elsewhenPart === nothing ? nothing : whenWithValues(w.elsewhenPart, x))
 end
 
-#= ==================================================================================== =#
-#= Observation-only variables, dead parameters                                          =#
-#= ==================================================================================== =#
+#= Observation-only variables, dead parameters =#
 
 """
     dropObservationOnlyVariables(simCode)

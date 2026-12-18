@@ -47,7 +47,7 @@ the record value (`constantRecord`).
 function decomposeRecordEquations!(model::IR.Model)::IR.Model
   for p in Iterators.flatten((model.continuous, (m.system for m in model.modes)))
     p.equations = decomposeRecordEquations(p.equations)
-    p.initialEquations = decomposeRecordEquations(p.initialEquations)
+    p.initialEquations = decomposeRecordEquations(bindRecordParameters!(model, p.initialEquations))
   end
   return model
 end
@@ -67,9 +67,19 @@ function decomposeRecordEquations(equations::Vector{IR.Equation})::Vector{IR.Equ
         continue
       end
     elseif eq isa IR.FOR_EQUATION
+      local bindings::Union{Nothing, Vector{IR.Equation}} = unrolledElementBindings(eq)
+      if bindings !== nothing
+        append!(out, decomposeRecordEquations(bindings))
+        continue
+      end
       push!(out, IR.FOR_EQUATION(eq.iterator, bodyRecordEquations(eq.body), eq.source, eq.attributes))
       continue
     elseif eq isa IR.ARRAY_EQUATION
+      local paired::Union{Nothing, Vector{IR.Equation}} = pairedElementEquations(eq)
+      if paired !== nothing
+        append!(out, decomposeRecordEquations(paired))
+        continue
+      end
       local fields::Union{Nothing, Vector{IR.Equation}} = recordArrayEquations(eq)
       if fields !== nothing
         append!(out, fields)
@@ -106,6 +116,170 @@ function recordArrayEquations(eq::IR.ARRAY_EQUATION)::Union{Nothing, Vector{IR.E
 end
 
 """
+    bindRecordParameters!(model, initial) -> Vector{Equation}
+
+The initial for-equations that are a Complex parameter array's binding as omc writes it with the arrays kept
+(`unrolledElementBindings`: `for i in 1:n loop c[i].N = {a, b}; end for`, the parts `c.N.re` and `c.N.im` parameters
+with fixed = false) made the bindings of the parts' arrays, `c.N.re = {a.re, b.re}`, fixed again; the other initial
+equations are returned. Where the values are of Complex operations (`complexParts`) of parameters the translation
+knows (none with fixed = false). omc scalarizing writes the same bindings (`N.im = 0.0`). With the values known the
+translation sees the elements that are zero: MSL FundamentalWave's converter, `N[1].im` at the orientation 0, by
+which the flux's derivative is not solved (as an initial equation's unknown the divisor was 0 at the start: the
+derivative NaN, the solver's DtNaN).
+"""
+function bindRecordParameters!(model::IR.Model, initial::Vector{IR.Equation})::Vector{IR.Equation}
+  any(eq -> eq isa IR.FOR_EQUATION, initial) || return initial
+  return IR.Equation[eq for eq in initial if !(eq isa IR.FOR_EQUATION && boundRecordParameter!(model, eq))]
+end
+
+"Whether the initial for-equation `eq` was made the bindings of a Complex parameter array's parts (`bindRecordParameters!`)."
+function boundRecordParameter!(model::IR.Model, eq::IR.FOR_EQUATION)::Bool
+  local elements::Union{Nothing, Vector{IR.Equation}} = unrolledElementBindings(eq)
+  elements === nothing && return false
+  local n::Int = length(elements)
+  local parts::Vector{NTuple{2, IR.Expression}} = NTuple{2, IR.Expression}[]
+  local whole::Union{Nothing, IR.ComponentRef} = nothing
+  for (k, element) in enumerate(elements)
+    local lhs::IR.Expression = (element::IR.RECORD_EQUATION).lhs
+    (lhs isa IR.CREF && isComplexType(lhs.ty)) || return false
+    #= `c[k].N`: one subscript, the iteration's =#
+    local subscripts::Vector{IR.Subscript} = IR.Subscript[s for part in lhs.cref.parts for s in part.subscripts]
+    (length(subscripts) == 1 && IR.literalIndex(subscripts[1]) == k) || return false
+    local array::IR.ComponentRef = IR.withoutSubscripts(lhs.cref)
+    (whole === nothing || whole.name === array.name) || return false
+    whole = array
+    local value::Union{Nothing, NTuple{2, IR.Expression}} = complexParts(constantRecord(element.rhs))
+    value === nothing && return false
+    for part in value
+      #= of parameters the translation knows =#
+      IR.anyExp(part) do x::IR.Expression
+        x isa IR.CREF || return false
+        local v::Union{Nothing, IR.Variable} = get(model.variables, x.cref.name, nothing)
+        (v === nothing && IR.hasSubscripts(x.cref)) && (v = get(model.variables, IR.withoutSubscripts(x.cref).name, nothing))
+        return v === nothing || !(v.kind isa IR.PARAMETER)
+      end && return false
+      IndexReduction.readsFreeParameter(part, model.variables, Set{Symbol}()) && return false
+    end
+    push!(parts, value)
+  end
+  whole === nothing && return false
+  local fields::Vector{IR.Variable} = IR.Variable[]
+  for field in (:re, :im)
+    local name::Symbol = IR.ComponentRef(IR.CrefPart[whole.parts..., IR.CrefPart(field, IR.Subscript[], IR.T_REAL())]).name
+    local v::Union{Nothing, IR.Variable} = get(model.variables, name, nothing)
+    (v !== nothing && v.kind isa IR.PARAMETER && v.binding === nothing) || return false
+    local fixed::Union{Nothing, IR.Expression} = v.attributes.fixed
+    (fixed isa IR.BOOLEAN && !fixed.value) || return false
+    local ty::IR.ModelicaType = v.ty
+    (ty isa IR.T_ARRAY && length(ty.dimensions) == 1 && IR.dimensionSize(ty.dimensions[1]) == n) || return false
+    push!(fields, v)
+  end
+  for (j, v) in enumerate(fields)
+    v.binding = IR.ARRAY(IR.Expression[parts[k][j] for k in 1:n], v.ty::IR.T_ARRAY)
+    local a::IR.VariableAttributes = v.attributes
+    v.attributes = IR.VariableAttributes(a.start, nothing, a.nominal, a.min, a.max, a.unit, a.displayUnit, a.quantity,
+                                         a.stateSelect)
+  end
+  return true
+end
+
+"""
+    pairedIndices(c, n) -> Union{Nothing, Tuple{Int, Int, Vector{Int}}}
+
+Of a reference `c.plug.pin[{1, 2, 3}].v` to the elements of the component array `c[n]`: the part of the array (not
+subscripted, of the one dimension `n`), the later part subscripted by a vector of `n` Integer literals, and the
+vector; nothing for another reference.
+"""
+function pairedIndices(c::IR.ComponentRef, n::Int)::Union{Nothing, Tuple{Int, Int, Vector{Int}}}
+  local (array::Int, sliced::Int) = (0, 0)
+  local indices::Vector{Int} = Int[]
+  for (k, part) in enumerate(c.parts)
+    if isempty(part.subscripts)
+      (sliced == 0 && part.ty isa IR.T_ARRAY) || continue
+      (array == 0 && length(part.ty.dimensions) == 1 && IR.dimensionSize(part.ty.dimensions[1]) == n) || return nothing
+      array = k
+    else
+      local sub::IR.Subscript = part.subscripts[1]
+      (sliced == 0 && array != 0 && length(part.subscripts) == 1 && sub isa IR.SLICE) || return nothing
+      local values::IR.Expression = sub.exp
+      (values isa IR.ARRAY && length(values.elements) == n && all(x -> x isa IR.INTEGER, values.elements)) ||
+        return nothing
+      indices = Int[(x::IR.INTEGER).value for x in values.elements]
+      sliced = k
+    end
+  end
+  return sliced == 0 ? nothing : (array, sliced, indices)
+end
+
+"""
+    pairedElementEquations(eq) -> Union{Nothing, Vector{Equation}}
+
+An array equation of the one dimension of a component array `c[n]`, a side of which refers to `c` whole and to a later
+part by a vector of `n` literal indices (`pairedIndices`): one equation per element, `c[i].plug.pin[k[i]].v =
+c[i].pin_p.v`; nothing for another. With the arrays kept omc writes the equation `pin_p.v = plug.pin[k].v` of the
+components `c[i]` so, the parameter `k` as the vector of its values (`c.plug.pin[{1, 2, 3}].v = c.pin_p.v`: MSL
+QuasiStatic's PlugToPins). The equation's type has one dimension, so the vector pairs with the components; as a slice
+the reference had two.
+"""
+function pairedElementEquations(eq::IR.ARRAY_EQUATION)::Union{Nothing, Vector{IR.Equation}}
+  length(eq.ty.dimensions) == 1 || return nothing
+  local n::Union{Nothing, Int} = IR.dimensionSize(eq.ty.dimensions[1])
+  n === nothing && return nothing
+  local (lhs::IR.Expression, rhs::IR.Expression) = (eq.lhs, eq.rhs)
+  local l = lhs isa IR.CREF ? pairedIndices(lhs.cref, n) : nothing
+  local r = rhs isa IR.CREF ? pairedIndices(rhs.cref, n) : nothing
+  (l === nothing && r === nothing) && return nothing
+  local element::IR.ModelicaType = IR.elementType(eq.ty)
+  local out::Vector{IR.Equation} = IR.Equation[]
+  for i in 1:n
+    local a::IR.Expression = l === nothing ? elementOf(lhs, Int[i]) : pairedElement(lhs::IR.CREF, l, i, element)
+    local b::IR.Expression = r === nothing ? elementOf(rhs, Int[i]) : pairedElement(rhs::IR.CREF, r, i, element)
+    push!(out, element isa IR.T_RECORD ?
+               IR.RECORD_EQUATION(a, b, element, length(element.fields), eq.source, eq.attributes) :
+               IR.SCALAR_EQUATION(a, b, element, eq.source, eq.attributes))
+  end
+  return out
+end
+
+"The element `i` of a reference of `pairedIndices` `at`: `c[i].plug.pin[k[i]].v`, of the type `ty`."
+function pairedElement(e::IR.CREF, at::Tuple{Int, Int, Vector{Int}}, i::Int, ty::IR.ModelicaType)::IR.CREF
+  local parts::Vector{IR.CrefPart} = copy(e.cref.parts)
+  local (array::Int, sliced::Int, indices::Vector{Int}) = at
+  parts[array] = IR.CrefPart(parts[array].name, IR.Subscript[IR.INDEX(IR.INTEGER(i))], parts[array].ty)
+  parts[sliced] = IR.CrefPart(parts[sliced].name, IR.Subscript[IR.INDEX(IR.INTEGER(indices[i]))], parts[sliced].ty)
+  return IR.CREF(IR.ComponentRef(parts), ty)
+end
+
+"""
+    unrolledElementBindings(eq) -> Union{Nothing, Vector{Equation}}
+
+A for-equation of one record equation whose left side is a record and whose right side is an array value with one
+record per iteration: one record equation per iteration, `c[k].N = <element k>`; nothing for another. With the arrays
+kept omc writes the binding of a component array's record parameter so, the value not subscripted by the iterator
+(`for i in 1:3 loop c[i].N = {a, b, c}; end for`: MSL FundamentalWave's SinglePhaseElectroMagneticConverter, `N` with
+`fixed = false`); a record against an array of records has no other reading.
+"""
+function unrolledElementBindings(eq::IR.FOR_EQUATION)::Union{Nothing, Vector{IR.Equation}}
+  length(eq.body) == 1 || return nothing
+  local body::IR.Equation = eq.body[1]
+  body isa IR.RECORD_EQUATION || return nothing
+  local (lhs::IR.Expression, rhs::IR.Expression) = (body.lhs, body.rhs)
+  (IR.typeOf(lhs) isa IR.T_RECORD && rhs isa IR.ARRAY) || return nothing
+  all((x::IR.Expression) -> IR.typeOf(x) isa IR.T_RECORD, rhs.elements) || return nothing
+  local range::IR.Expression = eq.iterator.range
+  range isa IR.RANGE || return nothing
+  local values = rangeValues(range)
+  (values !== nothing && collect(values) == collect(1:length(rhs.elements))) || return nothing
+  local out::Vector{IR.Equation} = IR.Equation[]
+  for k in values
+    local at::Dict{Symbol, Int} = Dict{Symbol, Int}(eq.iterator.name => k)
+    push!(out, IR.RECORD_EQUATION(substituteIterators(lhs, at), substituteIterators(rhs.elements[k], at), body.ty,
+                                  body.size, body.source, body.attributes))
+  end
+  return out
+end
+
+"""
     bodyRecordEquations(body) -> Vector{Equation}
 
 The equations of a for-equation's body (arrays kept: a source loop, a component array's equations) with its record
@@ -134,7 +308,10 @@ function bodyRecordEquations(body::Vector{IR.Equation})::Vector{IR.Equation}
         byField === nothing ? push!(out, eq) : append!(out, byField)
       end
     elseif eq isa IR.FOR_EQUATION
-      push!(out, IR.FOR_EQUATION(eq.iterator, bodyRecordEquations(eq.body), eq.source, eq.attributes))
+      local bindings::Union{Nothing, Vector{IR.Equation}} = unrolledElementBindings(eq)
+      bindings === nothing ?
+        push!(out, IR.FOR_EQUATION(eq.iterator, bodyRecordEquations(eq.body), eq.source, eq.attributes)) :
+        append!(out, bodyRecordEquations(bindings))
     elseif eq isa IR.IF_EQUATION
       local branches::Vector{IR.EquationBranch} =
         IR.EquationBranch[IR.EquationBranch(b.condition, bodyRecordEquations(b.equations)) for b in eq.branches]

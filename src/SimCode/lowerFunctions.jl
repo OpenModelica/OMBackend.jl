@@ -114,9 +114,7 @@ end
 withoutSmooth(@nospecialize(e::Exp))::Exp =
   e isa CALL && e.kind === CALL_BUILTIN && e.name === :smooth && length(e.args) == 2 ? e.args[2] : mapChildren(withoutSmooth, e)
 
-#= ==================================================================================== =#
-#= Record inputs and outputs as their fields                                            =#
-#= ==================================================================================== =#
+#= Record inputs and outputs as their fields =#
 
 """
     flattenRecordParameters(f)

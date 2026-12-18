@@ -48,7 +48,8 @@ solve reads the history up to its time. Before the solve's start (the initializa
 
 """
 A call's history: the initial distribution (`values` at `points`) at `x0`, then `x`, `in0`, `in1` at the times `t`;
-`rising` while `x` never fell (its entries then found by bisection).
+`rising` while `x` never fell (its entries then found by bisection). `xMin[l][b]` and `xMax[l][b]`: the least and the
+greatest `x` of the points `(b - 1) * 2^l + 1 : b * 2^l`, for the blocks complete so far (`_lastOutside`).
 """
 mutable struct SpatialDistribution
   points::Vector{Float64}
@@ -59,7 +60,12 @@ mutable struct SpatialDistribution
   in0::Vector{Float64}
   in1::Vector{Float64}
   rising::Bool
+  xMin::Vector{Vector{Float64}}
+  xMax::Vector{Vector{Float64}}
 end
+SpatialDistribution(points::Vector{Float64}, values::Vector{Float64}, x0::Float64, t::Vector{Float64}, x::Vector{Float64},
+                    in0::Vector{Float64}, in1::Vector{Float64}, rising::Bool) =
+  SpatialDistribution(points, values, x0, t, x, in0, in1, rising, Vector{Float64}[], Vector{Float64}[])
 
 "The key of the distributions in a task's local storage."
 const SPATIAL_STATE_KEY = :omjl_spatial_distributions
@@ -129,13 +135,85 @@ function spatialValue(d::SpatialDistribution, t::Float64, x::Real, in0::Real, in
         v === nothing || return v
       end
     else
-      for k in (n - 1):-1:1
-        v = _spatialEntry(d.x[k], d.in0[k], d.in1[k], d.x[k + 1], d.in0[k + 1], d.in1[k + 1], label)
-        v === nothing || return v
-      end
+      v = _fallingEntry(d, n, label)
+      v === nothing || return v
     end
   end
   return _spatialInterpolate(d.points, d.values, clamp(d.x0 - label, 0.0, 1.0))
+end
+
+"""
+    _fallingEntry(d, n, label)
+
+The input with which the particle `label` entered at the latest of the steps between the points `1:n` of `d` (where `x`
+fell, so no bisection): `_spatialEntry` of the latest step that has one, `nothing` where none has. A step whose ends
+are both in one of the ranges `x < label`, `label < x < label + 1`, `x > label + 1` or `x == c` has none, so from a
+point `i` the search goes on at the last point before it outside the range of `x[i]` (`_lastOutside`): a few
+searches of O(log² n) each, not a scan of the history per read.
+"""
+function _fallingEntry(d::SpatialDistribution, n::Int, label::Real)::Union{Nothing, Real}
+  local lo::Float64 = Float64(_primalValue(label))
+  local hi::Float64 = lo + 1.0
+  local i::Int = n
+  while i >= 2
+    local xi::Float64 = d.x[i]
+    local p::Int = lo < xi < hi ? _lastOutside(d, i - 1, lo, false, hi, false) :
+                   xi < lo ? _lastOutside(d, i - 1, -Inf, true, lo, false) :
+                   xi > hi ? _lastOutside(d, i - 1, hi, false, Inf, true) :
+                   _lastOutside(d, i - 1, xi, true, xi, true)
+    p == 0 && return nothing
+    local v = _spatialEntry(d.x[p], d.in0[p], d.in1[p], d.x[p + 1], d.in0[p + 1], d.in1[p + 1], label)
+    v === nothing || return v
+    i = p
+  end
+  return nothing
+end
+
+"Whether `v` is in the range from `lo` to `hi` (each end in it where `loIn`, `hiIn`)."
+_inRange(v::Float64, lo::Float64, loIn::Bool, hi::Float64, hiIn::Bool)::Bool =
+  (loIn ? v >= lo : v > lo) && (hiIn ? v <= hi : v < hi)
+
+"""
+The last point `j <= m` of `d` whose `x` is not in the range (`_inRange`), 0 where there is none: blocks of points
+(`xMin`, `xMax`) whose least and greatest `x` are in the range are skipped whole.
+"""
+function _lastOutside(d::SpatialDistribution, m::Int, lo::Float64, loIn::Bool, hi::Float64, hiIn::Bool)::Int
+  local j::Int = m
+  while j >= 1
+    local skipped::Bool = false
+    local l::Int = min(trailing_zeros(j), length(d.xMin))
+    while l >= 1
+      local b::Int = j >> l
+      if _inRange(d.xMin[l][b], lo, loIn, hi, hiIn) && _inRange(d.xMax[l][b], lo, loIn, hi, hiIn)
+        j -= 1 << l
+        skipped = true
+        break
+      end
+      l -= 1
+    end
+    skipped && continue
+    _inRange(d.x[j], lo, loIn, hi, hiIn) || return j
+    j -= 1
+  end
+  return 0
+end
+
+"The blocks of `xMin` and `xMax` the last point of `d` completes."
+function _indexLastPoint!(d::SpatialDistribution)::Nothing
+  local i::Int = length(d.x)
+  local l::Int = 1
+  while i % (1 << l) == 0
+    local b::Int = i >> l
+    length(d.xMin) < l && (push!(d.xMin, Float64[]); push!(d.xMax, Float64[]))
+    if l == 1
+      push!(d.xMin[1], min(d.x[2b - 1], d.x[2b])); push!(d.xMax[1], max(d.x[2b - 1], d.x[2b]))
+    else
+      push!(d.xMin[l], min(d.xMin[l - 1][2b - 1], d.xMin[l - 1][2b]))
+      push!(d.xMax[l], max(d.xMax[l - 1][2b - 1], d.xMax[l - 1][2b]))
+    end
+    l += 1
+  end
+  return nothing
 end
 
 """
@@ -150,6 +228,7 @@ function recordSpatial!(d::SpatialDistribution, t::Float64, x::Float64, in0::Flo
     x < d.x[end] && (d.rising = false)
   end
   push!(d.t, t); push!(d.x, x); push!(d.in0, in0); push!(d.in1, in1)
+  _indexLastPoint!(d)
   return nothing
 end
 

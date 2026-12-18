@@ -73,7 +73,7 @@ public translate, BackendMode, IMTK_MODE, MTK_MODE, EliminationOptions, explainI
   scalarizedFallbackReason, canonicalName
 public simulate, resimulate, getMTKProblem, defaultSolver, daeFallbackSolver, variableValues,
   eventCallbacks, isEventCallback, isStepControl, ModelicaAssertionError, plot
-public withTunableParameters, isTunable, pristineParameters, buildId
+public withTunableParameters, withFixedParameters, isTunable, pristineParameters, buildId
 public availableModels, exportModel, ExportFormat, JuliaSource, Executable
 public clearCaches!, forgetModel
 #= The modules of the source, for the error policy's programming errors. =#

@@ -36,9 +36,7 @@
 #= Discrete-time equations as when-equations (the previous backend's discreteSynthesis.jl):
    a discrete variable changes only at events (MLS 8.6). =#
 
-#= ==================================================================================== =#
-#= Booleans for the relations of compound when-conditions                              =#
-#= ==================================================================================== =#
+#= Booleans for the relations of compound when-conditions =#
 
 """
     booleanizeWhenConditions!(model)
@@ -135,9 +133,7 @@ isTriggerAtom(e::IR.Expression)::Bool =
 callsAnyOf(@nospecialize(e::IR.Expression), names::Tuple{Vararg{Symbol}})::Bool =
   IR.anyExp(x -> x isa IR.CALL && x.name in names, e)
 
-#= ==================================================================================== =#
-#= Discrete equations as when-clusters                                                  =#
-#= ==================================================================================== =#
+#= Discrete equations as when-clusters =#
 
 """
     Candidate(name, lhs, rhs, source, equation)
@@ -466,6 +462,24 @@ inlineSiblings(e::IR.Expression, subst::Dict{Symbol, IR.Expression})::IR.Express
     return (x, true)
   end
 
+"The most nodes a lifted cluster's member has with its siblings inlined (`emitCluster!`)."
+const MAX_INLINED_CLUSTER = 100_000
+
+"""
+The node count of `inlineSiblings(e, subst)` from the members' counts `sizes` (a sibling read outside `pre()`,
+`edge()` and `change()` counts as its inlined right-hand side), at most `MAX_INLINED_CLUSTER + 1`: counted on the
+members' own right-hand sides, not on the inlined trees.
+"""
+function inlinedSize(@nospecialize(e::IR.Expression), sizes::Dict{Symbol, Int})::Int
+  isBuiltinCallOf(e, (:pre, :edge, :change)) && return 1
+  (e isa IR.CREF && haskey(sizes, e.cref.name)) && return sizes[e.cref.name]
+  local n::Int = 1
+  for c::IR.Expression in IR.children(e)
+    n = min(n + inlinedSize(c, sizes), MAX_INLINED_CLUSTER + 1)
+  end
+  return n
+end
+
 """
 `e` with `pre(n)` for `n` in `members` replaced by its value at the initialization (for one
 without a start value, its type's default: `false`, `0`, the first literal).
@@ -503,17 +517,24 @@ function topologicalOrder(cluster::Vector{Symbol}, candidates::Dict{Symbol, Cand
     push!(successors[d], n)
     indegree[n] += 1
   end
-  local byName = names -> sort!(names; by = n -> legacyName(candidates[n].lhs.cref))
-  local queue = byName([n for n in cluster if indegree[n] == 0])
+  #= each name's key once; the ready names kept sorted by it: a name that becomes ready goes after those of a key not
+     greater (`searchsortedlast`), the order a stable sort of the queue after each step gave =#
+  local key = Dict{Symbol, String}(n => legacyName(candidates[n].lhs.cref) for n in cluster)
+  local queue = sort!([n for n in cluster if indegree[n] == 0]; by = n -> key[n])
+  local queueKeys = String[key[n] for n in queue]
   local order = Symbol[]
   while !isempty(queue)
     local n = popfirst!(queue)
+    popfirst!(queueKeys)
     push!(order, n)
     for m in successors[n]
       indegree[m] -= 1
-      indegree[m] == 0 && push!(queue, m)
+      if indegree[m] == 0
+        local at::Int = searchsortedlast(queueKeys, key[m]) + 1
+        insert!(queue, at, m)
+        insert!(queueKeys, at, key[m])
+      end
     end
-    byName(queue)
   end
   return length(order) == length(cluster) ? order : nothing
 end
@@ -622,6 +643,17 @@ function emitCluster!(out::Vector{IR.Equation}, cluster::Vector{Symbol}, candida
     return nothing
   end
   local members = Set{Symbol}(cluster)
+  #= a member read twice by a later one doubles its size per level: past MAX_INLINED_CLUSTER nodes the cluster stays
+     equations, as a cyclic one =#
+  local sizes = Dict{Symbol, Int}()
+  for n in order
+    sizes[n] = inlinedSize(candidates[n].rhs, sizes)
+    if sizes[n] > MAX_INLINED_CLUSTER
+      @warn "[OMJLIR: liftDiscreteEquations] discrete cluster left unlifted: its inlined right-hand sides exceed $(MAX_INLINED_CLUSTER) nodes" n
+      foreach(m -> push!(out, candidates[m].equation), cluster)
+      return nothing
+    end
+  end
   local subst = Dict{Symbol, IR.Expression}()
   local body = Tuple{IR.CREF, IR.Expression, IR.Source}[]
   for n in order
@@ -732,9 +764,7 @@ function liftDiscreteEquations(equations::Vector{IR.Equation}, known::Set{Symbol
   return (out, lifted)
 end
 
-#= ==================================================================================== =#
-#= Event functions as discrete variables (the scalar code's)                            =#
-#= ==================================================================================== =#
+#= Event functions as discrete variables (the scalar code's) =#
 
 """
     liftEventFunctions!(model)

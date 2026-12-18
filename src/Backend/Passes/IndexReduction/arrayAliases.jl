@@ -111,15 +111,32 @@ function arrayAliasPairs(view::Scalarized, blocked::Set{Symbol})::Dict{Tuple{Sym
   local leaf = (j::Int) -> (view.origins[j].equation, view.origins[j].path)
   local leafSize::Dict{EquationLeaf, Int} = Dict{EquationLeaf, Int}()
   foreach(o -> (leafSize[(o.equation, o.path)] = get(leafSize, (o.equation, o.path), 0) + 1), view.origins)
-  while true
-    local inPairs::Dict{EquationLeaf, Int} = Dict{EquationLeaf, Int}()
-    for p in values(pairs), j in p.equations
-      inPairs[leaf(j)] = get(inPairs, leaf(j), 0) + 1
-    end
-    local before::Int = length(pairs)
-    filter!(((_, p),) -> all(j -> inPairs[leaf(j)] == leafSize[leaf(j)], p.equations), pairs)
-    length(pairs) == before && return pairs
+  #= in rounds, as a recount per round would: the pairs that fail at the round's counts leave together; the next round
+     looks only at the pairs of the leaves whose counts they changed =#
+  local inPairs::Dict{EquationLeaf, Int} = Dict{EquationLeaf, Int}()
+  local pairsOf::Dict{EquationLeaf, Vector{Tuple{Symbol, Symbol}}} = Dict{EquationLeaf, Vector{Tuple{Symbol, Symbol}}}()
+  for (k, p) in pairs, j in p.equations
+    inPairs[leaf(j)] = get(inPairs, leaf(j), 0) + 1
+    push!(get!(Vector{Tuple{Symbol, Symbol}}, pairsOf, leaf(j)), k)
   end
+  local candidates::Set{Tuple{Symbol, Symbol}} = Set{Tuple{Symbol, Symbol}}(keys(pairs))
+  while !isempty(candidates)
+    local failing::Vector{Tuple{Symbol, Symbol}} =
+      [k for k in candidates if haskey(pairs, k) && !all(j -> inPairs[leaf(j)] == leafSize[leaf(j)], pairs[k].equations)]
+    empty!(candidates)
+    local changed::Set{EquationLeaf} = Set{EquationLeaf}()
+    for k in failing
+      for j in pairs[k].equations
+        inPairs[leaf(j)] -= 1
+        push!(changed, leaf(j))
+      end
+    end
+    foreach(k -> delete!(pairs, k), failing)
+    for l in changed, k in pairsOf[l]
+      haskey(pairs, k) && push!(candidates, k)
+    end
+  end
+  return pairs
 end
 
 """
@@ -340,11 +357,18 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
   local reads = (eq::IR.Equation) ->
     IR.anyExp((@nospecialize(x::IR.Expression)) ->
                 x isa IR.CREF && haskey(replacements, first(aliasReference(x.cref, variables))), eq)
-  partition.equations = IR.Equation[rewriteAliasLeaves(eq, (i, Int[]), kept, substitute, reads)
-                                    for (i, eq) in enumerate(partition.equations)]
+  #= a reference `substitute` does not rewrite throws NotHandled: the starts merged above are put back first, so the
+     caller keeps the model as written =#
   local noLeaves::Set{EquationLeaf} = Set{EquationLeaf}()
-  partition.initialEquations = IR.Equation[rewriteAliasLeaves(eq, (0, Int[]), noLeaves, substitute, reads)
-                                           for eq in partition.initialEquations]
+  local (equations::Vector{IR.Equation}, initialEquations::Vector{IR.Equation}) = try
+    (IR.Equation[rewriteAliasLeaves(eq, (i, Int[]), kept, substitute, reads) for (i, eq) in enumerate(partition.equations)],
+     IR.Equation[rewriteAliasLeaves(eq, (0, Int[]), noLeaves, substitute, reads) for eq in partition.initialEquations])
+  catch
+    foreach(((n, a),) -> (variables[n].attributes = a), Iterators.reverse(changedAttributes))
+    rethrow()
+  end
+  partition.equations = equations
+  partition.initialEquations = initialEquations
   local removed::Set{Symbol} = Set{Symbol}(v.name for v in undo.removed)
   foreach(n -> (variables[n].kind = IR.ALGEBRAIC()), states)
   filter!(v -> !(v.name in removed), variables)
@@ -365,7 +389,7 @@ function arrayAliasPlan(model::IR.Model, view::Scalarized, cache::ScalarCache,
                         shapes::EquationShapes = EquationShapes())::Tuple{Scalarized, Union{Nothing, Plan}}
   local order::Vector{Symbol} = Symbol[v.name for v in model.variables]
   #= a reference it does not rewrite (a slice of the representative that ends inside a part's dimensions) throws
-     before the model is changed =#
+     with the model as written (the merged starts put back) =#
   local aliases::AliasUndo = try
     substituteArrayAliases!(model, view)
   catch err

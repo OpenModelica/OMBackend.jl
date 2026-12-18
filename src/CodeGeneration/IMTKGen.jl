@@ -161,7 +161,7 @@ function generateIMTKCode(simCode::SC.SIM_CODE)
   else
     forgetBuild(cname)
     push!(BUILT_AT_SIMULATE, cname)
-    @info "[IMTK GEN] structural / sub-model path; built at simulate by the module's simulate" model = modelName
+    @debug "[IMTK GEN] structural / sub-model path; built at simulate by the module's simulate" model = modelName
   end
   return (modelName, modelCode)
 end
@@ -186,7 +186,7 @@ function _buildAndCache(modelName::String, modelCode::Expr; overwriteCache::Bool
   delete!(BUILD_ERRORS, cname)
   if !overwriteCache && get(BUILT_HASH, cname, UInt64(0)) == buildHash &&
      haskey(BUILT, cname) && OMB._modelDefined(Symbol(cname))
-    @info "[IMTK GEN] regenerated code unchanged; reusing compiled module + cached build" model = modelName
+    @debug "[IMTK GEN] regenerated code unchanged; reusing compiled module + cached build" model = modelName
     #= this translate registered the functions in CodeGeneration =#
     OMB.CodeGeneration.registerModelFunctions!(OMB._modelModule(Symbol(cname)))
     return nothing
@@ -293,13 +293,8 @@ function _cacheBuild!(OMB::Module, modelName::String, cname::String, buildHash::
   if res isa Tuple && length(res) >= 5
     REDUCED_SYSTEMS[cname] = res[5]
   end
-  try
-    PRISTINE_P[cname] = deepcopy(res[1].p)
-  catch _e
-    OMB._fallback(_e, :imtkPristineParameters, impact = :result)
-    delete!(PRISTINE_P, cname)
-  end
-  @info "[IMTK GEN] structural_simplify ran in backend; build cached" model = modelName
+  PRISTINE_P[cname] = deepcopy(res[1].p)
+  @debug "[IMTK GEN] structural_simplify ran in backend; build cached" model = modelName
   DUMP_ENABLED[] && _dumpReduced(OMB, modelName, cname)
   return nothing
 end

@@ -43,6 +43,12 @@
    parameter bound to a tunable one is not constant either) and the code
    generator. =#
 const TUNABLE_PARAMETERS = Base.ScopedValues.ScopedValue(Set{String}())
+
+#= Whether a model is translated to be simulated with the parameters it has: not again with other values
+   (withFixedParameters). Then a parameter is a constant where the translation gains from one: a function's part
+   that reads its constant arguments only is computed once (SimCode.specializeConstantArguments). False by default:
+   a parameter of the array code can be set at each run. =#
+const FIXED_PARAMETERS = Base.ScopedValues.ScopedValue(false)
 """
 An array parameter is tunable as a whole: its scalarized elements match
 the array's name, the trailing subscripts removed one at a time
@@ -95,11 +101,16 @@ const ENV_SWITCHES = Dict{String, Tuple{Bool, String}}(
   "OMBACKEND_LIVE_IFCOND_AFFECT" => (true, "live affects for chains of if-equation relays"),
   "OMBACKEND_RELAY_T0_FIXEDPOINT" => (true, "initial if-equation branches by a fixed point with their targets' t0 values"),
   "OMBACKEND_TGRAD" => (true, "exact time derivative (tgrad) for DirectRHS problems"),
+  "OMBACKEND_STATES_ERROR_CONTROL" => (true, "a Rosenbrock solve of a mass-matrix problem controls the error of its states only, every algebraic unknown left out and the norm the RMS over the states (CodeGeneration.defaultToleranceKwargs), as OpenModelica's DASSL and the array code; off: only the derivative unknowns left out"),
   "OMBACKEND_WHEN_STRING_SKIP" => (true, "String variables left out of the when callbacks' index bindings"),
   "OMBACKEND_ERASED_RESIDUALS" => (true, "the array code (ArrayPreserveDE): the residual functions of a model's algebraic loops, and of its torn blocks where they are small, passed to the loop solvers with one type for every model (a function pointer), so the solvers are compiled once and not for each model (off: the model's own function types; each model's first simulate compiles the solvers again, its solve up to 8 % faster)"),
+  "OMBACKEND_CONSTANT_JACOBIAN" => (true, "the array code (ArrayPreserveDE): a model whose state derivatives are affine in its continuous unknowns with coefficients of parameters and the values events hold (`_constantJacobian`: a linear circuit of ideal switches) keeps its Jacobian between events (`ColoredJacobian`), computed again where those values change; off: a Jacobian at every step"),
+  "OMBACKEND_BDF_JACOBIAN_GROUPS" => (true, "the array code (ArrayPreserveDE): the default solver of a model whose Jacobian changes from step to step and takes at least BDF_JACOBIAN_GROUPS (64) column groups of differences is QNDF, which keeps its Jacobian over many steps, instead of Rodas5P, which computes it at every step (`jacobianCostSolver`; MSL Spice3BenchmarkFourBitBinaryAdder, 88 groups: 634.5 s with Rodas5P, 93.5 s with FBDF, the first choice); off: Rodas5P"),
   "OMBACKEND_WHEN_CONDITION_ROWS" => (true, "the array code (ArrayPreserveDE): the event callback's condition of a model with when-equations computes only the rows its relations, when-conditions and discrete values need (off: all the equations at each point of a step)"),
   "OMBACKEND_IF_READS_IRREDUCIBLE" => (false, "the variables an if-equation of several targets reads (its conditions' and equations' algebraic variables) kept unknowns as its targets are (off: only its targets and the states it differentiates; a condition variable an explicit equation defines stays explicit)"),
-  "OMBACKEND_INDEX_REDUCTION" => (true, "OMBackend's own index reduction and state selection on OMJLIR (Passes.IndexReduction; off: MTK's structural_simplify reduces the index)"),
+  "OMBACKEND_CONSTANT_CONDITIONS" => (true, "the if-equations whose conditions are constant replaced by the branch they take before index reduction (Passes.foldConstantConditions!: the conditions read variables that equations set to literals, as MSL Fluid ClosedVolume's `regularFlow[i] = fluidLevel >= portsData_height[i]`, 0 >= 0), so the index reduction sees the constraints of that branch; off: both branches stay, each position one row"),
+  "OMBACKEND_VANISHING_DERIVATIVES" => (true, "a product `c * der(x)` whose coefficient is 0 with the constants (variables equations set to literals) dropped before the states are found (Passes.dropVanishingDerivatives!: MSL HeatingNPN_NORGate's capacitances 0, its `cbc * der(vbc)` kept vbc a state and the structure singular); off: the products stay"),
+  "OMBACKEND_INDEX_REDUCTION" => (true,"OMBackend's own index reduction and state selection on OMJLIR (Passes.IndexReduction; off: MTK's structural_simplify reduces the index)"),
   "OMBACKEND_DYNAMIC_STATE_SETS" => (true, "with OMBACKEND_INDEX_REDUCTION: dynamic state sets (OpenModelica's form, x = A * V), switched while the simulation runs where the choice depends on the state (one row once the static dummies are eliminated: a quaternion's norm, a pendulum's positions with its velocities), and OpenModelica's ranking of variables without a StateSelect; off: the choice at the start values"),
   "OMBACKEND_ALIAS_SUBSTITUTION" => (true, "with OMBACKEND_INDEX_REDUCTION: the alias sets (a = ±b, a = c) read through one representative before index reduction (Passes.IndexReduction.substituteAliases!; the alias equations kept); in array form the arrays whose elements are aliases of another array's, index by index, through one representative array (substituteArrayAliases!); undone where the model is not reduced; off: index reduction reads them as written"),
   "OMBACKEND_ARRAY_INDEX_REDUCTION" => (true, "with OMBACKEND_INDEX_REDUCTION: a model translated with its arrays kept (scalarize = false) lowered with its arrays, its index reduced in array form where above one (Passes.IndexReduction.reduceIndexArrays!: planned on its elements, for-equations differentiated with their iterators, arrays of one kind), to the array code, else scalarized for the simulation code; off, or where the array form does not take the model: the backend's scalarization (OMBACKEND_BACKEND_SCALARIZATION)"),

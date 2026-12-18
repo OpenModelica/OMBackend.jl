@@ -613,12 +613,25 @@ end
 
 "The derivative arrays `derived` (each with its operator part and the array it is the derivative of) into `E`, each after the array it is the derivative of (`\$DER.\$DER.x` after `\$DER.x`)."
 function addDerivedArrays!(E::Elements, derived::Vector{Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}})::Nothing
-  while !isempty(derived)
-    local ready = findfirst(d -> haskey(E.elements, d[3]), derived)
-    ready === nothing && throw(NotHandled("the arrays $(join((d[1].name for d in derived), ", ")), made of arrays not known"))
-    local (v::IR.Variable, operators::Vector{IR.CrefPart}, of::Symbol) = popat!(derived, ready)
-    addDerivedElements!(E, v, operators, of)
+  #= the first one (in `derived`'s order) whose array `E` has, as by a scan per step: the ready ones in a min-heap of
+     their positions, the others waiting for their array, which an added one (`E.elements[v.name]`) releases =#
+  local ready::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}()
+  local waiting::Dict{Symbol, Vector{Int}} = Dict{Symbol, Vector{Int}}()
+  for (k::Int, d::Tuple{IR.Variable, Vector{IR.CrefPart}, Symbol}) in enumerate(derived)
+    haskey(E.elements, d[3]) ? push!(ready, k) : push!(get!(Vector{Int}, waiting, d[3]), k)
   end
+  local done::Int = 0
+  while !isempty(ready)
+    local (v::IR.Variable, operators::Vector{IR.CrefPart}, of::Symbol) = derived[pop!(ready)]
+    addDerivedElements!(E, v, operators, of)
+    done += 1
+    foreach(k::Int -> push!(ready, k), something(pop!(waiting, v.name, nothing), Int[]))
+  end
+  if done < length(derived)
+    local left::Vector{Int} = sort!(collect(Iterators.flatten(values(waiting))))
+    throw(NotHandled("the arrays $(join((derived[k][1].name for k in left), ", ")), made of arrays not known"))
+  end
+  empty!(derived)
   return nothing
 end
 
@@ -875,8 +888,35 @@ function constructorElement(e::IR.ARRAY_CONSTRUCTOR, k::Int)::Union{Nothing, IR.
   (values === nothing || !(1 <= k <= length(values))) && return nothing
   local body::IR.Expression = withIterator(e.body, e.iterators[end].name, values[k])
   length(e.iterators) == 1 && return body
-  length(e.ty.dimensions) == length(e.iterators) || return nothing
+  #= the iterators' dimensions, then the body's (`withBodyDimensions`) =#
+  length(e.ty.dimensions) >= length(e.iterators) || return nothing
   return IR.ARRAY_CONSTRUCTOR(body, e.iterators[1:end - 1], IR.T_ARRAY(e.ty.elementType, e.ty.dimensions[2:end]))
+end
+
+"""
+    withBodyDimensions(e) -> Expression
+
+`e` with each array constructor whose type has its iterators' dimensions only, its body an array, typed with the
+body's dimensions after them (MLS 10.4.1). omc types `array(array(m[\$m1].i[\$i1].xs for \$i1 in 1:2) for \$m1 in 1:3)`,
+`xs` a `Real[1]`, as `Real[3, 2]`: the start of `x[size(a, 1) - 1](start = x_start)` of MSL's TransferFunction in
+`transferFunction[na]` of PowerConverters' Filter in `filter[m]`. Its elements were taken as `{m[1].i[2].xs[1]}`, an
+array, and the start did not evaluate ("the start of filter.transferFunction.x does not evaluate"). The same for
+`fill(v, n)` of an array `v`: `fill({1.0}, 20)`, typed `Real[20]`, is a `Real[20, 1]` (the start of
+`mediums.X` of MSL's HeatExchangerSimulation, "the start of HEX.pipe_1.mediums[1].X[1] does not evaluate").
+"""
+function withBodyDimensions(@nospecialize(e::IR.Expression))::IR.Expression
+  return IR.mapExp(e) do x
+    if x isa IR.CALL && x.name === :fill && x.ty isa IR.T_ARRAY && length(x.ty.dimensions) == length(x.arguments) - 1
+      local filled::IR.ModelicaType = IR.typeOf(x.arguments[1])
+      filled isa IR.T_ARRAY || return x
+      return IR.CALL(x.name, x.arguments, IR.T_ARRAY(x.ty.elementType, vcat(x.ty.dimensions, filled.dimensions)),
+                     x.attributes)
+    end
+    (x isa IR.ARRAY_CONSTRUCTOR && x.ty isa IR.T_ARRAY && length(x.ty.dimensions) == length(x.iterators)) || return x
+    local body::IR.ModelicaType = IR.typeOf(x.body)
+    body isa IR.T_ARRAY || return x
+    return IR.ARRAY_CONSTRUCTOR(x.body, x.iterators, IR.T_ARRAY(x.ty.elementType, vcat(x.ty.dimensions, body.dimensions)))
+  end
 end
 
 """
@@ -901,9 +941,12 @@ end
 (`(2 * {a, b})[1]` is `2 * a`, `selectElement`; `{f(i) for i in 1:n}[2]` is `f(2)`, a nested constructor by each
 subscript in turn; `cos({a, b})[2]` is `cos(b)`, `der({a, b})[2]` is `der(b)`, `(not {a, b})[2]` is `not b`: an
 element-wise operator, `isElementwise`, also where it is left inside the picked element); subscripted where it is not.
+A scalar is its own element: omc's `mean.t0 = time` of a `Real[2] mean.t0` (MSL Blocks.Math.Mean in an array of
+components) is `mean[2].t0 = time`, where `time[2]` was a BoundsError at the build.
 """
 function pickElement(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscript}, @nospecialize(ty::IR.ModelicaType),
                      E::Elements)::IR.Expression
+  (!isArrayValued(e) && IR.typeOf(e) isa IR.ScalarType) && return e
   local index::Union{Nothing, Vector{Int}} = IR.literalIndices(subscripts)
   if e isa IR.ARRAY_CONSTRUCTOR && index !== nothing
     local body = constructorElement(e, index[1])
@@ -1079,10 +1122,78 @@ function directPosition(x::IR.CREF, array::Symbol, values::Dict{Symbol, Int}, E:
 end
 
 """
+    slicedElement(x, values) -> Union{Nothing, CREF}
+
+The reference that `x`, a variable sliced by literals and subscripted again (`T[{2, 3, ..., n}][i]`: the frontend's
+`Ttilde = T[2:n]` as an equation over its elements), reads at the iterators `values`: each slice taken at its outer
+index (`T[i + 1]`), so that the slice is not rebuilt, nor its elements made, at each of its elements (ScalableTestSuite
+SimpleAdvection_N_6400: 12 s and 16 GiB, quadratic in N). A part before the last with dimensions it does not
+subscript takes each of them whole, at its outer index (a component array's field: ScalableTestSuite
+PowerSystemStepLoad's `generator.T_s_b[{2, 3, 4, 5}][\$i1, \$i2]`, `generator[4]`, is `generator[\$i1].T_s_b[\$i2 + 1]`;
+before, the slice was taken of `generator`'s dimension). `nothing` where a slice is not of Integer literals or a range
+of them, or an outer subscript is not known at `values` or out of its slice.
+"""
+function slicedElement(x::IR.SUBSCRIPTED, values::Dict{Symbol, Int})::Union{Nothing, IR.CREF}
+  x.exp isa IR.CREF || return nothing
+  local parts::Vector{IR.CrefPart} = x.exp.cref.parts
+  local outer::Vector{Int} = Vector{Int}(undef, length(x.subscripts))
+  for (k, s) in enumerate(x.subscripts)
+    s isa IR.INDEX || return nothing
+    local i::Union{Nothing, Int} = iteratorIndex(s.exp, values)
+    i === nothing && return nothing
+    outer[k] = i
+  end
+  local used::Int = 0
+  local out::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(parts))
+  for (n, p) in enumerate(parts)
+    local whole::Int = (n < length(parts) && p.ty isa IR.T_ARRAY) ? max(length(p.ty.dimensions) - length(p.subscripts), 0) : 0
+    local subs::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, length(p.subscripts) + whole)
+    for (k, s) in enumerate(p.subscripts)
+      if s isa IR.INDEX
+        subs[k] = s
+      elseif s isa IR.SLICE
+        used += 1
+        used <= length(outer) || return nothing
+        local v::Union{Nothing, Int} = sliceValue(s.exp, outer[used])
+        v === nothing && return nothing
+        subs[k] = IR.INDEX(IR.INTEGER(v))
+      else
+        return nothing
+      end
+    end
+    for k in (length(p.subscripts) + 1):length(subs)
+      used += 1
+      used <= length(outer) || return nothing
+      subs[k] = IR.INDEX(IR.INTEGER(outer[used]))
+    end
+    out[n] = IR.CrefPart(p.name, subs, p.ty)
+  end
+  used == length(outer) || return nothing
+  return IR.CREF(IR.ComponentRef(out), x.ty)
+end
+
+"The `k`th value of the slice `e`, an array of Integer literals or a range of literals; `nothing` for another or out of it."
+function sliceValue(@nospecialize(e::IR.Expression), k::Int)::Union{Nothing, Int}
+  if e isa IR.ARRAY
+    (1 <= k <= length(e.elements)) || return nothing
+    local element::IR.Expression = e.elements[k]
+    return element isa IR.INTEGER ? element.value : nothing
+  end
+  e isa IR.RANGE || return nothing
+  local a::Union{Nothing, Int} = foldInteger(e.start)
+  local b::Union{Nothing, Int} = foldInteger(e.stop)
+  local step::Union{Nothing, Int} = e.step === nothing ? 1 : foldInteger(e.step)
+  (a === nothing || b === nothing || step === nothing || step == 0 || k < 1) && return nothing
+  local v::Int = a + (k - 1) * step
+  return (step > 0 ? v <= b : v >= b) ? v : nothing
+end
+
+"""
     scalarWithIterators(e, values, E) -> Expression
 
 `withIterators` for the scalarized model: a reference into an array of `E` whose subscripts are known at `values`
-is its element variable's at once (`directElement`); another reference, and the rest, as `withIterators` does.
+is its element variable's at once (`directElement`), also through a slice by literals (`slicedElement`); another
+reference, and the rest, as `withIterators` does.
 """
 function scalarWithIterators(e::IR.Expression, values::Dict{Symbol, Int}, E::Elements)::IR.Expression
   isempty(values) && return e
@@ -1091,17 +1202,26 @@ function scalarWithIterators(e::IR.Expression, values::Dict{Symbol, Int}, E::Ele
       local inner::Dict{Symbol, Int} = filter(((name, _),) -> all(it -> it.name !== name, x.iterators), values)
       return (IR.mapChildren(c -> scalarWithIterators(c, inner, E), x), false)
     end
+    if x isa IR.SUBSCRIPTED
+      local sliced::Union{Nothing, IR.CREF} = slicedElement(x, values)
+      sliced === nothing || return (scalarCref(sliced, values, E), false)
+    end
     x isa IR.CREF || return (x, true)
-    (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
-      return (IR.INTEGER(values[x.cref.name]), false)
-    IR.hasSubscripts(x.cref) || return (x, false)
-    local direct::Union{Nothing, IR.CREF} = directElement(x, values, E)
-    direct === nothing || return (direct, false)
-    local parts::Vector{IR.CrefPart} =
-      IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
-                  for p in x.cref.parts]
-    return (IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), false)
+    return (scalarCref(x, values, E), false)
   end
+end
+
+"A reference `x` at the iterators `values` (`scalarWithIterators`)."
+function scalarCref(x::IR.CREF, values::Dict{Symbol, Int}, E::Elements)::IR.Expression
+  (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
+    return IR.INTEGER(values[x.cref.name])
+  IR.hasSubscripts(x.cref) || return x
+  local direct::Union{Nothing, IR.CREF} = directElement(x, values, E)
+  direct === nothing || return direct
+  local parts::Vector{IR.CrefPart} =
+    IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
+                for p in x.cref.parts]
+  return IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty)
 end
 
 """
@@ -1347,7 +1467,8 @@ ones, a `NestedValue`; another scalar one an `EachValue` (read
 as written). A dimension of the value without a literal size (`fill(0.0, n)` typed `Real[n]`) is the variable's.
 NotHandled for an array value of other dimensions.
 """
-function elementValue(@nospecialize(a::IR.Expression), v::IR.Variable, E::Elements)::ElementValue
+function elementValue(@nospecialize(written::IR.Expression), v::IR.Variable, E::Elements)::ElementValue
+  local a::IR.Expression = withBodyDimensions(written)
   local sizes = E.sizes[v.name]
   local ty = IR.typeOf(a)
   local dims::Vector{Int} = ty isa IR.T_ARRAY ? Int[something(IR.dimensionSize(d), -1) for d in IR.dimensions(ty)] : Int[]
@@ -3325,12 +3446,21 @@ function elementAt(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscr
       (v !== nothing && v.ty isa IR.T_ARRAY && length(IR.dimensions(v.ty)) == length(subscripts)) &&
         return IR.CREF(distributedCref(v, subscripts), x.ty)
     elseif x.exp isa IR.CREF
-      #= an array field of an element of a component array (`c[\$i1].w`, in a for-equation over the components) =#
-      local own::Vector{IR.Subscript} = allSubscripts(x.exp.cref)
+      #= an array field of an element of a component array (`c[\$i1].w`, in a for-equation over the components); an
+         element of the field of every component (`generator.T_s_b[1]`, `[:, 1]`: `allSubscripts`) with the iterators
+         in its whole dimensions first (`generator[\$i1].T_s_b[1]`) =#
+      local own::Vector{IR.Subscript} = copy(allSubscripts(x.exp.cref))
+      local filled::Int = 0
+      for k in eachindex(own)
+        (own[k] isa IR.WHOLE && filled < length(subscripts)) || continue
+        filled += 1
+        own[k] = subscripts[filled]
+      end
+      local rest::Vector{IR.Subscript} = subscripts[(filled + 1):end]
       local w = get(variables, unsubscriptedName(x.exp.cref), nothing)
       (w !== nothing && w.ty isa IR.T_ARRAY && all(s -> s isa IR.INDEX, own) &&
-       length(IR.dimensions(w.ty)) == length(own) + length(subscripts)) &&
-        return IR.CREF(distributedCref(w, vcat(own, subscripts)), x.ty)
+       length(IR.dimensions(w.ty)) == length(own) + length(rest)) &&
+        return IR.CREF(distributedCref(w, vcat(own, rest)), x.ty)
     elseif x.exp isa IR.ARRAY_CONSTRUCTOR && length(subscripts) == 1
       local body = constructorAt(x.exp, only(subscripts))
       body === nothing || return body

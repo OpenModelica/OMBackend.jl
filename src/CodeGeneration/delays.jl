@@ -85,15 +85,24 @@ second point: `DELAY_LEFT`, `DELAY_RIGHT`). Before and after that time the time 
 
 A solve's delay histories of one model (a structural mode's own), one per delay() call (the array code: per
 instance of a call), how a read at a jump's event time takes it (`limit`), and the present values of the calls'
-arguments and delay times, which the recorders fill before they record (`now`, `times`).
+arguments and delay times, which the recorders fill before they record (`now`, `times`). The array code keeps where
+it took the present values last: the time (`at`), the state (`u`) and the values events hold (`key`), so that the
+recorder after a step's events takes them again only where one of these moved; and how often it took them
+(`evaluations`).
 """
 mutable struct DelayState
   histories::Vector{DelayHistory}
   limit::DelayLimit
   now::Vector{Float64}
   times::Vector{Float64}
+  at::Float64
+  u::Vector{Float64}
+  key::Vector{Float64}
+  evaluations::Int
 end
 DelayState(n::Integer) = DelayState([DelayHistory() for _ in 1:n], DELAY_BY_EVENT, zeros(n), zeros(n))
+DelayState(histories::Vector{DelayHistory}, limit::DelayLimit, now::Vector{Float64}, times::Vector{Float64}) =
+  DelayState(histories, limit, now, times, NaN, Float64[], Float64[], 0)
 
 "The key of the delay states in a task's local storage."
 const DELAY_STATE_KEY = :omjl_delay_states

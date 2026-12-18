@@ -135,8 +135,53 @@ unsubscriptedName(cref::IR.ComponentRef)::Symbol =
 variableNameOf(c::IR.ComponentRef, variables::IR.VariableSet)::Symbol =
   (IR.hasSubscripts(c) && !haskey(variables, c.name)) ? unsubscriptedName(c) : c.name
 
-"The subscripts of all parts of `cref`, in order (`c[2].v[3]`: 2, 3; `IR.partSubscripts`): those of the element of an array variable it names."
-allSubscripts(cref::IR.ComponentRef)::Vector{IR.Subscript} = IR.Subscript[s for p in cref.parts for s in IR.partSubscripts(p)]
+"""
+The subscripts of all parts of `cref`, in order (`c[2].v[3]`: 2, 3; `IR.partSubscripts`): those of the element of an
+array variable it names. The dimensions a part does not subscript before a part that does are whole
+(`generator.T_s_b[1]` of a component array `generator[4]` with `T_s_b[5]` is `[:, 1]`, MLS 10.5: ScalableTestSuite
+PowerSystemStepLoad's component equations; before, `[1]` took `generator[1]`). Not where a part has more subscripts
+than its type has dimensions (`c.p.T[2]`, the passes' field of a record array subscripted at its end; a group member's
+index) or is a slice or a group: all in order then. Nor in a derivative's reference, which the passes write with its
+subscripts at the last part, the leading ones (`\$DER.c.x[\$i]` is der(c[\$i].x), `distributedCref`: `c[2]` with
+`x[3]`, a for-equation over the components as OMCompiler writes it; read as `[:, \$i]`, its element 3 of component 1
+was `\$DER.c.x[3, 1]`, outside the dimensions [2, 3], and the array route declined the model).
+"""
+function allSubscripts(cref::IR.ComponentRef)::Vector{IR.Subscript}
+  local parts::Vector{IR.CrefPart} = cref.parts
+  length(parts) == 1 && return IR.partSubscripts(parts[1])
+  local out::Vector{IR.Subscript} = IR.Subscript[s for p in parts for s in IR.partSubscripts(p)]
+  (!IR.isDerivativeCref(cref) && _wholeBeforeSubscripted(parts)) || return out
+  empty!(out)
+  local pending::Int = 0
+  for p::IR.CrefPart in parts
+    local subs::Vector{IR.Subscript} = IR.partSubscripts(p)
+    if !isempty(subs)
+      foreach(_ -> push!(out, IR.WHOLE()), 1:pending)
+      pending = 0
+      append!(out, subs)
+    end
+    pending += length(IR.dimensions(p.ty)) - length(subs)
+  end
+  return out
+end
+
+"""
+Whether a part of `parts` has dimensions it does not subscript before a part that subscripts, each part with at most
+as many subscripts as its type has dimensions and none a slice or a group (`allSubscripts`).
+"""
+function _wholeBeforeSubscripted(parts::Vector{IR.CrefPart})::Bool
+  local open::Bool = false
+  local found::Bool = false
+  for p::IR.CrefPart in parts
+    (p.ty isa IR.T_SLICE || p.ty isa IR.T_COMPONENTS) && return false
+    local n::Int = length(IR.partSubscripts(p))
+    local d::Int = length(IR.dimensions(p.ty))
+    n <= d || return false
+    (open && n > 0) && (found = true)
+    n < d && (open = true)
+  end
+  return found
+end
 
 """
     foldInteger(e)
@@ -191,16 +236,50 @@ end
     substituteIterators(e, values)
 
 `e` with the iterators of `values` (name => value) replaced by their values (`x[i]` with
-`i = 2` is the reference to the variable `x[2]`; `x[i - 1]` stays an expression subscript,
-`foldSubscripts` folds it).
+`i = 2` is the reference to the variable `x[2]`; `x[i + 1]` the reference to `x[3]` where 3 is
+within the size of `x`, `subscriptsInBounds`).
 """
 function substituteIterators(e::IR.Expression, values::Dict{Symbol, Int})::IR.Expression
   isempty(values) && return e
   local replace = (@nospecialize(x::IR.Expression)) -> begin
-    (x isa IR.CREF && length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) || return x
+    x isa IR.CREF || return x
+    IR.hasSubscripts(x.cref) && return subscriptsInBounds(x)
+    (length(x.cref.parts) == 1 && haskey(values, x.cref.name)) || return x
     return IR.INTEGER(values[x.cref.name])
   end
   return IR.mapExp(replace, e)
+end
+
+"""
+    subscriptsInBounds(x)
+
+`x` with each index subscript that is an Integer constant expression folded to its literal
+where the value is within the dimension's known size: `c[i + 1]` of a comprehension at `i = 1`
+is the variable `c[2]`. Kept as an expression, the read named the whole array, an array of
+eliminated elements of no variable (MSL BranchingDynamicPipes' `dps_fg` over
+`crossAreas[i + 1]`). A value out of the size (`x[i - 1]` at `i = 1` in a branch not taken) or
+a dimension of unknown size keeps the subscript.
+"""
+function subscriptsInBounds(x::IR.CREF)::IR.CREF
+  local changed::Bool = false
+  local parts::Vector{IR.CrefPart} = IR.CrefPart[]
+  for p::IR.CrefPart in x.cref.parts
+    local subs::Vector{IR.Subscript} = p.subscripts
+    if p.ty isa IR.T_ARRAY && any(s -> s isa IR.INDEX && !(s.exp isa IR.INTEGER), subs)
+      local dims::Vector{IR.Dimension} = p.ty.dimensions
+      subs = IR.Subscript[k <= length(dims) ? indexInBounds(s, IR.dimensionSize(dims[k])) : s for (k, s) in enumerate(p.subscripts)]
+      changed |= any(k -> subs[k] !== p.subscripts[k], eachindex(subs))
+    end
+    push!(parts, IR.CrefPart(p.name, subs, p.ty))
+  end
+  return changed ? IR.CREF(IR.ComponentRef(parts), x.ty) : x
+end
+
+"The index `s` as a literal where it folds to an Integer within `1:size`; `s` itself otherwise."
+function indexInBounds(s::IR.Subscript, size::Union{Nothing, Int})::IR.Subscript
+  (s isa IR.INDEX && !(s.exp isa IR.INTEGER) && size !== nothing) || return s
+  local v::Union{Nothing, Int} = foldInteger(s.exp)
+  return (v === nothing || !(1 <= v <= size)) ? s : IR.INDEX(IR.INTEGER(v))
 end
 
 """

@@ -458,6 +458,22 @@ end
     @test err isa OMBackend.CodeGeneration.ModelicaAssertionError
     @test err.time ≈ 0.5 atol = 1e-6
     @test startswith(err.message, "x reached 0.5")
+    #= the check after each step keeps its buffers: the step start's discrete state into the same vectors
+       (`_keepDiscreteState!`; a new one where the lengths differ), the state derivatives into the event code's
+       (`_assertDerivatives`) =#
+    local before = OMBackend.simulate(name; tspan = (0.0, 0.4))
+    @test before.retcode == ReturnCode.Success
+    local AP = OMBackend.CodeGeneration.ArrayPreserveDE
+    local p = before.prob.p
+    local kept = p.state.stepStart
+    @test length(kept[1]) == length(p.d) && length(kept[3]) == length(p.rel)
+    fill!(kept[1], -1.0); fill!(kept[2], -1.0)
+    local again = AP._keepDiscreteState!(kept, p)
+    @test again === kept && all(again[i] === kept[i] for i in 1:4) && again == AP._discreteState(p)
+    local other = AP._keepDiscreteState!((Float64[], Float64[], Bool[], Float64[1.0]), p)
+    @test other == AP._discreteState(p) && other[1] !== kept[1]
+    @test AP._assertDerivatives(before.u[end], p) === p.edu
+    @test AP._assertDerivatives(Float32.(before.u[end]), p) isa Vector{Float32}
   end
 
   #= blockSolve! from a guess at the solution: a fresh Jacobian (its evaluations at perturbed points), its first step
@@ -537,10 +553,76 @@ end
     local shifted!(r, y, du, a, u, p, t, z, mode, fire) = (a .= y; r[1] = y[1] - target[]; nothing)
     local f::AG.BlockSolver = AG.BlockSolver(S, AG.columnColors(S), [0.0])
     AG.blockSolve!(f, shifted!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
-    f.rsolved = 1.0e-6
+    fill!(f.rsolved, 1.0e-6)
     target[] = 1.0e-7
     AG.blockSolve!(f, shifted!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
     @test a[1] == 1.0e-7
+    #= each residual against its own size at the last solution (`_withinSolved`): a port's pressure pa (its equation
+       in Pa, 4.7e-6 left at the solution) and a valve's flow, g k (pa - pb), into a pipe of 7e-5 kg/(s Pa) (in kg/s,
+       2.8e-11 left). The valve's opening g on a ramp, 3.85e-8 to 3.4e-8: pb moves by 1.9e-3 Pa (1.7e-9 of the
+       unknowns' nominal 1e6: within 1e-8), the flow equation's residual at the guess is 1.3e-7, below the pressure
+       equation's 4.7e-6. Kept by the largest of all, the flow stayed 1.13e-6 where it is 1.00e-6 (MSL
+       BatchPlant_StandardWater's `m_flow < -1e-6`, located where the flow was -5.2e-7) =#
+    local S2::SA.SparseMatrixCSC{Float64, Int} = SA.sparse([0.0 1.0; 1.0 1.0])
+    local g::Base.RefValue{Float64} = Base.RefValue{Float64}(3.85e-8)
+    local flow::Base.RefValue{Float64} = Base.RefValue{Float64}(0.0)
+    local port!(r, y, du, a, u, p, t, z, mode, fire) = begin
+      flow[] = 7.0e-5 * (y[1] - 100346.1)
+      r[1] = y[2] - 103282.8
+      r[2] = g[] * 0.01 * (y[2] - y[1]) - flow[]
+      nothing
+    end
+    local v::AG.BlockSolver = AG.BlockSolver(S2, AG.columnColors(S2), [1.0e5, 1.0e5]; nominal = [1.0e6, 1.0e6])
+    AG.blockSolve!(v, port!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
+    local exact = (opening::Float64) -> opening * 0.01 * (103282.8 - 100346.1) / (1 + opening * 0.01 / 7.0e-5)
+    @test isapprox(flow[], exact(3.85e-8); rtol = 1.0e-7)
+    v.rsolved .= [4.7e-6, 2.8e-11]
+    g[] = 3.4e-8
+    AG.blockSolve!(v, port!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
+    @test isapprox(flow[], exact(3.4e-8); rtol = 1.0e-7)
+  end
+
+  #= actualStream as the frontend writes it with the arrays kept, `smooth(0, m * (if m > 0 then hIn else hOwn))`: the
+     branch of the direction the flow's min and max give it (`streamsOfKnownDirection!`), as OpenModelica writes it
+     where it scalarizes. MSL BatchPlant_StandardWater's `topPorts[nTopPorts](m_flow(each min = 0))`: B6.medium.h at
+     3600 s 98302 J/kg, OpenModelica 84607; with the direction 84604 =#
+  @testset "actualStream of a flow whose min or max gives its direction" begin
+    local IR::Module = OMBackend.OMJLIR
+    local P::Module = OMBackend.Passes
+    local real::IR.ModelicaType = IR.T_REAL()
+    local two::IR.ModelicaType = IR.T_ARRAY(real, IR.Dimension[IR.DIM_SIZE(2)])
+    local variable = (cref::IR.ComponentRef, ty::IR.ModelicaType, lo, hi) ->
+      IR.Variable(cref, ty, IR.ALGEBRAIC(), nothing,
+                  IR.VariableAttributes(nothing, nothing, nothing, lo, hi, nothing, nothing, nothing, nothing),
+                  IR.NO_DIRECTION, false, IR.FLOW, IR.NO_SOURCE, :test)
+    local part = (name::Symbol, subscripts::Vector{IR.Subscript}) -> IR.CrefPart(name, subscripts, IR.T_UNKNOWN())
+    #= ports.m_flow, an array of two with `each min = 0`; its element ports[1].m_flow =#
+    local ports::IR.ComponentRef = IR.ComponentRef(IR.CrefPart[part(:ports, IR.Subscript[]), part(:m_flow, IR.Subscript[])])
+    local element::IR.ComponentRef =
+      IR.ComponentRef(IR.CrefPart[part(:ports, IR.Subscript[IR.INDEX(IR.INTEGER(1))]), part(:m_flow, IR.Subscript[])])
+    local (out::IR.ComponentRef, free::IR.ComponentRef, sized::IR.ComponentRef) =
+      (IR.ComponentRef(:out, real), IR.ComponentRef(:free, real), IR.ComponentRef(:sized, real))
+    local set::IR.VariableSet = IR.VariableSet(IR.Variable[
+      variable(ports, two, P.builtinCall(:fill, IR.Expression[IR.REAL(0.0), IR.INTEGER(2)], two), IR.REAL(1.0e5)),
+      variable(out, real, nothing, IR.REAL(0.0)),
+      variable(free, real, IR.UNARY(IR.UMINUS, IR.REAL(1.0e5), real), IR.REAL(1.0e5)),
+      variable(sized, real, IR.REAL(0.0), IR.CREF(IR.ComponentRef(:limit, real), real))])
+    local flow = (c::IR.ComponentRef) -> IR.CREF(c, real)
+    @test P.flowDirection(flow(element), set) == 1
+    @test P.flowDirection(flow(out), set) == -1
+    @test P.flowDirection(flow(free), set) == 0
+    #= a max that is no literal, a variable that is not there: open =#
+    @test P.flowDirection(flow(sized), set) == 0
+    @test P.flowDirection(flow(IR.ComponentRef(:other, real)), set) == 0
+    @test P.attributeBound(IR.ARRAY(IR.Expression[IR.REAL(0.0), IR.REAL(-1.0)], two), min) == -1.0
+    local (hIn::IR.Expression, hOwn::IR.Expression) = (flow(IR.ComponentRef(:hIn, real)), flow(IR.ComponentRef(:hOwn, real)))
+    local direction = (m::IR.Expression) -> IR.IF_EXPRESSION(IR.RELATION(m, IR.GREATER, IR.REAL(0.0), 0), hIn, hOwn, real)
+    local stream = (m::IR.Expression) -> IR.BINARY(m, IR.MUL, direction(m), real)
+    @test P.withKnownFlowDirection(stream(flow(element)), set) == IR.BINARY(flow(element), IR.MUL, hIn, real)
+    @test P.withKnownFlowDirection(stream(flow(out)), set) == IR.BINARY(flow(out), IR.MUL, hOwn, real)
+    @test P.withKnownFlowDirection(direction(flow(element)), set) == hIn
+    local open::IR.Expression = stream(flow(free))
+    @test P.withKnownFlowDirection(open, set) === open
   end
 
   @testset "Affine in a loop's unknowns (_affineIn)" begin
@@ -583,6 +665,120 @@ end
     AG.blockSolve!(s, residual!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
     @test s.residuals - before == 2
     @test s.jacobians == 3
+  end
+
+  @testset "A linear block with an unknown at round-off: its measured steps, kept factors" begin
+    #= x6 has a coefficient of 1e-12 (a junction's minimal conductance) in an equation of terms of 1e-3: the residuals'
+       round-off, 1e-18, moves it by 1e-6, beyond the test of 1e-10 of the values. Each solve ended only where the steps
+       of a Jacobian of the call stopped contracting: a Jacobian per solve (MSL Spice3BenchmarkFourBitBinaryAdder's
+       loops of 26 unknowns). Those steps measured (`_measureFloor!`), the kept factors converge within them =#
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local SA::Module = OMBackend.CodeGeneration.Symbolics.SparseArrays
+    local S::SA.SparseMatrixCSC{Float64, Int} = SA.sparse(ones(6, 6))
+    local s::AG.BlockSolver = AG.BlockSolver(S, AG.columnColors(S), zeros(6), true)
+    local A::Matrix{Float64} = zeros(6, 6)
+    local b::Vector{Float64} = zeros(6)
+    local residual!(r, y, du, a, u, p, t, z, mode, fire) = (a .= y; r .= A * y .- b; nothing)
+    local (du::Vector{Float64}, a::Vector{Float64}) = (zeros(6), zeros(6))
+    #= the matrix and the right-hand side of call k, moving a little with it (a circuit's, with its states) =#
+    local system!(k::Int)::Vector{BigFloat} = begin
+      for i in 1:5, j in 1:5
+        A[i, j] = i == j ? 2.0e-3 * (1 + 1.0e-4 * k) : 1.0e-4 * (i + j) / 10
+      end
+      A[1:5, 6] .= 0.0; A[6, 1:5] .= 1.0e-3; A[6, 6] = 1.0e-12
+      b .= A * [1.0 + 0.01 * k, 2.0, -1.0, 0.5, 3.0, 1.0]
+      big.(A) \ big.(b)
+    end
+    local exact::Vector{BigFloat} = system!(0)
+    AG.blockSolve!(s, residual!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
+    @test a[1:5] ≈ exact[1:5] rtol = 1e-9
+    @test a[6] ≈ exact[6] rtol = 1e-4
+    #= measured: x6 above the test of 1e-10, the others not =#
+    @test 1.0e-10 < s.floor[6] <= AG.FLOOR_LIMIT
+    @test all(<(1.0e-10), s.floor[1:5])
+    local jacobians::Int = s.jacobians
+    for k in 1:40
+      exact = system!(k)
+      local before::Int = s.residuals
+      AG.blockSolve!(s, residual!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
+      @test a[1:5] ≈ exact[1:5] rtol = 1e-9
+      @test a[6] ≈ exact[6] rtol = 1e-4
+      @test s.residuals - before <= 12
+    end
+    #= 40 solves with the kept factors: no Jacobian each, as before =#
+    @test s.jacobians - jacobians <= 2
+    @test s.failures == 0
+  end
+
+  @testset "A linear loop family of a constant matrix: its factors kept" begin
+    #= each cell's a[i] and b[i] from two linear equations whose coefficients are parameters: a Jacobian (the
+       unknowns' count of residuals) and an LU in every right-hand side (MSL Spice3BenchmarkFourBitBinaryAdder: 36
+       loops of 7 unknowns, 14 us of a right-hand side of 85); with the factors kept one Jacobian per member and
+       two residuals per solve. der(x) = -(x + 2 time) / 7: x = 14 - 2 time - 13 exp(-time / 7) =#
+    local program = Modelica"""
+      model KeptFactors
+        parameter Integer n = 3;
+        parameter Real c[n] = {2, 2, 2};
+        Real x[n](each start = 1, each fixed = true);
+        Real a[n];
+        Real b[n];
+      equation
+        for i in 1:n loop
+          der(x[i]) = -a[i];
+          a[i] + c[i] * b[i] = x[i];
+          3 * a[i] - b[i] = time;
+        end for;
+      end KeptFactors;
+      """
+    local G::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local name::String = _translateProgram(program, "KeptFactors"; scalarized = false)
+    @test _arrayPathTaken(name)
+    local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-8, abstol = 1e-10)
+    @test sol.retcode == ReturnCode.Success
+    @test isapprox(sol.u[end], fill(14.0 - 2.0 - 13.0 * exp(-1.0 / 7.0), 3); rtol = 1e-6)
+    local jacobians::Int = sum(w.jacobians[] for w in sol.prob.p.loopWork; init = 0)
+    local members::Int = sum(size(g, 2) for g in sol.prob.p.loops; init = 0)
+    #= linear loops solved in the equations: the model has a family =#
+    @test members >= 3
+    #= one Jacobian per member (and those of the start's solves), not one per right-hand side =#
+    @test jacobians <= 4 * members
+    @test jacobians < sol.stats.nf
+  end
+
+  @testset "Calls that share their literal arguments: one function of the others" begin
+    #= MSL Spice3's transistor function, 100 arguments, 99 of them the same literals at each of the 477 calls of
+       Spice3BenchmarkFourBitBinaryAdder: 63 ns and 112 B per call, the literals passed and the vector of voltages
+       built each time; through one function compiled with the literals in it 35.5 ns and no allocation
+       (`_specializedCalls`). Only from 8 shared literals at 32 places on: other code stays as it is =#
+    local G::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local definition = :(const device = (t, a, b, c, d, e, f, g, on, v) -> on ? (t * v[1] + a + b + c + d + e + f + g, v[2] - v[3]) : (0.0, 0.0))
+    local few = :(const gain = (k, x) -> k * x)
+    local calls = Any[:(out[$i] = device(300.15, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, true, [a[$i], 0.5, a[$(i + 1)]])[1]) for i in 1:33]
+    local other = Any[:(y[$i] = device(300.15, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, true, [a[$i], 0.5, a[$(i + 1)]])[2]) for i in 1:3]
+    local small = Any[:(z[$i] = gain(2.0, a[$i])) for i in 1:9]
+    local body = Expr(:block, definition, few, :(function run!(out, y, z, a); $(calls...); $(other...); $(small...); return nothing end))
+    local names::Set{Symbol} = G._definedFunctionNames(Any[definition, few])
+    @test names == Set([:device, :gain])
+    local code::Expr = G._specializedCalls(deepcopy(body), names)
+    local text::String = string(Base.remove_linenums!(deepcopy(code)))
+    #= one function for the 33 calls; the three with another literal and the calls of few literals as they were =#
+    @test count("device__c1(", text) == 34 && !occursin("device__c2", text)
+    @test count("device(300.15", text) == 4 && count("gain(2.0", text) == 9
+    @test occursin("device__c1(a[1], a[2])", text)
+    #= the same values =#
+    local plain::Module = Module(:PlainCalls); local shared::Module = Module(:SharedCalls)
+    Core.eval(plain, body); Core.eval(shared, code)
+    local a::Vector{Float64} = collect(0.1:0.1:3.4)
+    local results = map((plain, shared)) do m
+      local (out, y, z) = (zeros(33), zeros(3), zeros(9))
+      Base.invokelatest(getfield(m, :run!), out, y, z, a)
+      (out, y, z)
+    end
+    @test results[1] == results[2]
+    @test results[2][1][1] == 300.15 * 0.1 + 28.0
+    #= a call with a splat or with literals only is no template =#
+    @test G._callTemplate(:(device(1.0, xs...))) === nothing
+    @test G._callTemplate(:(device(1.0, 2.0))) === nothing
   end
 
   #= a linear block whose matrix changes with its relations: kept factors only for the relations they were made at.
@@ -671,7 +867,9 @@ end
     local one::Expr = AG._loopCode(2, [4; 7;;], [1], :(a[s1 + s2] = 0.0))
     @test one == Expr(:let, Expr(:block), :(a[11] = 0.0))
     local loop::Expr = AG._loopCode(2, [4 4; 7 8], [1, 2], :(a[s1 + s2] = 0.0))
-    @test Base.remove_linenums!(loop) == Base.remove_linenums!(:(for _k in 0:1; a[11 + _k] = 0.0; end))
+    #= not unrolled by LLVM: the loop's metadata last =#
+    @test Base.remove_linenums!(loop) ==
+      Base.remove_linenums!(:(for _k in 0:1; a[11 + _k] = 0.0; $(AG._noUnroll()); end))
     #= a slot read outside a subscript keeps its local =#
     local kept::Expr = AG._loopCode(1, [4 5], [1, 2], :(a[s1] = s1 * 0.5))
     @test occursin("local s1 = 4 + _k", string(kept)) && occursin("a[4 + _k]", string(kept))
@@ -692,6 +890,17 @@ end
     local rolled::Vector{Any} = AG._rollRuns(loops; tables = false)
     @test length(rolled) == 1 && rolled[1].args[1] == :(_run = 0:5) && rolled[1].args[2].args[1].head === :for
     @test valuesOf(rolled) == valuesOf(loops)
+    #= a when-branch's body: an assignment at a computed subscript (`buf[i] := u`), one statement per element with its
+       number compared: one loop, the element's number affine in its counter; the kill switch leaves the statements =#
+    local selects::Vector{Any} =
+      Any[Base.remove_linenums!(:(a[$(10 + k)] = Float64(if round(Int, a[5]) <= 8 && round(Int, a[5]) == $k; a[2]; else; a[$(20 + k)]; end)))
+          for k::Int in 1:8]
+    local body::Vector{Any} = AG._rollWhenBody(selects)
+    @test length(body) == 1 && body[1].head === :for && body[1].args[1] == :(_run = 0:7)
+    @test valuesOf(body) == valuesOf(selects) && valuesOf(body)[15] == 2.0 && valuesOf(body)[14] == 24.0
+    AG.ROLL_WHEN_BODIES[] = false
+    @test AG._rollWhenBody(selects) === selects
+    AG.ROLL_WHEN_BODIES[] = true
     #= statements of a shape next to each other where they depend on nothing between: S4 moves up to S1; S3 reads
        what S2 writes and stays after it; S3' writes what S2' reads and stays after it; an unknown call keeps its place =#
     local s1::Expr = one(:(a[2] = a[1] * 2.0))
@@ -1024,6 +1233,70 @@ end
       I.CALL(Symbol("Modelica.ComplexMath.'abs'"), I.Expression[z], I.T_REAL(), I.FUNCTION_CALL)
     @test I.toString(OMBackend.Passes.complexProjection(magnitude)) == "(((z.re ^ 2.0) + (z.im ^ 2.0)) ^ 0.5)"
     @test OMBackend.Passes.complexParts(I.CALL(:f, I.Expression[z], complex, I.FUNCTION_CALL)) === nothing
+    #= omc's forms of a component array's equations with the arrays kept, the component's subscript not written out
+       (MSL FundamentalWave and QuasiStatic: 49 models left the array code on them). A record parameter's binding in a
+       for-equation, `for i in 1:2 loop c[i].N = {Complex(1, 0), z}; end for`: an equation per iteration =#
+    local P::Module = OMBackend.Passes
+    local two::Vector{I.Dimension} = I.Dimension[I.DIM_SIZE(2)]
+    local components::I.ModelicaType = I.T_ARRAY(I.T_CLASS(:C), two)
+    local part = (name::Symbol, ty::I.ModelicaType, subs::I.Subscript...) -> I.CrefPart(name, I.Subscript[subs...], ty)
+    local reference = (ty::I.ModelicaType, parts::I.CrefPart...) -> I.CREF(I.ComponentRef(I.CrefPart[parts...]), ty)
+    local i::I.Expression = I.CREF(I.ComponentRef(:i, I.T_INTEGER()), I.T_INTEGER())
+    local one::I.Expression = I.CALL(:Complex, I.Expression[I.REAL(1.0), I.REAL(0.0)], complex, I.FUNCTION_CALL)
+    local binding::I.Equation =
+      I.RECORD_EQUATION(reference(complex, part(:c, components, I.INDEX(i)), part(:N, complex)),
+                        I.ARRAY(I.Expression[one, z], I.T_ARRAY(complex, two)), complex, 2, I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)
+    local range::I.Expression = I.RANGE(I.INTEGER(1), nothing, I.INTEGER(2), I.T_ARRAY(I.T_INTEGER(), two))
+    local loop = (n::Int) -> I.FOR_EQUATION(I.Iterator(:i, I.RANGE(I.INTEGER(1), nothing, I.INTEGER(n), range.ty)),
+                                            I.Equation[binding], I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)
+    @test I.toString.(P.unrolledElementBindings(loop(2))) == ["c[1].N = Complex(1.0, 0.0)", "c[2].N = z"]
+    @test P.unrolledElementBindings(loop(3)) === nothing
+    #= decomposed by fields where the value is a reference; a record equation of a call stays one =#
+    @test I.toString.(P.decomposeRecordEquations(I.Equation[loop(2)])) ==
+          ["c[1].N = Complex(1.0, 0.0)", "c[2].N.re = z.re", "c[2].N.im = z.im"]
+    #= `pin_p.v = plug.pin[k].v` of the components `c[i]`, their `k` as the vector of its values: `c.plug.pin[{2, 1}].v =
+       c.pin_p.v` is `c[i].plug.pin[k[i]].v = c[i].pin_p.v` =#
+    local pins::I.ModelicaType = I.T_ARRAY(I.T_CLASS(:Pin), two)
+    local indices::I.Expression = I.ARRAY(I.Expression[I.INTEGER(2), I.INTEGER(1)], I.T_ARRAY(I.T_INTEGER(), two))
+    local vector::I.T_ARRAY = I.T_ARRAY(complex, two)
+    local paired::I.Expression = reference(vector, part(:c, components), part(:plug, I.T_CLASS(:Plug)),
+                                           part(:pin, pins, I.SLICE(indices)), part(:v, complex))
+    local whole::I.Expression = reference(vector, part(:c, components), part(:pin_p, I.T_CLASS(:Pin)), part(:v, complex))
+    local plugEquation::I.ARRAY_EQUATION = I.ARRAY_EQUATION(paired, whole, vector, I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)
+    @test P.pairedIndices(paired.cref, 2) == (1, 3, [2, 1])
+    @test P.pairedIndices(whole.cref, 2) === nothing && P.pairedIndices(paired.cref, 3) === nothing
+    @test I.toString.(P.pairedElementEquations(plugEquation)) ==
+          ["c[1].plug.pin[2].v = c.pin_p.v[1]", "c[2].plug.pin[1].v = c.pin_p.v[2]"]
+    @test P.pairedElementEquations(I.ARRAY_EQUATION(whole, whole, vector, I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)) === nothing
+    @test length(P.decomposeRecordEquations(I.Equation[plugEquation])) == 4
+    #= that initial for-equation of parameters with fixed = false, its values of parameters: the parts' bindings, as
+       omc scalarizing writes them (`N.im = 0.0`), so that the translation knows which elements are zero (as an unknown
+       of the initialization `N[1].im` was a divisor, 0 at the start: four MSL machine examples ended at DtNaN) =#
+    local free::I.VariableAttributes =
+      I.VariableAttributes(nothing, I.BOOLEAN(false), nothing, nothing, nothing, nothing, nothing, nothing, nothing)
+    local parameter = (cref::I.ComponentRef, ty::I.ModelicaType, attributes::I.VariableAttributes) ->
+      I.Variable(cref, ty, I.PARAMETER(), nothing, attributes, I.NO_DIRECTION, false, I.NOT_CONNECTOR, I.NO_SOURCE, :test)
+    local reals::I.T_ARRAY = I.T_ARRAY(I.T_REAL(), two)
+    local partOf = (name::Symbol) -> I.ComponentRef(I.CrefPart[part(:c, components), part(:N, complex), part(name, I.T_REAL())])
+    local turns::I.Expression = I.CREF(I.ComponentRef(:turns, I.T_REAL()), I.T_REAL())
+    local variables = () -> I.VariableSet(I.Variable[parameter(partOf(:re), reals, free), parameter(partOf(:im), reals, free),
+                                                     parameter(turns.cref, I.T_REAL(), I.NO_ATTRIBUTES)])
+    local modelOf = (set::I.VariableSet) -> I.Model("M", set, I.Partition[], I.Partition[], I.ClockKind[],
+                                                    I.ModelicaFunction[], nothing, I.StructuralMode[],
+                                                    I.StructuralTransition[], nothing)
+    local scaled::I.Expression = I.CALL(:Complex, I.Expression[turns, I.REAL(0.0)], complex, I.FUNCTION_CALL)
+    local ofParameters::I.Equation =
+      I.FOR_EQUATION(I.Iterator(:i, range),
+                     I.Equation[I.RECORD_EQUATION(binding.lhs, I.ARRAY(I.Expression[one, scaled], vector), complex, 2,
+                                                  I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)], I.NO_SOURCE, I.DEFAULT_ATTRIBUTES)
+    local set::I.VariableSet = variables()
+    @test isempty(P.bindRecordParameters!(modelOf(set), I.Equation[ofParameters]))
+    @test I.toString(set[partOf(:re).name].binding) == "{1.0, turns}" && I.toString(set[partOf(:im).name].binding) == "{0.0, 0.0}"
+    @test set[partOf(:re).name].attributes.fixed === nothing
+    #= a value that reads a variable (`z`) stays the initial equation =#
+    set = variables()
+    @test length(P.bindRecordParameters!(modelOf(set), I.Equation[loop(2)])) == 1
+    @test set[partOf(:re).name].binding === nothing && set[partOf(:re).name].attributes.fixed == I.BOOLEAN(false)
   end
 
   @testset "Derivatives solved with the value of another put in; the sum of an element-wise power" begin
@@ -1051,6 +1324,15 @@ end
                                 reltol = 1e-9, abstol = 1e-9)
     @test a ≈ [1.0, 0.85, 0.15, 0.04625] atol = 1e-7
     @test maximum(abs.(s .- a)) < 1e-7
+    #= an element of a scalar is the scalar (`pickElement`): omc's `mean.t0 = time` of a `Real[2] mean.t0` (MSL
+       PolyphaseRectifier's Mean blocks) was `mean[2].t0 = time[2]`, a BoundsError at the build =#
+    let IRx = OMBackend.OMJLIR, IRd = OMBackend.Passes.IndexReduction
+      local E = IRd.elements(IRx.VariableSet())
+      local t = IRx.CREF(IRx.ComponentRef(:time), IRx.T_REAL())
+      local second = IRx.Subscript[IRx.INDEX(IRx.INTEGER(2))]
+      @test IRd.pickElement(t, second, IRx.T_REAL(), E) === t
+      @test IRd.pickElement(IRx.REAL(0.5), second, IRx.T_REAL(), E) == IRx.REAL(0.5)
+    end
     #= `pre(e) = 0.5` gives a when-assigned variable its value before the first event (`_addInitialEquations!`), of a
        component array's elements too (MSL Timer's `pre(entryTime) = 0`) =#
     for (model, names) in (("ArrayPath.PreStartCell", ["e"]), ("ArrayPath.PreStarts", ["c[1].e", "c[2].e"]))
@@ -1081,6 +1363,31 @@ end
     local (sf, af, _) = _bothWays("ArrayPath.TableDriveFileName", ["x[1]", "x[2]"])
     @test isapprox(af, [0.5, 1.0]; atol = 1e-6)
     @test maximum(abs.(sf .- af)) < 1e-6
+    #= the time derivative of the step after the table's event at 1 one-sided (`SharedTgrad`, `_lastEventTime`): its
+       probe at 1 - 1.2e-8 read the table's 0 of before the event, and err took 3.7e-24 =#
+    local nt::String = _arrayPathTranslate("ArrayPath.TableStep"; scalarized = false)
+    @test _arrayPathTaken(nt)
+    local tt = OMBackend.simulate(nt; tspan = (0.0, 2.0))
+    @test tt.retcode == ReturnCode.Success
+    @test OMBackend.variableValues(tt, "err")[end] == 0.0
+    @test OMBackend.variableValues(tt, "y")[end] == 1.0
+    #= one-sided at the event of 0.5 (as logged), of second order: of first order it was 1.6e-6 off 1000 cos(500),
+       and MSL SimpleTriacCircuit stopped at MaxIters =#
+    local ng::String = _arrayPathTranslate("ArrayPath.TgradAfterEvent"; scalarized = false)
+    @test _arrayPathTaken(ng)
+    local tg = OMBackend.simulate(ng; tspan = (0.0, 1.0))
+    @test tg.retcode == ReturnCode.Success
+    local te::Float64 = OMBackend.CodeGeneration.ArrayPreserveDE._lastEventTime(tg.prob.p, 0.75)
+    @test isapprox(te, 0.5; atol = 1e-9)
+    local (ix::Int, iy::Int) = (tg.prob.f.sys.states[:x], tg.prob.f.sys.states[:y])
+    local dT = zeros(length(tg.u[end]))
+    tg.prob.f.tgrad(dT, tg.u[end], tg.prob.p, te)
+    @test isapprox(dT[ix], 1000 * cos(1000 * te); rtol = 1e-7)
+    #= der(y) = -y does not depend on time: its derivative 0, also one-sided at the start (an event), where the
+       weights are 1e14 (they were summed as rounded: 1e-2 of y) =#
+    @test dT[iy] == 0.0
+    tg.prob.f.tgrad(dT, tg.u[1], tg.prob.p, 0.0)
+    @test dT[iy] == 0.0
   end
 
   @testset "Elements: diagonal(v)[i, j], fill(x, n)[i], u[{1, 3}], one assigned by a when-equation" begin
@@ -2213,6 +2520,16 @@ end DivideInLoop;
       @test sol.retcode == ReturnCode.Success
       @test _values(sol, ["y", "z", "count"]) == expected
     end
+    #= the arguments' present values after a step's events are those its end took unless an event moved the state
+       or a value events hold (`_delayJumps!`): each taking is all the equations, and each step took them twice (MSL
+       CompareLosslessLines: 30 % of its solve). DelayedDecay has no event: one per step; DelayedStep's events take
+       theirs again =#
+    for model in ("DelayedDecay", "DelayedStep")
+      local name::String = _translateProgram(delays, model; scalarized = false)
+      local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-8, abstol = 1e-10)
+      @test sol.retcode == ReturnCode.Success
+      @test sol.stats.naccept <= sol.prob.p.state.delays.evaluations <= sol.stats.naccept + 20
+    end
   end
 
   @testset "Function arguments and results: arrays as wholes, the first of several outputs, free parameters" begin
@@ -2224,6 +2541,11 @@ end DivideInLoop;
     local y::Vector{Float64} = [exp(-1) - 2 * exp(-2), 2 * exp(-2) - 4 * exp(-3)]
     @test isapprox(af, [y; 2 .* y]; atol = 1e-6)
     @test maximum(abs.(sf .- af)) < 1e-9
+    #= locals of literal values: built once, at the translate, and copied at each call (`_literalValue`), as the body
+       may write into them: MSL R134a's dtofphOnePhase built its spline tables at every call, 760 KB =#
+    local (sl, al, _) = _bothWays("ArrayPath.LiteralLocals", ["z"])
+    @test isapprox(al, [13.0]; rtol = 1e-6)
+    @test maximum(abs.(sl .- al)) < 1e-9
     #= an initial tuple equation whose targets are parameters with fixed = false is an initial algorithm =#
     local (sp, ap, _) = _bothWays("ArrayPath.FreeParameterTuple", ["x[1]", "x[2]"])
     @test isapprox(ap, [3 - 2 * exp(-1), 1.5 - 0.5 * exp(-2)]; atol = 1e-6)
@@ -2380,6 +2702,58 @@ end DivideInLoop;
        tuple's range, an illegal instruction under @inbounds); the last tick at 0.5 =#
     local (sq, aq, _) = _bothWays("ArrayPath.RecordTupleWhen", ["r.a", "r.b", "q"]; tspan = (0.0, 0.55))
     @test isapprox(aq, [0.5, 1.0, 1.5]; atol = 1e-12) && isapprox(sq, aq; atol = 1e-12)
+    #= a when algorithm's tuple of a pure call, one assignment per target and element: the call made once per firing
+       (a memo local, `_branchCallMemos`), also in an if; none where the call reads a target of the branch
+       (WhenReadsTarget's step(s)) =#
+    local (sm, am, _) = _bothWays("ArrayPath.MemoTupleWhen", ["n", "a[1]", "a[2]", "a[3]", "m", "c[1]", "c[2]", "c[3]"])
+    @test am == [2.0, 11.0, 13.0, 15.0, 2.0, 13.0, 15.0, 17.0] && sm == am
+    local memoCode::String = string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName("ArrayPath.MemoTupleWhen")][1])
+    @test length(unique(m.match for m in eachmatch(r"_call\d+_\d+_\d+", memoCode))) == 2
+    #= a write of what the call reads between two calls (no memo in that branch), an elsewhen (its own memo) =#
+    local (sw, aw, _) = _bothWays("ArrayPath.MemoWrites", ["n", "a[1]", "a[2]", "a[3]", "m", "c[1]", "c[2]", "c[3]", "e[1]", "e[2]", "e[3]"])
+    @test aw == [2.0, 5.0, 7.0, 9.0, 2.0, 14.0, 7.0, 9.0, 4.0, 6.0, 8.0] && sw == aw
+    @test unique(m.match for m in eachmatch(r"_call\d+_\d+_\d+",
+                 string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName("ArrayPath.MemoWrites")][1]))) == ["_call1_2_1"]
+    _arrayPathTranslate("ArrayPath.WhenReadsTarget"; scalarized = false)
+    @test !occursin(r"_call\d+_\d+_\d+", string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName("ArrayPath.WhenReadsTarget")][1]))
+    #= a derivative affine in the states with coefficients held between events: the Jacobian kept (`_constantJacobian`,
+       ColoredJacobian); the same values with it computed at each step; not for a quadratic one =#
+    local (sj, aj, _) = _bothWays("ArrayPath.ConstantJacobian", ["v"])
+    @test isapprox(aj[1], 1 - exp(-1.5); rtol = 1e-5) && isapprox(sj, aj; rtol = 1e-6)
+    local jacCode(m::String)::String = string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[OMBackend.canonicalName(m)][1])
+    @test occursin("constantJacobian = true", jacCode("ArrayPath.ConstantJacobian"))
+    withenv("OMBACKEND_CONSTANT_JACOBIAN" => "false") do
+      local (_, ak, _) = _bothWays("ArrayPath.ConstantJacobian", ["v"])
+      @test occursin("constantJacobian = false", jacCode("ArrayPath.ConstantJacobian")) && isapprox(ak, aj; rtol = 1e-9)
+    end
+    local (sq2, aq2, _) = _bothWays("ArrayPath.NonConstantJacobian", ["v"])
+    @test occursin("constantJacobian = false", jacCode("ArrayPath.NonConstantJacobian")) && isapprox(sq2, aq2; rtol = 1e-6)
+    #= a Jacobian of 64 column groups that changes from step to step: QNDF instead of the default Rodas5P
+       (`jacobianCostSolver`); with 8 groups, or with the switch off, Rodas5P =#
+    local meanPulled(model::String) = begin
+      local name::String = _arrayPathTranslate(model; scalarized = false)
+      @test _arrayPathTaken(name)
+      local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-6)
+      local n::Int = length(sol.u[end]); local m::Float64 = (n + 1) / 2
+      @test sol.retcode == ReturnCode.Success && maximum(abs(sol.u[end][i] - (m + (i - m) * exp(-1.0))) for i in 1:n) < 1e-4
+      sol.alg
+    end
+    @test meanPulled("ArrayPath.MeanPulled") isa OMBackend.OrdinaryDiffEqBDF.QNDF
+    @test meanPulled("ArrayPath.MeanPulled8") isa OMBackend.OrdinaryDiffEq.Rodas5P
+    withenv("OMBACKEND_BDF_JACOBIAN_GROUPS" => "false") do
+      @test meanPulled("ArrayPath.MeanPulled") isa OMBackend.OrdinaryDiffEq.Rodas5P
+    end
+    #= the event-generating functions' values in the key: at floor(time)'s event x is still 1.0 =#
+    local (sf, af, _) = _bothWays("ArrayPath.FloorCoefficient", ["x"]; tspan = (0.0, 2.0))
+    @test occursin("constantJacobian = true", jacCode("ArrayPath.FloorCoefficient")) && isapprox(af[1], 2.0; rtol = 1e-9)
+    #= a coefficient of a parameter the translation has no value of (`startComputed`, 0 until the start) is no zero
+       divisor: the transformer's stray inductances from a record (MSL IMC_Transformer's TransformerData). The matching
+       took der(l2sigma.i) out of the inductors' equations and ended one unknown short; OpenModelica 1.28.0-dev's values =#
+    local (sl, al, _) = _bothWays("ArrayPath.StartComputedInductance", ["load.i[1]", "load.i[2]"]; tspan = (0.0, 0.05))
+    @test isapprox(al, [18.66389, 14.72870]; rtol = 1e-4) && isapprox(sl, al; rtol = 1e-5)
+    #= the inductance still one the translation has no value of (a frontend that folds the record's String comparison
+       makes this test pass without the case) =#
+    @test occursin(r"START_COMPUTED = Set\{Symbol\}\(\[[^\]]*:P_transformer_l2sigma_inductor_L\b", jacCode("ArrayPath.StartComputedInductance"))
     #= a regular algorithm reading its target before assigning it: n := pre(n) + u at each change of u (the event
        iteration did not settle: n grew by u at every pass); OpenModelica 1.27.1: u = 4, n = 10, m = 20 at 1 =#
     local (sn, an, _) = _bothWays("ArrayPath.RegularAlgReads", ["u", "n", "m"])
@@ -3142,6 +3516,15 @@ end DivideInLoop;
     jac(J, [1.0e5, 1.0e-7], nothing, 0.0)
     @test all(isfinite, J.nzval)
     @test J[1, 2] > 1.0e9
+    #= forward differences (a BDF solver's: `newtonJacobian`), the right-hand side at the point once and once per group =#
+    local calls = Ref(0)
+    local counted! = (du, u, p, t) -> (calls[] += 1; rhs!(du, u, p, t))
+    local fwd = G.ColoredJacobian(G.StepRejectingRHS(counted!), dense, false, true)
+    fwd(J, [1.0e5, 0.01], nothing, 0.0)
+    @test isapprox(Matrix(J), [log(0.01) 1.0e7; 1.0 0.02]; rtol = 1e-5)
+    @test calls[] == 1 + length(G.columnGroups(dense))
+    @test G.newtonJacobian(OMBackend.daeFallbackSolver()) && G.newtonJacobian(G.manyGroupsSolver())
+    @test !G.newtonJacobian(OMBackend.defaultSolver())
     OMBackend.CodeGeneration._resetRHSError!()
   end
 

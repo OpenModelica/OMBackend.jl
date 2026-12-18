@@ -80,4 +80,29 @@ import OMFrontend
     local en::SC.SIM_CODE = lowered("ArrayPath.EnumTable")
     @test variable(en, "T").dims == [4, 4] && variable(en, "T").varKind.value isa SC.ARRAY_EXP
   end
+
+  @testset "a divisor that is round-off; a field of a record array's element" begin
+    local D = OMBackend.SimCode.Domains
+    local g::D.Gen = D.domainSystem(lowered("ArrayPath.RoundoffDivisors")).g
+    #= `im[3, 2]` is sin(2 pi) / 3, -8.2e-17 for 0, beside 0.29: no equation is solved by dividing by it. MSL
+       QuasiStatic's polyphase converter (symmetricTransformationMatrix) was torn so: a Jacobian of 1e16 in its loop,
+       the loop's residuals at 0.18, a phase's imaginary current off by a factor of two in a run that succeeded =#
+    local values::Matrix{Float64} = D._paramValue!(g, "im")
+    @test 0 < abs(values[3, 2]) < 1e-15 && abs(values[1, 2]) > 0.28
+    local element = (j::Int, k::Int) -> D.Ref("im", D.IR[D.Lit(j), D.Lit(k)], false)
+    @test D._roundoffElement(g, element(3, 2), values[3, 2]) && !D._roundoffElement(g, element(1, 2), values[1, 2])
+    @test D._roundoffElement(g, D.Op(:neg, D.IR[element(3, 3)]), -values[3, 3])
+    local c::D.EqClass = g.classes[1]
+    @test !D._nonzeroDivisors(g, D.IR[element(3, 2)], c, 1) && D._nonzeroDivisors(g, D.IR[element(1, 2)], c, 1)
+    @test D._zeroDivisor(g, D.IR[element(3, 2)], c, 1) && !D._zeroDivisor(g, D.IR[element(1, 2)], c, 1)
+    #= `v[2].im` with the subscript on the array of records (omc's form), and of `fill(Complex(0.5, 0), 3)[1]` =#
+    local complex::SC.SType = SC.TYPE_COMPLEX(true, ["re", "im"], SC.SType[SC.TYPE_REAL(), SC.TYPE_REAL()])
+    local ctx::D.Ctx = D.Ctx(Dict{String, Int}(), Int[])
+    local v::SC.Exp = SC.EXP_CREF(SC.SimCref(:v), SC.TYPE_ARRAY(complex, [2]))
+    local field = (e::SC.Exp, k::Int, name::String) -> D._recordElementIRx(g, SC.RSUB(e, k, name, SC.TYPE_REAL()), ctx)
+    @test D.irKey(field(SC.ASUB(v, SC.Exp[SC.ICONST(2)]), 2, "im")) == D.irKey(D.Ref("v.im", D.IR[D.Lit(2)], false))
+    local half::SC.Exp = SC.RECORD(:Complex, SC.Exp[SC.RCONST(0.5), SC.RCONST(0.0)], ["re", "im"], complex)
+    local filled::SC.Exp = SC.CALL(:fill, SC.Exp[half, SC.ICONST(3)], SC.TYPE_ARRAY(complex, [3]), SC.CALL_BUILTIN)
+    @test D.irKey(field(SC.ASUB(filled, SC.Exp[SC.ICONST(1)]), 1, "re")) == D.irKey(D.Lit(0.5))
+  end
 end

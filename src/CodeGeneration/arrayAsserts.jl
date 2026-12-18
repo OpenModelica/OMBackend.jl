@@ -94,7 +94,7 @@ function _assertStep(u::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegr
     end
     return false
   finally
-    p.state.stepStart = _discreteState(p)
+    p.state.stepStart = _keepDiscreteState!(p.state.stepStart, p)
   end
 end
 

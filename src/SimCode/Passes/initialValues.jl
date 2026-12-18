@@ -141,7 +141,11 @@ in it (two evaluations give the slope; the solution must zero `e`): into `env` a
 function solveAffine!(env::OrderedDict{String, Float64}, resolved::OrderedDict{String, Float64}, e::Exp)::Bool
   local free = String[n for n in crefNames!(OrderedSet{String}(), e) if !haskey(env, n)]
   length(free) == 1 || return false
-  local v = only(free)
+  return solveAffine!(env, resolved, e, only(free))
+end
+
+"`solveAffine!` of `e` whose one variable `env` does not know is `v`."
+function solveAffine!(env::OrderedDict{String, Float64}, resolved::OrderedDict{String, Float64}, e::Exp, v::String)::Bool
   env[v] = 0.0
   local b = initialValue(e, env)
   env[v] = 1.0
@@ -158,6 +162,37 @@ function solveAffine!(env::OrderedDict{String, Float64}, resolved::OrderedDict{S
   end
   resolved[v] = value
   return true
+end
+
+"""
+The residuals of `propagateInitialValues`: each one's names (`crefNames!`, in order), found once, and those that solve
+nothing more (`settled`).
+"""
+struct PendingResiduals
+  names::IdDict{Exp, Vector{String}}
+  settled::Base.IdSet{Exp}
+end
+PendingResiduals() = PendingResiduals(IdDict{Exp, Vector{String}}(), Base.IdSet{Exp}())
+
+"""
+`solveAffine!` of `e` unless it is settled. A residual with no variable `env` does not know solves nothing; one with
+one was solved now, or it never is: `env` only grows and keeps its values, so it is evaluated as now in a later round
+(where that variable became known, it has none). Either way it is settled; one with two or more is tried again.
+"""
+function solveOnce!(pending::PendingResiduals, env::OrderedDict{String, Float64}, resolved::OrderedDict{String, Float64},
+                    e::Exp)::Bool
+  e in pending.settled && return false
+  local names::Vector{String} = get!(() -> collect(crefNames!(OrderedSet{String}(), e)), pending.names, e)
+  local v::String = ""
+  local nFree::Int = 0
+  for n in names
+    haskey(env, n) && continue
+    nFree += 1
+    nFree > 1 && return false
+    v = n
+  end
+  push!(pending.settled, e)
+  return nFree == 1 && solveAffine!(env, resolved, e, v)
 end
 
 """
@@ -188,17 +223,18 @@ function propagateInitialValues(simCode::SIM_CODE)::SIM_CODE
   end
   foreach(eq -> push!(residuals, eq.exp), simCode.residualEquations)
   local resolved = OrderedDict{String, Float64}()
+  local pending = PendingResiduals()
   local (changed, rounds) = (true, 0)
   while changed && rounds < 100
     (changed, rounds) = (false, rounds + 1)
     for e in residuals
-      solveAffine!(env, resolved, e) && (changed = true)
+      solveOnce!(pending, env, resolved, e) && (changed = true)
     end
     for ifEq in simCode.ifEquations
       local b = activeInitialBranch(ifEq, env)
       b === nothing && continue
       for eq in b.residualEquations
-        solveAffine!(env, resolved, eq.exp) && (changed = true)
+        solveOnce!(pending, env, resolved, eq.exp) && (changed = true)
       end
     end
   end

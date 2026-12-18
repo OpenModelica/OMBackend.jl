@@ -229,6 +229,11 @@ _sourceCode(code::Expr, comments::Bool)::Expr =
 _sourceNodeWithLines(e::Any)::Any = _sourceNode(e, true)
 _sourceNode(e::Any)::Any = _sourceNode(e, false)
 
+"The source of a loop's no-unroll metadata (`ArrayPreserveDE._noUnroll`): its macro, by OMBackend's path."
+const _NO_UNROLL_SOURCE = Expr(:macrocall,
+  Expr(:., Expr(:., Expr(:., :OMBackend, QuoteNode(:CodeGeneration)), QuoteNode(:ArrayPreserveDE)),
+       QuoteNode(Symbol("@noUnroll"))), nothing)
+
 "The node `e` of the generated code as source (`_sourceCode`), with its line numbers if `lines`."
 function _sourceNode(e::Any, lines::Bool)::Any
   e isa QuoteNode && return _quotedSource(e.value, lines)
@@ -236,6 +241,8 @@ function _sourceNode(e::Any, lines::Bool)::Any
   if e.head === :try
     return Expr(:try, Any[i == 2 || a === false || (a isa Expr && a.head === :block) ? a : Expr(:block, a)
                           for (i::Int, a::Any) in enumerate(e.args)]...)
+  elseif e == CodeGeneration.ArrayPreserveDE._noUnroll()
+    return _NO_UNROLL_SOURCE
   elseif lines
     return e
   elseif e.head === :macrocall && length(e.args) >= 2 && e.args[2] isa LineNumberNode

@@ -886,9 +886,7 @@ function bind!(run::Interpretation, name::Symbol, path::Path, v::FlatValue)::Not
     return nothing
   end
   local own::FlatValue = get!(FlatValue, run.variables, name)
-  for p in collect(keys(own))
-    startsWith(p, path) && delete!(own, p)
-  end
+  filter!(kv -> !startsWith(kv.first, path), own)
   for (s::Path, y::Float64) in v
     own[vcat(path, s)] = y
   end

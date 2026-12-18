@@ -117,21 +117,27 @@ function elementsSubstituted(e::ASUB, rs::Replacements)::Union{Nothing, Exp}
   local sub = only(e.subs)
   (sub isa Union{ICONST, WHOLE_DIMENSION, RANGE, ARRAY_EXP} || typeOf(sub) isa TYPE_ARRAY) && return nothing
   local cref = (e.exp::EXP_CREF).cref
-  local elements = Exp[]
+  local n = only(ty.dims)
+  #= the elements' keys and replacements first: the references are built only where one is replaced =#
+  local keys = Vector{String}(undef, n)
   local any = false
-  for k in 1:only(ty.dims)
-    local key = elementKey(cref, Int[k])
-    local rk = get(rs, key, nothing)
-    if rk === nothing
-      local ref = cref.ref === nothing ? nothing : IR.elementCref(cref.ref, Int[k])
-      push!(elements, EXP_CREF(SimCref(Symbol(key), Int[], ref), ty.elementType))
-    else
-      (rk.negated || !(rk.ref isa EXP_CREF)) && return nothing
-      any = true
-      push!(elements, rk.ref)
-    end
+  for k in 1:n
+    keys[k] = elementKey(cref, Int[k])
+    local rk = get(rs, keys[k], nothing)
+    rk === nothing && continue
+    (rk.negated || !(rk.ref isa EXP_CREF)) && return nothing
+    any = true
   end
   any || return nothing
+  local elements = Vector{Exp}(undef, n)
+  for k in 1:n
+    local rk = get(rs, keys[k], nothing)
+    elements[k] = if rk === nothing
+      EXP_CREF(SimCref(Symbol(keys[k]), Int[], cref.ref === nothing ? nothing : IR.elementCref(cref.ref, Int[k])), ty.elementType)
+    else
+      rk.ref
+    end
+  end
   return ASUB(ARRAY_EXP(ty, true, elements), Exp[substitute(sub, rs)])
 end
 
@@ -160,9 +166,7 @@ function replacementCref(r::Replacement)::SimCref
   return r.ref.cref
 end
 
-#= ==================================================================================== =#
-#= Statements and equations                                                             =#
-#= ==================================================================================== =#
+#= Statements and equations =#
 
 """
     substitute(x, replacements)

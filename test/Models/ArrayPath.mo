@@ -2635,6 +2635,61 @@ package ArrayPath
     end when;
   end TupleArrayTarget;
 
+  function spread "n = k and sums of neighbours of b, plus k"
+    input Real b[4];
+    input Integer k;
+    output Integer n;
+    output Real a[3];
+  algorithm
+    n := k;
+    for i in 1:3 loop
+      a[i] := b[i] + b[i + 1] + k;
+    end for;
+  end spread;
+
+  model MemoTupleWhen "a when algorithm's tuple of a pure call with an array output (MSL RealFFT's (info, abs, arg) := realFFT(buf, nf)): one call per firing; b + 1 at 0.1, 0.3, ...; at 0.55 n = 2, a = {11, 13, 15}; at 0.85 in an if m = 2, c = {13, 15, 17}"
+    discrete Real b[4](start = {1, 2, 3, 4}, each fixed = true);
+    discrete Integer n(start = 0, fixed = true);
+    discrete Real a[3](start = zeros(3), each fixed = true);
+    discrete Integer m(start = 0, fixed = true);
+    discrete Real c[3](start = zeros(3), each fixed = true);
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = 1;
+  algorithm
+    when sample(0.1, 0.2) then
+      b := pre(b) + {1, 1, 1, 1};
+    end when;
+    when time > 0.55 then
+      (n, a) := spread(b, 2);
+    end when;
+    when time > 0.85 then
+      if n > 1 then
+        (m, c) := spread(b, n);
+      end if;
+    end when;
+  end MemoTupleWhen;
+
+  model MemoWrites "MemoTupleWhen with a write between two calls and an elsewhen: at 0.25 the elsewhen n = 1, e = {4, 6, 8}; at 0.5 n = 2, a = {5, 7, 9}, b[1] := 10, m = 2, c = {14, 7, 9}"
+    discrete Real b[4](start = {1, 2, 3, 4}, each fixed = true);
+    discrete Integer n(start = 0, fixed = true);
+    discrete Integer m(start = 0, fixed = true);
+    discrete Real a[3](start = zeros(3), each fixed = true);
+    discrete Real c[3](start = zeros(3), each fixed = true);
+    discrete Real e[3](start = zeros(3), each fixed = true);
+    Real x(start = 0, fixed = true);
+  equation
+    der(x) = 1;
+  algorithm
+    when time > 0.5 then
+      (n, a) := spread(b, 2);
+      b[1] := 10;
+      (m, c) := spread(b, 2);
+    elsewhen time > 0.25 then
+      (n, e) := spread(b, 1);
+    end when;
+  end MemoWrites;
+
   function seedPair "a start for a pair of states from a seed (large, as a random generator's)"
     input Integer seed;
     output Integer s[2];
@@ -3446,6 +3501,33 @@ package ArrayPath
     end for;
   end TableSegments;
 
+  model TableStep "a time table of one row from t = 1 (MSL CombiTimeTable with its time events, ModelicaTest CombiTimeTable Test10) against a step at 1: err, the integral of their difference squared, stays 0"
+    parameter TimeTable tableID = TimeTable("NoName", "NoName", {{1.0, 1.0}}, 1.0, {2}, 1, 2, 1.0, 1, false, ",", 0);
+    discrete Real nextTimeEvent(start = 0, fixed = true);
+    Real y;
+    Real s;
+    Real err(start = 0, fixed = true);
+  equation
+    when {time >= pre(nextTimeEvent), initial()} then
+      nextTimeEvent = timeTableNextEvent(tableID, time);
+    end when;
+    y = timeTableValue(tableID, 1, time, nextTimeEvent, pre(nextTimeEvent));
+    s = if time < 1 then 0 else 1;
+    der(err) = (y - s)^2;
+  end TableStep;
+
+  model TgradAfterEvent "an event at 0.5 by a when-equation, and a right-hand side whose time derivative changes fast (MSL SimpleTriacCircuit): the one-sided time derivative after the event, 1000 cos(500) at 0.5; y's is 0"
+    Real x(start = 0, fixed = true);
+    Real y(start = 1, fixed = true);
+    discrete Real d(start = 0, fixed = true);
+  equation
+    der(x) = sin(1000 * time) + d;
+    der(y) = -y;
+    when time >= 0.5 then
+      d = 1;
+    end when;
+  end TgradAfterEvent;
+
   model DelayedMovingAverage "a moving average by delay() over a window shorter than the solver's steps (Buildings CDL MovingAverage, delta = 300 s over a day): mu = t^3 / 3, y = (mu - delay(mu, 0.1)) / 0.1 = (t^3 - (t - 0.1)^3) / 0.3; y = 99.003 at 10"
     parameter Real delta = 0.1;
     Real mu(start = 0, fixed = true);
@@ -3479,6 +3561,25 @@ package ArrayPath
     end for;
     mean := (x[1] + x[2] + x[3]) / 3;
   end differences;
+
+  function literalLocals "locals of literal values (MSL R134a's spline tables), one written into: each call from the literals"
+    input Real x;
+    output Real y;
+  protected
+    Real c[3] = {1.0, 2.0, 3.0};
+    constant Real m[2, 2] = [1.0, 2.0; 3.0, 4.0];
+    Real w[2, 2] = [1.0, 2.0; 3.0, 4.0];
+  algorithm
+    c[1] := c[1] + x;
+    w[2, 1] := w[2, 1] + x;
+    y := c[1] + c[2] + c[3] + m[2, 1] + w[2, 1];
+  end literalLocals;
+
+  model LiteralLocals "der(z) = literalLocals(time) = 12 + 2 time: z = 13 at 1 (with c[1], w[2, 1] kept from call to call, larger)"
+    Real z(start = 0, fixed = true);
+  equation
+    der(z) = literalLocals(time);
+  end LiteralLocals;
 
   model FirstArrayOutput "the array output of a function of two outputs, the first taken (i_ = ToSpacePhasor(i)): y[k] = x[k] - x[k + 1], x[i] = x0[i] exp(-i t)"
     Real x[3](start = {1, 2, 4}, each fixed = true);
@@ -4447,4 +4548,101 @@ package ArrayPath
       der(x[i]) = -x[i] / rC[i];
     end for;
   end FreeArrayRecurrence;
+
+  model RoundoffDivisors "symmetrical components of three phase currents, i = (s, s a^2, s a) with s = (cos(t), sin(t)); the zero-sequence row's sines, sin(2 pi) and sin(4 pi), as their round-off"
+    constant Real pi = 3.141592653589793;
+    parameter Real re[3, 3] = {{1, cos(2 * pi / 3), cos(4 * pi / 3)}, {1, cos(4 * pi / 3), cos(8 * pi / 3)}, {1, cos(2 * pi), cos(4 * pi)}} / 3;
+    parameter Real im[3, 3] = {{0, sin(2 * pi / 3), sin(4 * pi / 3)}, {0, sin(4 * pi / 3), sin(8 * pi / 3)}, {0, -2.4492935982947064e-16, -4.898587196589413e-16}} / 3;
+    Real ire[3];
+    Real iim[3];
+    Real sre[3];
+    Real sim[3];
+    Real x(start = 0, fixed = true);
+    Complex v[2];
+  equation
+    for j in 1:3 loop
+      sre[j] = sum(re[j, k] * ire[k] - im[j, k] * iim[k] for k in 1:3);
+      sim[j] = sum(re[j, k] * iim[k] + im[j, k] * ire[k] for k in 1:3);
+    end for;
+    sre[1] = cos(time);
+    sim[1] = sin(time);
+    for k in 2:3 loop
+      sre[k] = 0;
+      sim[k] = 0;
+    end for;
+    der(x) = iim[3];
+    v = {Complex(x, 1), Complex(2, x)};
+  end RoundoffDivisors;
+  model ConstantJacobian "an RC charge whose conductance g a time relation doubles at 0.5: the derivative affine in v with a coefficient held between events (the Jacobian kept); v(1) = 1 - exp(-1.5)"
+    Real v(start = 0, fixed = true);
+    Real g;
+    Real i;
+  equation
+    g = if time > 0.5 then 2.0 else 1.0;
+    i = g * (1 - v);
+    der(v) = i;
+  end ConstantJacobian;
+
+  model NonConstantJacobian "ConstantJacobian with a current quadratic in v: the Jacobian computed at each step"
+    Real v(start = 0, fixed = true);
+    Real g;
+    Real i;
+  equation
+    g = if time > 0.5 then 2.0 else 1.0;
+    i = g * (1 - v * v);
+    der(v) = i;
+  end NonConstantJacobian;
+
+  model MeanPulled "n states each pulled to their mean m = (n + 1) / 2, at a rate 1 + (mean - m)^2 that stays 1: each
+    derivative reads every state (a full Jacobian, n column groups) and is not affine in them. x[i](t) = m + (i - m) exp(-t)"
+    parameter Integer n = 64;
+    Real x[n](start = {i for i in 1:n}, each fixed = true);
+    Real mean;
+  equation
+    mean = sum(x) / n;
+    der(x) = (1 + (mean - (n + 1) / 2) ^ 2) * (fill(mean, n) - x);
+  end MeanPulled;
+
+  model MeanPulled8 "MeanPulled with 8 states: 8 column groups"
+    extends MeanPulled(n = 8);
+  end MeanPulled8;
+
+  model FloorCoefficient "A constant Jacobian whose coefficient floor(time) changes at an event where x is as it was (x = 1 on [0, 1)): kept, its Jacobian 0 stood for -1e6 after t = 1. x(2) = 2 - exp(-1e6)"
+    Real x(start = 1, fixed = true);
+  equation
+    der(x) = -1.0e6 * floor(time) * (x - 2);
+  end FloorCoefficient;
+
+  record StartComputedData "values computed in a record from a String comparison, as MSL's TransformerData: the
+    translation has none (a placeholder 0 until the start)"
+    parameter String c = "y";
+    parameter Real z = if c == "y" then 2.0 else 1.0;
+    final parameter Real L = sqrt(z ^ 2 - 1.0) * 1.0e-3;
+  end StartComputedData;
+
+  model StartComputedInductance "a Yy00 transformer (ideal core, index 2) whose stray inductances come from such a record
+    (MSL InductionMachines.IMC_Transformer); OpenModelica 1.28.0-dev: load.i[1] = 18.66389, load.i[2] = 14.72870 at 0.05"
+    import Modelica.Electrical.Polyphase;
+    import Modelica.Electrical.Analog;
+    parameter StartComputedData data;
+    Polyphase.Sources.SineVoltage sineVoltage(m = 3, V = fill(100 * sqrt(2 / 3), 3), f = fill(50, 3));
+    Polyphase.Basic.Star star(m = 3);
+    Analog.Basic.Ground ground;
+    Analog.Basic.Ground ground2;
+    Modelica.Electrical.Machines.BasicMachines.Transformers.Yy.Yy00 transformer(n = 2, R1 = 0.01, L1sigma = data.L,
+      R2 = 0.01, L2sigma = data.L);
+    Polyphase.Basic.Resistor load(m = 3, R = fill(1, 3));
+    Polyphase.Basic.Star loadStar(m = 3);
+  initial equation
+    transformer.i1[1:2] = zeros(2);
+  equation
+    connect(star.pin_n, ground.p);
+    connect(star.plug_p, sineVoltage.plug_n);
+    connect(sineVoltage.plug_p, transformer.plug1);
+    connect(transformer.starpoint2, ground2.p);
+    connect(transformer.plug2, load.plug_p);
+    connect(load.plug_n, loadStar.plug_p);
+    connect(loadStar.pin_n, ground2.p);
+  end StartComputedInductance;
+
 end ArrayPath;

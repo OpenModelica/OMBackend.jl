@@ -70,13 +70,9 @@ _algAssignedMaxIndex(idx::Int) = Int(idx)
 _algAssignedMaxIndex(idx::AbstractUnitRange) = isempty(idx) ? 0 : Int(last(idx))
 _algAssignedMaxIndex(::Colon) = 0
 function _algAssignedMaxIndex(idx)
-  try
-    return maximum(Int, idx; init=0)
-  catch err
-    #= Not integer indices (an InexactError): no growth. =#
-    CodeGeneration.OMBackend._fallback(err, :algAssignedMaxIndex)
-    return 0
-  end
+  #= not integer indices: no growth =#
+  all(CodeGeneration._isIntValue, idx) || return 0
+  return maximum(Int, idx; init = 0)
 end
 
 "A subscript as a Julia index (`:` as itself)."
@@ -126,9 +122,7 @@ function _algAssignment(lhsExp::SC.Exp, rhs::Expr)
   end
 end
 
-#= ==================================================================================== =#
-#= Function variables                                                                   =#
-#= ==================================================================================== =#
+#= Function variables =#
 
 "A function variable as a Julia name."
 _varSymbol(v::SC.FunctionVariable)::Symbol = Symbol(v.name)
@@ -269,8 +263,7 @@ function generateLocals(locals::Vector{SC.FunctionVariable})::Vector{Expr}
     end
     local s = _varSymbol(v)
     if v.default !== nothing
-      local bindExpr = expToJuliaExpAlg(v.default)
-      push!(decls, :(local $s = $(_funcParamIsArray(v) ? :(collect($bindExpr)) : bindExpr)))
+      push!(decls, _defaultDeclaration(s, v))
     elseif _funcParamIsArray(v)
       #= `Real invMMX[size(X, 1)]` (MSL Media massToMoleFractions): an array, not the
          scalar default of its element type. =#
@@ -281,6 +274,81 @@ function generateLocals(locals::Vector{SC.FunctionVariable})::Vector{Expr}
     end
   end
   return decls
+end
+
+"""
+The declaration of the function variable `v`, named `s`, from its default: an array as a copy (the body may write into
+it), of the array itself where the default is literals (`_literalValue`).
+"""
+function _defaultDeclaration(s::Symbol, v::SC.FunctionVariable)::Expr
+  local bindExpr = expToJuliaExpAlg(v.default)
+  _funcParamIsArray(v) || return :(local $s = $bindExpr)
+  local value = _literalValue(bindExpr)
+  return _isNumberArray(value) ? :(local $s = Base.copy($value)) : :(local $s = collect($bindExpr))
+end
+
+"The value of code that is not a literal array (`_literalValue`)."
+const _NOT_LITERAL = gensym(:notLiteral)
+
+"The literal numbers `_literalValue` takes."
+const LiteralNumber = Union{Float64, Int, Bool}
+
+"`true` for a literal number (`_literalValue`)."
+_isNumber(@nospecialize(x))::Bool = x isa LiteralNumber
+
+"`true` for a dense array of literal numbers (`_literalValue`). `Base.copy` of it shares nothing with it."
+_isNumberArray(@nospecialize(x))::Bool = x isa Array{<:LiteralNumber}
+
+"""
+`true` where `xs` are arrays of literal numbers, all of one size: `Base.vect` of them is a vector of arrays that
+`ensureArray` stacks into one array without an error (a ragged one throws a DimensionMismatch).
+"""
+function _equalNumberArrays(xs::Vector{Any})::Bool
+  isempty(xs) && return false
+  all(_isNumberArray, xs) || return false
+  local sz = size(first(xs))
+  return all(x -> size(x) == sz, xs)
+end
+
+"""
+The value of a local's default `ex` (its generated code) where it is an array of literals: the same functions applied
+as the code would at each call (`Base.vect`, `ensureArray`, `float`, a unary minus), once, here; the code then holds
+the array and a call copies it (`generateLocals`: the body may write into the local). Else `_NOT_LITERAL`. MSL R134a's
+dtofphOnePhase built its five spline tables (`constant Real hl_coef[:, 4] = R134aData.hlcoef`) at every call: 1913
+calls of `Base.vect`, 760 KB and 244 us a call of dt_ph.
+
+Each step takes only arguments it cannot fail on, so nothing here throws: `Base.vect` of numbers, or of number arrays of
+one size (the rows `ensureArray` stacks); `ensureArray` of what `Base.vect` built here; `float` and the minus of a number
+or a number array. Any other default (a ragged literal, an array beside a number) is `_NOT_LITERAL`: the code evaluates
+it at each call, and an error there is the call's.
+"""
+function _literalValue(@nospecialize(ex))
+  _isNumber(ex) && return ex
+  ex isa Expr || return _NOT_LITERAL
+  if ex.head === :block
+    local xs::Vector{Any} = filter(x -> !(x isa LineNumberNode), ex.args)
+    return length(xs) == 1 ? _literalValue(xs[1]) : _NOT_LITERAL
+  end
+  (ex.head === :vect || ex.head === :call) || return _NOT_LITERAL
+  local args::Vector{Any} = Any[]
+  for a in (ex.head === :call ? @view(ex.args[2:end]) : ex.args)
+    local v = _literalValue(a)
+    v === _NOT_LITERAL && return _NOT_LITERAL
+    push!(args, v)
+  end
+  if ex.head === :vect
+    local numbers::Bool = !isempty(args) && all(_isNumber, args)
+    return numbers || _equalNumberArrays(args) ? Base.vect(args...) : _NOT_LITERAL
+  end
+  length(args) == 1 || return _NOT_LITERAL
+  local x = args[1]
+  local f = ex.args[1]
+  #= x is a number, a number array or a vector of number arrays of one size (`Base.vect` above): ensureArray takes all =#
+  f == :(OMBackend.CodeGeneration.ensureArray) && return CodeGeneration.ensureArray(x)
+  (_isNumber(x) || _isNumberArray(x)) || return _NOT_LITERAL
+  f === :float && return float(x)
+  f === :- && return -(x)
+  return _NOT_LITERAL
 end
 
 """
@@ -362,14 +430,16 @@ end
 
 """
 A zero-filled array for an array-typed function variable, its dimensions possibly
-depending on the inputs; an empty one where they are not known.
+depending on the inputs; an empty one where they are not known. A String array of "" (MSL
+Files.sortDirectory's `orderedNames`: a Float64 array took no String).
 """
 function _arrayDefault(v::SC.FunctionVariable)
   local t = _funcParamElemType(v)
-  local jlElemDefault = t isa SC.TYPE_INTEGER ? :Int : t isa SC.TYPE_BOOL ? :Bool : :Float64
+  local jlElemDefault = t isa SC.TYPE_INTEGER ? :Int : t isa SC.TYPE_BOOL ? :Bool : t isa SC.TYPE_STRING ? :String : :Float64
   local dimExprs = map(_daeDimToJulia, v.dimensions)
   local unresolved = any(d -> d isa Number && d <= 0, dimExprs)
-  return !isempty(dimExprs) && !unresolved ? :(zeros($(jlElemDefault), $(dimExprs...))) : :($(jlElemDefault)[])
+  local filled = jlElemDefault === :String ? :(fill("", $(dimExprs...))) : :(zeros($(jlElemDefault), $(dimExprs...)))
+  return !isempty(dimExprs) && !unresolved ? filled : :($(jlElemDefault)[])
 end
 
 """
@@ -384,8 +454,7 @@ function generateOutputDefaults(outputs::Vector{SC.FunctionVariable})::Vector{Ex
   for v in outputs
     local s = _varSymbol(v)
     if v.default !== nothing
-      local bindExpr = expToJuliaExpAlg(v.default)
-      push!(decls, :(local $s = $(_funcParamIsArray(v) ? :(collect($bindExpr)) : bindExpr)))
+      push!(decls, _defaultDeclaration(s, v))
       continue
     end
     local defaultVal = _funcParamIsArray(v) ? _arrayDefault(v) : _scalarDefault(v.ty; enumeration = 0, other = 0)
@@ -435,9 +504,7 @@ _declarations(outputs::Vector{SC.FunctionVariable}, locals::Vector{SC.FunctionVa
   Expr[d for (v, isOutput) in _declarationOrder(outputs, locals)
        for d in (isOutput ? generateOutputDefaults([v]) : generateLocals([v]))]
 
-#= ==================================================================================== =#
-#= Functions                                                                            =#
-#= ==================================================================================== =#
+#= Functions =#
 
 """
   Generates algorithmic Modelica Code.
@@ -446,72 +513,162 @@ _declarations(outputs::Vector{SC.FunctionVariable}, locals::Vector{SC.FunctionVa
   To avoid world-age issues when these functions are called from MTK's RuntimeGeneratedFunctions,
   each is an implementation stored in MODELICA_FUNCTION_IMPLS and a wrapper created at module
   load time that looks it up (createModelicaFunctionWrapper).
+
+  Two passes: each function's code (`_functionCode`), then each function's registration in the model module
+  (`_registration`), which needs the names of all compiled functions.
 """
 function generateFunctions(functions::Vector{SC.ModelicaFunction};
                            compiled::Bool = CodeGeneration.OMBackend.envSwitch("OMBACKEND_COMPILED_FUNCTIONS"))::Tuple{Vector{Expr}, Vector{String}}
-  local jFuncs = Expr[]
-  local names = String[]
-  local codes = Tuple{SC.ModelicaFunction, Int, Bool, Tuple{Vararg{Int}}, Expr, Union{Expr, Nothing}}[]
-  for func in functions
-    local inputs = generateIOL(func.inputs)
-    local outputs = generateIOL(func.outputs)
-    local nArgs = length(inputs)
-    local isArrayFunc = hasArrayOutput(func)
-    #= Scalar element-extraction wrappers for all array-returning functions: called with
-       symbolic arguments, an array function gives an array literal node that the index
-       reduction cannot differentiate; a scalar wrapper a term it can. =#
-    local outputDims = isArrayFunc ? computeArrayOutputDims(func) : ()
-    local funcBody = if func isa SC.MODELICA_FUNCTION
-      local inputConversions = vcat(generateArrayConversions(func.inputs), generateIntegerInputConversions(func.inputs))
-      local returnExpr = length(outputs) > 1 ? Expr(:tuple, outputs...) : length(outputs) == 1 ? outputs[1] : nothing
-      _CURRENT_RETURN_EXPR[] = returnExpr
-      local statements::Expr = Expr(:block, inputConversions..., _declarations(func.outputs, func.locals)...,
-                                    generateStatements(func.statements)...,
-                                    :(return $(returnExpr)))
-      _scalarizeLiteralIndexedLocals!(_directCalls!(statements), func.locals)
-    elseif func.external.language == "FORTRAN 77"
-      _fortranExternalBody(func)
-    else
-      ensureExternalC!(func)
-      #= ccall-mutable buffers for every output, the array inputs converted to their C element
-         type, the protected locals the call passes (MSL realFFT_raw's work array); the Refs
-         dereferenced in the return. =#
-      local cArguments = _externalArgumentNames(func.external)
-      Expr(:block, generateExternalInputConversions(func.inputs)..., generateExternalOutputAllocations(func.outputs, cArguments)...,
-           generateLocals(func.locals)..., namespaceifyExternalFunction(_externalCallExpr(func.external)),
-           generateExternalReturnExpr(func.outputs, cArguments))
-    end
-    local anonFunc = nArgs == 0 ? Expr(:->, Expr(:tuple), funcBody) :
-      nArgs == 1 ? Expr(:->, inputs[1], funcBody) : Expr(:->, Expr(:tuple, inputs...), funcBody)
-    #= compiled: CodeGeneration's functions (compiledFunction), not a closure of the model module,
-       which runs interpreted. An external C function's too: MSL's CombiTable1Ds lookup took 620 ns
-       and 96 bytes a call interpreted, and SoftStarter's crossing functions call it at every
-       condition evaluation. Not a FORTRAN 77 one: its LAPACK routine is the work. =#
-    local compilable = compiled && (func isa SC.MODELICA_FUNCTION || func.external.language != "FORTRAN 77") ?
-      CodeGeneration._compilableFunction(anonFunc) : nothing
-    push!(codes, (func, nArgs, isArrayFunc, outputDims, anonFunc, compilable))
-  end
-  local compiledNames = Set{Symbol}(Symbol(c[1].name) for c in codes if c[6] !== nothing)
-  for (func, nArgs, isArrayFunc, outputDims, anonFunc, compilable) in codes
-    #= a compiled function's calls of the compiled ones: their entries (compiledFunction) =#
-    local impl = compilable === nothing ? anonFunc :
-      :(OMBackend.CodeGeneration.compiledFunction($(QuoteNode(Symbol(func.name))), $(QuoteNode(compilable)),
-                                                  $(Expr(:tuple, QuoteNode.(sort!(collect(intersect(_calledNames(compilable), compiledNames))))...)),
-                                                  @__MODULE__, $(anonFunc)))
-    local f = quote
-      #= Create the wrapper function (always re-created to apply correct flags) =#
-      OMBackend.CodeGeneration.createModelicaFunctionWrapper($(QuoteNode(Symbol(func.name))), $(nArgs), $(isArrayFunc), $(outputDims))
-      #= Store the implementation in the dictionary =#
-      OMBackend.CodeGeneration.MODELICA_FUNCTION_IMPLS[$(QuoteNode(Symbol(func.name)))] = $(impl)
-      OMBackend.CodeGeneration.MODELICA_FUNCTION_OWNERS[$(QuoteNode(Symbol(func.name)))] = @__MODULE__
-      OMBackend.CodeGeneration._setOutputSize!($(QuoteNode(Symbol(func.name))),
-                                               $(isArrayFunc && isempty(outputDims) ? _outputSizeFunction(func, generateIOL(func.inputs)) : nothing))
-      $(_functionDerivativeRuleExpr(func, functions))
-    end
-    push!(jFuncs, f)
-    push!(names, func.name)
-  end
-  return jFuncs, names
+  local codes::Vector{FunctionCode} = FunctionCode[_functionCode(func, compiled) for func in functions]
+  local compiledNames = Set{Symbol}(Symbol(c.func.name) for c in codes if c.compilable !== nothing)
+  local registrations::Vector{Expr} = Expr[_registration(c, compiledNames, functions) for c in codes]
+  return registrations, String[c.func.name for c in codes]
+end
+
+"The code of one Modelica function (`_functionCode`), before its registration (`_registration`)."
+struct FunctionCode
+  func::SC.ModelicaFunction
+  "The input names, in order."
+  inputs::Vector{Symbol}
+  "Whether an output is an array."
+  isArrayFunc::Bool
+  "The output dimensions where they are literal (`computeArrayOutputDims`), else `()`."
+  outputDims::Tuple{Vararg{Int}}
+  "The function as an anonymous function of its inputs."
+  lambda::Expr
+  "`lambda` as CodeGeneration compiles it (`_compilableFunction`), or `nothing`: it runs in the model module."
+  compilable::Union{Expr, Nothing}
+end
+
+"""
+The code of the Modelica function `func`: its body as an anonymous function of its inputs, and with `compiled`, the
+same as CodeGeneration compiles it (`_isCompilable`).
+"""
+function _functionCode(func::SC.ModelicaFunction, compiled::Bool)::FunctionCode
+  local inputs::Vector{Symbol} = generateIOL(func.inputs)
+  local isArrayFunc::Bool = hasArrayOutput(func)
+  #= Scalar element-extraction wrappers for all array-returning functions: called with
+     symbolic arguments, an array function gives an array literal node that the index
+     reduction cannot differentiate; a scalar wrapper a term it can. =#
+  local outputDims::Tuple{Vararg{Int}} = isArrayFunc ? computeArrayOutputDims(func) : ()
+  local plain::Expr = _lambda(inputs, _functionBody(func))
+  local constants::Vector{SC.FunctionVariable} = _constantLocals(func)
+  #= a function with constant locals is a closure over their values: not one CodeGeneration compiles =#
+  local lambda::Expr = isempty(constants) ? plain : _overConstants(constants, plain)
+  local compilable::Union{Expr, Nothing} =
+    compiled && isempty(constants) && _isCompilable(func) ? CodeGeneration._compilableFunction(lambda) : nothing
+  return FunctionCode(func, inputs, isArrayFunc, outputDims, lambda, compilable)
+end
+
+"The anonymous function of `inputs` with the body `body`."
+function _lambda(inputs::Vector{Symbol}, body::Expr)::Expr
+  local args::Any = length(inputs) == 1 ? only(inputs) : Expr(:tuple, inputs...)
+  return Expr(:->, args, body)
+end
+
+"The name the values of a function's constant locals have in its code (`_overConstants`): a tuple, in their order."
+const CONSTANT_LOCALS = :_CONSTANT_LOCALS
+
+"""
+The protected variables of `func` its code computes once (`SC.MODELICA_FUNCTION.constantLocals`, a variant's for a
+call's constant arguments: `SC.withConstantArguments`), in that order; none of another function.
+"""
+function _constantLocals(func::SC.MODELICA_FUNCTION)::Vector{SC.FunctionVariable}
+  isempty(func.constantLocals) && return SC.FunctionVariable[]
+  local byName = Dict{String, SC.FunctionVariable}(v.name => v for v in func.locals)
+  return SC.FunctionVariable[byName[name] for name in func.constantLocals]
+end
+_constantLocals(::SC.ModelicaFunction)::Vector{SC.FunctionVariable} = SC.FunctionVariable[]
+
+"""
+    _overConstants(constants, lambda) -> Expr
+
+The function `lambda` as a closure over the values of its constant locals `constants`: `let _CONSTANT_LOCALS = (their
+declarations, from their defaults, and the tuple of them); lambda end`. The values are computed once, where the
+function is defined (the model module's evaluation); the body takes each from the tuple (`_functionBody`). MSL's
+quadraticFlow with its nominal points constant: the curve's coefficients (a 3 x 3 system by LAPACK) at each call,
+216 ns and 35 allocations, to once.
+"""
+function _overConstants(constants::Vector{SC.FunctionVariable}, lambda::Expr)::Expr
+  local values::Expr = Expr(:block, _declarations(SC.FunctionVariable[], constants)...,
+                            Expr(:return, Expr(:tuple, Any[_varSymbol(v) for v in constants]...)))
+  local once::Expr = Expr(:call, Expr(:->, Expr(:tuple), _directCalls!(values)))
+  return Expr(:let, Expr(:(=), CONSTANT_LOCALS, once), Expr(:block, lambda))
+end
+
+"""
+The body of a Modelica function with an algorithm: the inputs converted, the outputs and locals declared, the statements
+and the return of the outputs.
+"""
+function _functionBody(func::SC.MODELICA_FUNCTION)::Expr
+  local outputs::Vector{Symbol} = generateIOL(func.outputs)
+  local inputConversions = vcat(generateArrayConversions(func.inputs), generateIntegerInputConversions(func.inputs))
+  local returnExpr = length(outputs) > 1 ? Expr(:tuple, outputs...) : length(outputs) == 1 ? outputs[1] : nothing
+  _CURRENT_RETURN_EXPR[] = returnExpr
+  #= the constant locals from their values (`_overConstants`): arrays shared between the calls, which the algorithm
+     does not assign (`SC.constantLocalsOf`) =#
+  local constants::Vector{SC.FunctionVariable} = _constantLocals(func)
+  local taken::Vector{Expr} = Expr[:(local $(_varSymbol(v)) = $(CONSTANT_LOCALS)[$k]) for (k, v) in enumerate(constants)]
+  local locals::Vector{SC.FunctionVariable} = isempty(constants) ? func.locals :
+    SC.FunctionVariable[v for v in func.locals if !(v.name in func.constantLocals)]
+  local statements::Expr = Expr(:block, inputConversions..., taken..., _declarations(func.outputs, locals)...,
+                                generateStatements(func.statements)...,
+                                :(return $(returnExpr)))
+  return _scalarizeLiteralIndexedLocals!(_directCalls!(statements), locals)
+end
+
+"The body of an external function: a FORTRAN 77 one's (`_fortranExternalBody`) or a C one's (`_externalCBody`)."
+_functionBody(func::SC.EXTERNAL_MODELICA_FUNCTION)::Expr = _isFortran77(func) ? _fortranExternalBody(func) : _externalCBody(func)
+
+"""
+The body of an external C function: ccall-mutable buffers for every output, the array inputs converted to their C
+element type, the protected locals the call passes (MSL realFFT_raw's work array); the Refs dereferenced in the return.
+"""
+function _externalCBody(func::SC.EXTERNAL_MODELICA_FUNCTION)::Expr
+  ensureExternalC!(func)
+  local cArguments = _externalArgumentNames(func.external)
+  return Expr(:block, generateExternalInputConversions(func.inputs)..., generateExternalOutputAllocations(func.outputs, cArguments)...,
+              generateLocals(func.locals)..., namespaceifyExternalFunction(_externalCallExpr(func.external)),
+              generateExternalReturnExpr(func.outputs, cArguments))
+end
+
+"Whether `func` is an external FORTRAN 77 function."
+_isFortran77(::SC.MODELICA_FUNCTION)::Bool = false
+_isFortran77(func::SC.EXTERNAL_MODELICA_FUNCTION)::Bool = func.external.language == "FORTRAN 77"
+
+"""
+Whether CodeGeneration compiles `func` (`compiledFunction`) instead of a closure of the model module, which runs
+interpreted. An external C function too: MSL's CombiTable1Ds lookup took 620 ns and 96 bytes a call interpreted, and
+SoftStarter's crossing functions call it at every condition evaluation. Not a FORTRAN 77 one: its LAPACK routine is the
+work.
+"""
+_isCompilable(func::SC.ModelicaFunction)::Bool = !_isFortran77(func)
+
+"""
+The code that registers the function of `c` in the model module: its wrapper (`createModelicaFunctionWrapper`, always
+re-created to apply the right flags), its implementation (`_implementation`) and owner, its output size and its
+derivative rule.
+"""
+function _registration(c::FunctionCode, compiledNames::Set{Symbol}, functions::Vector{SC.ModelicaFunction})::Expr
+  local name = QuoteNode(Symbol(c.func.name))
+  local outputSize = c.isArrayFunc && isempty(c.outputDims) ? _outputSizeFunction(c.func, c.inputs) : nothing
+  return Expr(:block,
+              :(OMBackend.CodeGeneration.createModelicaFunctionWrapper($name, $(length(c.inputs)), $(c.isArrayFunc), $(c.outputDims))),
+              :(OMBackend.CodeGeneration.MODELICA_FUNCTION_IMPLS[$name] = $(_implementation(c, compiledNames))),
+              :(OMBackend.CodeGeneration.MODELICA_FUNCTION_OWNERS[$name] = @__MODULE__),
+              :(OMBackend.CodeGeneration._setOutputSize!($name, $outputSize)),
+              _functionDerivativeRuleExpr(c.func, functions))
+end
+
+"""
+The implementation of the function of `c`: its anonymous function, or where CodeGeneration compiles it, the compiled
+entry (`compiledFunction`), with the compiled functions it calls (`compiledNames`) as their entries too.
+"""
+function _implementation(c::FunctionCode, compiledNames::Set{Symbol})::Expr
+  c.compilable === nothing && return c.lambda
+  local callees = Expr(:tuple, QuoteNode.(sort!(collect(intersect(_calledNames(c.compilable), compiledNames))))...)
+  return :(OMBackend.CodeGeneration.compiledFunction($(QuoteNode(Symbol(c.func.name))), $(QuoteNode(c.compilable)),
+                                                     $callees, @__MODULE__, $(c.lambda)))
 end
 
 """
@@ -694,9 +851,14 @@ An Integer array input is converted to a `Vector{Cint}` before the call: the cal
 `Vector{Int64}`, and ccall does not widen the pointer cast.
 =#
 
-function _ccallElemType(t::SC.SType)
+"""
+The element type of an external function's array argument as the call passes it: a String array's strings (the C
+function's `const char**`, made by ensureExternalC!).
+"""
+function _ccallElemType(t::SC.SType)::Symbol
   t isa SC.TYPE_REAL && return :Cdouble
   t isa Union{SC.TYPE_INTEGER, SC.TYPE_BOOL} && return :Cint
+  t isa SC.TYPE_STRING && return :String
   return :Float64
 end
 
@@ -708,7 +870,8 @@ function generateExternalOutputAllocations(outputs::Vector{SC.FunctionVariable},
       local jlElemType = _ccallElemType(_funcParamElemType(v))
       local dimExprs = map(_daeDimToJulia, v.dimensions)
       local unresolved = any(d -> d isa Number && d <= 0, dimExprs)
-      !isempty(dimExprs) && !unresolved ? :(zeros($(jlElemType), $(dimExprs...))) : :($(jlElemType)[])
+      local filled = jlElemType === :String ? :(fill("", $(dimExprs...))) : :(zeros($(jlElemType), $(dimExprs...)))
+      !isempty(dimExprs) && !unresolved ? filled : :($(jlElemType)[])
     else
       #= a String output the call passes, a `const char**` the C function sets (ModelicaStrings_scanString):
          a "" could not be set, and no method took it (MSL readRealParameter, a MethodError); the call's
@@ -903,9 +1066,7 @@ function _externalCall(callExpr::Expr)::Expr
   return Expr(:call, f, _externalPtrArgs(args)...)
 end
 
-#= ==================================================================================== =#
-#= Statements                                                                           =#
-#= ==================================================================================== =#
+#= Statements =#
 
 function generateStatements(statements::Vector{SC.Statement})::Vector{Expr}
   return Expr[generateStatement(s) for s in statements]
@@ -1294,32 +1455,30 @@ by name. Any other level expression means error.
 isWarningAssertionLevel(level::SC.Exp)::Bool = level isa SC.ENUM_LITERAL && endswith(String(level.name), "warning")
 
 """
+The message of a violated assert of level warning in a Modelica function or algorithm. The generated code calls this
+function: `@warn` there expands to about 140 expression nodes per assert, each compiled with the model.
+"""
+function modelicaAssertWarning(message::AbstractString)::Nothing
+  @warn message
+  return nothing
+end
+
+"""
   Modelica's assert: AssertionLevel.error (the default) throws an error when the condition is
-  false, AssertionLevel.warning prints a warning.
+  false, AssertionLevel.warning prints a warning (`modelicaAssertWarning`).
 """
 function generateStatement(stmt::SC.ASSERT)::Expr
   local condExpr = expToJuliaExpAlg(stmt.condition)
   local msgExpr = expToJuliaExpAlg(stmt.message)
-  if !isWarningAssertionLevel(stmt.level)
-    #= Base.error: a Modelica local may be called `error` (MSL Water IF97's `Integer error`
-       flag of the inverse iterations: "objects of type Int64 are not callable"). =#
-    quote
-      if !($condExpr)
-        Base.error($msgExpr)
-      end
-    end
-  else
-    quote
-      if !($condExpr)
-        @warn $msgExpr
-      end
-    end
-  end
+  #= GlobalRefs, not names: a Modelica local may be called `error` (MSL Water IF97's `Integer error` flag of the
+     inverse iterations: "objects of type Int64 are not callable"). An Expr built directly: `quote` adds a block and
+     line numbers of this file. =#
+  local report::GlobalRef = isWarningAssertionLevel(stmt.level) ? GlobalRef(@__MODULE__, :modelicaAssertWarning) :
+                            GlobalRef(Base, :error)
+  return Expr(:if, Expr(:call, GlobalRef(Base, :!), condExpr), Expr(:call, report, msgExpr))
 end
 
-#= ==================================================================================== =#
-#= Expressions                                                                          =#
-#= ==================================================================================== =#
+#= Expressions =#
 
 """
     expToJuliaExpAlg(exp)

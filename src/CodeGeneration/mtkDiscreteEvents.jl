@@ -36,9 +36,7 @@
 
 #= MTK code generation: discrete affects and clusters, the event iteration, asserts, self-scheduling time whens, when statements. =#
 
-#= ==================================================================================== =#
-#= Equation-form affects                                                                =#
-#= ==================================================================================== =#
+#= Equation-form affects =#
 
 """
 An operand inside an event affect. `pre(x)` becomes `ModelingToolkit.Pre(x)`, the
@@ -262,9 +260,7 @@ function _isBoolDiscreteName(name::String, simCode::SC.SIM_CODE)::Bool
   return entry !== nothing && last(entry).elementType isa SC.TYPE_BOOL
 end
 
-#= ==================================================================================== =#
-#= Imperative affects                                                                   =#
-#= ==================================================================================== =#
+#= Imperative affects =#
 
 #= Names substituted statically inside an affect body (post-event branch values replacing
    stale observed reads). Default: no substitution. =#
@@ -608,9 +604,7 @@ function _imperativeClusterAffect(assigns::Vector{Tuple{Symbol, SC.Exp, Bool}}, 
   return :(ModelingToolkit.ImperativeAffect($(fn), $(mod); observed = $(obs), skip_checks = true))
 end
 
-#= ==================================================================================== =#
-#= Module-level declarations of the generated model                                    =#
-#= ==================================================================================== =#
+#= Module-level declarations of the generated model =#
 
 """
 A discrete's start attribute as a number: a literal, an enumeration literal (its index), or
@@ -660,8 +654,9 @@ function liftedDiscretesDecl(simCode::SC.SIM_CODE)::Expr
   local names = liftedDiscreteNames(simCode)
   isempty(names) && return Expr(:block)
   local starts = Dict{String, Float64}()
+  local nameSet = Set{String}(names)
   for (_, (_, sv)) in simCode.stringToSimVarHT
-    (sv.varKind isa SC.DISCRETE || sv.name in names) || continue
+    (sv.varKind isa SC.DISCRETE || sv.name in nameSet) || continue
     local v = _discreteStartValue(sv, simCode)
     v === nothing || (starts[sv.name] = v)
   end
@@ -838,6 +833,21 @@ function _modelHasSwitchClusters(simCode::SC.SIM_CODE)::Bool
   local isAlgebraic = name -> haskey(ht, name) && last(ht[name]).varKind isa SC.ALG_VARIABLE
   local isUnknown = name -> haskey(ht, name) && !SC.isScalarParameter(last(ht[name]))
   local ifConds = [names((b.condition for b in ifEq.branches)...) for ifEq in simCode.ifEquations]
+  #= the if-equations whose conditions read each name, and the unknowns each one's branches select (one of an
+     equation's names), each made once, not per when-equation =#
+  local ifsReading = Dict{String, Vector{Int}}()
+  for (k, conds) in enumerate(ifConds), nm in conds
+    push!(get!(Vector{Int}, ifsReading, nm), k)
+  end
+  local selectedOf = Dict{Int, Vector{String}}()
+  local selected = k -> get!(selectedOf, k) do
+    local out = String[]
+    for branch in simCode.ifEquations[k].branches, eq in branch.residualEquations
+      local unknowns = filter(isUnknown, names(eq.exp))
+      length(unknowns) == 1 && push!(out, first(unknowns))
+    end
+    out
+  end
   #= Per candidate operand: the names that make an equation the cluster's own. =#
   local own = Dict{String, Set{String}}()
   for weq in simCode.whenEquations
@@ -850,11 +860,20 @@ function _modelHasSwitchClusters(simCode::SC.SIM_CODE)::Bool
     #= The members, and what they select: an if-equation on a member whose branches set one
        unknown each to parameter values (the lowered `if off then Goff else 1`). =#
     local ownNames = Set{String}(string(d) for (d, _, _) in assigns)
-    for (k, ifEq) in enumerate(simCode.ifEquations)
-      any(in(ownNames), ifConds[k]) || continue
-      for branch in ifEq.branches, eq in branch.residualEquations
-        local unknowns = filter(isUnknown, names(eq.exp))
-        length(unknowns) == 1 && union!(ownNames, unknowns)
+    #= the if-equations in their order, each taken where its conditions read a name of `ownNames` as it is then: a
+       name a taken one adds takes the later ones that read it (a heap of their indices) =#
+    local queue = DataStructures.BinaryMinHeap{Int}()
+    local queued = Set{Int}()
+    local enqueue = (nm, after) -> for k in get(ifsReading, nm, Int[])
+      (k > after && !(k in queued)) && (push!(queued, k); push!(queue, k))
+    end
+    foreach(nm -> enqueue(nm, 0), ownNames)
+    while !isempty(queue)
+      local k = pop!(queue)
+      for nm in selected(k)
+        nm in ownNames && continue
+        push!(ownNames, nm)
+        enqueue(nm, k)
       end
     end
     foreach(op -> union!(get!(own, op, Set{String}()), ownNames), operands)
@@ -862,8 +881,9 @@ function _modelHasSwitchClusters(simCode::SC.SIM_CODE)::Bool
   isempty(own) && return false
   #= One pass over the equations (an if-equation branch's with its condition). =#
   local read = Set{String}(); local foreign = Set{String}()
-  local visit = ns -> for (op, ownNames) in own
-    op in ns || continue
+  local visit = ns -> for op in ns
+    local ownNames = get(own, op, nothing)
+    ownNames === nothing && continue
     push!(read, op)
     any(in(ns), ownNames) || push!(foreign, op)
   end
@@ -919,9 +939,7 @@ function _gatherClusterAssigns(weq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE)::Uni
   return isempty(assigns) ? nothing : assigns
 end
 
-#= ==================================================================================== =#
-#= Self-scheduling time whens                                                           =#
-#= ==================================================================================== =#
+#= Self-scheduling time whens =#
 
 """
 The relations comparing `time` against a `pre()` value (a self-scheduling time event) of an
@@ -1122,9 +1140,7 @@ function relationRefreshEntries(relations::Vector)::Expr
   return :(Base.invokelatest(() -> Any[$(entries...)]))
 end
 
-#= ==================================================================================== =#
-#= Asserts                                                                              =#
-#= ==================================================================================== =#
+#= Asserts =#
 
 """
 One generated assert (`assertEntries`): its `ModelicaAssert` construction, whether it is time-varying, and its
@@ -1356,9 +1372,7 @@ _exprMentionsPrefix(@nospecialize(e), prefix::String) =
 
 _exprMentions(@nospecialize(e), s::Symbol) = e === s || (e isa Expr && any(a -> _exprMentions(a, s), e.args))
 
-#= ==================================================================================== =#
-#= Discrete clusters                                                                    =#
-#= ==================================================================================== =#
+#= Discrete clusters =#
 
 """
 Whether a relation has no continuous-time operand: only time, parameters, constants and
@@ -1725,9 +1739,7 @@ function createDiscreteBoolWhenEvents(simCode::SC.SIM_CODE)::Vector{Expr}
   return events
 end
 
-#= ==================================================================================== =#
-#= When statements                                                                      =#
-#= ==================================================================================== =#
+#= When statements =#
 
 """
 The target of field `f` of a record target of a tuple assignment: the field's variable
@@ -1748,7 +1760,7 @@ number).
 """
 function _stateAssignment(var::SC.SIMVAR, value)::Expr
   quote
-    $(MTK_CodeGenerationUtil.STATE_INDEX) = lookuptableStates[Symbol($(var.name))]
+    $(MTK_CodeGenerationUtil.STATE_INDEX) = lookuptableStates[$(QuoteNode(Symbol(var.name)))]
     integrator.u[$(MTK_CodeGenerationUtil.STATE_INDEX)] = $(value)
     $(Symbol(var.name)) = integrator.u[$(MTK_CodeGenerationUtil.STATE_INDEX)]
   end
@@ -1933,13 +1945,13 @@ function _createWhenStatementsMTK(statements::Vector{SC.Statement}, simCode::SC.
     elseif wStmt isa SC.REINIT
       local var = last(simCode.stringToSimVarHT[SC.crefName(wStmt.stateVar)])
       push!(res, quote
-              $(MTK_CodeGenerationUtil.STATE_INDEX) = lookuptableStates[Symbol($(var.name))]
+              $(MTK_CodeGenerationUtil.STATE_INDEX) = lookuptableStates[$(QuoteNode(Symbol(var.name)))]
               OMBackend.CodeGeneration.noteReinit!(integrator, $(MTK_CodeGenerationUtil.STATE_INDEX))
               integrator.u[$(MTK_CodeGenerationUtil.STATE_INDEX)] = $(expToJuliaExpMTK(wStmt.value, simCode))
             end)
     elseif wStmt isa SC.TERMINATE
       push!(res, quote
-              @info "Modelica terminate() reached" message=$(expToJuliaExpMTK(wStmt.message, simCode))
+              OMBackend.CodeGeneration.terminateReached($(expToJuliaExpMTK(wStmt.message, simCode)))
               OMBackend.DifferentialEquations.terminate!(integrator)
             end)
     elseif wStmt isa SC.NORETCALL
@@ -1947,7 +1959,7 @@ function _createWhenStatementsMTK(statements::Vector{SC.Statement}, simCode::SC.
     elseif wStmt isa SC.ASSERT
       local msgExpr = expToJuliaExpMTK(wStmt.message, simCode)
       local violated = if AlgorithmicCodeGeneration.isWarningAssertionLevel(wStmt.level)
-        :(@warn string("Assertion violated at time ", integrator.t, ": ", $(msgExpr)))
+        :(OMBackend.CodeGeneration.assertWarningAt(integrator.t, $(msgExpr)))
       else
         :(throw(OMBackend.CodeGeneration.ModelicaAssertionError(integrator.t, string($(msgExpr)), $(string(wStmt.condition)))))
       end

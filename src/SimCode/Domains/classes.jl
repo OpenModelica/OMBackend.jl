@@ -371,6 +371,21 @@ mutable struct Gen
   #= the objects found so far are classified (`_objectStructure!`): one found later (a binding's read, at the code's
      generation) is at once =#
   objectsClassified::Bool
+  #= indices: the first of `objects` of each label and of each parameter (`_pushObject!`), the slot of each String
+     parameter in `strings` (`_stringRead`), the symbols `paramSyms` took (`_paramValue!`) =#
+  objectAt::Dict{String, Int}
+  objectOfParam::Dict{String, Int}
+  stringAt::Dict{String, Int}
+  takenParamSyms::Set{Symbol}
+end
+
+"Appends the external object `slot` to `g.objects`, with its indices (`Gen.objectAt`, `Gen.objectOfParam`)."
+function _pushObject!(g::Gen, slot::ObjectSlot)::Int
+  push!(g.objects, slot)
+  local k::Int = length(g.objects)
+  get!(g.objectAt, slot.label, k)
+  get!(g.objectOfParam, slot.param, k)
+  return k
 end
 
 "A relation of a template by its expression and scope (the iterators' slots, the element-wise dimensions)."
@@ -406,13 +421,13 @@ function _paramValue!(g::Gen, name::String)
   #= the name's symbol, numbered where another parameter's name gives the same (`c.k` and `c_k`: P_c_k) =#
   local base::String = string("P_", replace(name, r"[^A-Za-z0-9_]" => "_"))
   local sym::Symbol = Symbol(base)
-  local taken::Set{Symbol} = Set{Symbol}(values(g.paramSyms))
   local k::Int = 1
-  while sym in taken
+  while sym in g.takenParamSyms
     k += 1
     sym = Symbol(base, "_", k)
   end
   g.paramSyms[name] = sym
+  push!(g.takenParamSyms, sym)
   return val
 end
 
@@ -500,37 +515,98 @@ end
 
 """
 The value of an expression that depends only on slots and parameters, at a domain column; `structural`: the code
-depends on the parameters it reads (they are not tunable).
+depends on the parameters it reads (they are not tunable). NotSupported for another expression (`_notStaticReason`);
+`_staticValue` is the same without the throw.
 """
 function _evalStatic(g::Gen, x::IR, d::Matrix{Int}, col::Int; structural::Bool = true)
-  if x isa Lit
-    return x.v
-  elseif x isa Slot
-    return d[x.k, col]
-  elseif x isa Ref
-    local info = g.vars[x.name]
-    (info.kind == :param && !x.der) || ns("condition on variable $(x.name)")
+  local value = _staticValue(g, x, d, col, structural)
+  value === NOT_STATIC && ns(_notStaticReason(g, x))
+  return value
+end
+
+"The value `_staticValue` gives for an expression that does not depend only on slots and parameters with values."
+struct NotStatic end
+const NOT_STATIC = NotStatic()
+
+"""
+The value of `x` at the column `col` of the domain `d` where it depends only on slots and parameters with a value
+(`_evalStatic`), else `NOT_STATIC`. Throws nothing itself: an error of the evaluation (an index out of bounds, a domain
+error) is the caller's.
+"""
+function _staticValue(g::Gen, x::IR, d::Matrix{Int}, col::Int, structural::Bool)
+  x isa Lit && return x.v
+  x isa Slot && return d[x.k, col]
+  if x isa Ref
+    (g.vars[x.name].kind == :param && !x.der) || return NOT_STATIC
     structural && push!(g.structural, x.name)
+    _hasParamValue(g, x.name) || return NOT_STATIC
     local v = _paramValue!(g, x.name)
     isempty(x.subs) && return v
-    return v[(_evalStatic(g, s, d, col; structural = structural) for s in x.subs)...]
-  elseif x isa Op
-    local a = [_evalStatic(g, y, d, col; structural = structural) for y in x.args]
-    #= a String parameter's translated value: the code depends on it =#
-    x.op == :stringparam && (structural && push!(g.structural, a[3]); return a[2])
-    x.op == :neg && return -a[1]
-    x.op == :! && return !a[1]
-    x.op == :&& && return a[1] && a[2]
-    x.op == :|| && return a[1] || a[2]
-    x.op == :if && return a[1] ? a[2] : a[3]
-    x.op == :index && return a[1][a[2:end]...]
-    x.op == :vect && return a
-    #= an array by its elements, column-major, its dimensions first (`_valueIRx`) =#
-    x.op == :arrayval && return length(a[1]) == 1 ? a[2:end] : reshape(a[2:end], a[1]...)
-    (x.op in (:initial, :sample) || !isdefined(Base, x.op)) && ns("condition $(x.op)() in an if-equation")
-    return getfield(Base, x.op)(a...)
+    local subs::Vector{Any} = _staticValues(g, x.subs, d, col, structural)
+    any(s -> s === NOT_STATIC, subs) && return NOT_STATIC
+    return v[subs...]
   end
-  ns("condition not static")
+  x isa Op || return NOT_STATIC
+  local a::Vector{Any} = _staticValues(g, x.args, d, col, structural)
+  any(v -> v === NOT_STATIC, a) && return NOT_STATIC
+  #= a String parameter's translated value: the code depends on it =#
+  x.op == :stringparam && (structural && push!(g.structural, a[3]); return a[2])
+  x.op == :neg && return -a[1]
+  x.op == :! && return !a[1]
+  x.op == :&& && return a[1] && a[2]
+  x.op == :|| && return a[1] || a[2]
+  x.op == :if && return a[1] ? a[2] : a[3]
+  x.op == :index && return a[1][a[2:end]...]
+  x.op == :vect && return a
+  #= an array by its elements, column-major, its dimensions first (`_valueIRx`) =#
+  x.op == :arrayval && return length(a[1]) == 1 ? a[2:end] : reshape(a[2:end], a[1]...)
+  _isBaseOp(x.op) || return NOT_STATIC
+  return getfield(Base, x.op)(a...)
+end
+
+"The values of `xs` (`_staticValue`), up to the first that is `NOT_STATIC`."
+function _staticValues(g::Gen, xs::Vector{IR}, d::Matrix{Int}, col::Int, structural::Bool)::Vector{Any}
+  local values::Vector{Any} = Vector{Any}(undef, 0)
+  sizehint!(values, length(xs))
+  for y in xs
+    local v = _staticValue(g, y, d, col, structural)
+    push!(values, v)
+    v === NOT_STATIC && break
+  end
+  return values
+end
+
+"Whether the operator `op` of a static expression is a function of Base (`_staticValue`): not `initial()`, `sample()`."
+_isBaseOp(op::Symbol)::Bool = !(op in (:initial, :sample)) && isdefined(Base, op)
+
+"Whether the parameter `name` has a value at the translation (`_paramValue!`)."
+_hasParamValue(g::Gen, name::String)::Bool = haskey(g.params, name) || g.vars[name].var.value !== nothing
+
+"""
+Why `_staticValue` gives `NOT_STATIC` for `x`: the message of `_evalStatic`'s NotSupported, of the first part (in
+evaluation order) it cannot evaluate.
+"""
+function _notStaticReason(g::Gen, x::IR)::String
+  (x isa Lit || x isa Slot) && return ""
+  if x isa Ref
+    (g.vars[x.name].kind == :param && !x.der) || return "condition on variable $(x.name)"
+    _hasParamValue(g, x.name) || return "the value of parameter $(x.name)"
+    return _firstReason(g, x.subs)
+  end
+  x isa Op || return "condition not static"
+  local inner::String = _firstReason(g, x.args)
+  isempty(inner) || return inner
+  x.op in (:stringparam, :neg, :!, :&&, :||, :if, :index, :vect, :arrayval) && return ""
+  return _isBaseOp(x.op) ? "" : "condition $(x.op)() in an if-equation"
+end
+
+"The first reason of `xs` (`_notStaticReason`), or \"\"."
+function _firstReason(g::Gen, xs::Vector{IR})::String
+  for y in xs
+    local r::String = _notStaticReason(g, y)
+    isempty(r) || return r
+  end
+  return ""
 end
 
 """
@@ -686,48 +762,113 @@ end
 
 #= ---------------------------------------------------------------- element level =#
 
-function _evalInt(g::Gen, x::IR, d::Matrix{Int}, col::Int)::Int
+"""
+An Integer subscript's value (`_intValue`), or why it has none: `reason` is empty for a value (then `value` holds it).
+"""
+struct IntValue
+  value::Int
+  reason::String
+end
+
+"An `IntValue` that holds a value."
+_intOk(value::Int)::IntValue = IntValue(value, "")
+
+"An `IntValue` without a value, for `reason`."
+_intFailed(reason::String)::IntValue = IntValue(0, reason)
+
+"Whether `v` holds a value."
+_hasValue(v::IntValue)::Bool = isempty(v.reason)
+
+"""
+The value of the Integer subscript `x` at the column `col` of the domain `d` (`_evalInt`), or why it has none.
+Throws nothing itself.
+"""
+function _intValue(g::Gen, x::IR, d::Matrix{Int}, col::Int)::IntValue
   if x isa Lit
-    x.v isa Integer || ns("non-integer subscript")
-    return Int(x.v)
+    x.v isa Integer || return _intFailed("non-integer subscript")
+    return _intOk(Int(x.v))
   elseif x isa Slot
-    return d[x.k, col]
+    return _intOk(d[x.k, col])
   elseif x isa Op
     #= an element of a literal index vector (`u[{1, 3}[\$i1]]`, a selection) =#
     if x.op == :index && x.args[1] isa Lit && x.args[1].v isa AbstractArray{<:Integer}
       local values = x.args[1].v
-      local ks::Vector{Int} = Int[_evalInt(g, y, d, col) for y in x.args[2:end]]
-      (length(ks) == ndims(values) && checkbounds(Bool, values, ks...)) || ns("subscript out of range")
-      return Int(values[ks...])
+      local ks::Vector{Int} = Vector{Int}(undef, length(x.args) - 1)
+      for k in 2:length(x.args)
+        local v::IntValue = _intValue(g, x.args[k], d, col)
+        _hasValue(v) || return v
+        ks[k - 1] = v.value
+      end
+      (length(ks) == ndims(values) && checkbounds(Bool, values, ks...)) || return _intFailed("subscript out of range")
+      return _intOk(Int(values[ks...]))
     end
-    local a = [_evalInt(g, y, d, col) for y in x.args]
-    x.op == :+ && return a[1] + a[2]
-    x.op == :- && return a[1] - a[2]
-    x.op == :* && return a[1] * a[2]
-    x.op == :neg && return -a[1]
-    ns("subscript operator $(x.op)")
+    local a::Vector{Int} = Vector{Int}(undef, length(x.args))
+    for k in eachindex(x.args)
+      local v::IntValue = _intValue(g, x.args[k], d, col)
+      _hasValue(v) || return v
+      a[k] = v.value
+    end
+    x.op == :+ && return _intOk(a[1] + a[2])
+    x.op == :- && return _intOk(a[1] - a[2])
+    x.op == :* && return _intOk(a[1] * a[2])
+    x.op == :neg && return _intOk(-a[1])
+    return _intFailed("subscript operator $(x.op)")
   elseif x isa Ref
     local info = g.vars[x.name]
-    (info.kind == :param && isempty(info.dims)) || ns("subscript depends on variable $(x.name)")
+    (info.kind == :param && isempty(info.dims)) || return _intFailed("subscript depends on variable $(x.name)")
     push!(g.structural, x.name)
+    _hasParamValue(g, x.name) || return _intFailed("the value of parameter $(x.name)")
     local v = _paramValue!(g, x.name)
-    v isa Integer || ns("non-integer subscript $(x.name)")
-    return Int(v)
+    v isa Integer || return _intFailed("non-integer subscript $(x.name)")
+    return _intOk(Int(v))
   end
-  ns("subscript")
+  return _intFailed("subscript")
+end
+
+"The value of the Integer subscript `x` at the column `col` of the domain `d`; NotSupported where it has none (`_intValue`)."
+function _evalInt(g::Gen, x::IR, d::Matrix{Int}, col::Int)::Int
+  local v::IntValue = _intValue(g, x, d, col)
+  _hasValue(v) || ns(v.reason)
+  return v.value
 end
 
 """
-Zero-based position of an element in a variable (row-major); subscripts 1-based.
+The zero-based position (row-major) of the element of the variable `name` at the 1-based subscripts `idx`, or why there
+is none. Throws nothing.
 """
-function _elementOffset(info::VarInfo, idx::Vector{Int}, name::String)::Int
-  length(idx) == length(info.dims) || ns("subscript count of $(name)")
-  local off = 0
+function _offsetValue(info::VarInfo, idx::Vector{Int}, name::String)::IntValue
+  length(idx) == length(info.dims) || return _intFailed("subscript count of $(name)")
+  local off::Int = 0
   for (i, d) in zip(idx, info.dims)
-    (1 <= i <= d) || ns("subscript $(i) out of 1:$(d) on $(name)")
+    (1 <= i <= d) || return _intFailed("subscript $(i) out of 1:$(d) on $(name)")
     off = off * d + (i - 1)
   end
-  return off
+  return _intOk(off)
+end
+
+"""
+Zero-based position of an element in a variable (row-major); subscripts 1-based. NotSupported where there is none
+(`_offsetValue`).
+"""
+function _elementOffset(info::VarInfo, idx::Vector{Int}, name::String)::Int
+  local v::IntValue = _offsetValue(info, idx, name)
+  _hasValue(v) || ns(v.reason)
+  return v.value
+end
+
+"""
+The zero-based position of the element of `info` (the variable `name`) that the subscripts `subs` name at the column
+`col` of the domain `d` (`_intValue`, `_offsetValue`), or why there is none; `idx` is scratch.
+"""
+function _elementValue(g::Gen, info::VarInfo, name::String, subs::Vector{IR}, d::Matrix{Int}, col::Int,
+                       idx::Vector{Int})::IntValue
+  empty!(idx)
+  for s in subs
+    local v::IntValue = _intValue(g, s, d, col)
+    _hasValue(v) || return v
+    push!(idx, v.value)
+  end
+  return _offsetValue(info, idx, name)
 end
 
 "The ids of the event sources (a relation `Rel`, an event-generating function `EvFn`) in an expression that `want` takes, into `ids`."
@@ -1224,16 +1365,13 @@ function _eliminateAliases!(g::Gen)::Int
     (ix.dims == g.vars[y.name].dims && length(x.subs) == length(y.subs) &&
      all(k::Int -> irKey(x.subs[k]) == irKey(y.subs[k]), eachindex(x.subs))) || continue
     local covered::Vector{Int} = Int[]
-    try
-      for j in 1:size(c.domain, 2)
-        empty!(idx)
-        foreach(s::IR -> push!(idx, _evalInt(g, s, c.domain, j)), x.subs)
-        push!(covered, _elementOffset(ix, idx, x.name) + 1)
-      end
-    catch err
-      err isa NotSupported || rethrow(err)
-      continue
+    local complete::Bool = true
+    for j in 1:size(c.domain, 2)
+      local offset::IntValue = _elementValue(g, ix, x.name, x.subs, c.domain, j, idx)
+      _hasValue(offset) || (complete = false; break)
+      push!(covered, offset.value + 1)
     end
+    complete || continue
     local key::Tuple{String, String} = x.name < y.name ? (x.name, y.name) : (y.name, x.name)
     local entry::Tuple{Bool, Vector{Int}, Vector{Int}} = get!(() -> (negated, Int[], Int[]), pairs, key)
     entry[1] == negated || (push!(conflicting, key); continue)
@@ -1435,14 +1573,8 @@ function _simplifySemiLinear!(g::Gen)::Int
   local element::Function = function (r::Ref, c::EqClass, j::Int)
     local info::Union{Nothing, VarInfo} = get(g.vars, r.name, nothing)
     (info === nothing || r.der || length(r.subs) != length(info.dims)) && return nothing
-    empty!(idx)
-    try
-      foreach(s::IR -> push!(idx, _evalInt(g, s, c.domain, j)), r.subs)
-      return (r.name, _elementOffset(info, idx, r.name))
-    catch err
-      err isa NotSupported || rethrow(err)
-      return nothing
-    end
+    local offset::IntValue = _elementValue(g, info, r.name, r.subs, c.domain, j, idx)
+    return _hasValue(offset) ? (r.name, offset.value) : nothing
   end
   local find::Function = function (v::Tuple{String, Int})
     local negated::Bool = false
@@ -2125,41 +2257,65 @@ function _affineDivisors(g::Gen, lhs::IR, rhs::IR, key::String)::Union{Nothing, 
 end
 
 """
+Whether `d` reads a parameter whose value comes at the start, not at the translation: one with fixed = false (the
+initialization computes it), one with a start binding (`Gen.startBindings`), one the translation has no value of
+(`Gen.startComputed`: a binding it does not evaluate, its value a placeholder 0 until the start). MSL
+InductionMachines.IMC_Transformer: the transformer's stray inductances `fill(L2sigma, m)` from its data record
+(`sqrt(Z2ph^2 - R2^2) / (2 pi f)`), 0 at the translation; `_zeroDivisor` took `der(l2sigma.i)` out of the inductors'
+equations and the matching ended one unknown short ("98 equations share 97 unknowns").
+"""
+_readsStartValue(g::Gen, d::IR)::Bool =
+  any((r::Ref) -> r.name in g.freeParams || haskey(g.startBindings, r.name) || r.name in g.startComputed, accesses!(Ref[], d))
+
+"""
 Whether the divisors of an explicit solve (`_accessDivisors`) are all nonzero at the instance column `col` of the
-class `c` (with the parameters' values; one that cannot be evaluated counts as zero, as one that reads a parameter
+class `c` (with the parameters' values; round-off for zero, `_roundoffElement`, and one that cannot be evaluated count
+as zero, as one that reads a parameter
 with fixed = false: the initialization computes it, MSL PrismaticWithLengthConstraint's `if positiveBranch then k2
 else -k2`).
 """
 function _nonzeroDivisors(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
     any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && return false
-    local value::Any = try
-      _evalStatic(g, d, c.domain, col; structural = false)
-    catch err
-      err isa NotSupported || rethrow(err)
-      0.0
-    end
-    (value isa Real && !iszero(value)) || return false
+    local value = _staticValue(g, d, c.domain, col, false)
+    (value isa Real && !iszero(value) && !_roundoffElement(g, d, value)) || return false
   end
   return true
 end
 
 """
+The size of an element of a parameter array, relative to the array's largest, up to which it is round-off for zero
+(`_roundoffElement`).
+"""
+const ROUNDOFF_ELEMENT = 1.0e-12
+
+"""
+Whether the divisor `d` of an explicit solve, of the value `value`, is an element of a parameter array that is
+round-off beside the array's largest element: a zero that its computation left at 1e-16 (MSL's
+symmetricTransformationMatrix, `sTM.im[3, 2]` -8.2e-17 beside 0.29: the zero-sequence row's sin(2 pi)). The solve
+divides by it as by zero: QuasiStatic's polyphase converter, `iSymmetricalComponent[3].im = sum(sTM.re[3, k] *
+i[k].im + sTM.im[3, k] * i[k].re)` solved for `i[2].re`, had a Jacobian of 1e16 in its loop and the loop's residuals
+at 0.18 (the phase's imaginary current off by a factor of two, the run a Success).
+"""
+function _roundoffElement(g::Gen, d::IR, value::Real)::Bool
+  (d isa Op && d.op == :neg && length(d.args) == 1) && return _roundoffElement(g, d.args[1], value)
+  (d isa Ref && !isempty(d.subs)) || return false
+  local whole::Any = _paramValue!(g, d.name)
+  (whole isa AbstractArray{<:Real} && !isempty(whole)) || return false
+  return abs(value) <= ROUNDOFF_ELEMENT * maximum(abs, whole)
+end
+
+"""
 Whether a divisor of an explicit solve (`_accessDivisors`) is zero at the instance column `col` of the class `c`,
-by the parameters' values; one that reads a parameter with fixed = false (its value comes with the initialization)
-or cannot be evaluated is not. The parameters stay tunable: an instance solved for another of its unknowns is right
-for any value of the coefficient.
+by the parameters' values (round-off for zero too, `_roundoffElement`); one that reads a parameter without a value at
+the translation (`_readsStartValue`) or cannot be evaluated is not. The parameters stay tunable: an instance solved for
+another of its unknowns is right for any value of the coefficient.
 """
 function _zeroDivisor(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
-    any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && continue
-    local value::Any = try
-      _evalStatic(g, d, c.domain, col; structural = false)
-    catch err
-      err isa NotSupported || rethrow(err)
-      nothing
-    end
-    (value isa Real && iszero(value)) && return true
+    _readsStartValue(g, d) && continue
+    local value = _staticValue(g, d, c.domain, col, false)
+    (value isa Real && (iszero(value) || _roundoffElement(g, d, value))) && return true
   end
   return false
 end
@@ -2182,12 +2338,7 @@ function _largestCoefficient(g::Gen, c::EqClass, col::Int, acc::Vector{Ref}, acc
   local magnitude::Function = function (k::Int)
     local form::Union{Nothing, Tuple{IR, IR}} = _affine(residual, irKey(acc[k]))
     (form === nothing || !_parametersOnly(g, form[1])) && return nothing
-    local value::Any = try
-      _evalStatic(g, form[1], c.domain, col; structural = false)
-    catch err
-      err isa NotSupported || rethrow(err)
-      nothing
-    end
+    local value = _staticValue(g, form[1], c.domain, col, false)
     return value isa Real ? abs(Float64(value)) : nothing
   end
   local own::Union{Nothing, Float64} = magnitude(access)
@@ -2233,35 +2384,43 @@ _readyOpen(outs::Vector{Int})::Int = isempty(outs) ? 1 : 0
 
 The number of a torn block's unknowns known once `v` is (`_tearBlock`'s state not changed): `v` and those the
 instances then left with one unknown solve explicitly, or the algorithms whose inputs are then known assign, in turn.
+The state is changed in place and undone before it returns (a log of the changes): the cost is the cascade's, not the
+block's.
 """
 function _tearCascade(v::Int, known::BitVector, used::BitVector, open::Vector{Int}, reads::Vector{Vector{Tuple{Int, Int}}},
                       readers::Vector{Vector{Int}}, outs::Vector{Vector{Int}}, solves::Function)::Int
-  local k::BitVector = copy(known); local u::BitVector = copy(used); local o::Vector{Int} = copy(open)
+  local knownLog::Vector{Int} = Int[]; local usedLog::Vector{Int} = Int[]; local openLog::Vector{Int} = Int[]
   local queue::Vector{Int} = Int[]
   local pending::Vector{Int} = Int[v]
   local learned::Int = 0
   while !isempty(pending)
     local next::Int = pop!(pending)
-    k[next] = true
+    known[next] || (known[next] = true; push!(knownLog, next))
     learned += 1
     for e in readers[next]
-      o[e] -= 1
-      (o[e] == _readyOpen(outs[e]) && !u[e]) && push!(queue, e)
+      open[e] -= 1
+      push!(openLog, e)
+      (open[e] == _readyOpen(outs[e]) && !used[e]) && push!(queue, e)
     end
     while !isempty(queue) && isempty(pending)
       local e::Int = popfirst!(queue)
-      (u[e] || o[e] != _readyOpen(outs[e])) && continue
+      (used[e] || open[e] != _readyOpen(outs[e])) && continue
       if !isempty(outs[e])
-        u[e] = true
+        used[e] = true
+        push!(usedLog, e)
         append!(pending, outs[e])
         continue
       end
-      local (x::Int, access::Int) = reads[e][findfirst(y::Tuple{Int, Int} -> !k[y[1]], reads[e])]
+      local (x::Int, access::Int) = reads[e][findfirst(y::Tuple{Int, Int} -> !known[y[1]], reads[e])]
       solves(e, x, access) || continue
-      u[e] = true
+      used[e] = true
+      push!(usedLog, e)
       push!(pending, x)
     end
   end
+  foreach(x::Int -> (known[x] = false), knownLog)
+  foreach(e::Int -> (used[e] = false), usedLog)
+  foreach(e::Int -> (open[e] += 1), openLog)
   return learned
 end
 
@@ -2305,11 +2464,41 @@ function _tearOrder(reads::Vector{Vector{Tuple{Int, Int}}}, readers::Vector{Vect
   local order::Vector{Tuple{Int, Int, Int}} = Tuple{Int, Int, Int}[]
   local tears::Vector{Int} = Int[]
   local queue::Vector{Int} = Int[e for e in 1:nE if open[e] == _readyOpen(outs[e])]
+  #= the candidates ranked by their scores (`_tearScore`), the best first and the lowest index among equal ones, as a
+     stable sort of the scores in the unknowns' order: (-unlocks, -readers left, unknown). A score changes only where
+     an instance the unknown reads changes (an unknown it reads learned, the instance used): those are marked
+     (`stale`) and scored again before the next tear, not all unknowns =#
+  local ranked::DataStructures.SortedSet{Tuple{Int, Int, Int}} = DataStructures.SortedSet{Tuple{Int, Int, Int}}()
+  local scoreOf::Vector{Tuple{Int, Int}} = fill((0, 0), nU)
+  local isRanked::BitVector = falses(nU)
+  local stale::BitVector = falses(nU)
+  local staleList::Vector{Int} = Int[]
+  local unrank! = (v::Int) -> (isRanked[v] && (delete!(ranked, (-scoreOf[v][1], -scoreOf[v][2], v)); isRanked[v] = false); nothing)
+  local rank! = function (v::Int)
+    scoreOf[v] = _tearScore(v, known, used, open, reads, readers, outs, solves)
+    push!(ranked, (-scoreOf[v][1], -scoreOf[v][2], v))
+    isRanked[v] = true
+    return nothing
+  end
+  local touch! = function (e::Int)
+    for (x::Int, _) in reads[e]
+      (stale[x] || known[x] || assigned[x]) && continue
+      stale[x] = true
+      push!(staleList, x)
+    end
+    return nothing
+  end
+  local use! = (e::Int) -> (used[e] = true; touch!(e))
+  for v in 1:nU
+    (known[v] || assigned[v]) || rank!(v)
+  end
   local learn!::Function = function (v::Int)
     known[v] = true
+    unrank!(v)
     for e in readers[v]
       open[e] -= 1
       (open[e] == _readyOpen(outs[e]) && !used[e]) && push!(queue, e)
+      touch!(e)
     end
   end
   while true
@@ -2317,38 +2506,34 @@ function _tearOrder(reads::Vector{Vector{Tuple{Int, Int}}}, readers::Vector{Vect
       local e::Int = popfirst!(queue)
       (used[e] || open[e] != _readyOpen(outs[e])) && continue
       if !isempty(outs[e])
-        used[e] = true
+        use!(e)
         push!(order, (e, 0, 0))
         foreach(learn!, outs[e])
         continue
       end
       local (v::Int, access::Int) = reads[e][findfirst(x::Tuple{Int, Int} -> !known[x[1]], reads[e])]
       solves(e, v, access) || continue
-      used[e] = true
+      use!(e)
       push!(order, (e, v, access))
       learn!(v)
     end
     all(known) && break
-    local scored::Vector{Tuple{Tuple{Int, Int}, Int}} = Tuple{Tuple{Int, Int}, Int}[]
-    for v in 1:nU
-      (known[v] || assigned[v]) && continue
-      local unlocks::Function = function (e::Int)
-        used[e] && return false
-        isempty(outs[e]) || return open[e] == 1
-        open[e] == 2 || return false
-        local other::Union{Nothing, Int} = findfirst(x::Tuple{Int, Int} -> !known[x[1]] && x[1] != v, reads[e])
-        return other !== nothing && solves(e, reads[e][other]...)
-      end
-      push!(scored, ((count(unlocks, readers[v]), count(e::Int -> !used[e], readers[v])), v))
+    for v in staleList
+      stale[v] = false
+      known[v] && continue
+      unrank!(v)
+      rank!(v)
     end
-    isempty(scored) && ns("algorithms in an algebraic loop that read each other's outputs")
-    sort!(scored; by = first, rev = true)
-    local best::Int = scored[1][2]
+    empty!(staleList)
+    isempty(ranked) && ns("algorithms in an algebraic loop that read each other's outputs")
+    local best::Int = first(ranked)[3]
     if lookahead > 1
       local bestCascade::Int = -1
-      for (score, v) in first(scored, lookahead)
+      local seen::Int = 0
+      for (minusUnlocks, _, v) in ranked
+        (seen += 1) > lookahead && break
         #= one that unlocks no instance solves none in turn: its cascade is itself =#
-        score[1] == 0 && break
+        minusUnlocks == 0 && break
         local c::Int = _tearCascade(v, known, used, open, reads, readers, outs, solves)
         c > bestCascade && ((best, bestCascade) = (v, c))
       end
@@ -2357,6 +2542,30 @@ function _tearOrder(reads::Vector{Vector{Tuple{Int, Int}}}, readers::Vector{Vect
     learn!(best)
   end
   return (order, tears, used)
+end
+
+"""
+    _tearScore(v, known, used, open, reads, readers, outs, solves) -> (unlocks, readers left)
+
+The score of tearing `v` (`_tearOrder`): the instances its being known lets be solved or run (an equation left with
+one other unknown it solves, an algorithm left with `v` as its one input), then the instances reading it not used.
+"""
+function _tearScore(v::Int, known::BitVector, used::BitVector, open::Vector{Int}, reads::Vector{Vector{Tuple{Int, Int}}},
+                    readers::Vector{Vector{Int}}, outs::Vector{Vector{Int}}, solves::Function)::Tuple{Int, Int}
+  local unlocks::Int = 0
+  local left::Int = 0
+  for e::Int in readers[v]
+    used[e] && continue
+    left += 1
+    if !isempty(outs[e])
+      open[e] == 1 && (unlocks += 1)
+      continue
+    end
+    open[e] == 2 || continue
+    local other::Union{Nothing, Int} = findfirst(x::Tuple{Int, Int} -> !known[x[1]] && x[1] != v, reads[e])
+    (other !== nothing && solves(e, reads[e][other]...)) && (unlocks += 1)
+  end
+  return (unlocks, left)
 end
 
 """
@@ -2411,7 +2620,7 @@ function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vec
   #= per class: its accesses and their divisors (`_accessDivisors`) =#
   local accessesOf::Dict{Int, Vector{Ref}} = Dict{Int, Vector{Ref}}()
   local divisorsOf::Dict{Int, Vector{Union{Nothing, Vector{IR}}}} = Dict{Int, Vector{Union{Nothing, Vector{IR}}}}()
-  local solves::Function = function (e::Int, v::Int, access::Int)
+  local solvesOnce::Function = function (e::Int, v::Int, access::Int)
     assigned[v] && return false
     local r::Int = block[e]
     (r, unknownIds[v]) in el.aliased && return false
@@ -2422,6 +2631,10 @@ function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vec
     (ds !== nothing && _nonzeroDivisors(g, ds, c, el.col[r])) || return false
     return _largestCoefficient(g, c, el.col[r], acc, access, Int[x[2] for x in reads[e] if x[1] != v])
   end
+  #= the tearing asks the same (instance, unknown, access) many times (each candidate's score and lookahead cascades);
+     the answer is fixed here (`assigned` and `reads` set above), so it is computed once =#
+  local solvesMemo::Dict{Tuple{Int, Int, Int}, Bool} = Dict{Tuple{Int, Int, Int}, Bool}()
+  local solves::Function = (e::Int, v::Int, access::Int) -> get!(() -> solvesOnce(e, v, access)::Bool, solvesMemo, (e, v, access))
   #= (instance, unknown, access) in causal order, the iteration variables, the instances solved =#
   local (order::Vector{Tuple{Int, Int, Int}}, tears::Vector{Int}, used::BitVector) = _tearOrder(reads, readers, outs, solves, 1)
   local unknowns::Set{Tuple{String, Bool}} = _unknownVariables(g, unknownIds)
@@ -2950,15 +3163,25 @@ toward a nonlinear loop).
 function _unknownVariables(g::Gen, ids::AbstractArray{Int})::Set{Tuple{String, Bool}}
   local found::Set{Tuple{String, Bool}} = Set{Tuple{String, Bool}}()
   local nS::Int = g.nStates
+  #= the states' and the algebraic variables' positions, sorted: a variable holds one where the first position past
+     its offset is within its elements (a search per variable, not a scan of `ids`) =#
+  local states::Vector{Int} = sort!(Int[u for u in ids if u <= nS])
+  local algs::Vector{Int} = sort!(Int[u - nS for u in ids if u > nS])
   for (name::String, info::VarInfo) in g.vars
     local n::Int = prod(info.dims; init = 1)
     if info.kind == :state
-      any(u::Int -> u <= nS && info.offset < u <= info.offset + n, ids) && push!(found, (name, true))
+      _holdsPosition(states, info.offset, n) && push!(found, (name, true))
     elseif info.kind == :alg
-      any(u::Int -> u > nS && info.offset < u - nS <= info.offset + n, ids) && push!(found, (name, false))
+      _holdsPosition(algs, info.offset, n) && push!(found, (name, false))
     end
   end
   return found
+end
+
+"Whether the sorted positions `sorted` hold one in `offset + 1 : offset + n`."
+function _holdsPosition(sorted::Vector{Int}, offset::Int, n::Int)::Bool
+  local k::Int = searchsortedfirst(sorted, offset + 1)
+  return k <= length(sorted) && sorted[k] <= offset + n
 end
 
 """

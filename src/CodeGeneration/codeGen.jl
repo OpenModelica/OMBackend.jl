@@ -320,7 +320,7 @@ function _timeThreshold(rel::SC.Exp, simCode::SC.SIM_CODE)::Union{Nothing, Vecto
   (rel isa SC.RELATION && rel.op in (SC.OP_LESS, SC.OP_LESSEQ, SC.OP_GREATER, SC.OP_GREATEREQ)) || return nothing
   local thr = _isTimeCref(rel.exp1) ? rel.exp2 : _isTimeCref(rel.exp2) ? rel.exp1 : nothing
   thr === nothing && return nothing
-  local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(thr, simCode), nothing, :timeThreshold)
+  local v = SC.tryEvalNumeric(thr, simCode)
   return v === nothing ? nothing : Float64[v]
 end
 
@@ -441,17 +441,15 @@ function _collectTimeThresholds(cond::SC.Exp, simCode::SC.SIM_CODE)::Union{Nothi
 end
 
 """
-The lookup tables of a callback, built at its first call (`cache` a Ref of them).
+The lookup tables of a callback, taken at its first call (`cache` a Ref of them): the system's, shared by its callbacks
+(`sharedLookupTables`).
 """
 function _lookupTables(cache::Symbol)::Expr
   quote
     local lookuptableStates
     local lookuptableParams
     if $(cache)[] === nothing
-      local states = OMBackend.CodeGeneration.getStatesAsSymbols(integrator.f)
-      local params = OMBackend.CodeGeneration.getParametersAsSymbols(integrator.f)
-      lookuptableStates = Dict(sym => i for (i, sym) in enumerate(states))
-      lookuptableParams = Dict(sym => i for (i, sym) in enumerate(params))
+      (lookuptableStates, lookuptableParams) = OMBackend.CodeGeneration.sharedLookupTables(integrator.f)
       $(cache)[] = (lookuptableStates, lookuptableParams)
     else
       local cached = $(cache)[]
@@ -566,11 +564,11 @@ _isPreCref(e::SC.Exp)::Bool = e isa SC.PRE || SC.isBuiltin(e, :pre)
 """
 function _timeOffsetOverPeriod(e::SC.Exp, simCode::SC.SIM_CODE)::Union{Nothing, Tuple{Float64, Float64}}
   (e isa SC.BINARY && e.op === SC.OP_DIV) || return nothing
-  local p = OMBackend._tryOr(() -> SC.tryEvalNumeric(e.exp2, simCode), nothing, :timePeriod)
+  local p = SC.tryEvalNumeric(e.exp2, simCode)
   p === nothing && return nothing
   local num = e.exp1
   local s = if num isa SC.BINARY && num.op === SC.OP_SUB
-    _isTimeCref(num.exp1) ? OMBackend._tryOr(() -> SC.tryEvalNumeric(num.exp2, simCode), nothing, :timeShift) : nothing
+    _isTimeCref(num.exp1) ? SC.tryEvalNumeric(num.exp2, simCode) : nothing
   else
     _isTimeCref(num) ? 0.0 : nothing
   end
@@ -592,7 +590,7 @@ function _affinePreThreshold(thr::SC.Exp, simCode::SC.SIM_CODE, stmts::Vector{SC
   for k in 0:2
     local s = _substitutePre(thr, Float64(k), name)
     s === nothing && return nothing
-    local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(s, simCode), nothing, :pulseThreshold)
+    local v = SC.tryEvalNumeric(s, simCode)
     v === nothing && return nothing
     push!(f, v)
   end
@@ -613,7 +611,7 @@ function _countsUpByOne(stmts::Vector{SC.Statement}, name::String, simCode::SC.S
       local own = Ref("")
       local s = _substitutePre(st.right, k, own)
       (s === nothing || own[] != name) && return false
-      local v = OMBackend._tryOr(() -> SC.tryEvalNumeric(s, simCode), nothing, :pulseCount)
+      local v = SC.tryEvalNumeric(s, simCode)
       v === nothing && return false
       push!(values, v)
     end
@@ -1090,21 +1088,24 @@ function _continuousWhenCondition(cond::SC.Exp, simCode::SC.SIM_CODE, callbacks:
     :(!isempty(xs) && all(isnothing, indices) && all(isnothing, indexin(xs, params))) :
     :(!isempty(xs) && all(isnothing, indices))
   quote
-    let _condCache = Ref{Any}(nothing)
+    let _condCache = Ref{Any}(nothing), _condUnmapped = Ref{Bool}(false)
       global $(Symbol("condition$(callbacks)"))
       $(Symbol("condition$(callbacks)")) = (x, t, integrator) -> begin
         local lookuptableStates
         local lookuptableParams
+        #= no state or parameter mapping, found at the first evaluation (it does not change in a run) =#
+        _condUnmapped[] && return 1.0
         if _condCache[] === nothing
           local xs = $(xs)
           local indices = indexin(xs, OMBackend.CodeGeneration.getStatesAsSymbols(integrator.f))
           local params = OMBackend.CodeGeneration.getParametersAsSymbols(integrator.f)
           if $(unresolved)
             OMBackend.CodeGeneration.whenTrace($("[CB-CC$(callbacks) cond] no trigger (no state/param mapping)"), t, xs)
+            _condUnmapped[] = true
             return 1.0
           end
           lookuptableStates = isempty(xs) ? Dict{Symbol, Union{Nothing, Int}}() : Dict(xs .=> indices)
-          lookuptableParams = Dict(sym => i for (i, sym) in enumerate(params))
+          lookuptableParams = OMBackend.CodeGeneration.sharedLookupTables(integrator.f)[2]
           _condCache[] = (lookuptableStates, lookuptableParams)
         else
           local cached = _condCache[]
@@ -1488,15 +1489,17 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
     local $(_WHEN_CONDITION_STATES) = x
     local lookuptableStates
     local lookuptableParams
+    _condUnmapped[] && return false
     if _condCache[] === nothing
       local xs = $(Symbol[Symbol(c) for c in condCrefs])
       local indices = indexin(xs, OMBackend.CodeGeneration.getStatesAsSymbols(integrator.f))
       if !isempty(xs) && all(isnothing, indices)
         OMBackend.CodeGeneration.whenTrace($("[CB-DC$(callbacks) cond] false (no state mapping)"), t, xs)
+        _condUnmapped[] = true
         return false
       end
       lookuptableStates = Dict{Symbol, Union{Nothing, Int}}((xs) .=> indices)
-      lookuptableParams = OMBackend.CodeGeneration._indexTable(OMBackend.CodeGeneration.getParametersAsSymbols(integrator.f))
+      lookuptableParams = OMBackend.CodeGeneration.sharedLookupTables(integrator.f)[2]
       _condCache[] = (lookuptableStates, lookuptableParams)
     else
       local cached = _condCache[]
@@ -1526,17 +1529,18 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
     _fires
   end
   #= The names of the `let` below, which the condition, its affect and its initialization share. =#
-  local shared = Symbol[:_condCache, :_affCache, :_changeCache, :_latch, :_changeSeedValues]
+  local shared = Symbol[:_condCache, :_condUnmapped, :_affCache, :_changeCache, :_latch, :_changeSeedValues]
   tickCalls === nothing || append!(shared, (:_tickAt, :_tickTaken))
   quote
     $(ewDecl)
     #= Typed caches: the condition runs after every step. =#
     let _condCache = Ref{Union{Nothing, Tuple{Dict{Symbol, Union{Nothing, Int}}, Dict{Symbol, Int}}}}(nothing),
+        _condUnmapped = Ref{Bool}(false),     # no state mapping, found at the first evaluation (fixed in a run)
         _affCache = Ref{Union{Nothing, Tuple{Dict{Symbol, Int}, Dict{Symbol, Int}}}}(nothing),
-        _changeCache = Ref{Union{Nothing, Dict{Symbol, Any}}}(nothing),
+        _changeCache = Ref{Union{Nothing, Dict{Symbol, Float64}}}(nothing),
         _latch = Ref{Bool}(false),     # the edge latch
         $((tickCalls === nothing ? () : (:(_tickAt = Ref(NaN)), :(_tickTaken = Ref(NaN))))...)
-        _changeSeedValues = Dict{Symbol, Any}($(changeSeedPairs...))
+        _changeSeedValues = Dict{Symbol, Float64}($(changeSeedPairs...))
       $(_tieredCondition(Symbol("condition$(callbacks)"), condBody, shared))
       global $(Symbol("affect$(callbacks)!"))
       $(Symbol("affect$(callbacks)!")) = (integrator, $(MTK_CodeGenerationUtil.PRE_SNAPSHOT) = OMBackend.CodeGeneration.instantPre(integrator)) -> begin
@@ -1547,10 +1551,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
         local lookuptableStates
         local lookuptableParams
         if _affCache[] === nothing
-          local states = OMBackend.CodeGeneration.getStatesAsSymbols(integrator.f)
-          local params = OMBackend.CodeGeneration.getParametersAsSymbols(integrator.f)
-          lookuptableStates = Dict{Symbol, Int}(sym => i for (i, sym) in enumerate(states))
-          lookuptableParams = Dict{Symbol, Int}(sym => i for (i, sym) in enumerate(params))
+          (lookuptableStates, lookuptableParams) = OMBackend.CodeGeneration.sharedLookupTables(integrator.f)
           _affCache[] = (lookuptableStates, lookuptableParams)
         else
           local cached = _affCache[]
@@ -1564,7 +1565,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
         $(_conditionThresholdSchedule(laterThresholds, simCode))
         OMBackend.CodeGeneration._autoDtReset!(integrator)
         add_tstop!(integrator, integrator.t + 1E-12)
-        local _changePreValues = _changeCache[] === nothing ? Dict{Symbol, Any}() : _changeCache[]
+        local _changePreValues = _changeCache[] === nothing ? Dict{Symbol, Float64}() : _changeCache[]
         _changeCache[] = _changePreValues
         $(_changeMemoryUpdates(condCrefs, simCode, :(integrator.u))...)
         #= On the state vector: the body bound the model's variables by name (a variable `x`
@@ -1619,9 +1620,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
   end
 end
 
-#= ==================================================================================== =#
-#= Expressions over the solver's arrays                                                 =#
-#= ==================================================================================== =#
+#= Expressions over the solver's arrays =#
 
 """
     expToJuliaExp(e, simCode; varPrefix = "x", varSuffix = "")

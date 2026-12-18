@@ -88,9 +88,7 @@ function sampledReadsAsPre!(model::IR.Model)::IR.Model
   return model
 end
 
-#= ==================================================================================== =#
-#= When-assigned variables                                                              =#
-#= ==================================================================================== =#
+#= When-assigned variables =#
 
 """
     whenAssignedDiscrete!(model) -> Model
@@ -139,9 +137,7 @@ function whenStatementTargets!(out::Set{Symbol}, st::IR.Statement, variables::IR
   return nothing
 end
 
-#= ==================================================================================== =#
-#= Clusters evaluated at every pass                                                     =#
-#= ==================================================================================== =#
+#= Clusters evaluated at every pass =#
 
 """
     everyPassClusters!(model) -> Model
@@ -198,9 +194,7 @@ function withoutInitialArms(eq::IR.Equation, targets::Set{Symbol})::Union{Nothin
                           eq.attributes)
 end
 
-#= ==================================================================================== =#
-#= Derivative variables only their definitions read                                     =#
-#= ==================================================================================== =#
+#= Derivative variables only their definitions read =#
 
 """
     dropUnreadDerivatives!(model) -> Model
@@ -273,9 +267,7 @@ function withoutDefinitions(eq::IR.Equation, unread::Set{Symbol})::Union{Nothing
   return (c.name in unread || (IR.hasSubscripts(c) && unsubscriptedName(c) in unread)) ? nothing : eq
 end
 
-#= ==================================================================================== =#
-#= Inlining after index reduction                                                      =#
-#= ==================================================================================== =#
+#= Inlining after index reduction =#
 
 """
     inlineAfterIndexReduction!(model) -> Model
@@ -334,22 +326,21 @@ end
 `eq` with its calls of `functions` inlined where their algorithms run into one expression (`IndexReduction.inlineCalls`;
 scalar, array, if- and for-equations, a for-equation's body): MultiBody's `planarRotation(e, phi, w)[1][2, 1]` as
 `e[2] * e[1] + (-(e[2] * e[1])) * cos(phi) - e[3] * sin(phi)`, no call and no array built per element (each element of
-a record result called the function again). Other kinds, and an equation without such a call, as they are (inlining
+a record result called the function again). A function with a derivative annotation inlines too (`differentiated`:
+index reduction took its derivatives before this). Other kinds, and an equation without such a call, as they are (inlining
 also writes a subscripted reference on its parts: `observed.offset[\$i1]` of a record variable's array field, whose
 elements are variables, then read as a variable of its own).
 """
 function inlinedEquation(eq::IR.Equation, functions::Dict{Symbol, IR.ModelicaFunction})::IR.Equation
   IR.anyExp((x::IR.Expression) -> x isa IR.CALL && haskey(functions, x.name), eq) || return eq
   (eq isa IR.SCALAR_EQUATION || eq isa IR.ARRAY_EQUATION || eq isa IR.IF_EQUATION) &&
-    return IndexReduction.inlineEquation(eq, functions; noEvents = true)
+    return IndexReduction.inlineEquation(eq, functions; noEvents = true, differentiated = true)
   eq isa IR.FOR_EQUATION &&
     return IR.FOR_EQUATION(eq.iterator, IR.Equation[inlinedEquation(e, functions) for e in eq.body], eq.source, eq.attributes)
   return eq
 end
 
-#= ==================================================================================== =#
-#= For-equations over elements                                                          =#
-#= ==================================================================================== =#
+#= For-equations over elements =#
 
 """
     rollLeftArrayEquations!(model) -> Model
@@ -511,12 +502,20 @@ end
 withIterator(eq::IR.Equation, values::Dict{Symbol, Int})::IR.Equation =
   IR.mapEquation!((x::IR.Expression) -> IndexReduction.withIterators(x, values), IR.copyEquation(eq))
 
-#= ==================================================================================== =#
-#= The element form                                                                     =#
-#= ==================================================================================== =#
+#= The element form =#
 
 "The most terms the element form writes out (a reduction's, an array argument's elements): the array code's limit."
 const MAX_ELEMENT_TERMS = 1000
+
+"""
+The most terms a reduction is written out with (`sum`, `product`, `min`, `max` of an array or over iterators, a scalar
+product): its terms grow with the model, not faster (ScalableTestSuite's heat exchangers: `QtotA = sum(QA)` of N - 1
+elements, N = 1280 on the scalar route with `MAX_ELEMENT_TERMS`: 16.3 s to translate, 1.15 s on the array route). The
+limit is the fold's depth: the terms are combined from the left (`((a + b) + c) + ...`, the order of the operands), one
+call deeper per term, and the passes that recurse over an expression overflow the stack at about 13000 (`Passes.unroll`
+on the main task; 6000 terms translate in a task).
+"""
+const MAX_REDUCTION_TERMS = 4096
 
 "What the element form looks up: the model's variables and Modelica functions by their names."
 struct ElementContext
@@ -931,7 +930,7 @@ end
 
 """
 sum, product, min or max (`fname`) of the array `arg` written out: its elements (`arg[i, ...]`, `subscriptedForm`),
-row-major, `MAX_ELEMENT_TERMS` at most, combined; sum and product of an empty array 0 and 1. `nothing` for an argument
+row-major, `MAX_REDUCTION_TERMS` at most, combined; sum and product of an empty array 0 and 1. `nothing` for an argument
 of a size not known, too many elements, or min and max of an empty array.
 """
 function reductionForm(fname::Symbol, arg::IR.Expression, cx::ElementContext)::Union{Nothing, IR.Expression}
@@ -943,7 +942,7 @@ function reductionForm(fname::Symbol, arg::IR.Expression, cx::ElementContext)::U
   (shape === nothing || length(shape) != length(ty.dimensions)) && return nothing
   local dims::Vector{Int} = shape
   local n::Int = prod(dims)
-  n <= MAX_ELEMENT_TERMS || return nothing
+  n <= MAX_REDUCTION_TERMS || return nothing
   n == 0 && return fname === :product ? IR.REAL(1.0) : fname === :sum ? IR.REAL(0.0) : nothing
   local terms::Vector{IR.Expression} = IR.Expression[]
   for t in Iterators.product(reverse([1:d for d in dims])...)   #= row-major: the last index fastest =#
@@ -958,7 +957,7 @@ function reductionForm(fname::Symbol, arg::IR.Expression, cx::ElementContext)::U
 end
 
 """
-A scalar product of two vectors of a known size (MultiBody's `tau = -frame_b.t * e`; `MAX_ELEMENT_TERMS` elements at
+A scalar product of two vectors of a known size (MultiBody's `tau = -frame_b.t * e`; `MAX_REDUCTION_TERMS` elements at
 most) written out: the sum of the products of their elements (`subscriptedForm`). Another as it is, its operands in
 their element form.
 """
@@ -966,7 +965,7 @@ function scalarProductForm(e::IR.BINARY, cx::ElementContext)::IR.Expression
   local ty1::IR.ModelicaType = IR.typeOf(e.exp1)
   local ty2::IR.ModelicaType = IR.typeOf(e.exp2)
   (ty1 isa IR.T_ARRAY && ty2 isa IR.T_ARRAY && length(ty1.dimensions) == 1 && ty1.dimensions[1] isa IR.DIM_SIZE &&
-   (ty1.dimensions[1]::IR.DIM_SIZE).size <= MAX_ELEMENT_TERMS) ||
+   (ty1.dimensions[1]::IR.DIM_SIZE).size <= MAX_REDUCTION_TERMS) ||
     return IR.mapChildren((x::IR.Expression) -> elementFormExp(x, cx), e)
   local terms::Vector{IR.Expression} = IR.Expression[]
   for k in 1:(ty1.dimensions[1]::IR.DIM_SIZE).size

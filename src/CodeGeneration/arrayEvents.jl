@@ -70,10 +70,13 @@ function _settle!(du::AbstractVector, a::AbstractVector, u::AbstractVector, p::A
   local flips::BitVector = falses(length(rel0))
   fill!(p.state.whenFired, false)
   local quiet::Bool = false
+  #= the values before each pass, in buffers of this call (refilled per pass) =#
+  local relBefore::Vector{Bool} = similar(p.rel); local dBefore::Vector{Float64} = similar(p.d)
+  local rBefore::Vector{Float64} = similar(p.ureinit); local wBefore::Vector{Bool} = similar(p.wnew)
+  local eBefore::Vector{Float64} = similar(p.evv)
   for pass::Int in 1:50
-    local relBefore::Vector{Bool} = copy(p.rel); local dBefore::Vector{Float64} = copy(p.d)
-    local rBefore::Vector{Float64} = copy(p.ureinit); local wBefore::Vector{Bool} = copy(p.wnew)
-    local eBefore::Vector{Float64} = copy(p.evv)
+    copyto!(relBefore, p.rel); copyto!(dBefore, p.d); copyto!(rBefore, p.ureinit); copyto!(wBefore, p.wnew)
+    copyto!(eBefore, p.evv)
     p.state.deferred = false
     p.state.quiet = quiet; quiet = false
     c.equations!(du, a, u, p, t, NO_CROSSINGS, true, fire)
@@ -630,15 +633,21 @@ leaving the floor it was reinitialized just below) has no sign change the root f
 end of the step. The discrete values are restored too: this evaluation runs the lifted clusters of discrete equations
 (and computes the discrete unknowns) with the relations as they are now; left in place, pre() at the event that follows
 was the value after it (`when sample() then bs := pre(b)` of `b = time >= 0.2` at the tick at 0.2).
+A model with when-equations evaluates what the event callback's condition does (`crossings!` with the rows of
+`_conditionRows` and the when-conditions, `whenCrossings`), not all its equations: MSL
+Spice3BenchmarkFourBitBinaryAdder, 64 relations of its sources on time, 102.6 us to 0.4 us at each of 55355 steps
+(5.7 s of a simulation of 35 s); the same relations and event values as `equations!` and `whens!` give in 741000
+steps of 23 MSL models with when-equations (20532 changes).
 """
 function relationsChanged(u::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegrator)::Bool
   local p::ArrayModelParameters = integrator.p
   local c::ArrayModelCode = p.code
-  local rel0::Vector{Bool} = copy(p.rel); local w0::Vector{Bool} = copy(p.wcond)
-  local e0::Vector{Float64} = copy(p.evv)
-  local d0::Vector{Float64} = copy(p.d)
+  #= the values to restore, in the state's buffers (no copies per step) =#
+  local (rel0::Vector{Bool}, w0::Vector{Bool}, e0::Vector{Float64}, d0::Vector{Float64}) = p.state.afterStep
+  copyto!(resize!(rel0, length(p.rel)), p.rel); copyto!(resize!(w0, length(p.wcond)), p.wcond)
+  copyto!(resize!(e0, length(p.evv)), p.evv); copyto!(resize!(d0, length(p.d)), p.d)
   local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
-  if c.crossingsOnly
+  if c.crossingsOnly || (c.whenCrossings && !p.state.forced)
     c.crossings!(du, p.abuf, u, p, t, NO_CROSSINGS, true)
   else
     c.equations!(du, a, u, p, t, NO_CROSSINGS, true)
@@ -651,16 +660,51 @@ end
 
 "The delay() arguments at the integrator's point as left limits: a step's end, the state before an event."
 function _delayLeft!(integrator::DiffEqBase.DEIntegrator)::Bool
-  integrator.p.code.delayNow!(integrator.u, integrator.p, integrator.t)
-  recordDelayStepEnd!(integrator.p.state.delays, Float64(integrator.t))
+  local p::ArrayModelParameters = integrator.p
+  local s::DelayState = p.state.delays
+  p.code.delayNow!(integrator.u, p, integrator.t)
+  s.evaluations += 1
+  recordDelayStepEnd!(s, Float64(integrator.t))
+  #= where they were taken, for the recorder after the step's events (`_delayJumps!`) =#
+  local u = integrator.u
+  if u isa Vector{Float64}
+    s.at = Float64(integrator.t)
+    copyto!(resize!(s.u, length(u)), u)
+    _jacobianKey!(s.key, p)
+  else
+    s.at = NaN
+  end
   return false
 end
 
-"After the events of a step: an argument that changed at its end jumped (due again its delay time later)."
+"""
+After the events of a step: an argument that changed at its end jumped (due again its delay time later). The present
+values are those the step's end took (`_delayLeft!`) unless an event moved the state or a value events hold since
+(the time, the state by its bits, the values of `_jacobianKey!`: the discrete values and relations, the parameters,
+the pre() values): each taking is all the equations (`delayNow!`), and a step without an event took them twice (MSL
+CompareLosslessLines: 30 % of its solve in them). An event that leaves all of these as they were leaves the
+arguments too.
+"""
 function _delayJumps!(integrator::DiffEqBase.DEIntegrator)::Bool
-  integrator.p.code.delayNow!(integrator.u, integrator.p, integrator.t)
-  recordDelayJumps!(() -> nothing, integrator.p.state.delays, Float64(integrator.t), integrator)
+  local p::ArrayModelParameters = integrator.p
+  local s::DelayState = p.state.delays
+  local u = integrator.u
+  if !(u isa Vector{Float64} && s.at == Float64(integrator.t) && _sameBits(s.u, u) && _sameJacobianKey(s.key, p))
+    p.code.delayNow!(u, p, integrator.t)
+    s.evaluations += 1
+  end
+  recordDelayJumps!(() -> nothing, s, Float64(integrator.t), integrator)
   return false
+end
+
+"Whether `a` and `b` hold the same values by their bits."
+function _sameBits(a::Vector{Float64}, b::Vector{Float64})::Bool
+  length(a) == length(b) || return false
+  local same::Bool = true
+  @inbounds @simd for i in eachindex(a)
+    same &= reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i])
+  end
+  return same
 end
 
 "At a solve's start, after the other callbacks' initializations: each history's first point."
