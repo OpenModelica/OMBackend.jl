@@ -566,6 +566,49 @@ end
     @test isapprox(flow[], exact(3.4e-8); rtol = 1.0e-7)
   end
 
+  #= actualStream as the frontend writes it with the arrays kept, `smooth(0, m * (if m > 0 then hIn else hOwn))`: the
+     branch of the direction the flow's min and max give it (`streamsOfKnownDirection!`), as OpenModelica writes it
+     where it scalarizes. MSL BatchPlant_StandardWater's `topPorts[nTopPorts](m_flow(each min = 0))`: B6.medium.h at
+     3600 s 98302 J/kg, OpenModelica 84607; with the direction 84604 =#
+  @testset "actualStream of a flow whose min or max gives its direction" begin
+    local IR::Module = OMBackend.OMJLIR
+    local P::Module = OMBackend.Passes
+    local real::IR.ModelicaType = IR.T_REAL()
+    local two::IR.ModelicaType = IR.T_ARRAY(real, IR.Dimension[IR.DIM_SIZE(2)])
+    local variable = (cref::IR.ComponentRef, ty::IR.ModelicaType, lo, hi) ->
+      IR.Variable(cref, ty, IR.ALGEBRAIC(), nothing,
+                  IR.VariableAttributes(nothing, nothing, nothing, lo, hi, nothing, nothing, nothing, nothing),
+                  IR.NO_DIRECTION, false, IR.FLOW, IR.NO_SOURCE, :test)
+    local part = (name::Symbol, subscripts::Vector{IR.Subscript}) -> IR.CrefPart(name, subscripts, IR.T_UNKNOWN())
+    #= ports.m_flow, an array of two with `each min = 0`; its element ports[1].m_flow =#
+    local ports::IR.ComponentRef = IR.ComponentRef(IR.CrefPart[part(:ports, IR.Subscript[]), part(:m_flow, IR.Subscript[])])
+    local element::IR.ComponentRef =
+      IR.ComponentRef(IR.CrefPart[part(:ports, IR.Subscript[IR.INDEX(IR.INTEGER(1))]), part(:m_flow, IR.Subscript[])])
+    local (out::IR.ComponentRef, free::IR.ComponentRef, sized::IR.ComponentRef) =
+      (IR.ComponentRef(:out, real), IR.ComponentRef(:free, real), IR.ComponentRef(:sized, real))
+    local set::IR.VariableSet = IR.VariableSet(IR.Variable[
+      variable(ports, two, P.builtinCall(:fill, IR.Expression[IR.REAL(0.0), IR.INTEGER(2)], two), IR.REAL(1.0e5)),
+      variable(out, real, nothing, IR.REAL(0.0)),
+      variable(free, real, IR.UNARY(IR.UMINUS, IR.REAL(1.0e5), real), IR.REAL(1.0e5)),
+      variable(sized, real, IR.REAL(0.0), IR.CREF(IR.ComponentRef(:limit, real), real))])
+    local flow = (c::IR.ComponentRef) -> IR.CREF(c, real)
+    @test P.flowDirection(flow(element), set) == 1
+    @test P.flowDirection(flow(out), set) == -1
+    @test P.flowDirection(flow(free), set) == 0
+    #= a max that is no literal, a variable that is not there: open =#
+    @test P.flowDirection(flow(sized), set) == 0
+    @test P.flowDirection(flow(IR.ComponentRef(:other, real)), set) == 0
+    @test P.attributeBound(IR.ARRAY(IR.Expression[IR.REAL(0.0), IR.REAL(-1.0)], two), min) == -1.0
+    local (hIn::IR.Expression, hOwn::IR.Expression) = (flow(IR.ComponentRef(:hIn, real)), flow(IR.ComponentRef(:hOwn, real)))
+    local direction = (m::IR.Expression) -> IR.IF_EXPRESSION(IR.RELATION(m, IR.GREATER, IR.REAL(0.0), 0), hIn, hOwn, real)
+    local stream = (m::IR.Expression) -> IR.BINARY(m, IR.MUL, direction(m), real)
+    @test P.withKnownFlowDirection(stream(flow(element)), set) == IR.BINARY(flow(element), IR.MUL, hIn, real)
+    @test P.withKnownFlowDirection(stream(flow(out)), set) == IR.BINARY(flow(out), IR.MUL, hOwn, real)
+    @test P.withKnownFlowDirection(direction(flow(element)), set) == hIn
+    local open::IR.Expression = stream(flow(free))
+    @test P.withKnownFlowDirection(open, set) === open
+  end
+
   @testset "Affine in a loop's unknowns (_affineIn)" begin
     local D::Module = OMBackend.SimCode.Domains
     local (x::D.Ref, y::D.Ref, k::D.Ref) = (D.Ref("x", D.IR[], false), D.Ref("y", D.IR[], false), D.Ref("k", D.IR[], false))

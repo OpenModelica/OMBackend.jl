@@ -173,6 +173,86 @@ function withQuietFlowDirection(@nospecialize(e::IR.Expression))::IR.Expression
   return e
 end
 
+"""
+    streamsOfKnownDirection!(model) -> Model
+
+actualStream as the frontend writes it (`streamsWithoutEvents!`) of a flow whose `min` and `max` give its direction
+(`flowDirection`): the branch of that direction, without `smooth`, as OpenModelica writes it where it scalarizes
+(NFConnectEquations.evaluateFlowDirection: `m * inStream(h)` for a flow of `min = 0`). With the arrays kept its
+frontend finds no attribute of an element of an array of connectors (`topPorts[nTopPorts](m_flow(each min = 0))`,
+the variable `topPorts.m_flow` with `min = fill(0.0, n)`) and writes the if-expression. MSL BatchPlant_StandardWater:
+tank B6 loses 1e-5 kg/s through its top port (a closed valve's leak, against the port's `min`); `H_flow_top[1]` was
+-1.05 W with the port's own `h_start`, OpenModelica's -4.23 W with the inflow's enthalpy, and `B6.medium.h` 98302 J/kg
+at 3600 s against 84607.
+"""
+function streamsOfKnownDirection!(model::IR.Model)::IR.Model
+  local variables::IR.VariableSet = model.variables
+  local directed = (@nospecialize(e::IR.Expression)) -> begin
+    (IR.isBuiltinCall(e, :smooth) && length(e.arguments) == 2 && e.arguments[1] isa IR.INTEGER &&
+     e.arguments[1].value == 0) || return e
+    local streamed::IR.Expression = withKnownFlowDirection(e.arguments[2], variables)
+    return streamed === e.arguments[2] ? e : streamed
+  end
+  foreach(eq -> IR.mapEquation!(directed, eq), model.continuous[1].equations)
+  return model
+end
+
+"`if m > 0 then a else b`, alone or as the factor of `m`: `a` or `b` where the flow `m` has that direction (`flowDirection`); else itself."
+function withKnownFlowDirection(@nospecialize(e::IR.Expression), variables::IR.VariableSet)::IR.Expression
+  if e isa IR.IF_EXPRESSION && isFlowDirection(e.condition)
+    local direction::Int = flowDirection(e.condition.exp1::IR.CREF, variables)
+    return direction > 0 ? e.thenExp : direction < 0 ? e.elseExp : e
+  elseif e isa IR.BINARY && e.op === IR.MUL && e.exp2 isa IR.IF_EXPRESSION && isFlowDirection(e.exp2.condition) &&
+         e.exp1 == e.exp2.condition.exp1
+    local chosen::IR.Expression = withKnownFlowDirection(e.exp2, variables)
+    return chosen === e.exp2 ? e : IR.BINARY(e.exp1, e.op, chosen, e.ty)
+  end
+  return e
+end
+
+"""
+    flowDirection(m, variables) -> Int
+
+The direction the attributes of the flow `m` give it: 1 where its `min` is at least 0 (its `max`, if given, not below
+it), -1 where its `max` is at most 0 (its `min`, if given, not above it), 0 where they leave it open, are not given or
+are no literals: OpenModelica's NFConnectEquations.evaluateFlowDirection. Of an element of an array variable the
+array's attribute, the bound all its elements have (`each min = 0`: `fill(0.0, n)`).
+"""
+function flowDirection(m::IR.CREF, variables::IR.VariableSet)::Int
+  local v::Union{Nothing, IR.Variable} = get(variables, m.cref.name, nothing)
+  v === nothing && (v = get(variables, IR.unsubscriptedFlatName(m.cref.parts), nothing))
+  v === nothing && return 0
+  local lo::Union{Nothing, Float64} = attributeBound(v.attributes.min, min)
+  local hi::Union{Nothing, Float64} = attributeBound(v.attributes.max, max)
+  (lo !== nothing && lo >= 0 && (hi === nothing || hi >= lo)) && return 1
+  (hi !== nothing && hi <= 0 && (lo === nothing || lo <= hi)) && return -1
+  return 0
+end
+
+"""
+    attributeBound(a, pick) -> Union{Nothing, Float64}
+
+The literal value of the attribute `a` (a `min` or `max`): `nothing` where it is not given, NaN where it is no
+literal; of an array (`{0, 0}`, `fill(0.0, n)`) the one `pick` (`min`, `max`) takes of its elements.
+"""
+attributeBound(::Nothing, pick::F) where {F <: Function} = nothing
+
+function attributeBound(a::IR.Expression, pick::F)::Float64 where {F <: Function}
+  a isa IR.REAL && return a.value
+  a isa IR.INTEGER && return Float64(a.value)
+  (a isa IR.UNARY && a.op === IR.UMINUS) && return -attributeBound(a.exp, pick === min ? max : min)
+  (IR.isBuiltinCall(a, :fill) && !isempty(a.arguments)) && return attributeBound(a.arguments[1], pick)
+  if a isa IR.ARRAY && !isempty(a.elements)
+    local bound::Float64 = attributeBound(a.elements[1], pick)
+    for k in 2:length(a.elements)
+      local other::Float64 = attributeBound(a.elements[k], pick)
+      bound = (isnan(bound) || isnan(other)) ? NaN : pick(bound, other)
+    end
+    return bound
+  end
+  return NaN
+end
+
 "Whether `c` is `m > 0` or `m >= 0` of a variable `m` (a flow's direction)."
 isFlowDirection(@nospecialize(c::IR.Expression))::Bool =
   c isa IR.RELATION && (c.op === IR.GREATER || c.op === IR.GREATEREQ) && c.exp1 isa IR.CREF &&
