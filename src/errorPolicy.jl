@@ -51,7 +51,11 @@
    IMTKGen's build caught an UndefVarError of a typo and every model silently
    took another simulation path with different results: this is what the
    policy exists for. `fallbackSummary()` lists the fallbacks taken since the
-   last translate. =#
+   last translate.
+
+   What a translate did where nothing fell back (the components rolled, the equations index reduction added, the
+   code generated, a pass's rewrite) is @debug too: a standard run prints none of it (JULIA_DEBUG=OMBackend shows
+   it). =#
 
 using Base.CoreLogging: @logmsg, Debug, Info, Error
 

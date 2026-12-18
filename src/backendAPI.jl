@@ -733,7 +733,7 @@ function reducedArrayModel(lower::Function, name::String)::Union{Nothing, OMJLIR
         @BACKEND_PERFLOG "[backendAPI] reduceIndexArrays! (rolled)" reduction.reduceIndexArrays!(model)
       catch err
         err isa reduction.NotHandled || rethrow()
-        @info "[index reduction] $(name): rolled components not taken ($(sprint(showerror, err))), as declared"
+        @debug "[index reduction] $(name): rolled components not taken ($(sprint(showerror, err))), as declared"
         model = Passes.runPassesKeepingArrays!(lower())
         reduction.reduceIndexArrays!(model; arrays = own)
       end
@@ -1143,7 +1143,7 @@ function generateIMTKTargetCode(simCode::SimCode.SIM_CODE)::Tuple{String, Expr}
      freed by forgetBuild); its simulate throws the build's error (BUILD_ERRORS). =#
   (modelName::String, modelCode::Expr) = IMTKGen.generateIMTKCode(simCode)
   local codeHash = hash(modelCode)
-  @info "[IMTK GEN] generated target code" model=modelName codeHash=codeHash
+  @debug "[IMTK GEN] generated target code" model=modelName codeHash=codeHash
   local cname = canonicalName(modelName)
   local structural::Bool = SimCode.hasStructuralTransitions(simCode) || SimCode.hasSubModels(simCode)
   COMPILED_MODELS_MTK[modelName] = (modelCode, structural || !haskey(IMTKGen.BUILT, cname), codeHash)

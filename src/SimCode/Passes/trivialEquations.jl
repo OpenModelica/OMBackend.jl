@@ -333,7 +333,7 @@ function simplifySemiLinear(simCode::SIM_CODE)::SIM_CODE
     nChains += 1
   end
   nChains == 0 && return simCode
-  @info "[SIMCODE: $(simCode.name): simplifySemiLinear] $(nChains) chain(s) of semiLinear equations rewritten (MLS 3.7.2.5)"
+  @debug "[SIMCODE: $(simCode.name): simplifySemiLinear] $(nChains) chain(s) of semiLinear equations rewritten (MLS 3.7.2.5)"
   return update(simCode; residualEquations = newRes)
 end
 

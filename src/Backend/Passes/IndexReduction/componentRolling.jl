@@ -192,7 +192,7 @@ function rollComponents!(model::IR.Model)::Int
       rollGroup!(model, g) && (rolled += 1)
     catch err
       err isa NotHandled || rethrow()
-      @info "[index reduction] components $(join(String.(g.members), ", ")) not rolled: $(err.reason)"
+      @debug "[index reduction] components $(join(String.(g.members), ", ")) not rolled: $(err.reason)"
     end
   end
   return rolled
@@ -287,7 +287,7 @@ function rollGroup!(model::IR.Model, g::ComponentGroup)::Bool
     name in seen || (push!(seen, name); push!(unknowns, name))
   end
   empty!(partition.unknowns); append!(partition.unknowns, unknowns)
-  @info "[index reduction] components $(join(String.(g.members), ", ")) rolled: $(length(newVariables)) arrays, $(rolledCount) for-equations"
+  @debug "[index reduction] components $(join(String.(g.members), ", ")) rolled: $(length(newVariables)) arrays, $(rolledCount) for-equations"
   return true
 end
 

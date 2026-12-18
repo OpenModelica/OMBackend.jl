@@ -1577,6 +1577,6 @@ function commitPlan!(model::IR.Model, view::Scalarized, p::Plan, c::ArrayCommit)
   local stateText = isempty(states) ? "" : ", states $(join(first(states, 8), ", "))"
   local setText = c.sets == 0 ? "" : ", $(c.sets) dynamic state set$(c.sets == 1 ? "" : "s")"
   local solvedText = isempty(solved) ? "" : "; $(length(solved)) derivatives solved for"
-  @info "[index reduction] $(model.name): $(reduced ? "" : "of index 1, ")in array form, $(length(c.equations)) equations added$(stateText)$(setText)$(solvedText)"
+  @debug "[index reduction] $(model.name): $(reduced ? "" : "of index 1, ")in array form, $(length(c.equations)) equations added$(stateText)$(setText)$(solvedText)"
   return reduced
 end
