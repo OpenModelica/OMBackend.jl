@@ -50,20 +50,24 @@
    - "all" (the default): everything.
    - "platform": everything but the array path's models (arrayPathTests.jl, arrayPathRoutesTests.jl: two thirds of
      the suite's time), generated Julia code that runs the same on every platform. CI: macOS and Windows.
-   - "scalarized": the first part of "platform" (sections 0 to 20c) and the array path's models on the scalarizing
-     route (arrayPathRoutesTests.jl).
+   - "first": the first part of "platform" (sections 0 to 20c).
+   - "scalarized": the array path's models on the scalarizing route (arrayPathRoutesTests.jl).
    - "kept": the second part of "platform" (sections 20d to 21) and the array path's models on the arrays-kept route
      (arrayPathTests.jl, arrayPathRoutesTests.jl).
-   "scalarized" and "kept" together are "all": CI's two Linux shards. The platform tests are split between them by
-   CI time: "scalarized" took 32 min of tests, "kept" 14 min (OpenModelica/OMBackend.jl run 49012630186);
-   sections 20d to 21 were 7.4 of the 32. =#
+   "first", "scalarized" and "kept" together are "all": CI's three Linux shards. "first" and "scalarized" were one
+   shard, whose process was terminated on the Linux runner after 25 min (OpenModelica/OMBackend.jl run 50309548008:
+   sections 0 to 20c took 14 min, the array path's models were at their 74th after 10 more; the nightly runs of
+   2026-12-13, -17 and -18 ended the same way). "kept" took 25 min of tests in that run. =#
 const TEST_GROUP = get(ENV, "OMBACKEND_TEST_GROUP", "all")
-TEST_GROUP in ("all", "platform", "scalarized", "kept") || error("Unknown OMBACKEND_TEST_GROUP: $(TEST_GROUP)")
+TEST_GROUP in ("all", "platform", "first", "scalarized", "kept") || error("Unknown OMBACKEND_TEST_GROUP: $(TEST_GROUP)")
 
 "The first part of the platform tests runs: sections 0 to 20c."
-const PLATFORM_FIRST = TEST_GROUP in ("all", "platform", "scalarized")
+const PLATFORM_FIRST = TEST_GROUP in ("all", "platform", "first")
 "The second part of the platform tests runs: sections 20d to 21."
 const PLATFORM_SECOND = TEST_GROUP in ("all", "platform", "kept")
+
+"The array path's models run (section 19)."
+const ARRAY_MODELS = TEST_GROUP in ("all", "scalarized", "kept")
 
 "The routes arrayPathRoutesTests.jl builds its models on: `true` the scalarizing route, `false` the arrays-kept one."
 const ROUTES = TEST_GROUP == "scalarized" ? [true] : TEST_GROUP == "kept" ? [false] : [true, false]
@@ -414,7 +418,7 @@ import .ExampleModels
   end
 
   #= ── 19. Array-preserving code generation (no-scalarize models) ─ =#
-  if TEST_GROUP != "platform"
+  if ARRAY_MODELS
     include("arrayPathHelpers.jl")
     TEST_GROUP in ("all", "kept") && include("arrayPathTests.jl")
     include("arrayPathRoutesTests.jl")

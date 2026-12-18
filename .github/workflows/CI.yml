@@ -61,11 +61,17 @@ jobs:
       CI_MANIFEST: ombackend-ci-Manifest.toml
     strategy:
       fail-fast: false
-      # group: OMBACKEND_TEST_GROUP (test/runtests.jl). Linux runs the whole suite in two shards, one per route of the
-      # array path's models: "scalarized" and "kept", each with one part of the platform tests (split by CI time).
-      # macOS and Windows run "platform".
+      # group: OMBACKEND_TEST_GROUP (test/runtests.jl). Linux runs the whole suite in three shards: "first" (the first
+      # part of the platform tests), "scalarized" (the array path's models on the scalarizing route) and "kept" (the
+      # second part of the platform tests and the array path's models with their arrays kept). "first" and
+      # "scalarized" were one shard: its process was terminated after 25 min of tests (run 50309548008 and the
+      # nightly runs of 2026-12-13, -17 and -18). macOS and Windows run "platform".
       matrix:
         include:
+          - os: ubuntu-latest
+            arch: x64
+            version: '1.13'
+            group: first
           - os: ubuntu-latest
             arch: x64
             version: '1.13'
@@ -234,7 +240,7 @@ jobs:
         with:
           project: OMBackend.jl
           # Coverage on Linux only: the whole suite runs there (the job
-          # `coverage` merges the two shards' lcov files). Coverage of a
+          # `coverage` merges the shards' lcov files). Coverage of a
           # path (`@OMBackend.jl`) still loads the dependencies' package images
           # from the cache (the cache report shows them on Linux).
           coverage: ${{ runner.os == 'Linux' }}
