@@ -969,6 +969,31 @@ _discreteState(p::ArrayModelParameters)::Tuple{Vector{Float64}, Vector{Float64},
   (copy(p.d), copy(p.dpre), copy(p.rel), copy(p.evv))
 
 """
+    _keepDiscreteState!(s, p) -> typeof(s)
+
+The discrete state of `p` (`_discreteState`) into the vectors of `s` where they have its lengths, `s` returned; a new
+one otherwise (before the first step). The asserts' check takes it after every accepted step (`_assertStep`): four new
+vectors a step were 98.8 kB of MSL Rectifier12pulseFFT's 111.7 kB a step, 10.8 kB of EngineV6's 14.4 kB.
+"""
+function _keepDiscreteState!(s::Tuple{Vector{Float64}, Vector{Float64}, Vector{Bool}, Vector{Float64}},
+                             p::ArrayModelParameters)::Tuple{Vector{Float64}, Vector{Float64}, Vector{Bool}, Vector{Float64}}
+  (length(s[1]) == length(p.d) && length(s[2]) == length(p.dpre) && length(s[3]) == length(p.rel) &&
+   length(s[4]) == length(p.evv)) || return _discreteState(p)
+  copyto!(s[1], p.d); copyto!(s[2], p.dpre); copyto!(s[3], p.rel); copyto!(s[4], p.evv)
+  return s
+end
+
+"""
+    _assertDerivatives(u, p) -> AbstractVector
+
+The buffer the asserts' check evaluates the state derivatives into at the state `u` (`checkAsserts`,
+`assertCrossings!`): the event code's on Float64 states (`ArrayModelParameters.edu`, `_eventBuffers`: the check runs
+between the event code's functions, none of them holds values in it then), a new one of u's number type otherwise.
+"""
+_assertDerivatives(::Vector{Float64}, p::ArrayModelParameters)::Vector{Float64} = p.edu
+_assertDerivatives(u::AbstractVector, ::ArrayModelParameters)::AbstractVector = similar(u)
+
+"""
     _holdDiscretes!(s, p)
 
 What the residuals of the loop of `s` read besides its unknowns, the states, time and the parameters, kept in
@@ -4601,7 +4626,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= The asserts at (u, t) during a solve: the rows they need first (assertRows!, on p.abuf with its time-invariant
        values; the algorithms' asserts checked there). =#
     function checkAsserts(u, p, t)
-      local du = similar(u); local a = p.abuf
+      local du = $(_assertDerivatives)(u, p); local a = p.abuf
       p.checking[1] = true
       try
         assertRows!(du, a, u, p, t)
@@ -4620,7 +4645,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
            ends: a violation that starts and ends within a step is found where it starts. =#
         function assertCrossings!(out, u, t, integrator)
           local p = integrator.p
-          local du = similar(u); local a = p.abuf
+          local du = $(_assertDerivatives)(u, p); local a = p.abuf
           assertRows!(du, a, u, p, t)
           $(paramLocals...)
           @inbounds begin

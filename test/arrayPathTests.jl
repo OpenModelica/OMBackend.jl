@@ -458,6 +458,22 @@ end
     @test err isa OMBackend.CodeGeneration.ModelicaAssertionError
     @test err.time ≈ 0.5 atol = 1e-6
     @test startswith(err.message, "x reached 0.5")
+    #= the check after each step keeps its buffers: the step start's discrete state into the same vectors
+       (`_keepDiscreteState!`; a new one where the lengths differ), the state derivatives into the event code's
+       (`_assertDerivatives`) =#
+    local before = OMBackend.simulate(name; tspan = (0.0, 0.4))
+    @test before.retcode == ReturnCode.Success
+    local AP = OMBackend.CodeGeneration.ArrayPreserveDE
+    local p = before.prob.p
+    local kept = p.state.stepStart
+    @test length(kept[1]) == length(p.d) && length(kept[3]) == length(p.rel)
+    fill!(kept[1], -1.0); fill!(kept[2], -1.0)
+    local again = AP._keepDiscreteState!(kept, p)
+    @test again === kept && all(again[i] === kept[i] for i in 1:4) && again == AP._discreteState(p)
+    local other = AP._keepDiscreteState!((Float64[], Float64[], Bool[], Float64[1.0]), p)
+    @test other == AP._discreteState(p) && other[1] !== kept[1]
+    @test AP._assertDerivatives(before.u[end], p) === p.edu
+    @test AP._assertDerivatives(Float32.(before.u[end]), p) isa Vector{Float32}
   end
 
   #= blockSolve! from a guess at the solution: a fresh Jacobian (its evaluations at perturbed points), its first step
