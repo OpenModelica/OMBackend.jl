@@ -476,6 +476,39 @@ end
     @test AP._assertDerivatives(Float32.(before.u[end]), p) isa Vector{Float32}
   end
 
+  @testset "A function's assert in an equation the states do not need" begin
+    #= z = positiveTwice(-1.0) + x: the function's assert fails at every call. z is no state's input; the check after
+       each step evaluates it when the model's functions raise errors (`_containsErrorCall`), which missed the
+       assert's call by a GlobalRef (OM.jl test/assertTests.jl ConstantCall: the simulation succeeded) =#
+    local name = _translateProgram(Modelica"""
+      package FunctionAssert
+        function positiveTwice
+          input Real u;
+          output Real y;
+        algorithm
+          assert(u > 0, "u must be positive");
+          y := 2 * u;
+        end positiveTwice;
+        model ConstantCall
+          Real x(start = 0, fixed = true);
+          Real z = positiveTwice(-1.0) + x;
+        equation
+          der(x) = 1;
+        end ConstantCall;
+      end FunctionAssert;""", "FunctionAssert.ConstantCall"; scalarized = false)
+    @test _arrayPathTaken(name)
+    local err = try
+      OMBackend.simulate(name; tspan = (0.0, 1.0)); nothing
+    catch e
+      e
+    end
+    @test err isa ErrorException && occursin("u must be positive", err.msg)
+    local AP = OMBackend.CodeGeneration.ArrayPreserveDE
+    @test AP._containsErrorCall(Expr(:call, GlobalRef(Base, :error), "m"))
+    @test AP._containsErrorCall(:(if !c; Base.error("m"); end)) && AP._containsErrorCall(:(error("m")))
+    @test !AP._containsErrorCall(Expr(:call, GlobalRef(OMBackend.CodeGeneration, :modelicaAssertWarning), "m"))
+  end
+
   #= blockSolve! from a guess at the solution: a fresh Jacobian (its evaluations at perturbed points), its first step
      at round-off; the equations' a was left at the last color's perturbed point (1.5e-8 relative) =#
   @testset "A latch on pre(), a when-assigned Real, initial assignments" begin
