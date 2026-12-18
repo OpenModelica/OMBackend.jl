@@ -141,13 +141,16 @@ array variable it names. The dimensions a part does not subscript before a part 
 (`generator.T_s_b[1]` of a component array `generator[4]` with `T_s_b[5]` is `[:, 1]`, MLS 10.5: ScalableTestSuite
 PowerSystemStepLoad's component equations; before, `[1]` took `generator[1]`). Not where a part has more subscripts
 than its type has dimensions (`c.p.T[2]`, the passes' field of a record array subscripted at its end; a group member's
-index) or is a slice or a group: all in order then.
+index) or is a slice or a group: all in order then. Nor in a derivative's reference, which the passes write with its
+subscripts at the last part, the leading ones (`\$DER.c.x[\$i]` is der(c[\$i].x), `distributedCref`: `c[2]` with
+`x[3]`, a for-equation over the components as OMCompiler writes it; read as `[:, \$i]`, its element 3 of component 1
+was `\$DER.c.x[3, 1]`, outside the dimensions [2, 3], and the array route declined the model).
 """
 function allSubscripts(cref::IR.ComponentRef)::Vector{IR.Subscript}
   local parts::Vector{IR.CrefPart} = cref.parts
   length(parts) == 1 && return IR.partSubscripts(parts[1])
   local out::Vector{IR.Subscript} = IR.Subscript[s for p in parts for s in IR.partSubscripts(p)]
-  _wholeBeforeSubscripted(parts) || return out
+  (!IR.isDerivativeCref(cref) && _wholeBeforeSubscripted(parts)) || return out
   empty!(out)
   local pending::Int = 0
   for p::IR.CrefPart in parts

@@ -25,6 +25,15 @@ import OMBackend
   local element = IR.ComponentRef(IR.CrefPart[IR.CrefPart(:generator, IR.Subscript[index(2)], realArray(4)),
                                               IR.CrefPart(:T_s_b, IR.Subscript[index(1)], realArray(5))])
   @test P.allSubscripts(element) == IR.Subscript[index(2), index(1)]
+  #= a derivative's reference has its subscripts at the last part, the leading ones: $DER.c.x[$i] is der(c[$i].x)
+     (c[2], x[3]), in order, not [:, $i] (OMCompiler's `for $i in 1:2 loop der(c[$i].x) = ...`: the element 3 of
+     component 1 was $DER.c.x[3, 1], outside [2, 3]) =#
+  local derivative = IR.derivativeCref(IR.ComponentRef(IR.CrefPart[IR.CrefPart(:c, IR.Subscript[], realArray(2)),
+                                                                   IR.CrefPart(:x, IR.Subscript[iterator("\$i")], realArray(3))]))
+  @test P.allSubscripts(derivative) == IR.Subscript[iterator("\$i")]
+  #= the same reference without the derivative: the field's own subscript, each component whole =#
+  local plain = P.allSubscripts(IR.ComponentRef(derivative.parts[2:end]))
+  @test length(plain) == 2 && plain[1] isa IR.WHOLE && plain[2] == iterator("\$i")
   #= generator.T_s_b[{2, 3, 4, 5}][$i1, $i2] at $i1 = 3, $i2 = 2: generator[3].T_s_b[3] =#
   local slice = IR.SLICE(IR.ARRAY(IR.Expression[IR.INTEGER(k) for k in 2:5],
                                   IR.T_ARRAY(IR.T_INTEGER(), IR.Dimension[IR.DIM_SIZE(4)])))
