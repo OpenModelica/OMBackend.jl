@@ -3522,14 +3522,18 @@ function _parameterRules(g::Gen)
 end
 
 """
-Whether generated code raises an error (a function's assert: Base.error).
+Whether generated code raises an error (a function's assert: Base.error). `generateStatement(::SC.ASSERT)` calls it by
+a GlobalRef; a name and `Base.error` are the forms of other code.
 """
 function _containsErrorCall(@nospecialize(x))::Bool
   x isa AbstractVector && return any(_containsErrorCall, x)
   x isa Expr || return false
-  x.head == :call && (x.args[1] == :error || x.args[1] == :(Base.error)) && return true
+  x.head == :call && _isErrorFunction(x.args[1]) && return true
   return any(_containsErrorCall, x.args)
 end
+
+"Whether `f`, a call's function, is Base.error: by its name, `Base.error` or a GlobalRef."
+_isErrorFunction(@nospecialize(f))::Bool = f === :error || f == :(Base.error) || f === GlobalRef(Base, :error)
 
 """
 The model's Modelica functions as Julia functions of the module (the MTK path's code
