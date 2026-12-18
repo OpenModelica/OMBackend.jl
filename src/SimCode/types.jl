@@ -824,10 +824,13 @@ end
 abstract type ModelicaFunction end
 
 """
-    MODELICA_FUNCTION(name, inputs, outputs, locals, statements, derivative[, inverses])
+    MODELICA_FUNCTION(name, inputs, outputs, locals, statements, derivative[, inverses[, constantLocals]])
 
 A Modelica function: its variables (a record input or output as its fields'), its algorithm,
-its derivative annotation (`nothing` for none), its inverse annotations (none by default).
+its derivative annotation (`nothing` for none), its inverse annotations (none by default), and
+the names of its protected variables whose defaults read constants only (none by default; a
+variant `withConstantArguments` makes for a call's constant arguments): the generated function
+computes those once, when its module is evaluated, not at each call.
 """
 struct MODELICA_FUNCTION <: ModelicaFunction
   name::String
@@ -837,12 +840,18 @@ struct MODELICA_FUNCTION <: ModelicaFunction
   statements::Vector{Statement}
   derivative::Union{Nothing, FunctionDerivative}
   inverses::Vector{FunctionInverse}
+  constantLocals::Vector{String}
 end
 
 MODELICA_FUNCTION(name::String, inputs::Vector{FunctionVariable}, outputs::Vector{FunctionVariable},
                   locals::Vector{FunctionVariable}, statements::Vector{Statement},
+                  derivative::Union{Nothing, FunctionDerivative}, inverses::Vector{FunctionInverse}) =
+  MODELICA_FUNCTION(name, inputs, outputs, locals, statements, derivative, inverses, String[])
+
+MODELICA_FUNCTION(name::String, inputs::Vector{FunctionVariable}, outputs::Vector{FunctionVariable},
+                  locals::Vector{FunctionVariable}, statements::Vector{Statement},
                   derivative::Union{Nothing, FunctionDerivative}) =
-  MODELICA_FUNCTION(name, inputs, outputs, locals, statements, derivative, FunctionInverse[])
+  MODELICA_FUNCTION(name, inputs, outputs, locals, statements, derivative, FunctionInverse[], String[])
 
 """
     ExternalCall(name, language, arguments, output, annotation)

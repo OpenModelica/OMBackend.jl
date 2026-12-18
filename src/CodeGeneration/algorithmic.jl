@@ -551,8 +551,12 @@ function _functionCode(func::SC.ModelicaFunction, compiled::Bool)::FunctionCode
      symbolic arguments, an array function gives an array literal node that the index
      reduction cannot differentiate; a scalar wrapper a term it can. =#
   local outputDims::Tuple{Vararg{Int}} = isArrayFunc ? computeArrayOutputDims(func) : ()
-  local lambda::Expr = _lambda(inputs, _functionBody(func))
-  local compilable::Union{Expr, Nothing} = compiled && _isCompilable(func) ? CodeGeneration._compilableFunction(lambda) : nothing
+  local plain::Expr = _lambda(inputs, _functionBody(func))
+  local constants::Vector{SC.FunctionVariable} = _constantLocals(func)
+  #= a function with constant locals is a closure over their values: not one CodeGeneration compiles =#
+  local lambda::Expr = isempty(constants) ? plain : _overConstants(constants, plain)
+  local compilable::Union{Expr, Nothing} =
+    compiled && isempty(constants) && _isCompilable(func) ? CodeGeneration._compilableFunction(lambda) : nothing
   return FunctionCode(func, inputs, isArrayFunc, outputDims, lambda, compilable)
 end
 
@@ -560,6 +564,36 @@ end
 function _lambda(inputs::Vector{Symbol}, body::Expr)::Expr
   local args::Any = length(inputs) == 1 ? only(inputs) : Expr(:tuple, inputs...)
   return Expr(:->, args, body)
+end
+
+"The name the values of a function's constant locals have in its code (`_overConstants`): a tuple, in their order."
+const CONSTANT_LOCALS = :_CONSTANT_LOCALS
+
+"""
+The protected variables of `func` its code computes once (`SC.MODELICA_FUNCTION.constantLocals`, a variant's for a
+call's constant arguments: `SC.withConstantArguments`), in that order; none of another function.
+"""
+function _constantLocals(func::SC.MODELICA_FUNCTION)::Vector{SC.FunctionVariable}
+  isempty(func.constantLocals) && return SC.FunctionVariable[]
+  local byName = Dict{String, SC.FunctionVariable}(v.name => v for v in func.locals)
+  return SC.FunctionVariable[byName[name] for name in func.constantLocals]
+end
+_constantLocals(::SC.ModelicaFunction)::Vector{SC.FunctionVariable} = SC.FunctionVariable[]
+
+"""
+    _overConstants(constants, lambda) -> Expr
+
+The function `lambda` as a closure over the values of its constant locals `constants`: `let _CONSTANT_LOCALS = (their
+declarations, from their defaults, and the tuple of them); lambda end`. The values are computed once, where the
+function is defined (the model module's evaluation); the body takes each from the tuple (`_functionBody`). MSL's
+quadraticFlow with its nominal points constant: the curve's coefficients (a 3 x 3 system by LAPACK) at each call,
+216 ns and 35 allocations, to once.
+"""
+function _overConstants(constants::Vector{SC.FunctionVariable}, lambda::Expr)::Expr
+  local values::Expr = Expr(:block, _declarations(SC.FunctionVariable[], constants)...,
+                            Expr(:return, Expr(:tuple, Any[_varSymbol(v) for v in constants]...)))
+  local once::Expr = Expr(:call, Expr(:->, Expr(:tuple), _directCalls!(values)))
+  return Expr(:let, Expr(:(=), CONSTANT_LOCALS, once), Expr(:block, lambda))
 end
 
 """
@@ -571,10 +605,16 @@ function _functionBody(func::SC.MODELICA_FUNCTION)::Expr
   local inputConversions = vcat(generateArrayConversions(func.inputs), generateIntegerInputConversions(func.inputs))
   local returnExpr = length(outputs) > 1 ? Expr(:tuple, outputs...) : length(outputs) == 1 ? outputs[1] : nothing
   _CURRENT_RETURN_EXPR[] = returnExpr
-  local statements::Expr = Expr(:block, inputConversions..., _declarations(func.outputs, func.locals)...,
+  #= the constant locals from their values (`_overConstants`): arrays shared between the calls, which the algorithm
+     does not assign (`SC.constantLocalsOf`) =#
+  local constants::Vector{SC.FunctionVariable} = _constantLocals(func)
+  local taken::Vector{Expr} = Expr[:(local $(_varSymbol(v)) = $(CONSTANT_LOCALS)[$k]) for (k, v) in enumerate(constants)]
+  local locals::Vector{SC.FunctionVariable} = isempty(constants) ? func.locals :
+    SC.FunctionVariable[v for v in func.locals if !(v.name in func.constantLocals)]
+  local statements::Expr = Expr(:block, inputConversions..., taken..., _declarations(func.outputs, locals)...,
                                 generateStatements(func.statements)...,
                                 :(return $(returnExpr)))
-  return _scalarizeLiteralIndexedLocals!(_directCalls!(statements), func.locals)
+  return _scalarizeLiteralIndexedLocals!(_directCalls!(statements), locals)
 end
 
 "The body of an external function: a FORTRAN 77 one's (`_fortranExternalBody`) or a C one's (`_externalCBody`)."

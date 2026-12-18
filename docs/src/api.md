@@ -45,6 +45,7 @@ builds on these (parametric models, surrogates, neural blocks trained in the com
 
 ```@docs
 OMBackend.withTunableParameters
+OMBackend.withFixedParameters
 OMBackend.isTunable
 OMBackend.pristineParameters
 OMBackend.buildId

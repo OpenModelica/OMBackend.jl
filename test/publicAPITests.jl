@@ -11,7 +11,7 @@ const PUBLIC_API_NAMES = Symbol[
   :simulate, :resimulate, :getMTKProblem, :defaultSolver, :daeFallbackSolver, :variableValues,
   :eventCallbacks, :isEventCallback, :isStepControl, :ModelicaAssertionError, :plot,
   #= tunable parameters (OMSurrogates) =#
-  :withTunableParameters, :isTunable, :pristineParameters, :buildId,
+  :withTunableParameters, :withFixedParameters, :isTunable, :pristineParameters, :buildId,
   #= inspect and export models =#
   :availableModels, :exportModel, :ExportFormat, :JuliaSource, :Executable,
   #= caches =#

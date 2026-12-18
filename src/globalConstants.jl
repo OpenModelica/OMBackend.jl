@@ -43,6 +43,12 @@
    parameter bound to a tunable one is not constant either) and the code
    generator. =#
 const TUNABLE_PARAMETERS = Base.ScopedValues.ScopedValue(Set{String}())
+
+#= Whether a model is translated to be simulated with the parameters it has: not again with other values
+   (withFixedParameters). Then a parameter is a constant where the translation gains from one: a function's part
+   that reads its constant arguments only is computed once (SimCode.specializeConstantArguments). False by default:
+   a parameter of the array code can be set at each run. =#
+const FIXED_PARAMETERS = Base.ScopedValues.ScopedValue(false)
 """
 An array parameter is tunable as a whole: its scalarized elements match
 the array's name, the trailing subscripts removed one at a time

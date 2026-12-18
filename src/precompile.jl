@@ -397,6 +397,7 @@ blocks of one level in lockstep;
 `newtonInitialSolve`, with the model's residual function `@nospecialize`: compiled once, for `Function`) and the
 relation search of an event iteration (on the parameters of every translate's model, `ErasedArrayModelCode`). Without
 them, a process's first model with an initial system compiled them (PID_Controller 0.14 s, 2026-11-18).
+Also the functions that make a function's variant for a call's constant arguments (SimCode constantArguments).
 """
 function _precompileWarmupArrayHelpers()::Nothing
   local AG::Module = CodeGeneration.ArrayPreserveDE
@@ -409,6 +410,15 @@ function _precompileWarmupArrayHelpers()::Nothing
   local V::DataType = Vector{Float64}
   precompile(AG._searchRelations!, (V, V, V, P, Float64, Bool, Vector{Bool}, V, BitVector, Vector{Int},
                                     BitVector))
+  #= the variants of functions for their calls' constant arguments (SimCode constantArguments): the pass runs for
+     every model with its arrays kept, but no model of the workload has such a call =#
+  local S::Module = SimCode
+  precompile(S.variantOfCall, (S.CALL, S.ConstantArguments))
+  precompile(S.constantLocalsOf, (S.MODELICA_FUNCTION, Set{String}))
+  precompile(S.withConstantArguments, (S.MODELICA_FUNCTION, String, Vector{Union{Nothing, S.Exp}}, Vector{String}))
+  precompile(S.constantArgument, (S.Exp, S.OrderedDict{String, Tuple{Int, S.SIMVAR}}, Bool))
+  precompile(S.writeConstant, (IOBuffer, S.Exp))
+  precompile(CodeGeneration.AlgorithmicCodeGeneration._overConstants, (Vector{S.FunctionVariable}, Expr))
   return nothing
 end
 

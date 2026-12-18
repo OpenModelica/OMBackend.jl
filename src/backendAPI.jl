@@ -904,6 +904,8 @@ function _arrayModuleCodeOf(reduced::OMJLIR.Model, moduleName::String, owner::St
   local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working; shared, forms)
   Passes.arrayCodeForm!(solved)
   local sc::SimCode.SIM_CODE = @BACKEND_PERFLOG "[backendAPI] array simulation code" SimCode.lowerArraySystem(solved; shared)
+  #= the functions' parts that read their calls' constant arguments only: computed once =#
+  sc = SimCode.specializeConstantArguments(sc; parametersConstant = FIXED_PARAMETERS[])
   #= the observed filter's parameters (a validation's reference signals) held by the array code (`domainSystem`) =#
   observedFilter === nothing || (sc = SimCode.update(sc; observedFilter = _observedFilterStrings(observedFilter)))
   return @BACKEND_PERFLOG "[backendAPI] array code (after index reduction)" CodeGeneration.ArrayPreserveDE.generateArrayPreserveDECode(sc, moduleName; owner)
@@ -1378,6 +1380,24 @@ function withTunableParameters(f::Function, names)
   local canon = Set{String}(canonicalName(_elementSubscripts(String(n))) for n in names)
   return Base.ScopedValues.with(f, TUNABLE_PARAMETERS => canon)
 end
+
+"""
+    withFixedParameters(f)
+
+Run `f()` (a `translate`) for a model that is simulated with the parameters it has, not again with other values: a
+test of a library's models, each translated and simulated once. The translation then takes a parameter as a constant
+where it gains from one: the part of a function that reads only constant arguments of a call is computed once, when
+the model's module is evaluated, also where an argument is a parameter. `parameters` of [`simulate`](@ref) for such
+a parameter has no effect on what was computed from it. Off by default: without it only literals and constants are
+taken so.
+
+```julia
+OMBackend.withFixedParameters() do
+  OM.translate("PumpingSystem", "Modelica.Fluid.Examples")
+end
+```
+"""
+withFixedParameters(f::Function) = Base.ScopedValues.with(f, FIXED_PARAMETERS => true)
 
 """
     isTunable(modelName, names) -> Bool

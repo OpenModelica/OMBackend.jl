@@ -418,6 +418,8 @@ import .ExampleModels
     include("arrayPathHelpers.jl")
     TEST_GROUP in ("all", "kept") && include("arrayPathTests.jl")
     include("arrayPathRoutesTests.jl")
+    #= a function's part that reads its calls' constant arguments only, computed once =#
+    include("constantArgumentsTests.jl")
   end
 
   if PLATFORM_FIRST
