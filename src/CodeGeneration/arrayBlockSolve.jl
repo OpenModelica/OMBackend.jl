@@ -98,8 +98,8 @@ end
 The solver of one large algebraic loop of an array model (`blockSolve!`): the columns of each color of its residuals'
 sparsity in its iteration variables, the Jacobian on that sparsity and its factorization, kept between calls (dense
 up to `DENSE_BLOCK_SIZE` variables: the factors in place with their pivots; else sparse), the last solution (the next
-call's guess; the start values until a solve succeeded), the largest of its residuals (`rsolved`; -1 before the
-first) and counters (residual evaluations, Jacobians, failed solves).
+call's guess; the start values until a solve succeeded), the size of each of its residuals there (`rsolved`; -1
+before the first) and counters (residual evaluations, Jacobians, failed solves).
 `rankDeficient`: the dense Jacobian was singular and `factors` holds its pseudo-inverse (`_blockJacobian!`).
 `linear`: the residuals are affine in the iteration variables (`_affineIn` of the explicit solutions and residuals).
 `held`: of a linear loop, the discrete state at its last Jacobian (`_holdDiscretes!`), which its kept factors are for.
@@ -134,7 +134,7 @@ mutable struct BlockSolver
   const floor::Vector{Float64}
   floorLife::Int
   solved::Bool
-  rsolved::Float64
+  const rsolved::Vector{Float64}
   residuals::Int
   jacobians::Int
   failures::Int
@@ -150,7 +150,7 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
                                      nothing, s.dense && s.factored, s.rankDeficient, copy(s.y), copy(s.x), copy(s.r),
                                      copy(s.rp), copy(s.xp),
                                      copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), copy(s.start), copy(s.floor), s.floorLife,
-                                     s.solved, s.rsolved,
+                                     s.solved, copy(s.rsolved),
                                      s.residuals, s.jacobians,
                                      s.failures)
   dict[s] = c
@@ -166,7 +166,7 @@ function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vec
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),
-                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, -1.0, 0, 0, 0)
+                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, fill(-1.0, n), 0, 0, 0)
 end
 
 "A solve without parameters (the solver's own tests): its residuals read no discrete state (`_holdDiscretes!`)."
@@ -292,7 +292,7 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
   if ok
     s.y .= s.x
     s.solved = true
-    s.rsolved = maximum(abs, s.r; init = 0.0)
+    s.rsolved .= abs.(s.r)
     #= a linear loop's measured round-off steps: for `FLOOR_LIFE` solves that iterated =#
     if s.floorLife > 0 && s.residuals > before + 1
       s.floorLife -= 1
@@ -434,9 +434,9 @@ calls with ten), else a Jacobian at the current iterate. Within 1e-10 of their v
 absolute near zero) the steps go on while they contract at least twofold, to round-off (1e-15): a solve's last digits
 then do not depend on its guess (a relation on a loop's unknown flipped back and forth between the passes of an event
 iteration and the checks after the steps, its hysteresis 1e-12 at a tolerance of 1e-8, below the loop's 1e-10). The
-guess is kept when its first step is at round-off already, or within 1e-8 with its residuals no larger than at the
-solution last accepted (`rsolved`: a solve from its own solution returns it); the steps of a Jacobian of this call that stop
-contracting end within 1e-5 (EngineV6's forces of 1e9 cancel to zero only that far).
+guess is kept when its first step is at round-off already, or within 1e-8 with each of its residuals no larger than
+at the solution last accepted (`rsolved`, `_withinSolved`: a solve from its own solution returns it); the steps of a
+Jacobian of this call that stop contracting end within 1e-5 (EngineV6's forces of 1e9 cancel to zero only that far).
 A linear loop (`s.linear`): its Jacobian by differences over the unknowns' size (`:coarse`) is its matrix, so one for
 the call, also where kept factors do not converge (not one per step: MSL Spice3BenchmarkFourBitBinaryAdder's `:coarse`
 solves took 4.1 Jacobians each; a guess of 1e25 from a trial point of the solver still takes the steps its round-off
@@ -477,8 +477,9 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
        1e-10 back and forth, a thyristor's `s < 0` at s = +-1.1e-10 flipped in every pass. Only where the step is
        within 1e-8 of the values (`step <= 100`): DC_Drive's are up to 10; a guess far from the solution whose
        residuals are small for the loop's scale was kept as well (MSL ThyristorBridge2mPulse_R: steps up to 7e14, the
-       mean values off from the first period) =#
-    if iteration == 1 && (step <= 1.0e-5 || (step <= 100.0 && maximum(abs, r; init = 0.0) <= s.rsolved))
+       mean values off from the first period). Each residual against its own size there, not the largest of all
+       (`_withinSolved`) =#
+    if iteration == 1 && (step <= 1.0e-5 || (step <= 100.0 && _withinSolved(r, s.rsolved)))
       #= a Jacobian of this call evaluated last at its perturbed points (the equations' du and a there): back at the
          iterate =#
       if fresh
@@ -569,6 +570,26 @@ function _blockLinear!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R
   end
   #= refinement that does not converge (a badly conditioned loop): the general attempts =#
   return false
+end
+
+"""
+    _withinSolved(r, rsolved) -> Bool
+
+Whether each of the residuals `r` at a guess is no larger than it was at the solution last accepted (`rsolved`, their
+sizes there; -1 before the first solve). Each against its own: a loop's equations have units of their own, and the
+largest of all hid one that grew. MSL BatchPlant_StandardWater's loop of a tank's port, a valve and a pipe (unknowns:
+two pressures of 1e5 Pa): the port's pressure equation left 4.7e-6 Pa at a solution, the valve's flow equation
+2.8e-11 kg/s; at the next time of the event location (the valve's opening on a ramp) the flow equation's residual was
+1.3e-7 kg/s, below 4.7e-6, and the guess was kept with a flow of -1.13e-6 kg/s where it is -1.00e-6. The crossing
+function of `m_flow < -1e-6` was constant over the bracket, the crossing was placed where the flow is -5.2e-7, the
+check after the step took it back, and the run did not pass t = 1.0000000018 (an event at every second step of
+2.2e-16 s).
+"""
+function _withinSolved(r::Vector{Float64}, rsolved::Vector{Float64})::Bool
+  for i in eachindex(r, rsolved)
+    abs(r[i]) <= rsolved[i] || return false
+  end
+  return true
 end
 
 """

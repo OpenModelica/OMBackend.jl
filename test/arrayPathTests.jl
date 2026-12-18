@@ -537,10 +537,33 @@ end
     local shifted!(r, y, du, a, u, p, t, z, mode, fire) = (a .= y; r[1] = y[1] - target[]; nothing)
     local f::AG.BlockSolver = AG.BlockSolver(S, AG.columnColors(S), [0.0])
     AG.blockSolve!(f, shifted!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
-    f.rsolved = 1.0e-6
+    fill!(f.rsolved, 1.0e-6)
     target[] = 1.0e-7
     AG.blockSolve!(f, shifted!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
     @test a[1] == 1.0e-7
+    #= each residual against its own size at the last solution (`_withinSolved`): a port's pressure pa (its equation
+       in Pa, 4.7e-6 left at the solution) and a valve's flow, g k (pa - pb), into a pipe of 7e-5 kg/(s Pa) (in kg/s,
+       2.8e-11 left). The valve's opening g on a ramp, 3.85e-8 to 3.4e-8: pb moves by 1.9e-3 Pa (1.7e-9 of the
+       unknowns' nominal 1e6: within 1e-8), the flow equation's residual at the guess is 1.3e-7, below the pressure
+       equation's 4.7e-6. Kept by the largest of all, the flow stayed 1.13e-6 where it is 1.00e-6 (MSL
+       BatchPlant_StandardWater's `m_flow < -1e-6`, located where the flow was -5.2e-7) =#
+    local S2::SA.SparseMatrixCSC{Float64, Int} = SA.sparse([0.0 1.0; 1.0 1.0])
+    local g::Base.RefValue{Float64} = Base.RefValue{Float64}(3.85e-8)
+    local flow::Base.RefValue{Float64} = Base.RefValue{Float64}(0.0)
+    local port!(r, y, du, a, u, p, t, z, mode, fire) = begin
+      flow[] = 7.0e-5 * (y[1] - 100346.1)
+      r[1] = y[2] - 103282.8
+      r[2] = g[] * 0.01 * (y[2] - y[1]) - flow[]
+      nothing
+    end
+    local v::AG.BlockSolver = AG.BlockSolver(S2, AG.columnColors(S2), [1.0e5, 1.0e5]; nominal = [1.0e6, 1.0e6])
+    AG.blockSolve!(v, port!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
+    local exact = (opening::Float64) -> opening * 0.01 * (103282.8 - 100346.1) / (1 + opening * 0.01 / 7.0e-5)
+    @test isapprox(flow[], exact(3.85e-8); rtol = 1.0e-7)
+    v.rsolved .= [4.7e-6, 2.8e-11]
+    g[] = 3.4e-8
+    AG.blockSolve!(v, port!, du, a, Float64[], nothing, 0.0, AG.NO_CROSSINGS, false, false)
+    @test isapprox(flow[], exact(3.4e-8); rtol = 1.0e-7)
   end
 
   @testset "Affine in a loop's unknowns (_affineIn)" begin
