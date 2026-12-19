@@ -1013,6 +1013,26 @@ end
     @test AG._runLevel(nested[1]) == 2 && AG._runLevel(:(a[_run3 + 1])) == 3 && AG._runLevel(:(_running + 1)) == 0
   end
 
+  #= forms the MSL 4.1.0 code had thousands of (`-(-x)`, `x ^ 2.0`, `(x + e) + -e`): written as their cheaper equal =#
+  @testset "Emission: double negations, squares and cancelling terms" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    @test AG._negated(:(-(a[1]))) == :(a[1]) && AG._negated(2.0) === -2.0 && AG._negated(:(a[1] + a[2])) == :(-(a[1] + a[2]))
+    local square::Expr = AG._power(:(a[3]), 2.0)
+    @test square == :(float(a[3]) ^ 2) && AG._power(:(a[3]), 0.5) == :(a[3] ^ 0.5)
+    local a::Vector{Float64} = [0.1, -3.7, 1.3e-8]
+    @test Core.eval(Main, :(let a = $a; $square end)) === a[3] * a[3] && Core.eval(Main, :(let a = [0, 0, 3]; $square end)) === 9.0
+    local e::Expr = :(-(a[2]) * -0.1)
+    @test AG._cancelled(:((a[1] + $e) + -($e))) == :(a[1])
+    @test AG._cancelled(:(((a[1] + $e) + a[3]) - $e)) == :(a[1] + a[3])
+    @test AG._cancelled(:($e - (a[1] + $e))) == :(-(a[1]))
+    @test AG._cancelled(:(a[1] - a[1])) === 0.0
+    #= nothing cancels: the code as it was; a call that may act (a relation) is never left out =#
+    local kept::Expr = :((a[1] + a[2]) - a[3])
+    @test AG._cancelled(kept) === kept
+    local acts::Expr = :(f(a[1]) + -(f(a[1])))
+    @test AG._cancelled(acts) === acts
+  end
+
   @testset "Emission: repeated subexpressions of an assignment shared" begin
     local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
     local one(x::Expr)::Expr = Expr(:let, Expr(:block), x)

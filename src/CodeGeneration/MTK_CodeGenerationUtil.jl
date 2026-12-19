@@ -433,8 +433,12 @@ function expToJuliaExpMTK(e::SC.BINARY, simCode::SC.SIM_CODE)::Expr
   return :($op($(expToJuliaExpMTK(e.exp1, simCode)), $(expToJuliaExpMTK(e.exp2, simCode))))
 end
 
-expToJuliaExpMTK(e::SC.UNARY, simCode::SC.SIM_CODE)::Expr =
-  :($(opKindToJuliaOperator(e.op))($(expToJuliaExpMTK(e.exp, simCode))))
+"`-a`; `-(-a)` written `a` (Symbolics folds it as well, but only after the module's text is built and parsed)."
+function expToJuliaExpMTK(e::SC.UNARY, simCode::SC.SIM_CODE)::Expr
+  (e.op === SC.OP_UMINUS && e.exp isa SC.UNARY && e.exp.op === SC.OP_UMINUS) &&
+    return expToJuliaExpMTK(e.exp.exp, simCode)
+  return :($(opKindToJuliaOperator(e.op))($(expToJuliaExpMTK(e.exp, simCode))))
+end
 
 "`not a`: `1 - a`."
 expToJuliaExpMTK(e::SC.LUNARY, simCode::SC.SIM_CODE)::Expr = :(1 - $(expToJuliaExpMTK(e.exp, simCode)))

@@ -3131,6 +3131,120 @@ function _storageSlice(g::Gen, x::Op)::Union{Nothing, Expr}
   return :(permutedims(reshape($(buffer)[$(range)], $(reverse(dims)...)), $(Tuple(length(dims):-1:1))))
 end
 
+"""
+`-e` as code: `-(-y)` written `y`, a literal negated. LLVM folds a double negation, but each costs lowering and
+compilation (MSL 4.1.0: 6400 in the code of 204 array-route models).
+"""
+_negated(@nospecialize(e::Any))::Any =
+  _isNegation(e) ? e.args[2] : (e isa Real && !(e isa Bool)) ? -e : Expr(:call, :-, e)
+
+"""
+`b ^ e` as code: the exponent 2.0 written as the integer literal 2, which Julia lowers to `Base.literal_pow`, `b * b`
+(correctly rounded, as `pow` is for this exponent). `b ^ 2.0` is a branch and a call of `pow_body` (MSL 4.1.0: 2589 in
+the code of 156 array-route models). `float(b)` keeps the value Real where `b` is an Integer (Modelica's `n ^ 2.0`);
+for a Float64 or a Dual it is the identity.
+"""
+_power(@nospecialize(b::Any), @nospecialize(e::Any))::Expr =
+  (e isa Float64 && e == 2.0) ? Expr(:call, :^, Expr(:call, :float, b), 2) : Expr(:call, :^, b, e)
+
+"""
+The sum `e` (`+`, binary `-`) as code with terms that cancel left out: a term `t` and `-t` (or `- t`) of the same
+sum of `+` and `-` nodes, `t` arithmetic and Base's math only (`_ORDER_FUNCTIONS`: no call whose effect is needed,
+such as a relation's). Solving an equation leaves them (`(x + e) + -e`, MSL 4.1.0: 1384 in 202 models); the
+result is then `x` exactly. The other terms keep their nodes and order; `e` itself where nothing cancels.
+"""
+function _cancelled(e::Expr)::Any
+  local terms::Vector{Tuple{Any, Bool}} = Tuple{Any, Bool}[]
+  _sumTerms!(terms, e, true)
+  #= no pair without a term of each sign (a sum's usual case: nothing hashed) =#
+  (any(last, terms) && !all(last, terms)) || return e
+  local removed::BitVector = falses(length(terms))
+  local open::Dict{Tuple{UInt64, Bool}, Vector{Int}} = Dict{Tuple{UInt64, Bool}, Vector{Int}}()
+  for (k::Int, (t::Any, positive::Bool)) in enumerate(terms)
+    _pureCode(t) || continue
+    local h::UInt64 = hash(t)
+    local partners::Vector{Int} = get(open, (h, !positive), Int[])
+    local j::Int = something(findfirst(i::Int -> !removed[i] && terms[i][1] == t, partners), 0)
+    if j > 0
+      removed[partners[j]] = true
+      removed[k] = true
+      deleteat!(partners, j)
+    else
+      push!(get!(() -> Int[], open, (h, positive)), k)
+    end
+  end
+  any(removed) || return e
+  local at::Base.RefValue{Int} = Base.RefValue{Int}(0)
+  local (kept::Any, sign::Bool) = _withoutTerms(e, removed, at)
+  kept === nothing && return 0.0
+  return sign ? kept : _negated(kept)
+end
+
+"The terms of the sum `x` with their signs (`positive`) into `terms`, in the order of its nodes."
+function _sumTerms!(terms::Vector{Tuple{Any, Bool}}, @nospecialize(x::Any), positive::Bool)::Nothing
+  if x isa Expr && x.head === :call && x.args[1] === :+
+    for y in @view x.args[2:end]
+      _sumTerms!(terms, y, positive)
+    end
+  elseif x isa Expr && x.head === :call && x.args[1] === :- && length(x.args) == 3
+    _sumTerms!(terms, x.args[2], positive)
+    _sumTerms!(terms, x.args[3], !positive)
+  elseif _isNegation(x)
+    _sumTerms!(terms, x.args[2], !positive)
+  else
+    push!(terms, (x, positive))
+  end
+  return nothing
+end
+
+"""
+The sum `x` with the terms `removed` (numbered as `_sumTerms!` numbers them, `at` the last one seen) left out, its nodes
+otherwise as they were: `(code, positive)`, `nothing` for no term left, `positive` false where the code is to be
+negated (a `-` whose left side is gone).
+"""
+function _withoutTerms(@nospecialize(x::Any), removed::BitVector, at::Base.RefValue{Int})::Tuple{Any, Bool}
+  if x isa Expr && x.head === :call && x.args[1] === :+
+    local args::Vector{Any} = Any[]
+    for y in @view x.args[2:end]
+      local (c::Any, s::Bool) = _withoutTerms(y, removed, at)
+      c === nothing || push!(args, s ? c : _negated(c))
+    end
+    isempty(args) && return (nothing, true)
+    length(args) == 1 && return (args[1], true)
+    return (Expr(:call, :+, args...), true)
+  elseif x isa Expr && x.head === :call && x.args[1] === :- && length(x.args) == 3
+    local (a::Any, sa::Bool) = _withoutTerms(x.args[2], removed, at)
+    local (b::Any, sb::Bool) = _withoutTerms(x.args[3], removed, at)
+    b === nothing && return (a, sa)
+    a === nothing && return (b, !sb)
+    local left::Any = sa ? a : _negated(a)
+    return (sb ? Expr(:call, :-, left, b) : Expr(:call, :+, left, b), true)
+  elseif _isNegation(x)
+    local (c::Any, s::Bool) = _withoutTerms(x.args[2], removed, at)
+    return (c, !s)
+  end
+  at[] += 1
+  return removed[at[]] ? (nothing, true) : (x, true)
+end
+
+"Whether the code `x` is arithmetic and Base's math on values and literals only (`_ORDER_FUNCTIONS`): evaluated for its value."
+function _pureCode(@nospecialize(x::Any))::Bool
+  x isa Expr || return true
+  if x.head === :ref
+    return all(_pureCode, x.args)
+  elseif x.head === :call
+    local f::Any = x.args[1]
+    (f isa Symbol && f in _ORDER_FUNCTIONS) || return false
+    return all(_pureCode, @view x.args[2:end])
+  elseif x.head === :.
+    return true   #= a field read: `p.d` =#
+  end
+  return false
+end
+
+"Whether the code `e` is a unary minus, `-(y)`."
+_isNegation(@nospecialize(e::Any))::Bool = e isa Expr && e.head === :call && length(e.args) == 2 && e.args[1] === :-
+
 function jl(g::Gen, x::IR)
   if x isa Lit
     return x.v
@@ -3185,7 +3299,7 @@ function jl(g::Gen, x::IR)
     end
     x.op === :reduce && return _reductionLoop(g, x)
     local args = Any[jl(g, a) for a in x.args]
-    x.op === :neg && return :(-$(args[1]))
+    x.op === :neg && return _negated(args[1])
     if x.op === :delay
       #= delay(value, time): the value `time` ago from the instance's history (`_numberDelays!`: its base and the
          class's column); the present value where the history has no point yet, or within a step longer than `time` =#
@@ -3260,6 +3374,8 @@ function jl(g::Gen, x::IR)
                                 :(reshape($(Expr(:vect, args[2:end]...)), $(args[1]...)))
     x.op === :Int && return :(round(Int, $(args[1])))
     x.op === :Bool && return :(($(args[1])) != 0)
+    x.op === :^ && length(args) == 2 && return _power(args[1], args[2])
+    (x.op === :+ || (x.op === :- && length(args) == 2)) && return _cancelled(Expr(:call, x.op, args...))
     return Expr(:call, x.op, args...)
   end
   error("IR")
