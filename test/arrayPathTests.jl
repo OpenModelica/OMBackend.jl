@@ -908,6 +908,40 @@ end
     @test occursin("local s1 = 4 + _k", string(kept)) && occursin("a[4 + _k]", string(kept))
   end
 
+  @testset "Emission: columns that run in any order sorted into a range" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local assign::Expr = :(du[s1] = a[s1])
+    #= a loop class's columns, then its boundary instances: a table in this order, a range sorted =#
+    @test occursin("_c", string(AG._loopCode(1, [2 3 4 1], [1, 2, 3, 4], assign)))
+    @test Base.remove_linenums!(AG._loopCode(1, [2 3 4 1], [1, 2, 3, 4], assign, true)) ==
+      Base.remove_linenums!(:(for _k in 0:3; du[1 + _k] = a[1 + _k]; $(AG._noUnroll()); end))
+    #= the column (`_col`) is not read: the slots read decide =#
+    @test !occursin("_c", string(AG._loopCode(1, [6 7 5], [3, 1, 2], assign)))
+    #= sorted and still not a range: the table in the order given =#
+    @test occursin("[1 4 2; 1 2 3]", string(AG._loopCode(1, [1 4 2], [1, 2, 3], assign, true)))
+    #= a rod's boundary instances and its interior copied into du as one range; the same values as scalarized =#
+    local rod = Modelica"""
+      model SortedRod
+        parameter Integer N = 6;
+        Real T[N](each start = 300.0, each fixed = true);
+      equation
+        der(T[1]) = 0.5 * (400.0 - 2 * T[1] + T[2]);
+        for i in 2:N-1 loop
+          der(T[i]) = 0.5 * (T[i-1] - 2 * T[i] + T[i+1]);
+        end for;
+        der(T[N]) = 0.5 * (T[N-1] - 2 * T[N] + 300.0);
+      end SortedRod;
+    """
+    local name::String = _translateProgram(rod, "SortedRod"; scalarized = false)
+    @test _arrayPathTaken(name)
+    local code::String = string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[name][1])
+    @test occursin("du[1 + _k] = a[1 + _k]", code) && !occursin(r"du\[s1\] = a\[s1\]", code)
+    local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    local ref = OMBackend.simulate(_translateProgram(rod, "SortedRod"; scalarized = true); tspan = (0.0, 1.0))
+    local names::Vector{String} = ["T[$k]" for k in 1:6]
+    @test maximum(abs.(_values(sol, names) .- _values(ref, names))) < 1e-6
+  end
+
   @testset "Emission: subscripts folded, column loops rolled, statements of a shape grouped" begin
     local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
     local one(x::Expr)::Expr = Expr(:let, Expr(:block), x)

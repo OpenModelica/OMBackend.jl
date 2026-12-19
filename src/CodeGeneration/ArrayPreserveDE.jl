@@ -3463,33 +3463,67 @@ end
 
 """
 A loop over the domain columns `cols` of a class running `body` with the slots (and _col, the column) bound: an
-affine range when the columns allow it, else a table. Slots with one value over the columns are folded into `body`
-(`_foldSlots`): a single column's code has no slot left. In an affine range a varying slot's code is put into the
-subscripts that read it (`_inlineIndexSlots`, `_foldIndices`); a `local` only for a slot read elsewhere. A table loop
-binds only the slots `body` reads. Neither is unrolled (`_noUnroll`).
+affine range when the columns allow it in the slots `body` reads, else a table. Slots with one value over the columns
+are folded into `body` (`_foldSlots`): a single column's code has no slot left. In an affine range a varying slot's
+code is put into the subscripts that read it (`_inlineIndexSlots`, `_foldIndices`); a `local` only for a slot read
+elsewhere. A table loop binds only the slots `body` reads. Neither is unrolled (`_noUnroll`).
+
+`independent` (`_independentRows`): the columns may run in any order; sorted, where that makes them affine. A loop
+class's columns and its boundary instances (`der(T[i])` for 2:N-1, then N and 1) were copied into `du` by a table
+of 1000 columns, an indirect read and write each, not vectorized: the right-hand side 389 ns; as one range 191 ns.
 """
-function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Expr)
-  local M = vcat(domain[:, cols], reshape(cols, 1, :))
+function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Expr, independent::Bool = false)
+  local M::Matrix{Int} = vcat(domain[:, cols], reshape(cols, 1, :))
   local m = size(M, 2)
   local syms = [[Symbol("s", k) for k in 1:nslots]; :_col]
   local rows = nslots + 1
   if m == 1
     return Expr(:let, Expr(:block), _foldSlots(body, Dict{Symbol, Int}(syms[k] => M[k, 1] for k in 1:rows)))
   end
-  local a = M[:, 1]
-  local b = M[:, 2] .- M[:, 1]
-  if all(j -> M[:, j] == a .+ b .* (j - 1), 1:m)
-    local fixed::Dict{Symbol, Int} = Dict{Symbol, Int}(syms[k] => a[k] for k in 1:rows if b[k] == 0)
+  local read::Set{Symbol} = _symbolsIn!(Set{Symbol}(), body)
+  local readRows::Vector{Int} = Int[k for k in 1:rows if syms[k] in read]
+  if independent && !_affineRows(M, readRows)
+    local sorted::Matrix{Int} = M[:, sortperm(collect(eachcol(M[readRows, :])))]
+    _affineRows(sorted, readRows) && (M = sorted)
+  end
+  if _affineRows(M, readRows)
+    local a = M[:, 1]
+    local b = M[:, 2] .- M[:, 1]
+    local fixed::Dict{Symbol, Int} = Dict{Symbol, Int}(syms[k] => a[k] for k in readRows if b[k] == 0)
     local varying::Dict{Symbol, Any} = Dict{Symbol, Any}(syms[k] => _affineIndex(a[k], b[k], :_k)
-                                                         for k in 1:rows if b[k] != 0)
+                                                         for k in readRows if b[k] != 0)
     local folded::Any = _foldIndices(_inlineIndexSlots(_foldSlots(body, fixed), varying, false))
     local used::Set{Symbol} = _symbolsIn!(Set{Symbol}(), folded)
-    local sets = [:(local $(syms[k]) = $(varying[syms[k]])) for k in 1:rows if b[k] != 0 && syms[k] in used]
+    local sets = [:(local $(syms[k]) = $(varying[syms[k]])) for k in readRows if b[k] != 0 && syms[k] in used]
     return _withNoUnroll(:(for _k in 0:$(m - 1); $(sets...); $folded; end))
   end
-  local read::Set{Symbol} = _symbolsIn!(Set{Symbol}(), body)
-  local sets = [:(local $(syms[k]) = $M[$k, _c]) for k in 1:rows if syms[k] in read]
+  local sets = [:(local $(syms[k]) = $M[$k, _c]) for k in readRows]
   return _withNoUnroll(:(for _c in 1:$m; $(sets...); $body; end))
+end
+
+"Whether the rows `rowsOf` of `M` are affine in the column: `M[k, j] == M[k, 1] + (M[k, 2] - M[k, 1]) * (j - 1)`."
+function _affineRows(M::Matrix{Int}, rowsOf::Vector{Int})::Bool
+  for k::Int in rowsOf
+    local (a::Int, b::Int) = (M[k, 1], M[k, 2] - M[k, 1])
+    for j::Int in 3:size(M, 2)
+      M[k, j] == a + b * (j - 1) || return false
+    end
+  end
+  return true
+end
+
+"""
+Whether no instance of `batch` reads an unknown another of its instances is solved for (`matchRow`): then they run in
+any order (`_loopCode`). `_schedule` merges consecutive batches of one class, whose later instances may read the
+earlier ones'.
+"""
+function _independentRows(el::InstanceTable, matchRow::Vector{Int}, batch::Vector{Int})::Bool
+  local solved::Set{Int} = Set{Int}(matchRow[r] for r in batch)
+  for r::Int in batch, k::Int in el.uptr[r]:(el.uptr[r + 1] - 1)
+    local u::Int = el.uid[k]
+    (u != matchRow[r] && u in solved) && return false
+  end
+  return true
 end
 
 """
@@ -3728,19 +3762,19 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local invariantBody = Any[]; local condBody = Any[]
   #= the rows the asserts' checks during a solve compute (`assertRows!`, `_assertRows`) =#
   local assertRowBody = Any[]
-  local emit! = function (nslots, domain, batch, code)
+  local emit! = function (nslots, domain, batch, code, independent::Bool)
     local checked = [r for r in batch if assertNeeded[r]]
-    isempty(checked) || push!(assertRowBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in checked], copy(code)))
+    isempty(checked) || push!(assertRowBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in checked], copy(code), independent))
     local dynamic = [r for r in batch if !invariant[r]]
     isempty(dynamic) ||
-      push!(body, nslots == 0 ? _oneColumn(code) : _loopCode(nslots, domain, [el.col[r] for r in dynamic], code))
+      push!(body, nslots == 0 ? _oneColumn(code) : _loopCode(nslots, domain, [el.col[r] for r in dynamic], code, independent))
     local fixed = [r for r in batch if invariant[r]]
-    isempty(fixed) || push!(invariantBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in fixed], copy(code)))
+    isempty(fixed) || push!(invariantBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in fixed], copy(code), independent))
     local crossing = [r for r in batch if relNeeded[r] && !invariant[r]]
-    isempty(crossing) || push!(condBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in crossing], copy(code)))
+    isempty(crossing) || push!(condBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in crossing], copy(code), independent))
     local need = [r for r in batch if needed[r] && !invariant[r]]
     isempty(need) && return
-    push!(rhsBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in need], copy(code)))
+    push!(rhsBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in need], copy(code), independent))
   end
   #= the loop families: the scheduled blocks' (LoopBlocks), then single instances an equation determines only
      implicitly (nonlinear in its unknown); their solves' code (_loopFamilyCode), the members of each call =#
@@ -3898,7 +3932,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
          (discrete) values, then the statements =#
       local ai::Int = -ci
       local alg::AlgClass = g.algs[ai]
-      emit!(alg.nslots, alg.domain, batch, _algorithmCode(g, ai, algTables, a0))
+      emit!(alg.nslots, alg.domain, batch, _algorithmCode(g, ai, algTables, a0), false)
       continue
     end
     local c = g.classes[ci]
@@ -3920,7 +3954,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local assign = tinfo.kind == :discrete ?
       :(p.d[$(_linear(tinfo, _subscriptCode(g, tinfo, target.name, target.subs)))] = Float64($(jl(g, value)))) :
       :($(jl(g, target)) = $(jl(g, value)))
-    emit!(c.nslots, c.domain, batch, assign)
+    emit!(c.nslots, c.domain, batch, assign, _independentRows(el, matchRow, batch))
   end
   #= When-equations: each instance fires when its condition becomes true. =#
   local whenBody = Any[]; local whenConds = Any[]
