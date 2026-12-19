@@ -429,6 +429,25 @@ end
   Core.eval(m2, out)
   @test Base.invokelatest(m2.g, 2.0) == Base.invokelatest(m.g, 2.0)
   @test table == [1.0, 2.0]
+  #= read at literal indices only (`saturationPressureLiquid`'s `r1 ^ n[2]`): the values, the local unused; at another
+     index or bound again: the array =#
+  local powers::Vector{Float64} = [1.0, 1.5]
+  local fn2::Expr = :(const h = ((r, k) -> begin
+      local n = Base.copy($(powers))
+      local q = Base.copy([2.0, 3.0])
+      local w = Base.copy([4.0, 5.0])
+      w = [6.0]
+      return r ^ n[1] + r ^ n[2] + q[k] + q[2] + w[1]
+    end))
+  local out2::Expr = APDE._literalArrayConstants(Expr(:block, copy(fn2)), Set{Symbol}([:h]))
+  local body2::String = string(out2)
+  @test occursin("r ^ 1.0 + r ^ 1.5", body2) && occursin("local n = nothing", body2)
+  @test occursin("q[k] + 3.0", body2) && occursin("w[1]", body2)
+  local m3::Module = Module()
+  Core.eval(m3, fn2)
+  local m4::Module = Module()
+  Core.eval(m4, out2)
+  @test Base.invokelatest(m4.h, 0.7, 1) === Base.invokelatest(m3.h, 0.7, 1)
   #= `vectorDot([a, b], [c, d])` as `a * c + b * d`: the same value to the bit; 16 elements and more as they were =#
   local dot2::Expr = :(OMBackend.CodeGeneration.vectorDot([x, y], [0.1, 0.7]))
   @test APDE._expandedVectorDots(Expr(:block, dot2)).args[1] == :(x * 0.1 + y * 0.7)

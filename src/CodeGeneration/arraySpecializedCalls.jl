@@ -270,7 +270,10 @@ end
 The locals of the function `f` (`:->`, `:function`) that hold a copy of literals (`local a = Base.copy([-7.85951783,
 ...])`: MSL Media's protected constant arrays, `saturationPressureLiquid`'s `a` and `n`, 224 B at each call) and that
 `f` only reads (`_onlyReads`): the literals themselves, not copied at each call. An array value in the code is taken as
-it is; an array written out (`_literalArrayExpr`) becomes a constant of the module (`constant!`).
+it is; an array written out (`_literalArrayExpr`) becomes a constant of the module (`constant!`). Where the local is
+bound once, its reads at literal indices are the values (`r1 ^ n[3]` as `r1 ^ 3.0`: the compiler takes the power's
+integer case at compile time; RoomCO2WithControls' right-hand side 23.8 to 20.4 µs), and a local read so only is not
+kept.
 """
 function _uncopiedConstantLocals!(f::Expr, functions::Set{Symbol}, constant!::F)::Nothing where {F}
   local found::Vector{Expr} = Expr[]
@@ -291,11 +294,62 @@ function _uncopiedConstantLocals!(f::Expr, functions::Set{Symbol}, constant!::F)
   end
   collect!(f)
   for assignment::Expr in found
-    _onlyReads(f, assignment.args[1]::Symbol, functions) || continue
+    local name::Symbol = assignment.args[1]::Symbol
+    _onlyReads(f, name, functions) || continue
     local literal::Any = (assignment.args[2]::Expr).args[2]
+    #= its elements at literal indices (`n[3]`) the values themselves, where it is bound once: `r1 ^ 3.0` =#
+    local values::Union{Nothing, Array} = literal isa Array ? literal :
+                                          (literal::Expr).head === :vect ? Any[e for e in (literal::Expr).args] : nothing
+    if values !== nothing && _bindingCount(f, name) == 1
+      _elementsInlined!(f, name, values)
+      if !_mentionsOutside(f, name, assignment)
+        assignment.args[2] = nothing
+        continue
+      end
+    end
     assignment.args[2] = literal isa Expr ? constant!(literal) : literal
   end
   return nothing
+end
+
+"How often the code `x` binds `s` (`s = ...`, `local s = ...`, a `for` variable, a parameter)."
+function _bindingCount(x::Expr, s::Symbol)::Int
+  local n::Int = (x.head === :(=) && !isempty(x.args) && x.args[1] === s) ? 1 : 0
+  #= a parameter of a closure or function of that name =#
+  (x.head in (:->, :function) && !isempty(x.args) &&
+   (x.args[1] === s || (x.args[1] isa Expr && _mentionsOutside(x.args[1]::Expr, s, x)))) && (n += 1)
+  for a::Any in x.args
+    a isa Expr && (n += _bindingCount(a::Expr, s))
+  end
+  return n
+end
+
+"The reads `s[i]`, `s[i, j]` of the array `values` named `s` in `x` at literal indices in bounds: the values."
+function _elementsInlined!(x::Expr, s::Symbol, values::Array)::Nothing
+  for i::Int in eachindex(x.args)
+    local a::Any = x.args[i]
+    a isa Expr || continue
+    local r::Expr = a::Expr
+    if r.head === :ref && length(r.args) >= 2 && r.args[1] === s && all(k::Any -> k isa Int, @view r.args[2:end]) &&
+       checkbounds(Bool, values, (r.args[2:end]::Vector{Any})...)
+      local v::Any = values[(r.args[2:end]::Vector{Any})...]
+      if v isa Real
+        x.args[i] = v
+        continue
+      end
+    end
+    _elementsInlined!(r, s, values)
+  end
+  return nothing
+end
+
+"Whether `x` mentions `s` outside the statement `definition`."
+function _mentionsOutside(x::Expr, s::Symbol, definition::Expr)::Bool
+  x === definition && return false
+  for a::Any in x.args
+    (a === s || (a isa Expr && _mentionsOutside(a::Expr, s, definition))) && return true
+  end
+  return false
 end
 
 """
