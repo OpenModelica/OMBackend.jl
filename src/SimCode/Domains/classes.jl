@@ -146,13 +146,90 @@ function _irKeys!(io::IO, xs::Vector{IR})::Nothing
   return nothing
 end
 
+#= Reductions kept as one: `Op(:reduce, [Lit(fold), Lit(slot), Lit(lo), Lit(hi), body])`, `fold` (`:+`, `:*`, `:min`,
+   `:max`) of `body` over the values `lo:hi` of its slot (translate.jl `_keptReductionIRx`). =#
+
+"The first slot of a reduction's iterator (`_reductionSlot`), those of reductions inside it below."
+const REDUCTION_SLOT = -1_000_000
+
+"The reduction `fold` of `body` over the values `lo:hi` of the slot `slot`."
+_reduction(fold::Symbol, slot::Int, lo::Int, hi::Int, body::IR)::Op =
+  Op(:reduce, IR[Lit(fold), Lit(slot), Lit(lo), Lit(hi), body])
+
+"Whether `x` is a reduction kept as one (`_reduction`)."
+_isReduction(x::IR)::Bool = x isa Op && x.op === :reduce
+
+"Whether `x` holds a reduction kept as one."
+_holdsReduction(x::IR)::Bool = x isa Op && (x.op === :reduce || any(_holdsReduction, x.args))
+
+"A reduction's fold (`:+`, `:*`, `:min`, `:max`)."
+_reductionFold(x::Op)::Symbol = (x.args[1]::Lit).v::Symbol
+
+"A reduction's terms: its body at each value of its slot, in order."
+function _reductionTerms(x::Op)::Vector{IR}
+  local slot::Int = (x.args[2]::Lit).v::Int
+  local (lo::Int, hi::Int) = ((x.args[3]::Lit).v::Int, (x.args[4]::Lit).v::Int)
+  local at::Dict{Int, Int} = Dict{Int, Int}(slot => lo)
+  local terms::Vector{IR} = Vector{IR}(undef, hi - lo + 1)
+  for v::Int in lo:hi
+    at[slot] = v
+    terms[v - lo + 1] = _substSlots(x.args[5], at)
+  end
+  return terms
+end
+
+"""
+`x` with its reductions kept as one written out (`_reductionTerms` folded by `Passes.balancedFold`, as a reduction of
+an array literal is), those in their terms too.
+"""
+function _writtenOut(x::IR)::IR
+  x isa Op || return x
+  if x.op === :reduce
+    local fold::Symbol = _reductionFold(x)
+    return Passes.balancedFold((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[_writtenOut(t) for t in _reductionTerms(x)])
+  end
+  return _holdsReduction(x) ? Op(x.op, IR[_writtenOut(a) for a in x.args]) : x
+end
+
+"""
+`x` with the reductions kept as one that read the access of key `key` written out (`_writtenOut`): what `_solveFor`
+solves through; the others as they are. Their accesses in the same order (`accesses!`).
+"""
+function _writtenOutReading(x::IR, key::String)::IR
+  (x isa Op && _holdsReduction(x)) || return x
+  x.op === :reduce && return any((r::Ref) -> irKey(r) == key, accesses!(Ref[], x)) ? _writtenOut(x) : x
+  local args::Vector{IR} = IR[_writtenOutReading(a, key) for a in x.args]
+  return all(k::Int -> args[k] === x.args[k], eachindex(args)) ? x : Op(x.op, args)
+end
+
+"""
+Whether `x` is a body a reduction is kept with (`_keptReductionIRx`): literals, slots, time, variables' elements (their
+subscripts of slots and literals) and pre() of them, through +, -, *, /, ^ and negation. No relation (one number for
+all terms), no call (`_branchCallMemos` would compute it once for all terms), no reduction.
+"""
+function _reducibleBody(x::IR)::Bool
+  (x isa Lit || x isa Slot || x isa TimeIR) && return true
+  x isa Ref && return all(_reducibleSubscript, x.subs)
+  x isa Pre && return all(_reducibleSubscript, x.ref.subs)
+  x isa Op && return x.op in (:+, :-, :*, :/, :^, :neg) && all(_reducibleBody, x.args)
+  return false
+end
+
+"Whether a subscript in a reduction's body is of literals and slots through +, - and *."
+_reducibleSubscript(x::IR)::Bool = (x isa Lit && x.v isa Integer) || x isa Slot ||
+  (x isa Op && x.op in (:+, :-, :*) && all(_reducibleSubscript, x.args))
+
 """
 The variable accesses of an expression, in a fixed order (not those inside subscripts,
-not pre values).
+not pre values); a reduction kept as one's of each of its terms (`_reductionTerms`).
 """
 function accesses!(acc::Vector{Ref}, x::IR)
   if x isa Ref
     push!(acc, x)
+  elseif x isa Op && x.op === :reduce
+    for t::IR in _reductionTerms(x)
+      accesses!(acc, t)
+    end
   elseif x isa Op
     for a in x.args
       accesses!(acc, a)
@@ -535,7 +612,8 @@ error) is the caller's.
 """
 function _staticValue(g::Gen, x::IR, d::Matrix{Int}, col::Int, structural::Bool)
   x isa Lit && return x.v
-  x isa Slot && return d[x.k, col]
+  #= a reduction's slot (`_reduction`) has no value at a column =#
+  x isa Slot && return x.k >= 1 ? d[x.k, col] : NOT_STATIC
   if x isa Ref
     (g.vars[x.name].kind == :param && !x.der) || return NOT_STATIC
     structural && push!(g.structural, x.name)
@@ -2217,6 +2295,11 @@ an operation it does not invert, is not solved for).
 function _divisorsWalk!(out::Vector{Union{Nothing, Vector{IR}}}, g::Gen, x::IR, divisors::Vector{IR}, solvable::Bool)::Nothing
   if x isa Ref
     push!(out, solvable ? divisors : nothing)
+  elseif x isa Op && x.op === :reduce
+    #= its terms' accesses (`accesses!`): through a sum as through `+`, `_solveFor` writes it out =#
+    for t::IR in _reductionTerms(x)
+      _divisorsWalk!(out, g, t, divisors, solvable && _reductionFold(x) === :+)
+    end
   elseif x isa Op
     local binaryProduct::Bool = x.op == :* && length(x.args) == 2
     local inverted::Bool = x.op in (:+, :neg) || (x.op == :- && length(x.args) == 2)
@@ -2997,6 +3080,11 @@ the laminar region, and omc and Dymola take the annotated one). An access read t
 function _solveFor(lhs::IR, rhs::IR, pos::Int, text::String, inverses::Dict{String, Vector{SC.FunctionInverse}})
   local acc::Vector{Ref} = accesses!(accesses!(Ref[], lhs), rhs)
   local key::String = irKey(acc[pos])
+  #= an access in a reduction kept as one: solved through it written out (its accesses in the same order) =#
+  if _holdsReduction(lhs) || _holdsReduction(rhs)
+    local (l::IR, r::IR) = (_writtenOutReading(lhs, key), _writtenOutReading(rhs, key))
+    (l === lhs && r === rhs) || return _solveFor(l, r, pos, text, inverses)
+  end
   local reads::Int = count(r::Ref -> irKey(r) == key, acc)
   #= read more than once: affine, or (below) twice under one homotopy() =#
   local twice::Bool = false
@@ -3199,7 +3287,7 @@ function _affineIn(x::IR, reads::F)::Tuple{Bool, Bool} where {F <: Function}
   local parts::Vector{Tuple{Bool, Bool}} = Tuple{Bool, Bool}[_affineIn(a, reads) for a in x.args]
   any(last, parts) || return (true, false)
   local n::Int = length(parts)
-  if x.op in (:+, :-, :neg, :noEvent, :homotopy)
+  if x.op in (:+, :-, :neg, :noEvent, :homotopy) || (x.op === :reduce && _reductionFold(x) === :+)
     return (all(first, parts), true)
   elseif x.op == :*
     return (all(first, parts) && count(last, parts) == 1, true)

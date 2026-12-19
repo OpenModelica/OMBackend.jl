@@ -513,7 +513,8 @@ product): its terms grow with the model, not faster (ScalableTestSuite's heat ex
 elements, N = 1280 on the scalar route with `MAX_ELEMENT_TERMS`: 16.3 s to translate, 1.15 s on the array route). The
 terms were combined from the left (`((a + b) + c) + ...`), one call deeper per term, and the passes that recurse over
 an expression overflowed the stack at about 13000 (`Passes.unroll` on the main task); `balancedFold` makes the depth
-a chain's and log2 of the chains' (31 + 7 for 4096).
+a chain's and log2 of the chains' (31 + 7 for 4096). A reduction of a vector variable's elements is kept as one
+(`keptReduction`), of any size.
 """
 const MAX_REDUCTION_TERMS = 4096
 
@@ -971,6 +972,8 @@ function reductionForm(fname::Symbol, arg::IR.Expression, cx::ElementContext)::U
   (shape === nothing || length(shape) != length(ty.dimensions)) && return nothing
   local dims::Vector{Int} = shape
   local n::Int = prod(dims)
+  local kept::Union{Nothing, IR.REDUCTION} = keptReduction(fname, arg, dims, ty, cx)
+  kept === nothing || return kept
   n <= MAX_REDUCTION_TERMS || return nothing
   n == 0 && return fname === :product ? IR.REAL(1.0) : fname === :sum ? IR.REAL(0.0) : nothing
   local terms::Vector{IR.Expression} = IR.Expression[]
@@ -984,6 +987,27 @@ function reductionForm(fname::Symbol, arg::IR.Expression, cx::ElementContext)::U
   local attributes::IR.CallAttributes = IR.CallAttributes(true, false, false)
   return balancedFold((a::IR.Expression, b::IR.Expression) -> IR.CALL(fname, IR.Expression[a, b], el, attributes),
                       terms)
+end
+
+"The iterator of a reduction `keptReduction` keeps."
+const KEPT_ITERATOR = Symbol("\$red")
+
+"""
+sum, product, min or max (`fname`) of a vector variable's elements (`x`, a slice `P[i, :]`, a field of a component
+array) of more than `FOLD_CHAIN` elements as a reduction over their index (`fname(x[\$red] for \$red in 1:n)`): one
+element in its element form (`subscriptedForm`) for all, which the array code keeps as one loop (Domains
+`_reductionIRx`) instead of n terms through its passes and the generated code (ScalableTestSuite's heat exchangers,
+`QtotA = sum(QA)`; above `MAX_REDUCTION_TERMS` elements the model left the array route). `nothing` for another: a
+parameter's elements, an element that is no reference, a matrix.
+"""
+function keptReduction(fname::Symbol, arg::IR.Expression, dims::Vector{Int}, ty::IR.T_ARRAY,
+                       cx::ElementContext)::Union{Nothing, IR.REDUCTION}
+  (arg isa IR.CREF && length(dims) == 1 && dims[1] > FOLD_CHAIN) || return nothing
+  local index::IR.CREF = IR.CREF(IR.ComponentRef(KEPT_ITERATOR, IR.T_INTEGER()), IR.T_INTEGER())
+  local element::IR.Expression = elementFormExp(IR.SUBSCRIPTED(arg, IR.Subscript[IR.INDEX(index)], ty.elementType), cx)
+  (element isa IR.CREF && !readsParameter(element, cx.variables)) || return nothing
+  return IR.REDUCTION(fname, element, IR.Iterator[IR.Iterator(KEPT_ITERATOR, IndexReduction.integerRange(dims[1]))],
+                      ty.elementType)
 end
 
 """

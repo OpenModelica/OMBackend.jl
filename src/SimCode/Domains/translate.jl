@@ -455,7 +455,8 @@ function toIR(g::Gen, e::SC.Exp, ctx::Ctx)::IR
 end
 
 """
-A reduction `sum(body for i in range)` (`product`, `min`, `max`) over iterators of known ranges: the body written out
+A reduction `sum(body for i in range)` (`product`, `min`, `max`) over iterators of known ranges: one of more than
+`Passes.FOLD_CHAIN` terms kept as one where it can (`_keptReductionIRx`); else the body written out
 for each iterator value (the iterator replaced by it), the terms folded (`Passes.balancedFold`; MSL BooleanNetwork1's
 `sum(if {u[1], u[2]}[i] then 1 else 0 for i in 1:2)`); over an empty range an Integer or Real sum 0, product 1
 (Buildings' MultiLayer, `T[sum(layers.nSta[k] for k in 1:(i-1)) + j]` of its first layer; Case600FF). NotSupported for
@@ -465,6 +466,8 @@ than `Passes.MAX_REDUCTION_TERMS` terms.
 function _reductionIRx(g::Gen, e::SC.REDUCTION, ctx::Ctx)::IR
   local fold::Symbol = e.reducer === :sum ? :+ : e.reducer === :product ? :* :
     e.reducer in (:min, :max) ? e.reducer : ns("the reduction $(e.reducer): $(_str(e))")
+  local kept::Union{Nothing, Op} = _keptReductionIRx(g, e, fold, ctx)
+  kept === nothing || return kept
   local terms::Vector{SC.Exp} = _reductionTerms!(SC.Exp[], g, e.body, e.iterators, ctx)
   if isempty(terms)
     (fold in (:+, :*) && e.ty isa Union{SC.TYPE_INTEGER, SC.TYPE_REAL}) ||
@@ -474,6 +477,40 @@ function _reductionIRx(g::Gen, e::SC.REDUCTION, ctx::Ctx)::IR
   end
   return Passes.balancedFold((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, t, ctx) for t in terms])
 end
+
+"""
+A reduction of one iterator over a range `lo:hi` of more than `Passes.FOLD_CHAIN` values kept as one (`Op(:reduce)`,
+`_reduction`): its body over a slot of its own (`_reductionSlot`), which the passes read element by element
+(`accesses!`) and the array code generates as a loop (ArrayPreserveDE). `nothing` for another, written out: a body of
+other than arithmetic on elements (`_reducibleBody`: a relation would need a number per term, a call a memo per
+term), one of parameters only (its value is static), one the array code does not take.
+"""
+function _keptReductionIRx(g::Gen, e::SC.REDUCTION, fold::Symbol, ctx::Ctx)::Union{Nothing, Op}
+  length(e.iterators) == 1 || return nothing
+  local range::SC.Exp = e.iterators[1].range
+  (range isa SC.RANGE && range.step === nothing) || return nothing
+  local lo::Int = _structuralInt(g, range.start, ctx)
+  local hi::Int = _structuralInt(g, range.stop, ctx)
+  hi - lo + 1 > Passes.FOLD_CHAIN || return nothing
+  local slot::Int = _reductionSlot(ctx)
+  local inner::Ctx = Ctx(merge(ctx.iters, Dict{String, Int}(String(e.iterators[1].name) => slot)), ctx.elem,
+                         Base.RefValue(ctx.nrel[]), ctx.noEvent, Base.RefValue(ctx.nsam[]), copy(ctx.relations),
+                         ctx.atStart)
+  local body::IR = try
+    toIR(g, e.body, inner)
+  catch err
+    err isa NotSupported || rethrow()
+    return nothing
+  end
+  (_reducibleBody(body) && !_parametersOnly(g, body)) || return nothing
+  return _reduction(fold, slot, lo, hi, body)
+end
+
+"""
+The slot of a reduction's iterator (`_keptReductionIRx`): `REDUCTION_SLOT`, one lower for each reduction it is in;
+negative as an algorithm's loop slots (`Gen.tmpSlot`, from -1 down), far from them.
+"""
+_reductionSlot(ctx::Ctx)::Int = REDUCTION_SLOT - count((k::Int) -> k <= REDUCTION_SLOT, values(ctx.iters))
 
 """
 The terms of a reduction (onto `out`): `body` for each value of the first of `iterators`, that iterator replaced by

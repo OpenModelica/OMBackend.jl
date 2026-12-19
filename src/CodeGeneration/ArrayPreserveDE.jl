@@ -1387,7 +1387,7 @@ function _jcKind(g::Gen, x::IR, held::Set{String})::Int
   local kinds::Vector{Int} = Int[_jcKind(g, a, held) for a in x.args]
   local top::Int = maximum(kinds; init = _JC_CONST)
   (top == _JC_CONST || top == _JC_OTHER) && return top
-  if x.op in (:+, :-, :neg, :noEvent, :homotopy)
+  if x.op in (:+, :-, :neg, :noEvent, :homotopy) || (x.op === :reduce && (x.args[1]::Lit).v === :+)
     return top
   elseif x.op == :*
     local affine::Int = count(==(_JC_AFFINE), kinds)
@@ -3026,6 +3026,28 @@ function _discreteRead(info::VarInfo, loc)
   return loc
 end
 
+"""
+The code of a reduction kept as one (Domains `_reduction`, `fold` of `body` over `lo:hi`): a loop over its slot, the
+accumulator starting at the first term (its type the body's: a dual number under ForwardDiff too), one expression for
+any number of terms (`QtotA = sum(QA)` of N - 1 elements: N - 1 terms before).
+"""
+function _reductionLoop(g::Gen, x::Op)::Expr
+  local fold::Symbol = (x.args[1]::Lit).v
+  local slot::Int = (x.args[2]::Lit).v
+  local (lo::Int, hi::Int) = ((x.args[3]::Lit).v, (x.args[4]::Lit).v)
+  local i::Symbol = jl(g, Slot(slot))
+  local acc::Symbol = Symbol("red", -slot)
+  local body::Any = jl(g, x.args[5])
+  local step::Expr = fold === :+ ? :($acc = $acc + $body) : fold === :* ? :($acc = $acc * $body) :
+    :($acc = $fold($acc, $body))
+  return :(let $acc = (let $i = $lo; $(body isa Expr ? copy(body) : body); end)
+             for $i in $(lo + 1):$hi
+               $step
+             end
+             $acc
+           end)
+end
+
 "Whether the subscript `x` is known without the variables' values: literals, loop slots, operations of those."
 _staticSubscript(x::IR)::Bool = x isa Lit || x isa Slot || (x isa Op && all(_staticSubscript, x.args))
 
@@ -3128,6 +3150,7 @@ function jl(g::Gen, x::IR)
       local slice::Union{Nothing, Expr} = _storageSlice(g, x)
       slice === nothing || return slice
     end
+    x.op === :reduce && return _reductionLoop(g, x)
     local args = Any[jl(g, a) for a in x.args]
     x.op == :neg && return :(-$(args[1]))
     if x.op == :delay

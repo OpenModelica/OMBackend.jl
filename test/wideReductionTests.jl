@@ -57,3 +57,74 @@ end
   @test OMBackend.variableValues(sol, "y")[end] ≈ (N + 1) / 2 * exp(-1.0) rtol = 1e-5
   @test OMBackend.variableValues(sol, "z")[end] ≈ (N + 1) * (2N + 1) / 6 * exp(-1.0) rtol = 1e-5
 end
+
+#= A reduction of more than FOLD_CHAIN terms of a variable's elements (`sum(x)`, `sum(P[j, :])`, `sum(x[k] * k for k in
+   1:N)`) kept as one loop (`Passes.keptReduction`, Domains `_keptReductionIRx`): its terms not written out, so more
+   than MAX_REDUCTION_TERMS of them stay on the array route; one whose element is solved for (`sum(i) = 0`) written out
+   for the solve (`_writtenOutReading`). =#
+@testset "A reduction of more than FOLD_CHAIN terms kept as a loop" begin
+  local N::Int = 5000
+  local M::Int = 40
+  @test N > OMBackend.Passes.MAX_REDUCTION_TERMS && M > OMBackend.Passes.FOLD_CHAIN
+  local program = OMFrontend.OpenModelicaParser.Modelica"""
+    package KeptSum
+      model Sums
+        parameter Integer N = 5000;
+        parameter Integer M = 40;
+        Real x[N](start = {k / N for k in 1:N}, each fixed = true);
+        Real z(start = 0, fixed = true);
+        Real y;
+        Real w;
+        Real P[3, N];
+        Real s[3];
+        Real q[N];
+        Real i[M];
+        Real v;
+        Real pr;
+        Real mn;
+        Real mx;
+      equation
+        der(x) = -x;
+        der(z) = -sum(x);
+        y = sum(x);
+        w = sum(x[k] * k for k in 1:N);
+        for j in 1:3 loop
+          for k in 1:N loop
+            P[j, k] = j * x[k];
+          end for;
+          s[j] = sum(P[j, :]);
+        end for;
+        for k in 1:N loop
+          q[k] = 1 + 1e-4 * x[k];
+        end for;
+        for k in 1:M loop
+          i[k] = v - k + x[k];
+        end for;
+        sum(i) = 0;
+        pr = product(q);
+        mn = min(x);
+        mx = max(x);
+      end Sums;
+    end KeptSum;
+  """
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("KeptSum.Sums", OMFrontend.translateToSCode(program);
+                                                      scalarize = false)
+  empty!(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE)
+  @test OMBackend.translate(fm; scalarize = false, functionList = OMFrontend.cacheToFunctionList(cache)) !== nothing
+  #= the array route, the reductions as loops =#
+  local name = only(k for k in keys(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE) if endswith(k, "Sums"))
+  @test occursin("for t1000000", string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[name][1]))
+  local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+  @test string(sol.retcode) == "Success"
+  local value = (v::String) -> OMBackend.variableValues(sol, v)[end]
+  #= x[k] = k / N e^-t =#
+  local e::Float64 = exp(-1.0)
+  @test value("y") ≈ (N + 1) / 2 * e rtol = 1e-6
+  @test value("z") ≈ -(N + 1) / 2 * (1 - e) rtol = 1e-6
+  @test value("w") ≈ (N + 1) * (2N + 1) / 6 * e rtol = 1e-6
+  @test value("s[3]") ≈ 3 * (N + 1) / 2 * e rtol = 1e-6
+  @test value("v") ≈ (M * (M + 1) / 2 - M * (M + 1) / (2N) * e) / M rtol = 1e-6
+  @test value("pr") ≈ prod(1 + 1e-4 * k / N * e for k in 1:N) rtol = 1e-6
+  @test value("mn") ≈ e / N rtol = 1e-6
+  @test value("mx") ≈ e rtol = 1e-6
+end
