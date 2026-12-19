@@ -334,22 +334,29 @@ The continuous variables `e` reads, into `out`: `resolve(name)` gives the variab
 names (itself; a record's fields or an array's elements for a whole record or array passed to
 a function, `Frames.resolve2(frame_a.R, ...)`; none for a parameter or a discrete). Not those
 under pre(), edge(), change() and delay() (known at the current time); only the actual
-argument of homotopy().
+argument of homotopy(). Each once, in the order first met: the reads collected, then the repeated ones dropped
+(`unique!`), not each looked up among those before (a sum of 4000 elements, O(n^2): 11 ms of a structure).
 """
 function continuousReads!(out::Vector{Symbol}, @nospecialize(e::IR.Expression), resolve::F)::Vector{Symbol} where {F}
+  local before::Int = length(out)
+  _continuousReads!(out, e, resolve)
+  length(out) > before && unique!(out)
+  return out
+end
+
+"`continuousReads!` without dropping the repeated reads."
+function _continuousReads!(out::Vector{Symbol}, @nospecialize(e::IR.Expression), resolve::F)::Vector{Symbol} where {F}
   if e isa IR.CREF
-    for n in resolve(e.cref.name)
-      n in out || push!(out, n)
-    end
+    append!(out, resolve(e.cref.name))
     for c in IR.children(e)
-      continuousReads!(out, c, resolve)
+      _continuousReads!(out, c, resolve)
     end
     return out
   end
   if e isa IR.CALL && e.attributes.builtin
     e.name in NOT_CONTINUOUS_READS && return out
     if e.name === :homotopy
-      return continuousReads!(out, e.arguments[1], resolve)
+      return _continuousReads!(out, e.arguments[1], resolve)
     end
     #= der() of an expression is expanded first (`expandDerivatives!`): one left is not handled =#
     e.name === :der && throw(NotHandled("der() of an expression ($(IR.toString(e)))"))
@@ -358,13 +365,13 @@ function continuousReads!(out::Vector{Symbol}, @nospecialize(e::IR.Expression), 
     #= the body for each value of its iterator (`x[i]` is `x[2]`: a variable), over a literal 1:n =#
     local range = length(e.iterators) == 1 ? e.iterators[1].range : nothing
     if range isa IR.RANGE && isOne(range.start) && range.step === nothing && range.stop isa IR.INTEGER
-      foreach(k -> continuousReads!(out, withIterator(e.body, e.iterators[1].name, k), resolve), 1:range.stop.value)
+      foreach(k -> _continuousReads!(out, withIterator(e.body, e.iterators[1].name, k), resolve), 1:range.stop.value)
       return out
     end
     readsIterated(e) && throw(NotHandled("an array constructor reading variables by its iterator over a range that is not constant"))
   end
   for c in IR.children(e)
-    continuousReads!(out, c, resolve)
+    _continuousReads!(out, c, resolve)
   end
   return out
 end
@@ -595,14 +602,14 @@ function equationReads(@nospecialize(eq::IR.Equation), resolve::F, functions::Di
   throw(NotHandled("an equation of kind $(nameof(typeof(eq)))"))
 end
 
-"A resolver that keeps the names it is asked for, each once, in order (`sharedReads!`)."
+"A resolver that keeps the names it is asked for, in order (`sharedReads!`; repeated, `unique!` takes them out)."
 struct RecordingResolver
   resolve::Resolver
   asked::Vector{Symbol}
 end
 
 function (r::RecordingResolver)(name::Symbol)
-  name in r.asked || push!(r.asked, name)
+  push!(r.asked, name)
   return r.resolve(name)
 end
 
@@ -615,8 +622,10 @@ The names `asked` each as one of `names` and the text after it (a field or subsc
 function referencesByName(asked::Vector{Symbol}, names::Vector{Symbol})::Union{Nothing, Vector{Tuple{Int, String}}}
   local out::Vector{Tuple{Int, String}} = Tuple{Int, String}[]
   local texts::Vector{String} = String[String(n) for n in names]
+  #= many names by their table (`IR.ShapeNames`), not a walk per name =#
+  local table::IR.ShapeNameList = IR.indexedNames(names)
   for q::Symbol in asked
-    local own::Int = IR.shapePosition(names, q)
+    local own::Int = IR.shapePosition(table, q)
     if own != 0
       push!(out, (own, ""))
       continue
@@ -669,7 +678,7 @@ function shapeReads!(shape::EquationShape, resolve::Resolver, functions::Dict{Sy
     local unused::Vector{Symbol} = Symbol[]
     continuousReads!(unused, inlineCalls(class.lhs, functions), recorder)
     continuousReads!(unused, inlineCalls(class.rhs, functions), recorder)
-    class.reads = referencesByName(recorder.asked, class.names)
+    class.reads = referencesByName(unique!(recorder.asked), class.names)
     class.readsKnown = true
   end
   local references::Union{Nothing, Vector{Tuple{Int, String}}} = class.reads
@@ -677,11 +686,9 @@ function shapeReads!(shape::EquationShape, resolve::Resolver, functions::Dict{Sy
   local reads::Vector{Symbol} = Symbol[]
   for (k::Int, after::String) in references
     local name::Symbol = isempty(after) ? shape.names[k] : Symbol(shape.names[k], after)
-    for n::Symbol in resolve(name)
-      n in reads || push!(reads, n)
-    end
+    append!(reads, resolve(name))
   end
-  return reads
+  return unique!(reads)
 end
 
 """
