@@ -2359,7 +2359,8 @@ const ROLL_PERIOD = 8
 Runs of classes of one column (`_isOneColumn`) and of classes' column loops (`_isColumnLoop`) as loops, in their order.
 A run is a group of up to `ROLL_PERIOD` consecutive statements repeated at least twice, each repetition's code
 differing from the first only in its subscripts' integer literals (`_indexShape!`). In the loop, a literal the same in
-all repetitions stays; one that varies is affine in the loop's counter `_run` or read from a table of its values. Each
+all repetitions stays; one that varies is affine in the loop's counter (`_run`; `_runCounter` for a run of loops over
+`_run`) or read from a table of its values. Each
 position takes the period that covers the most statements (`_bestRun`); a run whose loop would not be smaller stays as
 it is.
 
@@ -2629,11 +2630,12 @@ end
 """
     _runLoop(stmts, ints, i, p, r) -> loop
 
-The `r` repetitions of the `p` statements from `stmts[i]` as one loop over `_run` (for `p > 1` each statement
-in its own `let`, a column loop as it is): a literal that varies is `a + b * _run` if it is affine in the repetition, else read from a table of its
-values.
+The `r` repetitions of the `p` statements from `stmts[i]` as one loop over a counter (`_runCounter`; for `p > 1` each
+statement in its own `let`, a column loop as it is): a literal that varies is `a + b * counter` if it is affine in the
+repetition, else read from a table of its values.
 """
 function _runLoop(stmts::Vector{Any}, ints::Vector{Vector{Int}}, i::Int, p::Int, r::Int)::Expr
+  local counter::Symbol = _runCounter(stmts, i, p)
   local body::Vector{Any} = Any[]
   for k::Int in 0:(p - 1)
     local first::Vector{Int} = ints[i + k]
@@ -2648,13 +2650,44 @@ function _runLoop(stmts::Vector{Any}, ints::Vector{Vector{Int}}, i::Int, p::Int,
           break
         end
       end
-      push!(subs, affine ? (b == 0 ? a : :($a + $b * _run)) :
-                  :($(Int[ints[i + k + c * p][row] for c::Int in 0:(r - 1)])[_run + 1]))
+      push!(subs, affine ? (b == 0 ? a : :($a + $b * $counter)) :
+                  :($(Int[ints[i + k + c * p][row] for c::Int in 0:(r - 1)])[$counter + 1]))
     end
     local code::Any = _withIndexInts(_rollCode(stmts[i + k]::Expr), subs, Base.RefValue{Int}(0), false)
     push!(body, p == 1 || _isColumnLoop(code) ? code : Expr(:let, Expr(:block), code))
   end
-  return Expr(:for, :(_run = 0:$(r - 1)), Expr(:block, body...))
+  return Expr(:for, :($counter = 0:$(r - 1)), Expr(:block, body...))
+end
+
+"""
+    _runCounter(stmts, i, p) -> Symbol
+
+The counter of the loop `_runLoop` makes of the run of period `p` from `stmts[i]`: `_run`, or one level above the
+deepest run counter the statements hold (`_run2`, `_run3`, ...). A run's statements can be runs' loops themselves: a
+when-condition's elements rolled by `_rollWhenBody`, then the conditions of when-equations of one shape rolled in
+`whens!` and `crossings!`. A loop over `_run` around one over `_run` read the outer run's literals at the inner
+counter: past a table's end (MSL MultiBody Elementary.HeatLosses, three dynamic state sets of four candidates each:
+element 4 of a table of 3), or other elements where they are affine.
+"""
+function _runCounter(stmts::Vector{Any}, i::Int, p::Int)::Symbol
+  local level::Int = 0
+  for k::Int in i:(i + p - 1)
+    level = max(level, _runLevel(stmts[k]))
+  end
+  return level == 0 ? :_run : Symbol("_run", level + 1)
+end
+
+"The level of the deepest run counter in `x` (`_run`: 1, `_runN`: N), 0 for none."
+function _runLevel(@nospecialize(x::Any))::Int
+  if x isa Symbol
+    x === :_run && return 1
+    local s::String = String(x)
+    (length(s) > 4 && startswith(s, "_run")) || return 0
+    local n::Union{Nothing, Int} = tryparse(Int, SubString(s, 5))
+    return n === nothing ? 0 : n
+  end
+  x isa Expr || return 0
+  return maximum(_runLevel, x.args; init = 0)
 end
 
 """

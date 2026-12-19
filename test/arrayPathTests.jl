@@ -992,6 +992,25 @@ end
     local paired::Vector{Any} = AG._rollRuns(pairs; tables = false)
     @test length(paired) == 1 && length(paired[1].args[2].args) == 2
     @test valuesOf(paired) == valuesOf(pairs)
+    #= a run of statements that are runs' loops already (a when-condition's elements rolled by _rollWhenBody, the
+       conditions of when-equations of one shape: MSL MultiBody Elementary.HeatLosses' state sets): the outer loop
+       counts with `_run2`, its literals read at its own counter, from a table or affine =#
+    local runOf(k::Int, b::Int)::Expr = one(Base.remove_linenums!(:(for _run = 0:3
+      a[$k + _run] = abs(a[$b + _run] + a[$b + _run]) * 2.0 +
+        (abs(a[$b] + a[$b]) + abs(a[$(b + 1)] + a[$(b + 1)]) + abs(a[$(b + 2)] + a[$(b + 2)]) + abs(a[$(b + 3)] + a[$(b + 3)]))
+    end)))
+    #= bounds checked: the counter's mistake reads past a table's end =#
+    local checkedValuesOf(stmts::Vector{Any})::Vector{Float64} =
+      Base.invokelatest(eval(:(a -> (begin; $(stmts...); end; a))), collect(1.0:40.0))
+    local tabled::Vector{Any} = Any[runOf(k, b) for (k, b) in ((1, 28), (5, 20), (9, 24))]
+    local nested::Vector{Any} = AG._rollRuns(tabled; regroup = false)
+    @test length(nested) == 1 && nested[1].args[1] == :(_run2 = 0:2)
+    @test checkedValuesOf(nested) == checkedValuesOf(tabled)
+    local stepped::Vector{Any} = Any[runOf(k, b) for (k, b) in ((1, 20), (5, 24), (9, 28))]
+    local affine::Vector{Any} = AG._rollRuns(stepped; tables = false, regroup = false)
+    @test length(affine) == 1 && affine[1].args[1] == :(_run2 = 0:2)
+    @test checkedValuesOf(affine) == checkedValuesOf(stepped)
+    @test AG._runLevel(nested[1]) == 2 && AG._runLevel(:(a[_run3 + 1])) == 3 && AG._runLevel(:(_running + 1)) == 0
   end
 
   @testset "Emission: repeated subexpressions of an assignment shared" begin
