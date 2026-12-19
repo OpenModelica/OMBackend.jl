@@ -2925,7 +2925,8 @@ function _familyAlgorithmOrder(template::Vector{Tuple{Int, Int}}, block::Vector{
 end
 
 """
-    _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases, erasedResiduals) -> Tuple{Vector{Any}, Expr, Expr}
+    _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases, erasedResiduals,
+                    slotOf, a0Code) -> Tuple{Vector{Any}, Expr, Expr}
 
 The solve of the loop family `f`: its tables (each member's instance columns and unknowns, the first guess per
 unknown: the start values; a run keeps its last solutions as the next guesses in its parameters, `p.loops`; the
@@ -2939,12 +2940,16 @@ node, is one solve for all, not a torn block per element. Not a discrete unknown
 """
 function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, blocks::Vector{Vector{Int}}, el::InstanceTable,
                          matchRow::Vector{Int}, a0::Vector{Float64}, aNominal::Vector{Float64}, relBases::Vector{Int},
-                         algTables::AlgorithmTables, bases::Vector{Int}, erasedResiduals::Bool)::Tuple{Vector{Any}, Expr, Expr}
+                         algTables::AlgorithmTables, bases::Vector{Int}, erasedResiduals::Bool,
+                         slotOf::Vector{Int}, a0Code::Vector{Float64})::Tuple{Vector{Any}, Expr, Expr}
   local unknownPositions::Vector{Int} = _familyUnknownPositions(template)
   local nPos::Int = length(template)
   local k::Int = length(unknownPositions); local M::Int = length(blocks)
   local nS::Int = g.nStates
   local cols::Matrix{Int} = Matrix{Int}(undef, nPos, M); local ids::Matrix{Int} = Matrix{Int}(undef, k, M)
+  #= the unknowns in the internal numbering (the variables' `offset`): what the analysis reads them by; `ids` the
+     code's (`_codeUnknown`) =#
+  local unknowns::Matrix{Int} = Matrix{Int}(undef, k, M)
   local guess::Matrix{Float64} = Matrix{Float64}(undef, k, M)
   local nominal::Matrix{Float64} = Matrix{Float64}(undef, k, M)
   for (m, b) in enumerate(blocks)
@@ -2954,7 +2959,8 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
     for (i, j) in enumerate(unknownPositions)
       local u::Int = matchRow[b[j]]
       u <= nS + g.nAlg || ns("a discrete unknown in an algebraic loop: " * first(g.classes[template[j][1]].text, 120))
-      ids[i, m] = u
+      unknowns[i, m] = u
+      ids[i, m] = _codeUnknown(u, nS, slotOf)
       guess[i, m] = u <= nS ? 0.0 : a0[u - nS]
       nominal[i, m] = u <= nS ? 1.0 : aNominal[u - nS]
     end
@@ -2970,7 +2976,7 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
     local ai::Int = -template[j][1]
     local alg::AlgClass = g.algs[ai]
     local algSets::Vector{Any} = Any[:(_col = $C[$j, _m]); Any[:($(Symbol("s", q)) = $(alg.domain)[$q, _col]) for q in 1:alg.nslots]]
-    push!(parts, Expr(:let, Expr(:block, algSets...), _algorithmCode(g, ai, algTables, a0)))
+    push!(parts, Expr(:let, Expr(:block, algSets...), _algorithmCode(g, ai, algTables, a0Code)))
   end
   for (i, j) in enumerate(unknownPositions)
     local ci::Int = template[j][1]
@@ -2982,13 +2988,13 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
   local residualBody::Expr = Expr(:block, parts...)
   #= affine in its unknowns (`_affineIn`, by the unknowns' variables): solved by one Jacobian; not with an algorithm
      (a function's call) =#
-  local reads::Set{Tuple{String, Bool}} = _unknownVariables(g, ids)
+  local reads::Set{Tuple{String, Bool}} = _unknownVariables(g, unknowns)
   local readsUnknown::Function = (r::Ref) -> (r.name, r.der) in reads
   local linear::Bool = all(((ci, _),) -> ci > 0 && _affineIn(g.classes[ci].lhs, readsUnknown)[1] &&
                                          _affineIn(g.classes[ci].rhs, readsUnknown)[1], template)
   _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE") &&
     println("[arraycode] loop family ", f, ": ", k, " unknowns, ", M, " members, ", linear ? "linear" : "nonlinear",
-            " (", join(String[_unknownLabel(g, u) for u in view(ids, :, 1)], ", "), ")",
+            " (", join(String[_unknownLabel(g, u) for u in view(unknowns, :, 1)], ", "), ")",
             join(String["\n[arraycode]   " * first(ci > 0 ? g.classes[ci].text : g.algs[-ci].text, 1200) for (ci, _) in template]))
   local hasAlgorithms::Bool = any(((ci, _),) -> ci < 0, template)
   #= a translate's module (its parameters `ErasedParameters`) on Float64 vectors passes the residuals with one type
@@ -3043,14 +3049,117 @@ end
 #= ---------------------------------------------------------------- code =#
 
 function _linear(info::VarInfo, idx::Vector)
-  isempty(idx) && return info.offset + 1
+  isempty(idx) && return info.codeOffset + 1
   local terms = Any[]
   local stride = 1
   for k in length(idx):-1:1
     push!(terms, stride == 1 ? :($(idx[k]) - 1) : :(($(idx[k]) - 1) * $stride))
     stride *= info.dims[k]
   end
-  return Expr(:call, :+, info.offset + 1, terms...)
+  return Expr(:call, :+, info.codeOffset + 1, terms...)
+end
+
+"""
+    _algebraicCodeLayout!(g, batches, el, matchRow) -> Vector{Int}
+
+The algebraic variables' places in the generated code's buffer `a` (`VarInfo.codeOffset`), and the permutation it is
+of their numbering (`slotOf[k]`: the code's place of the `k`-th algebraic element). The variables in the order of the
+statements that give them (`batches`), grouped by the form of those statements (`_irShape`: names and literals left
+out): the statements `_rollRuns` rolls into one loop then assign, and mostly read, consecutive places, an affine
+subscript instead of a table of places (MSL 4.1.0: 5099 such tables in 282 models; numbered in variable order none was
+affine). An array variable keeps its elements together. Only the code reads `codeOffset`; the causal structures keep
+the numbering of `offset` (the unknowns `nStates + k`), so matching and tearing are as before, and the code's
+structures made from them map an unknown through `slotOf` (`_codeUnknown`).
+"""
+function _algebraicCodeLayout!(g::Gen, batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}}, el::InstanceTable,
+                               matchRow::Vector{Int})::Vector{Int}
+  local nS::Int = g.nStates
+  #= the algebraic variables by their elements' numbers =#
+  local owner::Vector{String} = fill("", g.nAlg)
+  for (name::String, info::VarInfo) in g.vars
+    info.kind === :alg || continue
+    for k::Int in (info.offset + 1):(info.offset + prod(info.dims; init = 1))
+      owner[k] = name
+    end
+  end
+  #= each variable's place in the order: its group (the first statement of that form), then the first time a statement
+     gives it =#
+  local groupOf::Dict{UInt64, Int} = Dict{UInt64, Int}()
+  local classShape::Dict{Int, UInt64} = Dict{Int, UInt64}()
+  local rank::Dict{String, Tuple{Int, Int}} = Dict{String, Tuple{Int, Int}}()
+  local seq::Base.RefValue{Int} = Base.RefValue{Int}(0)
+  for (_, rows::Vector{Int}) in batches, r::Int in rows
+    local ci::Int = el.class[r]
+    local shape::UInt64 = ci > 0 ?
+      get!(() -> _irShape(g.classes[ci].rhs, _irShape(g.classes[ci].lhs, zero(UInt64))), classShape, ci) :
+      hash((:algorithm, ci))
+    if ci < 0
+      for u::Int in el.outs[r]
+        _rankUnknown!(rank, groupOf, seq, owner, shape, u - nS)
+      end
+    else
+      _rankUnknown!(rank, groupOf, seq, owner, shape, matchRow[r] - nS)
+    end
+  end
+  local names::Vector{String} = String[]
+  for name::String in owner
+    (isempty(name) || (!isempty(names) && last(names) == name)) && continue
+    push!(names, name)
+  end
+  #= the variables no statement gives (a loop's, a start's) after the others, in their own order =#
+  sort!(names; by = nm::String -> get(rank, nm, (typemax(Int), g.vars[nm].offset)))
+  local slotOf::Vector{Int} = zeros(Int, g.nAlg)
+  local next::Int = 0
+  for nm::String in names
+    local info::VarInfo = g.vars[nm]
+    info.codeOffset = next
+    for k::Int in 1:prod(info.dims; init = 1)
+      slotOf[info.offset + k] = next + k
+    end
+    next += prod(info.dims; init = 1)
+  end
+  next == g.nAlg || error("the algebraic layout covers $(next) of $(g.nAlg) places")
+  return slotOf
+end
+
+"The variable of the algebraic element `k` (`owner`) ranked, the first time: its group of `shape`, then the count `seq`."
+function _rankUnknown!(rank::Dict{String, Tuple{Int, Int}}, groupOf::Dict{UInt64, Int}, seq::Base.RefValue{Int},
+                       owner::Vector{String}, shape::UInt64, k::Int)::Nothing
+  1 <= k <= length(owner) || return nothing
+  local name::String = owner[k]
+  (isempty(name) || haskey(rank, name)) && return nothing
+  seq[] += 1
+  rank[name] = (get!(groupOf, shape, length(groupOf) + 1), seq[])
+  return nothing
+end
+
+"The unknown `u` (`nStates + k` for an algebraic element) as the generated code numbers it (`_algebraicCodeLayout!`)."
+_codeUnknown(u::Int, nS::Int, slotOf::Vector{Int})::Int = (nS < u <= nS + length(slotOf)) ? nS + slotOf[u - nS] : u
+
+"`v`, indexed by the algebraic elements' numbers, in the order of the code's places (`slotOf`)."
+function _inCodeOrder(v::Vector{T}, slotOf::Vector{Int})::Vector{T} where {T}
+  local out::Vector{T} = similar(v)
+  for (k::Int, s::Int) in enumerate(slotOf)
+    out[s] = v[k]
+  end
+  return out
+end
+
+"A hash of the form of `x` onto `h`: its operators and structure, names and literal values left out."
+function _irShape(x::IR, h::UInt64)::UInt64
+  if x isa Ref
+    h = hash((:ref, x.der, length(x.subs)), h)
+  elseif x isa Lit
+    h = hash(:lit, h)
+  elseif x isa Op
+    h = hash(x.op, h)
+    for a::IR in x.args
+      h = _irShape(a, h)
+    end
+  else
+    h = hash(typeof(x), h)
+  end
+  return h
 end
 
 function _discreteRead(info::VarInfo, loc)
@@ -3126,7 +3235,7 @@ function _storageSlice(g::Gen, x::Op)::Union{Nothing, Expr}
      all(j::Int -> r.subs[j] isa Lit && (r.subs[j]::Lit).v == t[j], eachindex(t))) || return nothing
   end
   local buffer::Union{Symbol, Expr} = info.kind === :state ? (first.der ? :du : :u) : info.kind === :alg ? :a : :(p.d)
-  local range::Expr = :($(info.offset + 1):$(info.offset + prod(dims)))
+  local range::Expr = :($(info.codeOffset + 1):$(info.codeOffset + prod(dims)))
   length(dims) == 1 && return :($(buffer)[$(range)])
   return :(permutedims(reshape($(buffer)[$(range)], $(reverse(dims)...)), $(Tuple(length(dims):-1:1))))
 end
@@ -3846,6 +3955,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local (initUnknowns::Vector{Int}, nInit::Int, freeCols::Vector{Tuple{String, Int}}) =
     (schedule.initial.matchRow, schedule.initial.nRows, schedule.initial.freeColumns)
   local initialSystem::InitialSystem = schedule.initialSystem
+  #= the algebraic variables' places in the code (`_algebraicCodeLayout!`), before any code is made; what the code
+     takes from the algebraic numbering (starts, names, the unknowns' ids of loops and blocks) in that order =#
+  local slotOf::Vector{Int} = _algebraicCodeLayout!(g, batches, el, matchRow)
+  local a0Code::Vector{Float64} = _inCodeOrder(a0, slotOf)
+  local algNamesCode::Vector{String} = _inCodeOrder(algNamesOrdered, slotOf)
   local (initBody::Vector{Any}, _) = _initialResiduals(g)
   #= initial algorithms: code, and what they assign =#
   local initAlgOuts::Set{String} = _initAlgAssigned(g)
@@ -3915,7 +4029,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   for r in (el.nEq + 1):length(el.class)
     local ai = -el.class[r]
     for u in el.outs[r]
-      u <= g.nStates + g.nAlg ? push!(algOuts[ai][el.col[r]], u - g.nStates) : push!(algDOuts[ai][el.col[r]], discOf[u])
+      u <= g.nStates + g.nAlg ? push!(algOuts[ai][el.col[r]], slotOf[u - g.nStates]) : push!(algDOuts[ai][el.col[r]], discOf[u])
     end
   end
   local algTables::AlgorithmTables = AlgorithmTables(algOuts, algDOuts, algRelBases, algCondBases)
@@ -3976,7 +4090,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       bases[m] >= 0 && (initPlaces[bases[m] + i] = (f, i, m))
     end
     local (defs::Vector{Any}, code::Expr, residualBody::Expr) =
-      _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases, erasedResiduals)
+      _loopFamilyCode(g, f, template, blocks, el, matchRow, a0, aNominal, relBases, algTables, bases, erasedResiduals,
+                      slotOf, a0Code)
     append!(loopDefs, defs)
     push!(loopBodies, code)
     loopResiduals[f] = residualBody
@@ -4035,7 +4150,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
               join(String[_unknownLabel(g, u) for u in ids], ", "), "\n[arraycode]   residuals: ",
               join(String[first(g.classes[el.class[rs[i]]].text, 100) for i in torn.residuals], "; "))
     local parts::Vector{Any} = Any[:(for _j in 1:$(length(ids))
-      local _id::Int = $(ids)[_j]
+      local _id::Int = $(Int[_codeUnknown(u, g.nStates, slotOf) for u in ids])[_j]
       if _id <= $(g.nStates)
         du[_id] = y[_j]
       else
@@ -4046,7 +4161,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     for ((ci, p), batch) in torn.batches
       if ci < 0
         local alg::AlgClass = g.algs[-ci]
-        local code::Expr = _algorithmCode(g, -ci, algTables, a0)
+        local code::Expr = _algorithmCode(g, -ci, algTables, a0Code)
         push!(parts, alg.nslots == 0 ? _oneColumn(code) : _loopCode(alg.nslots, alg.domain, Int[el.col[rs[i]] for i in batch], code))
         continue
       end
@@ -4104,7 +4219,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
          (discrete) values, then the statements =#
       local ai::Int = -ci
       local alg::AlgClass = g.algs[ai]
-      emit!(alg.nslots, alg.domain, batch, _algorithmCode(g, ai, algTables, a0), false)
+      emit!(alg.nslots, alg.domain, batch, _algorithmCode(g, ai, algTables, a0Code), false)
       continue
     end
     local c = g.classes[ci]
@@ -4625,10 +4740,10 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
              $(BlockResidual)($(ErasedBlocks)(BLOCKS!), k) for k in 1:$(length(blockSplits))]) :
          :(const BLOCK_RESIDUALS = [$(BlockResidual)(BLOCKS!, k) for k in 1:$(length(blockSplits))])) : nothing)
     const STATE_NAMES = $(stateNamesOrdered)
-    const ALGEBRAIC_NAMES = $(algNamesOrdered)
+    const ALGEBRAIC_NAMES = $(algNamesCode)
     const DISCRETE_NAMES = $(discreteNamesOrdered)
     const STATE_INDEX = $(_nameIndex(stateNamesOrdered))
-    const ALGEBRAIC_INDEX = $(_nameIndex(algNamesOrdered))
+    const ALGEBRAIC_INDEX = $(_nameIndex(algNamesCode))
     const DISCRETE_INDEX = $(_nameIndex(discreteNamesOrdered))
     #= the discrete variables the algorithms assign: computed in equations!, between the events too (a tuple call's
        Integer outputs, `(y, yIdx) = Modelica.Math.Vectors.sort(u)`); a point reads them from there (`pointValues`) =#

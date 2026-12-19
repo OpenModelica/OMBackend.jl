@@ -263,7 +263,14 @@ mutable struct VarInfo
   offset::Int             #= first element in u, the algebraic buffer or the discrete buffer =#
   vtype::Symbol           #= :real, :int or :bool =#
   var::SimVariable
+  #= first element in the generated code's buffer: `offset`, but for an algebraic variable the place the array code's
+     layout gives it (`_algebraicCodeLayout!`: the variables a run of statements of one shape assigns or reads next to
+     each other) =#
+  codeOffset::Int
 end
+
+VarInfo(kind::Symbol, dims::Vector{Int}, perPart::Vector{Int}, offset::Int, vtype::Symbol, var::SimVariable) =
+  VarInfo(kind, dims, perPart, offset, vtype, var, offset)
 
 """
     EqClass(lhs, rhs, nslots, domain, nrel, text, nsample)
