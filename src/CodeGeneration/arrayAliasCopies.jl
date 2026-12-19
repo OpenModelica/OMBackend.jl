@@ -37,13 +37,16 @@
 
    The element copies `a[i] = a[j]` and `a[i] = -a[j]` of the array models' generated code (ArrayPreserveDE) out of the
    solver's functions: the alias equations of a part of a variable (an MSL connection of one cylinder's frame to the
-   crankshaft's; `_eliminateAliases!` joins whole variables only). In the right-hand side, the crossing functions and the
-   torn blocks, a read of a copy's element reads its source, and the copy goes where nothing else reads its element;
-   equations! (the results) and the other functions keep theirs. Known element by element: each copy's elements and
-   each read's at every iteration of the loops around it. The same values read: the results are the same to the bit. =#
+   crankshaft's; `_eliminateAliases!` joins whole variables only). In the right-hand side, the crossing functions, the
+   torn blocks and the loop families' residuals, a read of a copy's element reads its source, and the copy goes where
+   nothing else reads its element; equations! (the results) and the other functions keep theirs, and a copy in a torn
+   block stays where equations! reaches the block without one of its own. Known element by element: each copy's
+   elements and each read's at every iteration of the loops around it (a loop family's at each member). The same values
+   read: the results are the same to the bit (MSL 4.1.0: 15 examples, among them Spice3's inverters, HeatingNPN_NORGate,
+   DoublePendulum; the right-hand side's copies 104 -> 1). =#
 
 "The functions whose reads of a copied element read its source and whose copies go where no other code reads them."
-const _COPY_FREE = r"^(RHS!|crossings!|BLOCK_\d+!)(_chunk\d+)?$"
+const _COPY_FREE = r"^(RHS!|crossings!|BLOCK_\d+!|LOOPRES_\d+!)(_chunk\d+)?$"
 
 "The most loop iterations `_aliasScan!` walks in one module; more and the copies stay."
 const COPY_ITERATIONS = 2_000_000
@@ -56,7 +59,8 @@ What `_aliasScan!` finds in the functions of a module: the copies (`target => (s
 from two sources and the elements other statements write; per function, the elements it reads and those its copies
 write; for the functions that read sources (`sites`), each read site's elements and its loop counters, and each copy
 statement's targets; the functions `a` is passed to whole. `conditional`: inside a branch (a copy there is no alias: a
-write). `unknown`: an element of `a` read or written at a subscript not known (nothing changes then).
+write). `unknown`: an element of `a` read or written at a subscript not known (nothing changes then). `tables`: the
+module's integer tables (`LOOP_COLS_f`, `LOOP_IDS_f`), for the subscripts of the loop families' residuals.
 """
 mutable struct AliasScan
   copies::Dict{Int, Tuple{Int, Bool}}
@@ -72,11 +76,20 @@ mutable struct AliasScan
   conditional::Int
   unknown::Bool
   iterations::Int
+  tables::Dict{Symbol, Matrix{Int}}
 end
 
-AliasScan() = AliasScan(Dict{Int, Tuple{Int, Bool}}(), Set{Int}(), Set{Int}(), Set{Int}(), Set{Int}(), false,
-                        IdDict{Expr, Tuple{Vector{Symbol}, SiteSamples}}(), Base.IdSet{Expr}(), IdDict{Expr, Vector{Int}}(),
-                        Set{Symbol}(), 0, false, 0)
+AliasScan(tables::Dict{Symbol, Matrix{Int}} = Dict{Symbol, Matrix{Int}}()) =
+  AliasScan(Dict{Int, Tuple{Int, Bool}}(), Set{Int}(), Set{Int}(), Set{Int}(), Set{Int}(), false,
+            IdDict{Expr, Tuple{Vector{Symbol}, SiteSamples}}(), Base.IdSet{Expr}(), IdDict{Expr, Vector{Int}}(),
+            Set{Symbol}(), 0, false, 0, tables)
+
+"The code `x` with the names of the module's integer tables `tables` replaced by the tables (for `_evalIndex`)."
+function _withTables(@nospecialize(x::Any), tables::Dict{Symbol, Matrix{Int}})::Any
+  x isa Symbol && return get(tables, x, x)
+  x isa Expr || return x
+  return Expr(x.head, Any[_withTables(y, tables) for y in x.args]...)
+end
 
 "Whether `x` is a read of an element of `a` (`a[i]`)."
 _isElementRead(@nospecialize(x::Any))::Bool = x isa Expr && x.head === :ref && x.args[1] === :a && length(x.args) == 2
@@ -126,6 +139,9 @@ function _aliasScan!(s::AliasScan, @nospecialize(x::Any), env::Dict{Symbol, Int}
       known || (s.unknown = true; return nothing)
       push!(s.reads, at)
       s.collectSites && _addSample!(s, x, loops, env, at)
+    else
+      #= what is indexed: a call's result too (`(f(..., [a[55], ...]))[1 + _run]`, a record's field) =#
+      _aliasScan!(s, x.args[1], env, loops)
     end
     for y in @view x.args[2:end]
       _aliasScan!(s, y, env, loops)
@@ -172,8 +188,18 @@ function _aliasScan!(s::AliasScan, @nospecialize(x::Any), env::Dict{Symbol, Int}
       _aliasScan!(s, def.args[2], env, loops)
     end
   elseif h === :let
+    #= its bindings in order, those of an integer known (a loop family's `_col = LOOP_COLS_f[j, _m]`, `s1 = ...`) =#
     local inner::Dict{Symbol, Int} = copy(env)
-    _aliasScan!(s, x.args[1], inner, loops)
+    local bindings::Any = x.args[1]
+    for b in (bindings isa Expr && bindings.head === :block ? bindings.args : Any[bindings])
+      if b isa Expr && b.head === :(=) && b.args[1] isa Symbol
+        _aliasScan!(s, b.args[2], inner, loops)
+        local (isIndex::Bool, v::Int) = _evalIndex(_withTables(b.args[2], s.tables), inner)
+        isIndex ? (inner[b.args[1]::Symbol] = v) : delete!(inner, b.args[1]::Symbol)
+      else
+        _aliasScan!(s, b, inner, loops)
+      end
+    end
     _aliasScan!(s, x.args[2], inner, loops)
   elseif h === :for
     local spec::Any = x.args[1]
@@ -207,6 +233,7 @@ function _aliasScan!(s::AliasScan, @nospecialize(x::Any), env::Dict{Symbol, Int}
     return nothing
   else
     h === :call && any(y -> y === :a, @view x.args[2:end]) && push!(s.passedTo, _calleeName(x.args[1]))
+    h === :call && _calleeName(x.args[1]) === :loopFamilySolve! && _loopUnknowns!(s, x)
     for y in x.args
       _aliasScan!(s, y, env, loops)
     end
@@ -215,11 +242,69 @@ function _aliasScan!(s::AliasScan, @nospecialize(x::Any), env::Dict{Symbol, Int}
 end
 
 """
+    _loopUnknowns!(s, call)
+
+The algebraic unknowns of the loop family that `call` (`loopFamilySolve!(residual, f, LOOP_IDS_f, ..., nS, ...)`) solves:
+written and read there (not copies). Not known (its ids not a table of the module): `s.unknown`.
+"""
+function _loopUnknowns!(s::AliasScan, call::Expr)::Nothing
+  local ids::Any = length(call.args) >= 8 ? call.args[4] : nothing
+  local nS::Any = length(call.args) >= 8 ? call.args[8] : nothing
+  if !(ids isa Symbol && haskey(s.tables, ids) && nS isa Int)
+    s.unknown = true
+    return nothing
+  end
+  for id in s.tables[ids::Symbol]
+    id > nS || continue
+    push!(s.plainWrites, id - nS)
+    push!(s.reads, id - nS)
+  end
+  return nothing
+end
+
+"""
+    _scanFunction!(s, def)
+
+Adds what the function `def` reads and writes of `a` to `s` (`_aliasScan!`); a loop family's residuals
+(`LOOPRES_f!(..., _m)`) for each of its members `_m` (the columns of `LOOP_COLS_f`).
+"""
+function _scanFunction!(s::AliasScan, def::Expr)::Nothing
+  local m::Union{Nothing, RegexMatch} = match(r"^LOOPRES_(\d+)!$", String(_functionName(def)))
+  if m === nothing
+    _aliasScan!(s, def.args[2], Dict{Symbol, Int}(), Symbol[])
+    return nothing
+  end
+  local cols::Symbol = Symbol("LOOP_COLS_", m.captures[1])
+  haskey(s.tables, cols) || (s.unknown = true; return nothing)
+  local members::Int = size(s.tables[cols], 2)
+  s.iterations += members
+  s.iterations > COPY_ITERATIONS && (s.unknown = true; return nothing)
+  local loops::Vector{Symbol} = Symbol[:_m]
+  for k::Int in 1:members
+    _aliasScan!(s, def.args[2], Dict{Symbol, Int}(:_m => k), loops)
+  end
+  return nothing
+end
+
+"The module's constant integer tables (`const LOOP_COLS_f = [...]`): name => table."
+function _integerTables(code::Expr)::Dict{Symbol, Matrix{Int}}
+  local consts::Vector{Expr} = Expr[]
+  _constantsIn!(consts, code)
+  local out::Dict{Symbol, Matrix{Int}} = Dict{Symbol, Matrix{Int}}()
+  for c in consts
+    local def::Expr = c.args[1]::Expr
+    def.args[2] isa Matrix{Int} && (out[def.args[1]::Symbol] = def.args[2]::Matrix{Int})
+  end
+  return out
+end
+
+"""
 The calls that take `a` whole and read no copied element of it: the block solves, which pass it to the blocks' residual
 functions (`BLOCK_k!`, scanned with the module's functions; what the solves read of it: their iteration variables, which
-the blocks write), and `===`.
+the blocks write); the loop families' solves (`loopFamilySolve!`: their unknowns, to their residual functions, also
+scanned); `_erasedCall` (its type only) and `===`.
 """
-const _BUFFER_CALLS = Set{Symbol}([:blockSolve!, :_passBlock!, :(===)])
+const _BUFFER_CALLS = Set{Symbol}([:blockSolve!, :_passBlock!, :loopFamilySolve!, :_erasedCall, :(===)])
 
 "The name a call calls (`f`, `M.f`, a function or a global reference interpolated), or `Symbol(\"\")`."
 function _calleeName(@nospecialize(f::Any))::Symbol
@@ -255,6 +340,83 @@ end
 
 "A function's name without its part number (`RHS!_chunk3` -> `RHS!`)."
 _baseName(name::Symbol)::String = replace(String(name), r"_chunk\d+$" => "")
+
+"""
+    _namesIn!(out, x, names, withBuffer)
+
+The symbols of `x` that are in `names`, onto `out` (a function's references to the module's functions and constants);
+with `withBuffer`, only those inside a call that is passed `a` (a call or a solve on the buffers: not a function handed
+to a problem's constructor, `ODEFunction(RHS!)`).
+"""
+function _namesIn!(out::Set{Symbol}, @nospecialize(x::Any), names::Set{Symbol}, withBuffer::Bool = false,
+                   inBufferCall::Bool = false)::Nothing
+  if x isa Symbol
+    (x in names && (inBufferCall || !withBuffer)) && push!(out, x)
+  elseif x isa Expr
+    local inner::Bool = inBufferCall || (x.head === :call && any(y -> y === :a, x.args))
+    for y in x.args
+      _namesIn!(out, y, names, withBuffer, inner)
+    end
+  end
+  return nothing
+end
+
+"The `const name = value` definitions of `x` outside its functions (in submodules too), onto `out`."
+function _constantsIn!(out::Vector{Expr}, @nospecialize(x::Any))::Nothing
+  (x isa Expr && x.head !== :function) || return nothing
+  if x.head === :const && x.args[1] isa Expr && (x.args[1]::Expr).head === :(=) && (x.args[1]::Expr).args[1] isa Symbol
+    push!(out, x)
+    return nothing
+  end
+  for y in x.args
+    _constantsIn!(out, y)
+  end
+  return nothing
+end
+
+"""
+    _reachedBy(code, defs) -> Dict(function => the module's functions it reaches)
+
+For each function of `defs` the functions of `defs` it reaches with the buffers: named inside a call passed `a` (a
+call, `BLOCKS!` in a block solve's `BlockResidual`) or through a module constant that names them (`BLOCK_RESIDUALS`),
+transitively.
+"""
+function _reachedBy(code::Expr, defs::Vector{Expr})::Dict{Symbol, Set{Symbol}}
+  local functions::Set{Symbol} = Set{Symbol}(_functionName(d) for d in defs)
+  local constants::Dict{Symbol, Set{Symbol}} = Dict{Symbol, Set{Symbol}}()
+  local consts::Vector{Expr} = Expr[]
+  _constantsIn!(consts, code)
+  for x in consts
+    local def::Expr = x.args[1]::Expr
+    local named::Set{Symbol} = Set{Symbol}()
+    _namesIn!(named, def.args[2], functions)
+    isempty(named) || (constants[def.args[1]::Symbol] = named)
+  end
+  local known::Set{Symbol} = union(functions, keys(constants))
+  local direct::Dict{Symbol, Set{Symbol}} = Dict{Symbol, Set{Symbol}}()
+  for d in defs
+    local named::Set{Symbol} = Set{Symbol}()
+    _namesIn!(named, d.args[2], known, true)
+    local callees::Set{Symbol} = Set{Symbol}()
+    for n in named
+      n in functions ? push!(callees, n) : union!(callees, constants[n])
+    end
+    direct[_functionName(d)] = union(get(direct, _functionName(d), Set{Symbol}()), callees)
+  end
+  local reached::Dict{Symbol, Set{Symbol}} = Dict{Symbol, Set{Symbol}}()
+  for f in keys(direct)
+    local seen::Set{Symbol} = Set{Symbol}()
+    local todo::Vector{Symbol} = collect(direct[f])
+    while !isempty(todo)
+      local g::Symbol = pop!(todo)
+      g in seen && continue
+      push!(seen, g)
+      append!(todo, get(direct, g, Set{Symbol}()))
+    end
+    reached[f] = seen
+  end
+  return reached
+end
 
 """
     _rootOf(copies, usable, at) -> (root, negated)
@@ -396,10 +558,11 @@ function _withoutAliasCopies(code::Expr, skip::Set{Symbol})::Expr
   local defs::Vector{Expr} = Expr[]
   _functionsIn!(defs, code)
   filter!(d -> !(_functionName(d) in skip), defs)
-  local s::AliasScan = AliasScan()
+  local tables::Dict{Symbol, Matrix{Int}} = _integerTables(code)
+  local s::AliasScan = AliasScan(tables)
   for d in defs
     s.collectSites = occursin(_COPY_FREE, String(_functionName(d)))
-    _aliasScan!(s, d.args[2], Dict{Symbol, Int}(), Symbol[])
+    _scanFunction!(s, d)
     s.unknown && return code
   end
   local names::Set{Symbol} = Set{Symbol}(_functionName(d) for d in defs)
@@ -415,25 +578,40 @@ function _withoutAliasCopies(code::Expr, skip::Set{Symbol})::Expr
   local freeReads::Set{Int} = Set{Int}()
   local readsBy::Dict{String, Set{Int}} = Dict{String, Set{Int}}()
   local copiedBy::Dict{String, Set{Int}} = Dict{String, Set{Int}}()
-  local t::AliasScan = AliasScan()
+  local t::AliasScan = AliasScan(tables)
+  local owner::IdDict{Expr, Symbol} = IdDict{Expr, Symbol}()
   for d in again
     local name::Symbol = _functionName(d)
     t.collectSites = occursin(_COPY_FREE, String(name))
     (t.reads, t.copied) = (Set{Int}(), Set{Int}())
-    _aliasScan!(t, d.args[2], Dict{Symbol, Int}(), Symbol[])
+    _scanFunction!(t, d)
     t.unknown && return code
     t.collectSites && union!(freeReads, t.reads)
     union!(get!(() -> Set{Int}(), readsBy, _baseName(name)), t.reads)
     union!(get!(() -> Set{Int}(), copiedBy, _baseName(name)), t.copied)
+    for stmt in keys(t.copyStatements)
+      haskey(owner, stmt) || (owner[stmt] = name)
+    end
   end
   local blocked::Set{Int} = copy(freeReads)
   for (base::String, reads::Set{Int}) in readsBy
     occursin(_COPY_FREE, base) && continue
     union!(blocked, setdiff(reads, copiedBy[base]))
   end
+  #= a copy in a function the others reach (a torn block, from equations!) writes their results too: it stays unless
+     each of them has its own =#
+  local reached::Dict{Symbol, Set{Symbol}} = _reachedBy(rewritten, again)
+  local callers::Dict{Symbol, Vector{String}} = Dict{Symbol, Vector{String}}()
+  for (f::Symbol, callees::Set{Symbol}) in reached
+    occursin(_COPY_FREE, String(f)) && continue
+    for g in callees
+      push!(get!(() -> String[], callers, g), _baseName(f))
+    end
+  end
   local drop::Base.IdSet{Expr} = Base.IdSet{Expr}()
   for (stmt::Expr, targets::Vector{Int}) in t.copyStatements
-    all(at -> at in usable && !(at in blocked), targets) && push!(drop, stmt)
+    local results::Vector{String} = get(callers, owner[stmt], String[])
+    all(at -> at in usable && !(at in blocked) && all(k -> at in copiedBy[k], results), targets) && push!(drop, stmt)
   end
   isempty(drop) && return rewritten
   return _replacedIn(rewritten, IdDict{Expr, Any}(), drop, false)

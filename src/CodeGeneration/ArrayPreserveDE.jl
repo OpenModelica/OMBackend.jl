@@ -5278,12 +5278,10 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       return $(entrySimulate)(ENTRY, tspan, solver, parameters, starts, abstol; kwargs...)
     end
   end
-  #= the element copies out of the solver's functions (`_withoutAliasCopies`); the model's functions not scanned.
-     Behind OMBACKEND_ARRAY_ALIAS_COPIES, off: wrong reads on MSL Spice3's inverter examples =#
+  #= the element copies out of the solver's functions (`_withoutAliasCopies`); the model's functions not scanned =#
   local modelFunctions::Vector{Expr} = Expr[]
   foreach(d -> _functionsIn!(modelFunctions, d), functionDefs)
-  _OMBACKEND.envSwitch("OMBACKEND_ARRAY_ALIAS_COPIES") &&
-    (code = _withoutAliasCopies(code, Set{Symbol}(Symbol[_functionName(d) for d in modelFunctions])))
+  code = _withoutAliasCopies(code, Set{Symbol}(Symbol[_functionName(d) for d in modelFunctions]))
   _dropUnusedParameterLocals!(code, Set{Symbol}(Symbol[_localName(l) for l in paramLocals]))
   #= calls of a model function that share their literal arguments: one function of the others (`_specializedCalls`) =#
   code = _specializedCalls(code, _definedFunctionNames(functionDefs))
