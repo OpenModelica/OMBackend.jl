@@ -2263,11 +2263,11 @@ issues that would occur with a plain `eval`.
 function _exprToRTGFunction(f_expr)
   local arrow_expr = f_expr
   # Convert :(function (args...) body end) to :((args...) -> body) if needed
-  if f_expr isa Expr && f_expr.head == :function
+  if f_expr isa Expr && f_expr.head === :function
     local args_part = f_expr.args[1]
     local body_part = f_expr.args[2]
     # Handle named function: :(fname(a, b, c))
-    if args_part isa Expr && args_part.head == :call
+    if args_part isa Expr && args_part.head === :call
       args_part = Expr(:tuple, args_part.args[2:end]...)
     end
     arrow_expr = Expr(:->, args_part, body_part)

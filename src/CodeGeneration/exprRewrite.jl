@@ -42,7 +42,7 @@ instead of the old Symbolics round-trip.
 Collect all distinct `:(der(x))` / `:(D(x))` argument exprs in an Expr tree.
 """
 function findAllDerivativeVars!(found::Vector{Any}, expr::Expr)
-    if expr.head == :call && length(expr.args) >= 2 &&
+    if expr.head === :call && length(expr.args) >= 2 &&
        (expr.args[1] === :der || expr.args[1] === :D)
         any(v -> v == expr.args[2], found) || push!(found, expr.args[2])
         return found
@@ -59,7 +59,7 @@ findAllDerivativeVars!(found::Vector{Any}, _) = found
 Replace `:(der(var))` with `val` throughout an Expr tree. Returns a new Expr.
 """
 function substituteDer(expr::Expr, var, val)
-    if expr.head == :call && length(expr.args) >= 2 &&
+    if expr.head === :call && length(expr.args) >= 2 &&
        (expr.args[1] === :der || expr.args[1] === :D) && expr.args[2] == var
         return val
     end
@@ -75,7 +75,7 @@ coefficient is extracted via linearity: substitute der(x)=0 and der(x)=1.
 Algebraic equations pass through unchanged.
 """
 function moveDerivativeToLHS(eq_expr::Expr)
-    if !(eq_expr.head == :call && length(eq_expr.args) == 3 && eq_expr.args[1] === :~)
+    if !(eq_expr.head === :call && length(eq_expr.args) == 3 && eq_expr.args[1] === :~)
         return eq_expr
     end
     rhs = eq_expr.args[3]
@@ -104,7 +104,7 @@ For non-residual equations (e.g. `:(der(x) ~ 0)`) where `moveDerivativeToLHS`
 does not apply.
 """
 function renameDerToD!(expr::Expr)
-    if expr.head == :call && length(expr.args) >= 1 && expr.args[1] === :der
+    if expr.head === :call && length(expr.args) >= 1 && expr.args[1] === :der
         expr.args[1] = :D
     end
     for a in expr.args
@@ -135,7 +135,7 @@ function qualifyModelicaFunctions!(expr::Expr, funcNames::OrderedSet{Symbol})
         e isa Expr || continue
         e in visited && continue
         push!(visited, e)
-        if e.head == :call && length(e.args) >= 1
+        if e.head === :call && length(e.args) >= 1
             if e.args[1] isa Symbol && e.args[1] in funcNames
                 e.args[1] = Expr(:., Expr(:., :OMBackend, QuoteNode(:CodeGeneration)), QuoteNode(e.args[1]))
             elseif e.args[1] == :(Base.invokelatest) && length(e.args) >= 2 && e.args[2] isa Symbol && e.args[2] in funcNames

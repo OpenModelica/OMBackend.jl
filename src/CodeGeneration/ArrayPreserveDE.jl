@@ -1378,26 +1378,26 @@ function _jcKind(g::Gen, x::IR, held::Set{String})::Int
   if x isa Ref
     any(s::IR -> _jcKind(g, s, held) != _JC_CONST, x.subs) && return _JC_OTHER
     local kind::Symbol = g.vars[x.name].kind
-    return (kind == :param || kind == :discrete || (kind == :alg && x.name in held)) ? _JC_CONST : _JC_AFFINE
+    return (kind === :param || kind === :discrete || (kind === :alg && x.name in held)) ? _JC_CONST : _JC_AFFINE
   end
   x isa Op || return _JC_OTHER
   #= a delay's history changes at its own time events, which the key does not see =#
-  (x.op == :object || x.op == :delay) && return _JC_OTHER
-  (x.op == :fcall && String((x.args[1]::Lit).v) in g.impure) && return _JC_OTHER
+  (x.op === :object || x.op === :delay) && return _JC_OTHER
+  (x.op === :fcall && String((x.args[1]::Lit).v) in g.impure) && return _JC_OTHER
   local kinds::Vector{Int} = Int[_jcKind(g, a, held) for a in x.args]
   local top::Int = maximum(kinds; init = _JC_CONST)
   (top == _JC_CONST || top == _JC_OTHER) && return top
   if x.op in (:+, :-, :neg, :noEvent, :homotopy) || (x.op === :reduce && (x.args[1]::Lit).v === :+)
     return top
-  elseif x.op == :*
+  elseif x.op === :*
     local affine::Int = count(==(_JC_AFFINE), kinds)
     affine == 0 && return top
     return (affine == 1 && count(==(_JC_TIME), kinds) == 0) ? _JC_AFFINE : _JC_OTHER
-  elseif x.op == :/
+  elseif x.op === :/
     length(kinds) == 2 || return _JC_OTHER
     kinds[2] == _JC_CONST && return kinds[1]
     return (kinds[2] == _JC_TIME && kinds[1] != _JC_AFFINE) ? _JC_TIME : _JC_OTHER
-  elseif x.op == :if
+  elseif x.op === :if
     length(kinds) == 3 || return _JC_OTHER
     kinds[1] == _JC_CONST && return max(kinds[2], kinds[3])
     return top <= _JC_TIME ? _JC_TIME : _JC_OTHER
@@ -1419,11 +1419,11 @@ OMBACKEND_CONSTANT_JACOBIAN off. `ColoredJacobian` then keeps its differences wh
 function _constantJacobian(g::Gen, el::InstanceTable, matchRow::Vector{Int}, needed::BitVector)::Bool
   _OMBACKEND.envSwitch("OMBACKEND_CONSTANT_JACOBIAN") || return false
   isempty(g.structuralChanges) || return false
-  any(w::WhenClass -> any(e -> e[1] == :switch, w.body), g.whens) && return false
+  any(w::WhenClass -> any(e -> e[1] === :switch, w.body), g.whens) && return false
   local trace::Bool = _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE")
   #= first with every algebraic variable counted as held: a row of another kind then rejects the model before the
      fixed point of `_heldAlgebraics` runs (a large nonlinear model) =#
-  local allAlg::Set{String} = Set{String}(name for (name, info) in g.vars if info.kind == :alg)
+  local allAlg::Set{String} = Set{String}(name for (name, info) in g.vars if info.kind === :alg)
   local checked::Dict{Int, Bool} = Dict{Int, Bool}()
   for r::Int in eachindex(needed)
     needed[r] || continue
@@ -1469,7 +1469,7 @@ function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int})::Set{
   #= the algebraic unknowns' variable names, by their number after the states =#
   local nameOf::Vector{String} = fill("", g.nAlg)
   for (name::String, info::VarInfo) in g.vars
-    info.kind == :alg || continue
+    info.kind === :alg || continue
     for k::Int in (info.offset + 1):(info.offset + prod(info.dims; init = 1))
       1 <= k <= g.nAlg && (nameOf[k] = name)
     end
@@ -1903,11 +1903,11 @@ end
 function SII.observed(sys::ArraySystem, x)
   local (kind, i) = _observedIdx(sys)[_sym(x)]
   local model = getfield(sys, :model)
-  if kind == :alg
+  if kind === :alg
     #= the binding read in the latest world too: the module is newer than the caller =#
     return (u, p, t) -> (Base.@invokelatest model.algebraics(u, p, t))[i]
   end
-  kind == :param && return (_, p, _) -> p.values[i]
+  kind === :param && return (_, p, _) -> p.values[i]
   i in _equationDiscretes(model) && return (u, p, t) -> (Base.@invokelatest model.pointValues(u, p, t))[2][i]
   return (_, p, t) -> isempty(p.dlog) ? NaN : p.dlog[_dlogIndex(p.dlog, t, p.tend[1])][2][i]
 end
@@ -2161,8 +2161,8 @@ end
 "The name a generated `local` declares (`local x = e`, `local x::T = e`)."
 function _localName(l::Expr)::Symbol
   local x::Any = l.args[1]
-  x isa Expr && x.head == :(=) && (x = x.args[1])
-  x isa Expr && x.head == :(::) && (x = x.args[1])
+  x isa Expr && x.head === :(=) && (x = x.args[1])
+  x isa Expr && x.head === :(::) && (x = x.args[1])
   return x
 end
 
@@ -2417,9 +2417,9 @@ function _branchCallMemos(g::Gen, body::Vector{Tuple{Symbol, Ref, IR}}, entries:
   local calls::Dict{String, Op} = Dict{String, Op}()
   for i::Int in entries
     local (kind::Symbol, target::Ref, value::IR) = body[i]
-    kind == :switch && return memos
-    kind == :call || push!(writes, target.name)
-    (kind == :assign && !_callOfParameters(g, value)) || continue
+    kind === :switch && return memos
+    kind === :call || push!(writes, target.name)
+    (kind === :assign && !_callOfParameters(g, value)) || continue
     for c::Op in _pureCalls!(Op[], g, value)
       local k::String = get!(() -> SimCode.Domains.irKey(c), keyOf, c)
       counts[k] = get(counts, k, 0) + 1
@@ -2462,7 +2462,7 @@ end
 "The calls of pure functions in `x` (`_branchCallMemos`), through its operations' arguments, into `out`."
 function _pureCalls!(out::Vector{Op}, g::Gen, x::IR)::Vector{Op}
   x isa Op || return out
-  if x.op == :fcall && !(String((x.args[1]::Lit).v) in g.impure) && !_hasOp(x, :object)
+  if x.op === :fcall && !(String((x.args[1]::Lit).v) in g.impure) && !_hasOp(x, :object)
     push!(out, x)
   end
   foreach(a::IR -> _pureCalls!(out, g, a), x.args)
@@ -2475,7 +2475,7 @@ operations' arguments; an operation without one is `x` itself.
 """
 function _withCallMemos(x::IR, memos::IdDict{Op, Symbol})::IR
   (isempty(memos) || !(x isa Op)) && return x
-  if x.op == :fcall
+  if x.op === :fcall
     local m::Union{Nothing, Symbol} = get(memos, x, nothing)
     m === nothing || return Op(:memo, IR[Lit(m), x])
   end
@@ -2711,8 +2711,8 @@ several (`local (x, y) = ...`).
 function _isParameterLocal(@nospecialize(s::Any), names::Set{Symbol})::Bool
   s isa Expr && s.head === :local || return false
   local x::Any = s.args[1]
-  x isa Expr && x.head == :(=) && (x = x.args[1])
-  x isa Expr && x.head == :(::) && (x = x.args[1])
+  x isa Expr && x.head === :(=) && (x = x.args[1])
+  x isa Expr && x.head === :(::) && (x = x.args[1])
   return x isa Symbol && x in names
 end
 
@@ -3021,8 +3021,8 @@ function _linear(info::VarInfo, idx::Vector)
 end
 
 function _discreteRead(info::VarInfo, loc)
-  info.vtype == :bool && return :($loc != 0.0)
-  info.vtype == :int && return :(round(Int, $loc))
+  info.vtype === :bool && return :($loc != 0.0)
+  info.vtype === :int && return :(round(Int, $loc))
   return loc
 end
 
@@ -3082,9 +3082,9 @@ function _storageSlice(g::Gen, x::Op)::Union{Nothing, Expr}
   local first::IR = x.args[2]
   first isa Ref || return nothing
   local info::Union{Nothing, VarInfo} = get(g.vars, first.name, nothing)
-  (info !== nothing && info.kind in (:state, :alg, :discrete) && info.vtype == :real && Tuple(info.dims) == dims) ||
+  (info !== nothing && info.kind in (:state, :alg, :discrete) && info.vtype === :real && Tuple(info.dims) == dims) ||
     return nothing
-  (first.der && info.kind != :state) && return nothing
+  (first.der && info.kind !== :state) && return nothing
   local k::Int = 1
   for t in Iterators.product((1:d for d in dims)...)   #= column-major: the first index fastest =#
     k += 1
@@ -3092,7 +3092,7 @@ function _storageSlice(g::Gen, x::Op)::Union{Nothing, Expr}
     (r isa Ref && r.name == first.name && r.der == first.der && length(r.subs) == length(t) &&
      all(j::Int -> r.subs[j] isa Lit && (r.subs[j]::Lit).v == t[j], eachindex(t))) || return nothing
   end
-  local buffer::Union{Symbol, Expr} = info.kind == :state ? (first.der ? :du : :u) : info.kind == :alg ? :a : :(p.d)
+  local buffer::Union{Symbol, Expr} = info.kind === :state ? (first.der ? :du : :u) : info.kind === :alg ? :a : :(p.d)
   local range::Expr = :($(info.offset + 1):$(info.offset + prod(dims)))
   length(dims) == 1 && return :($(buffer)[$(range)])
   return :(permutedims(reshape($(buffer)[$(range)], $(reverse(dims)...)), $(Tuple(length(dims):-1:1))))
@@ -3107,8 +3107,8 @@ function jl(g::Gen, x::IR)
     return :t
   elseif x isa Ref
     local info = g.vars[x.name]
-    if info.kind == :param
-      info.vtype == :other && ns("parameter $(x.name) of a type the array path does not pass")
+    if info.kind === :param
+      info.vtype === :other && ns("parameter $(x.name) of a type the array path does not pass")
       local v = _paramValue!(g, x.name)
       v isa AbstractArray || return g.paramSyms[x.name]
       #= a parameter array as a whole (a function's argument, `_valueIRx`): its value =#
@@ -3118,22 +3118,22 @@ function jl(g::Gen, x::IR)
                                                                  Expr(:call, _checkedIndex, psym, pidx...))
     end
     local idx = _subscriptCode(g, info, x.name, x.subs)
-    if info.kind == :state
+    if info.kind === :state
       return x.der ? :(du[$(_linear(info, idx))]) : :(u[$(_linear(info, idx))])
-    elseif info.kind == :discrete
+    elseif info.kind === :discrete
       return _discreteRead(info, :(p.d[$(_linear(info, idx))]))
     else
       return :(a[$(_linear(info, idx))])
     end
   elseif x isa Pre
     local info = g.vars[x.ref.name]
-    info.kind == :param && return jl(g, x.ref)   #= pre of a parameter =#
+    info.kind === :param && return jl(g, x.ref)   #= pre of a parameter =#
     local idx = _subscriptCode(g, info, x.ref.name, x.ref.subs)
-    info.kind == :state && return :(p.upre[$(_linear(info, idx))])
-    info.kind == :discrete && return _discreteRead(info, :(p.dpre[$(_linear(info, idx))]))
+    info.kind === :state && return :(p.upre[$(_linear(info, idx))])
+    info.kind === :discrete && return _discreteRead(info, :(p.dpre[$(_linear(info, idx))]))
     #= an algebraic variable's value before the event's sweep (`p.aleft`, kept by `eventIteration!`): at the first
        sweep its left limit, the value `sample(u, clock)` takes at a tick where u jumps (MLS 16.5.1) =#
-    if info.kind == :alg
+    if info.kind === :alg
       g.usesLeft = true
       return :(p.aleft[$(_linear(info, idx))])
     end
@@ -3146,14 +3146,14 @@ function jl(g::Gen, x::IR)
     local k = :($(g.relBase) + (_col - 1) * $(g.relCount) + $(x.id))
     return :($(_evfn)(z, p, mode, $k, $(QuoteNode(x.kind)), $(jl(g, x.arg))))
   elseif x isa Op
-    if x.op == :arrayval
+    if x.op === :arrayval
       local slice::Union{Nothing, Expr} = _storageSlice(g, x)
       slice === nothing || return slice
     end
     x.op === :reduce && return _reductionLoop(g, x)
     local args = Any[jl(g, a) for a in x.args]
-    x.op == :neg && return :(-$(args[1]))
-    if x.op == :delay
+    x.op === :neg && return :(-$(args[1]))
+    if x.op === :delay
       #= delay(value, time): the value `time` ago from the instance's history (`_numberDelays!`: its base and the
          class's column); the present value where the history has no point yet, or within a step longer than `time` =#
       x.args[1].v >= 0 ||
@@ -3163,7 +3163,7 @@ function jl(g::Gen, x::IR)
     end
     #= a literal table: a subscript computed from variable values is checked (the code runs under @inbounds); an
        event function's value (`table[integer(delay(x, t))]`, MSL Digital's delays) is a number held as a Real =#
-    if x.op == :index
+    if x.op === :index
       all(_staticSubscript, @view x.args[2:end]) && return Expr(:ref, args...)
       local subscripts::Vector{Any} = Any[]
       for k::Int in 2:length(args)
@@ -3171,23 +3171,23 @@ function jl(g::Gen, x::IR)
       end
       return Expr(:call, _checkedIndex, args[1], subscripts...)
     end
-    x.op == :startRelation && return :($(_startRelation)($(args[2]), $(args[3]), $(getfield(Base, x.args[1].v))))
-    x.op == :vect && return Expr(:vect, args...)
-    x.op == :if && return Expr(:if, args...)
-    x.op == :&& && return Expr(:&&, args...)
-    x.op == :|| && return Expr(:||, args...)
-    x.op == :sample && return :(p.sampleActive[$(g.sampleBase) + (_col - 1) * $(g.sampleCount) + $(x.args[3].v)])
-    if x.op == :sampleof
+    x.op === :startRelation && return :($(_startRelation)($(args[2]), $(args[3]), $(getfield(Base, x.args[1].v))))
+    x.op === :vect && return Expr(:vect, args...)
+    x.op === :if && return Expr(:if, args...)
+    x.op === :&& && return Expr(:&&, args...)
+    x.op === :|| && return Expr(:||, args...)
+    x.op === :sample && return :(p.sampleActive[$(g.sampleBase) + (_col - 1) * $(g.sampleCount) + $(x.args[3].v)])
+    if x.op === :sampleof
       local wi = x.args[1].v
       return :(p.sampleActive[$(_whenSampleBase(g, wi)) + (_col - 1) * $(g.whens[wi].nsample) + $(x.args[2].v)])
     end
-    x.op == :initial && return :(p.initPhase[1])
-    x.op == :terminal && return :(p.state.terminal)
-    x.op == :String && return Expr(:call, _modelicaString, args...)
-    x.op == :fcall && return Expr(:call, args...)
+    x.op === :initial && return :(p.initPhase[1])
+    x.op === :terminal && return :(p.state.terminal)
+    x.op === :String && return Expr(:call, _modelicaString, args...)
+    x.op === :fcall && return Expr(:call, args...)
     #= a call's outputs as arguments of an enclosing call (`_recordArrayCallIRx`) =#
-    x.op == :splat && return Expr(:..., args[1])
-    if x.op == :partial
+    x.op === :splat && return Expr(:..., args[1])
+    if x.op === :partial
       #= a function with inputs bound (`_partialApplicationIRx`): a closure of its free inputs =#
       local freeInputs::Vector{Symbol} = Symbol[]
       local callArgs::Vector{Any} = Any[]
@@ -3199,18 +3199,18 @@ function jl(g::Gen, x::IR)
       return Expr(:->, Expr(:tuple, freeInputs...), Expr(:call, args[1], callArgs...))
     end
     #= a relation with the probe of its abs() argument (`_withAbsProbe`): the probe's crossing kept, its value not =#
-    x.op == :probed && return Expr(:block, args[2], args[1])
+    x.op === :probed && return Expr(:block, args[2], args[1])
     #= a temporary's value (a tuple equation's call) =#
-    x.op == :setlocal && return Expr(:(=), args...)
+    x.op === :setlocal && return Expr(:(=), args...)
     #= a when-branch's call made once, at its first use (`_branchCallMemos`) =#
-    x.op == :memo && return :($(args[1]) === nothing ? ($(args[1]) = $(args[2])) : $(args[1]))
-    x.op == :assertcall && return :(($(args[1])) || $(_assertFailed)(p, $(args[3]), ($(args[3]), _col), t, $(args[2])))
-    x.op == :terminate && return :(_terminate!(p, $(args[1])))
+    x.op === :memo && return :($(args[1]) === nothing ? ($(args[1]) = $(args[2])) : $(args[1]))
+    x.op === :assertcall && return :(($(args[1])) || $(_assertFailed)(p, $(args[3]), ($(args[3]), _col), t, $(args[2])))
+    x.op === :terminate && return :(_terminate!(p, $(args[1])))
     #= OMJL's structural change k with its new value (`_structuralChange!`) =#
-    x.op == :structural && return :($(_structuralChange!)(p, $(args[1]), $(args[2])))
-    x.op == :stringparam && return :(p.state.strings[$(x.args[1].v)])
+    x.op === :structural && return :($(_structuralChange!)(p, $(args[1]), $(args[2])))
+    x.op === :stringparam && return :(p.state.strings[$(x.args[1].v)])
     #= an external object: the module's constant (`_objectDefinitions`), its value one made at each start =#
-    if x.op == :object
+    if x.op === :object
       if length(x.args) == 2
         local object::Symbol = Symbol("OBJECT_", x.args[1].v)
         return g.objects[x.args[1].v].param in g.startObjects ? Expr(:ref, object) : object
@@ -3218,15 +3218,15 @@ function jl(g::Gen, x::IR)
       #= an element of an array of them at subscripts of iterators (`_objectElementRead`) =#
       return Expr(:ref, Symbol("OBJECTS_", x.args[1].v), Any[jl(g, s) for s in x.args[4:end]]...)
     end
-    x.op == :seq && return Expr(:block, args...)
-    x.op == :noEvent && return args[1]
+    x.op === :seq && return Expr(:block, args...)
+    x.op === :noEvent && return args[1]
     #= homotopy(actual, simplified): actual at λ = 1, the blend in the continuation (`homotopyStart!`) =#
-    x.op == :homotopy &&
+    x.op === :homotopy &&
       return :(let _λ = p.homotopy[1]; _λ >= 1 ? $(args[1]) : _λ * $(args[1]) + (1 - _λ) * $(args[2]) end)
-    x.op == :arrayval && return length(args[1]) == 1 ? Expr(:vect, args[2:end]...) :
+    x.op === :arrayval && return length(args[1]) == 1 ? Expr(:vect, args[2:end]...) :
                                 :(reshape($(Expr(:vect, args[2:end]...)), $(args[1]...)))
-    x.op == :Int && return :(round(Int, $(args[1])))
-    x.op == :Bool && return :(($(args[1])) != 0)
+    x.op === :Int && return :(round(Int, $(args[1])))
+    x.op === :Bool && return :(($(args[1])) != 0)
     return Expr(:call, x.op, args...)
   end
   error("IR")
@@ -3289,10 +3289,10 @@ function _whenDependencies(g::Gen)::Vector{Vector{Int}}
   end
   local writes = Vector{Set{String}}(undef, length(g.whens))
   for (wi, w) in enumerate(g.whens)
-    writes[wi] = Set{String}(target.name for (kind, target, _) in w.body if kind == :assign)
+    writes[wi] = Set{String}(target.name for (kind, target, _) in w.body if kind === :assign)
     w.everyEvent || continue
     for (kind, target, value) in w.body
-      kind == :assign && addEdges!(target.name, _discreteReads!(Set{String}(), g, value))
+      kind === :assign && addEdges!(target.name, _discreteReads!(Set{String}(), g, value))
     end
   end
   local reach = (w::WhenClass) -> begin
@@ -3324,7 +3324,7 @@ function _stmtCode(g::Gen, stmts::Vector{Stmt}, condBase::Int, nwhen::Int; inWhe
   for st in stmts
     if st isa SAssign
       local info = g.vars[st.target.name]
-      if info.kind == :param
+      if info.kind === :param
         #= a parameter with fixed = false, in an initial algorithm: its local (a view of
            p.values for an array; a scalar is written back after the algorithms) =#
         local sym = (_paramValue!(g, st.target.name); g.paramSyms[st.target.name])
@@ -3335,7 +3335,7 @@ function _stmtCode(g::Gen, stmts::Vector{Stmt}, condBase::Int, nwhen::Int; inWhe
         continue
       end
       local idx = _subscriptCode(g, info, st.target.name, st.target.subs)
-      push!(out, info.kind == :discrete ? :(p.d[$(_linear(info, idx))] = Float64($(jl(g, st.value)))) :
+      push!(out, info.kind === :discrete ? :(p.d[$(_linear(info, idx))] = Float64($(jl(g, st.value)))) :
                                           :(a[$(_linear(info, idx))] = $(jl(g, st.value))))
     elseif st isa SPreStart
       local preInfo::VarInfo = g.vars[st.target.name]
@@ -3585,7 +3585,7 @@ a GlobalRef; a name and `Base.error` are the forms of other code.
 function _containsErrorCall(@nospecialize(x))::Bool
   x isa AbstractVector && return any(_containsErrorCall, x)
   x isa Expr || return false
-  x.head == :call && _isErrorFunction(x.args[1]) && return true
+  x.head === :call && _isErrorFunction(x.args[1]) && return true
   return any(_containsErrorCall, x.args)
 end
 
@@ -3625,7 +3625,7 @@ function _functionImplOf(@nospecialize(x), nm::String)
   x isa Expr || return nothing
   #= MODELICA_FUNCTION_IMPLS[:name] = impl (FUNCTION_DERIVATIVE_RULES[:name] = (derivative,
      inputs) is one too: the rule became the function, "Tuple not callable") =#
-  if x.head == :(=) && x.args[1] isa Expr && x.args[1].head == :ref && x.args[1].args[end] == QuoteNode(Symbol(nm)) &&
+  if x.head === :(=) && x.args[1] isa Expr && x.args[1].head === :ref && x.args[1].args[end] == QuoteNode(Symbol(nm)) &&
      endswith(string(x.args[1].args[1]), "MODELICA_FUNCTION_IMPLS")
     return x.args[2]
   end
@@ -3640,7 +3640,7 @@ end
 "The sample() calls of `x` into `samples`, by their number (the call's third argument)."
 function _collectSamples!(samples::Dict{Int, Op}, x::IR)::Nothing
   if x isa Op
-    x.op == :sample && (samples[x.args[3].v] = x)
+    x.op === :sample && (samples[x.args[3].v] = x)
     for a::IR in x.args
       _collectSamples!(samples, a)
     end
@@ -3705,11 +3705,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
      of them is that value, not the start (`initialAlgorithms!`) =#
   local clusterNames::Set{String} = Set{String}()
   for w::WhenClass in g.whens, (kind::Symbol, target::Ref, _) in w.body
-    (w.everyEvent && kind == :assign) && push!(clusterNames, target.name)
+    (w.everyEvent && kind === :assign) && push!(clusterNames, target.name)
   end
   local clusterPre::Vector{Int} = Int[]
   for nm::String in sort!(collect(intersect(clusterNames, initAlgOuts)))
-    g.vars[nm].kind == :discrete || continue
+    g.vars[nm].kind === :discrete || continue
     #= not an element equations compute (the cluster assigns another element of the array) =#
     append!(clusterPre, k for k in (g.vars[nm].offset + 1):(g.vars[nm].offset + prod(g.vars[nm].dims; init = 1))
                         if !haskey(g.discUnknown, k))
@@ -3974,7 +3974,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local (target::Ref, value::IR) = solution
     g.relBase = relBases[ci]; g.relCount = c.nrel
     local tinfo = g.vars[target.name]
-    local assign = tinfo.kind == :discrete ?
+    local assign = tinfo.kind === :discrete ?
       :(p.d[$(_linear(tinfo, _subscriptCode(g, tinfo, target.name, target.subs)))] = Float64($(jl(g, value)))) :
       :($(jl(g, target)) = $(jl(g, value)))
     emit!(c.nslots, c.domain, batch, assign, _independentRows(el, matchRow, batch))
@@ -4026,7 +4026,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                      p.state.sampleInterval[$k] = Float64($(jl(g, sx.args[2]))))))
       end
     end
-    local branchConds = (w.cond isa Op && w.cond.op == :elsewhen) ? w.cond.args : IR[w.cond]
+    local branchConds = (w.cond isa Op && w.cond.op === :elsewhen) ? w.cond.args : IR[w.cond]
     local stmtsOf = [Any[] for _ in branchConds]
     #= the branch of each entry of the body (`_branchOfEntries`), and the entries of each branch, once =#
     local branchOf::Vector{Int} = _branchOfEntries(w.starts, length(w.body))
@@ -4038,7 +4038,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local callIds::Vector{Int} = zeros(Int, length(branchConds))
     for b in eachindex(branchConds)
       local reads::Vector{Any} = Any[jl(g, w.body[i][3]) for i in entriesOf[b]
-                                     if w.body[i][1] != :reinit && w.body[i][1] != :switch && _hasOp(w.body[i][3], :object)]
+                                     if w.body[i][1] !== :reinit && w.body[i][1] !== :switch && _hasOp(w.body[i][3], :object)]
       isempty(reads) && continue
       push!(objectCalls, (wi, Expr(:block, reads...)))
       callIds[b] = length(objectCalls)
@@ -4048,7 +4048,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       IdDict{Op, Symbol}[_branchCallMemos(g, w.body, entriesOf[b], b, wi) for b in eachindex(branchConds)]
     for (i, (kind, target, value)) in enumerate(w.body)
       local b = branchOf[i] == 0 ? nothing : branchOf[i]
-      if kind == :call
+      if kind === :call
         #= a call statement (Modelica.Utilities.Streams.print), alone or under an if: once per sweep of the event
            iteration (p.state.whenMemo), as the body fires once in an instant; the passes rerun a fired body, and each
            pass printed again (ScalableTestSuite BreakerNetwork_3_Array: 9 lines for its 2 breakers that open). An
@@ -4061,9 +4061,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       end
       local info = g.vars[target.name]
       local idx = _subscriptCode(g, info, target.name, target.subs)
-      if kind == :reinit
+      if kind === :reinit
         push!(stmtsOf[b], :(p.ureinit[$(_linear(info, idx))] = $(jl(g, value))))
-      elseif kind == :switch
+      elseif kind === :switch
         #= a dynamic state set's switch: the state takes the newly selected candidate's value with the selection
            matrix the body assigns, not after the sweep. A pass with the new selection and the old state read
            the candidates wrong (the state another candidate's value): the switch fired back, and the event
@@ -4197,7 +4197,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local initAssigned::Set{String} = _initAlgAssigned(g)
   local discreteOwner::Dict{Int, String} = Dict{Int, String}()
   for (nm, info) in g.vars
-    info.kind == :discrete || continue
+    info.kind === :discrete || continue
     for j in 1:prod(info.dims; init = 1)
       discreteOwner[info.offset + j] = nm
     end
@@ -4239,7 +4239,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
      reference compares); no locals of them =#
   if stateNamesOrdered == String["\$dummy"] && isempty(algNamesOrdered)
     for (nm::String, info::VarInfo) in g.vars
-      (info.kind == :param && info.var.value !== nothing) && _paramValue!(g, nm)
+      (info.kind === :param && info.var.value !== nothing) && _paramValue!(g, nm)
     end
   end
   local (paramOrder, rules, bindingKinds) = _parameterRules(g)
@@ -5038,10 +5038,10 @@ function _assertRelations!(rels::Vector{Tuple{Union{Nothing, IR}, IR, IR}}, g::G
   local both::Function = (c::IR) -> reached === nothing ? c : Op(:&&, IR[reached, c])
   if x.op in (:&&, :||)
     _assertRelations!(rels, g, x.args[1], reached)
-    _assertRelations!(rels, g, x.args[2], both(x.op == :&& ? x.args[1] : Op(:!, IR[x.args[1]])))
-  elseif x.op == :!
+    _assertRelations!(rels, g, x.args[2], both(x.op === :&& ? x.args[1] : Op(:!, IR[x.args[1]])))
+  elseif x.op === :!
     _assertRelations!(rels, g, x.args[1], reached)
-  elseif x.op == :if && length(x.args) == 3
+  elseif x.op === :if && length(x.args) == 3
     _assertRelations!(rels, g, x.args[1], reached)
     _assertRelations!(rels, g, x.args[2], both(x.args[1]))
     _assertRelations!(rels, g, x.args[3], both(Op(:!, IR[x.args[1]])))
@@ -5057,7 +5057,7 @@ end
 """
 function _stringValues!(g::Gen, x::IR)::IR
   x isa Op || return x
-  x.op == :stringparam && (push!(g.structural, x.args[3].v); return Lit(x.args[2].v))
+  x.op === :stringparam && (push!(g.structural, x.args[3].v); return Lit(x.args[2].v))
   return Op(x.op, IR[_stringValues!(g, a) for a in x.args])
 end
 
@@ -5290,7 +5290,7 @@ function _initAlgPlan(g::Gen)::Tuple{Vector{AlgClass}, BitVector}
   #= what the equations compute: the algebraic variables, the discrete ones that are unknowns of the equations =#
   local computed::Set{String} = Set{String}()
   for (nm::String, info::VarInfo) in g.vars
-    if info.kind == :alg || (info.kind == :discrete &&
+    if info.kind === :alg || (info.kind === :discrete &&
         any(k::Int -> haskey(g.discUnknown, info.offset + k), 1:(isempty(info.dims) ? 1 : prod(info.dims))))
       push!(computed, nm)
     end
@@ -5583,12 +5583,12 @@ a scalar's value; an array's its elements, shaped as the parameter's value, or o
 `nothing` where it has none.
 """
 function _bindingCode(g::Gen, b::ParameterBinding)
-  b.kind == :none && return nothing
+  b.kind === :none && return nothing
   local dims::Vector{Int} = g.vars[b.name].dims
   #= a String parameter it reads is its translated value: an override of it does not reach the binding (refused) =#
-  local ncomp::Int = b.kind == :components ? (b.values[2]::Lit).v : 0
-  local perComponent::Vector{String} = b.kind == :components ? (b.values[3]::Lit).v : String[]
-  b.kind == :components && (b = ParameterBinding(b.name, b.deps, b.kind, b.values[1:1]))
+  local ncomp::Int = b.kind === :components ? (b.values[2]::Lit).v : 0
+  local perComponent::Vector{String} = b.kind === :components ? (b.values[3]::Lit).v : String[]
+  b.kind === :components && (b = ParameterBinding(b.name, b.deps, b.kind, b.values[1:1]))
   b = ParameterBinding(b.name, b.deps, b.kind, IR[_stringValues!(g, x) for x in b.values])
   try
     #= a parameter read per component (`:components`) under its symbol with `_all`: the component's part its symbol =#
@@ -5598,12 +5598,12 @@ function _bindingCode(g::Gen, b::ParameterBinding)
                                       for d in b.deps]
     #= one the start gives (`Gen.startBindings`): the start time as `t` =#
     haskey(g.startBindings, b.name) && push!(locals, :(local t::Float64 = get(vals, $(QuoteNode(START_TIME_KEY)), 0.0)))
-    local value::Any = if b.kind == :scalar
+    local value::Any = if b.kind === :scalar
       jl(g, b.values[1])
-    elseif b.kind == :value
+    elseif b.kind === :value
       #= a copy: another parameter's array as a whole (`b = a`) is its own after an element override =#
       :(copy($(jl(g, b.values[1]))))
-    elseif b.kind == :components
+    elseif b.kind === :components
       local parts::Vector{Expr} = Expr[:($(g.paramSyms[d]) = OMBackend.CodeGeneration.ArrayPreserveDE._componentOf($(whole(d)), I))
                                        for d in perComponent]
       local rest::Vector{Any} = Any[:(:) for _ in (ncomp + 1):length(dims)]
@@ -5614,7 +5614,7 @@ function _bindingCode(g::Gen, b::ParameterBinding)
           end
           out
         end)
-    elseif b.kind == :each
+    elseif b.kind === :each
       :(fill($(jl(g, b.values[1])), $(dims...)))
     else
       local vect::Expr = Expr(:vect, Any[jl(g, x) for x in b.values]...)

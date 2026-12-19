@@ -225,7 +225,7 @@ function collectIrreducibleSymbols(simCode::SC.SIM_CODE,
      non-deterministic (occasionally unsolvable) reduced system. =#
   local syms = Symbol[Symbol(vn) for vn in sort!(collect(simCode.irreducibleVariables))]
   for ceq in conditionalEquations
-    if ceq isa Expr && ceq.head == :call && length(ceq.args) >= 2
+    if ceq isa Expr && ceq.head === :call && length(ceq.args) >= 2
       local lhs = ceq.args[2]
       lhs isa Symbol && push!(syms, lhs)
     end

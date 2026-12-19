@@ -161,7 +161,7 @@ Unwrap nested block Exprs (and their annotation LineNumberNodes) down to the cor
 expression.
 """
 function _unwrapBlockExpr(@nospecialize(e))
-  while e isa Expr && e.head == :block
+  while e isa Expr && e.head === :block
     local args = [a for a in e.args if !(a isa LineNumberNode)]
     isempty(args) && return e
     e = last(args)

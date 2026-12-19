@@ -138,11 +138,11 @@ function domainPasses!(g::Gen)::Gen
   local byElement::Set{String} = Set{String}()
   local byName::Set{String} = Set{String}()
   for w in g.whens, (kind, t, _) in w.body
-    kind == :assign || continue
+    kind === :assign || continue
     push!((w.everyEvent && haskey(g.vars, t.name) && literal(t)) ? byElement : byName, t.name)
   end
   setdiff!(byElement, byName)
-  local targets::Vector{Ref} = Ref[t for w in g.whens for (kind, t, _) in w.body if kind == :assign]
+  local targets::Vector{Ref} = Ref[t for w in g.whens for (kind, t, _) in w.body if kind === :assign]
   foreach((a::AlgClass) -> _assignedTargets!(targets, a.body), g.initAlgs)
   local assigned::Set{String} = Set{String}()
   local assignedElements::Set{Tuple{String, Int}} = Set{Tuple{String, Int}}()
@@ -156,7 +156,7 @@ function domainPasses!(g::Gen)::Gen
   end
   local nU::Int = g.nStates + g.nAlg
   for (nm, info) in sort!(collect(g.vars); by = first)
-    (info.kind == :discrete && !(nm in assigned)) || continue
+    (info.kind === :discrete && !(nm in assigned)) || continue
     for k in 1:(isempty(info.dims) ? 1 : prod(info.dims))
       (nm, k) in assignedElements && continue
       g.discUnknown[info.offset + k] = (nU += 1)
@@ -360,7 +360,7 @@ function _unknownReads!(reads::Set{Int}, g::Gen, acc::Vector{Ref}, domain::Matri
   local idx::Vector{Int} = Int[]
   for r::Ref in acc
     local info::VarInfo = g.vars[r.name]
-    local base::Int = info.kind == :alg ? g.nStates + info.offset : (info.kind == :state && r.der) ? info.offset : -1
+    local base::Int = info.kind === :alg ? g.nStates + info.offset : (info.kind === :state && r.der) ? info.offset : -1
     base < 0 && continue
     local n::Int = isempty(info.dims) ? 1 : prod(info.dims)
     for j in 1:size(domain, 2)
@@ -419,16 +419,16 @@ function _knownSubscript(x::IR, d::Matrix{Int}, col::Int)::Union{Nothing, Int}
   x isa Op || return nothing
   local args::Vector{Union{Nothing, Int}} = Union{Nothing, Int}[_knownSubscript(y, d, col) for y in x.args]
   any(isnothing, args) && return nothing
-  x.op == :+ && length(args) == 2 && return args[1] + args[2]
-  x.op == :- && length(args) == 2 && return args[1] - args[2]
-  x.op == :* && length(args) == 2 && return args[1] * args[2]
-  x.op == :neg && length(args) == 1 && return -args[1]
+  x.op === :+ && length(args) == 2 && return args[1] + args[2]
+  x.op === :- && length(args) == 2 && return args[1] - args[2]
+  x.op === :* && length(args) == 2 && return args[1] * args[2]
+  x.op === :neg && length(args) == 1 && return -args[1]
   return nothing
 end
 
 "Whether `x` calls a function (`:fcall`, also in a relation's or an event-generating function's operand)."
 _callsFunction(::IR)::Bool = false
-_callsFunction(x::Op)::Bool = x.op == :fcall || any(_callsFunction, x.args)
+_callsFunction(x::Op)::Bool = x.op === :fcall || any(_callsFunction, x.args)
 _callsFunction(x::Rel)::Bool = _callsFunction(x.lhs) || _callsFunction(x.rhs)
 _callsFunction(x::EvFn)::Bool = _callsFunction(x.arg)
 
@@ -508,7 +508,7 @@ function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, pro
       local cand::Set{Int} = Set{Int}()
       for r in acc
         local info::VarInfo = g.vars[r.name]
-        if info.kind == :param
+        if info.kind === :param
           r.name in free || continue
           local pidx::Vector{Int} = Int[_evalInt(g, s, c.domain, j) for s in r.subs]
           local lin::Int = isempty(info.dims) ? 1 : LinearIndices(Tuple(info.dims))[pidx...]
@@ -517,14 +517,14 @@ function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, pro
         end
         local idx::Vector{Int} = Int[_evalInt(g, s, c.domain, j) for s in r.subs]
         local off::Int = info.offset + _elementOffset(info, idx, r.name) + 1
-        if info.kind == :state && !r.der
+        if info.kind === :state && !r.der
           push!(cand, off)
-        elseif info.kind == :discrete
+        elseif info.kind === :discrete
           local du::Int = get(g.discUnknown, off, 0)
           du > 0 && union!(cand, deps[producer[du]])
           du > 0 && foreach(key -> push!(cand, freeUnknown(key)), freeDeps[producer[du]])
         else
-          local u::Int = info.kind == :alg ? g.nStates + off : off
+          local u::Int = info.kind === :alg ? g.nStates + off : off
           union!(cand, deps[producer[u]])
           foreach(key -> push!(cand, freeUnknown(key)), freeDeps[producer[u]])
           r.der && push!(cand, off)
@@ -572,18 +572,18 @@ function _initialReads(g::Gen, c::EqClass, j::Int,
   local params::Vector{Tuple{String, Int}} = Tuple{String, Int}[]
   for r::Ref in accesses!(accesses!(Ref[], c.lhs), c.rhs)
     local info::VarInfo = g.vars[r.name]
-    info.kind == :discrete && continue
+    info.kind === :discrete && continue
     local idx::Vector{Int} = Int[_evalInt(g, s, c.domain, j) for s in r.subs]
-    if info.kind == :param
+    if info.kind === :param
       r.name in free || continue
       push!(params, (r.name, isempty(info.dims) ? 1 : LinearIndices(Tuple(info.dims))[idx...]))
       continue
     end
     local off::Int = info.offset + _elementOffset(info, idx, r.name) + 1
-    if info.kind == :state && !r.der
+    if info.kind === :state && !r.der
       push!(states, off)
     else
-      push!(unknowns, info.kind == :alg ? g.nStates + off : off)
+      push!(unknowns, info.kind === :alg ? g.nStates + off : off)
     end
   end
   return (states, unknowns, params)

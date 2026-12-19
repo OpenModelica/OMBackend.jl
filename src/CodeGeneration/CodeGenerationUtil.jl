@@ -524,7 +524,7 @@ function _substituteExprValues(expr, valMap::Union{Dict{Symbol, Float64}, T0Over
     return Float64(expr)
   end
   if expr isa Symbol
-    if expr == :t
+    if expr === :t
       return 0.0
     end
     if haskey(valMap, expr)
@@ -542,10 +542,10 @@ function _substituteExprValues(expr, valMap::Union{Dict{Symbol, Float64}, T0Over
   if !(expr isa Expr)
     return expr
   end
-  if expr.head == :call
+  if expr.head === :call
     local fname = expr.args[1]
     #= Pattern: varName(t) -> substitute with value from valMap =#
-    if fname isa Symbol && length(expr.args) == 2 && expr.args[2] == :t
+    if fname isa Symbol && length(expr.args) == 2 && expr.args[2] === :t
       if haskey(valMap, fname)
         return valMap[fname]
       end
@@ -563,11 +563,11 @@ function _substituteExprValues(expr, valMap::Union{Dict{Symbol, Float64}, T0Over
     return Expr(:call, newArgs...)
   end
   #= Broadcast call `f.(args)`: the callee position is code, not a variable. =#
-  if expr.head == :. && length(expr.args) == 2 && expr.args[2] isa Expr && expr.args[2].head == :tuple
+  if expr.head === :. && length(expr.args) == 2 && expr.args[2] isa Expr && expr.args[2].head === :tuple
     return Expr(:., expr.args[1], _substituteExprValues(expr.args[2], valMap))
   end
   #= Qualified name `A.b`: not a variable reference. =#
-  if expr.head == :. && length(expr.args) == 2 && expr.args[2] isa QuoteNode
+  if expr.head === :. && length(expr.args) == 2 && expr.args[2] isa QuoteNode
     return expr
   end
   #= Generic recursion for other Expr types =#
@@ -749,7 +749,7 @@ function extractCommonHvcats(equations::Vector)
 end
 
 "Whether `expr` is a call of `hvcat`."
-_isHvcat(expr::Expr)::Bool = expr.head == :call && length(expr.args) >= 1 && expr.args[1] == :hvcat
+_isHvcat(expr::Expr)::Bool = expr.head === :call && length(expr.args) >= 1 && expr.args[1] === :hvcat
 
 """
     HvcatKey(expr)
