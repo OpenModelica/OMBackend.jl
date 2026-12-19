@@ -55,6 +55,13 @@ const _SHARED_BUFFERS = (:u, :a, :du, :y, :res, :_rv)
 const _PLAIN_OPERATIONS = (:round, :Int, :Float64, :Bool, :float, :+, :-, :*, :/, :^, :abs, :!, :(==), :!=, :min, :max)
 
 """
+The elementary functions the generated code calls by name, shared as the model's pure functions are (`_shareCalls`):
+the same `sin(a[3])` in several statements of a function evaluated once (CodeShapes on the MSL 4.1.0 dumps: sin 669,
+cos 636, log10 408, exp 131, sqrt 108 such repeats).
+"""
+const _PURE_MATH = Set{Symbol}([:sin, :cos, :tan, :asin, :acos, :atan, :sinh, :cosh, :tanh, :exp, :log, :log10, :sqrt])
+
+"""
     _bufferOf(x) -> Symbol
 
 The buffer `x` names (`StateRead`): one of `_SHARED_BUFFERS`, `p.d` as `:pd`, `p.values` as `:pv`; `:none` for

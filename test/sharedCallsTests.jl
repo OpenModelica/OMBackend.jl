@@ -206,6 +206,13 @@ end
   local (sharedParamA::Vector{Float64}, sharedParamCalls::Int) = runP(sharedParamRuns)
   @test sharedParamA == plainParamA
   @test (plainParamCalls, sharedParamCalls) == (5, 2)
+  #= the elementary functions (`_PURE_MATH`) shared as the model's pure functions: sin(u[1]) once (MSL DoublePendulum's
+     right-hand side 260 -> 204 ns) =#
+  local math::Vector{Any} = Any[:(a[1] = sin(u[1]) + cos(u[1])), :(a[2] = sin(u[1]) * cos(u[1])), :(a[3] = sin(u[2]))]
+  local sharedMath::Vector{Any} = APDE._shareCalls(math, APDE._PURE_MATH, Base.RefValue{Int}(0))
+  @test count(st -> occursin("sin(u[1])", string(st)), sharedMath) == 1
+  @test count(st -> occursin("cos(u[1])", string(st)), sharedMath) == 1
+  @test _runStatements(sharedMath)[1] == _runStatements(math)[1]
   #= a loop family's residuals (`_loopResidualFunction`): a call at literal subscripts once for its rows, one at an
      instance's column (`_col`) in each row =#
   local residuals::Expr = APDE._loopResidualFunction(1, Expr(:block,

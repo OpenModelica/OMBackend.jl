@@ -4660,7 +4660,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     :jacobianPattern => :jacobianPattern, :overriddenParameters => :overriddenParameters)
   #= the large functions' statements in functions of bounded size (_splitStatements), the calls of the functions not
      called as impure shared in each (`_shareCalls`) =#
-  local pure::Set{Symbol} = Set{Symbol}(Symbol(nm) for nm::String in keys(g.functions) if !(nm in g.impure))
+  local pure::Set{Symbol} = union(Set{Symbol}(Symbol(nm) for nm::String in keys(g.functions) if !(nm in g.impure)),
+                                  _PURE_MATH)
   local (eqDefs::Vector{Expr}, eqStmts::Vector{Any}) =
     _splitStatements(:equations!, Symbol[:du, :a, :u, :p, :t, :z, :mode, :fire], Symbol[], paramLocals,
                      _shareSubexpressions(_rollRuns(body)); fired = true, pure, limit = COLD_CHUNK_NODES[])
