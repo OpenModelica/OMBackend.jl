@@ -184,6 +184,28 @@ end
   @test sharedRunA == plainRunA
   #= 3 + 4 + 2 calls; shared 1 + 2 + 2 =#
   @test (plainRunCalls, sharedRunCalls) == (9, 5)
+  #= the same with a parameter of a component array's instance (`P_vds[2]`, MSL Spice3 InvertersApartRecord's MOSFETs:
+     mosCalcNoBypassCode once per field read, the right-hand side 1481 -> 706 ns); a write through a parameter view
+     writes anything =#
+  local runP = (ss::Vector{Any}) -> begin
+    local calls::Base.RefValue{Int} = Base.RefValue{Int}(0)
+    local h::Function = (x::Vector{Float64}) -> (calls[] += 1; [x[1] + x[2], x[1] * x[2], x[1] - x[2]])
+    local fn::Function = Core.eval(Main, :((a, u, h, P_vds) -> begin $(ss...); a end))
+    (Base.invokelatest(fn, zeros(8), [1.0, 2.0], h, [3.0, 4.0]), calls[])
+  end
+  local paramRuns::Vector{Any} = Any[
+    :(for _run = 0:2
+        a[1 + _run] = h([u[1], P_vds[2]])[1 + _run]          #= one call, before the loop =#
+      end),
+    :(P_vds[2] = 5.0),
+    :(for _run = 0:1
+        a[4 + _run] = h([u[1], P_vds[2]])[1 + _run]          #= after the write: one call of its own =#
+      end)]
+  local sharedParamRuns::Vector{Any} = APDE._shareCalls(paramRuns, Set{Symbol}([:h]), Base.RefValue{Int}(0))
+  local (plainParamA::Vector{Float64}, plainParamCalls::Int) = runP(paramRuns)
+  local (sharedParamA::Vector{Float64}, sharedParamCalls::Int) = runP(sharedParamRuns)
+  @test sharedParamA == plainParamA
+  @test (plainParamCalls, sharedParamCalls) == (5, 2)
   #= a loop family's residuals (`_loopResidualFunction`): a call at literal subscripts once for its rows, one at an
      instance's column (`_col`) in each row =#
   local residuals::Expr = APDE._loopResidualFunction(1, Expr(:block,

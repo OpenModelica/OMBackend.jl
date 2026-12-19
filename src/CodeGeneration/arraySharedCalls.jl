@@ -91,7 +91,8 @@ end
     _plainArgument!(reads, x, counters = NO_COUNTERS) -> Bool
 
 Whether `x` is an argument a shared call may take (`_isSharedCall`): literals, `t`, the parameter locals (`P_...`), the
-shared values (`_call...`), elements of the buffers at literal subscripts, and `_PLAIN_OPERATIONS` of these; the
+shared values (`_call...`), elements of the buffers and of the parameter views at literal subscripts, and
+`_PLAIN_OPERATIONS` of these; the
 elements it reads onto `reads`. In a loop's body (`counters`: the counters of the loops around it) also the counters
 and the elements at subscripts in them (`_counterIndex`), read as any element of their buffer.
 """
@@ -108,6 +109,13 @@ function _plainArgument!(reads::Vector{StateRead}, @nospecialize(x::Any), counte
   #= an array argument of plain elements (`[a[9693], a[9612]]`, a Spice3 device's terminal voltages) =#
   x.head === :vect && return all(a::Any -> _plainArgument!(reads, a, counters), x.args)
   if x.head === :ref
+    #= an element of a parameter view (`P_mp1_mp2_c2_m_vds[2]`, a parameter of a component array's instance), read as
+       any element of p.values: a write through a view is `(:all, 0)` (`_assignmentWrites!`) =#
+    if x.args[1] isa Symbol && startswith(String(x.args[1]::Symbol), "P_")
+      all(i::Any -> _counterIndex(i, counters), @view x.args[2:end]) || return false
+      push!(reads, (:pv, 0))
+      return true
+    end
     local buffer::Symbol = _bufferOf(x.args[1])
     buffer === :none && return false
     all(i::Any -> _counterIndex(i, counters), @view x.args[2:end]) || return false
