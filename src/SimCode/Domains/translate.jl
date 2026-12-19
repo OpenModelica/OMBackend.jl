@@ -456,7 +456,7 @@ end
 
 """
 A reduction `sum(body for i in range)` (`product`, `min`, `max`) over iterators of known ranges: the body written out
-for each iterator value (the iterator replaced by it), the terms folded (MSL BooleanNetwork1's
+for each iterator value (the iterator replaced by it), the terms folded (`Passes.balancedFold`; MSL BooleanNetwork1's
 `sum(if {u[1], u[2]}[i] then 1 else 0 for i in 1:2)`); over an empty range an Integer or Real sum 0, product 1
 (Buildings' MultiLayer, `T[sum(layers.nSta[k] for k in 1:(i-1)) + j]` of its first layer; Case600FF). NotSupported for
 an array constructor (`:array`), another reduction over an empty range (min, max; an array or record body), and more
@@ -472,7 +472,7 @@ function _reductionIRx(g::Gen, e::SC.REDUCTION, ctx::Ctx)::IR
     local integer::Bool = e.ty isa SC.TYPE_INTEGER
     return fold === :+ ? (integer ? Lit(0) : Lit(0.0)) : (integer ? Lit(1) : Lit(1.0))
   end
-  return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, t, ctx) for t in terms])
+  return Passes.balancedFold((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, t, ctx) for t in terms])
 end
 
 """
@@ -1724,7 +1724,7 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
     local fold::Symbol = fname == "sum" ? :+ : fname == "product" ? :* : Symbol(fname)
     local elements::Vector{SC.Exp} = _literalElements!(SC.Exp[], args[1])
     (args[1] isa SC.ARRAY_EXP && !isempty(elements) && !any((x::SC.Exp) -> _expType(x) isa SC.TYPE_ARRAY, elements)) &&
-      return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, x, ctx) for x in elements])
+      return Passes.balancedFold((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, x, ctx) for x in elements])
     local argType::SC.SType = _expType(args[1])
     local dims::Vector{Int} = _knownDims(argType, "$(fname) of $(_str(args[1]))")
     #= of an empty array: sum 0, product 1 (min and max have no value) =#
@@ -1737,7 +1737,7 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
     SC.anyExp((x::SC.Exp) -> x isa SC.CALL && x.kind == SC.CALL_IMPURE_FUNCTION, args[1]) &&
       ns("$(fname) of an impure call's result: $(_str(args[1]))")
     local terms::Vector{IR} = IR[_elementIRx(g, args[1], collect(Int, t), ctx) for t in Iterators.product((1:d for d in dims)...)]
-    return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), terms)
+    return Passes.balancedFold((a::IR, b::IR) -> Op(fold, IR[a, b]), terms)
   elseif fname == "String"
     #= String(r, significantDigits, minimumLength, leftJustified), String(r, format), String(i|b|e, minimumLength,
        leftJustified): OpenModelica's formatting (modelica_String) =#

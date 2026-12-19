@@ -669,7 +669,8 @@ end
 Sums as sorted term lists, so connection sums that list their terms in another order share
 a shape. A sum's terms are those of its nested sums, each canonical, sorted once (`sortperm`: equal keys in their
 order, as a sort of each nested sum before gave). Sorted again at each level of a left-deep sum of N terms, it was
-O(N^2 log N): the ladder's ground node of 3200 cells, 2.18 s of `_reroll`.
+O(N^2 log N): the ladder's ground node of 3200 cells, 2.18 s of `_reroll`. The sorted terms are added as a balanced
+tree (`Passes.balancedFold`); `_sumTerms!` flattens it as it does a chain.
 """
 function _canonical(x::IR)::IR
   x isa Op || return x
@@ -678,11 +679,7 @@ function _canonical(x::IR)::IR
   #= each term's key once (sort!'s `by` computes it per comparison) =#
   local keys::Vector{String} = String[irKey(_abstracted(t, Int[])) for t in terms]
   local sorted::Vector{IR} = terms[sortperm(keys)]
-  local acc::IR = sorted[1]
-  for t::IR in @view sorted[2:end]
-    acc = Op(:+, IR[acc, t])
-  end
-  return acc
+  return Passes.balancedFold((a::IR, b::IR) -> Op(:+, IR[a, b]), sorted)
 end
 
 """
