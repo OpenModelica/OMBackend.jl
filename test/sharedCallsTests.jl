@@ -47,7 +47,7 @@ end
   @test APDE._shareCalls(stmts, Set{Symbol}(), Base.RefValue{Int}(0)) == stmts
   #= a nested call, a `let` that binds an argument's name, a statement that leaves early, a write of `p.values` =#
   local more::Vector{Any} = Any[
-    :(a[1] = f(f(u[1])) + f(f(u[1]))),       #= the inner call shared: f(u[1]) once, the outer f twice =#
+    :(a[1] = f(f(u[1])) + f(f(u[1]))),       #= f(u[1]) once, then f(_call1) once =#
     :(a[2] = let u = [5.0]; f(u[1]) end),    #= its own u: stays; a binding of a buffer's name ends every share =#
     :(if f(u[2]) > 100.0; return a; end),    #= leaves early: shares none of its own =#
     :(a[3] = f(u[2]) + f(u[2]) + f(u[1])),   #= both shared from here =#
@@ -59,7 +59,7 @@ end
   local (plainMoreA::Vector{Float64}, plainMoreCalls::Int) = _runStatements(more)
   local (sharedMoreA::Vector{Float64}, sharedMoreCalls::Int) = _runStatements(sharedMore)
   @test sharedMoreA == plainMoreA
-  @test (plainMoreCalls, sharedMoreCalls) == (12, 9)
+  @test (plainMoreCalls, sharedMoreCalls) == (12, 8)
 
   #= loops over literal columns: the calls at subscripts in the loop's counter shared in each pass =#
   local loops::Vector{Any} = Any[
@@ -213,6 +213,27 @@ end
   @test count(st -> occursin("sin(u[1])", string(st)), sharedMath) == 1
   @test count(st -> occursin("cos(u[1])", string(st)), sharedMath) == 1
   @test _runStatements(sharedMath)[1] == _runStatements(math)[1]
+  #= a call of a shared call's value (MSL RoomCO2WithControls' `spliceFunction(_call1, _call2, u[21] - 273.16, 1.0)`):
+     plain in the round after its argument's call was shared; after the write of u[1] each anew =#
+  local rounds::Vector{Any} = Any[:(a[1] = f(f(u[1]) - 1.0)), :(a[2] = f(f(u[1]) - 1.0) * 2.0), :(u[1] = 3.0),
+                                  :(a[3] = f(f(u[1]) - 1.0))]
+  local sharedRounds::Vector{Any} = APDE._shareCalls(rounds, Set{Symbol}([:f]), Base.RefValue{Int}(0))
+  @test _runStatements(sharedRounds)[1] == _runStatements(rounds)[1]
+  @test (_runStatements(rounds)[2], _runStatements(sharedRounds)[2]) == (6, 4)
+  #= a call with a closure of a pure function (MSL RoomCO2WithControls' `solveOneNonlinearEquation(x -> T_phX_f_nonlinear(x,
+     u[1], a[584], [u[2]]), ...)` in two statements): once; with a closure of an impure function (`g!`) every call kept =#
+  local solve::Function = (h::Function, y::Float64) -> h(y) + h(2 * y)
+  local runSolve(st::Vector{Any})::Tuple{Vector{Float64}, Int} = begin
+    local calls::Base.RefValue{Int} = Base.RefValue{Int}(0)
+    local f::Function = (x::Float64, v::Vector{Float64}) -> (calls[] += 1; x * v[1])
+    local fn::Function = Core.eval(Main, :((a, u, f, solve) -> begin $(st...); a end))
+    (Base.invokelatest(fn, zeros(2), [1.0, 2.0], f, solve), calls[])
+  end
+  local closures::Vector{Any} = Any[:(a[1] = solve((x,) -> f(x, [u[2]]), 1.0)), :(a[2] = solve((x,) -> f(x, [u[2]]), 1.0) + u[1])]
+  local sharedClosures::Vector{Any} = APDE._shareCalls(closures, Set{Symbol}([:f, :solve]), Base.RefValue{Int}(0))
+  @test runSolve(sharedClosures)[1] == runSolve(closures)[1]
+  @test (runSolve(closures)[2], runSolve(sharedClosures)[2]) == (4, 2)
+  @test APDE._shareCalls(closures, Set{Symbol}([:solve]), Base.RefValue{Int}(0)) == closures
   #= a loop family's residuals (`_loopResidualFunction`): a call at literal subscripts once for its rows, one at an
      instance's column (`_col`) in each row =#
   local residuals::Expr = APDE._loopResidualFunction(1, Expr(:block,
@@ -351,4 +372,70 @@ end
   finally
     OMBackend.forgetModel(name)
   end
+end
+
+@testset "Literal arrays of model function calls as module constants (array code)" begin
+  local APDE = OMBackend.CodeGeneration.ArrayPreserveDE
+  #= MSL EngineV6's `resolveDyade1([0.0 1.0 0.0; ...], ...)` in every right-hand side: one constant per distinct array;
+     the model's functions, their specializations (`f__c1`) and calls of other functions are not rewritten =#
+  local code::Expr = Expr(:block,
+    :(function f(a, b) a[1] + b end),
+    :(function f__c1(b) f([0.0, 1.0], b) end),
+    :(function rhs!(du, u)
+        du[1] = f([0.0, 1.0], u[1]) + f([0.0, 1.0], 2.0)
+        du[2] = f([1.0 2.0; 3.0 4.0], u[2]) + sum([0.0, 1.0])
+        return du
+      end))
+  local out::Expr = APDE._literalArrayConstants(copy(code), Set{Symbol}([:f]))
+  local constants::Vector{Any} = filter(x -> x isa Expr && x.head === :const, out.args)
+  @test [c.args[1].args[1] for c in constants] == [:_LIT1, :_LIT2]
+  @test out.args[length(constants) + 1] == code.args[1] && out.args[length(constants) + 2] == code.args[2]
+  local rhs::String = string(out.args[end])
+  @test occursin("f(_LIT1, u[1]) + f(_LIT1, 2.0)", rhs) && occursin("f(_LIT2, u[2]) + sum([0.0, 1.0])", rhs)
+  local m::Module = Module()
+  Core.eval(m, code)
+  local plain::Vector{Float64} = Base.invokelatest(m.rhs!, zeros(2), [1.0, 2.0])
+  local m2::Module = Module()
+  Core.eval(m2, out)
+  @test Base.invokelatest(m2.rhs!, zeros(2), [1.0, 2.0]) == plain
+  #= no literal array in a model function call: the code as it was =#
+  local none::Expr = Expr(:block, :(function g!(du, u) du[1] = f(u[1], 2.0) end))
+  @test APDE._literalArrayConstants(copy(none), Set{Symbol}([:f])) == none
+end
+
+@testset "Constant locals not copied, scalar products written out (array code)" begin
+  local APDE = OMBackend.CodeGeneration.ArrayPreserveDE
+  #= MSL Media's `saturationPressureLiquid`: `local a = Base.copy([-7.85951783, ...])` only read: the array itself; a
+     local written into, returned or passed to another function: copied as before =#
+  local table::Vector{Float64} = [1.0, 2.0]
+  local fn::Expr = :(const g = ((x,) -> begin
+      local a = Base.copy($(table))
+      local b = Base.copy([3.0, 4.0])
+      local c = Base.copy([5.0, 6.0])
+      local d = Base.copy([7.0, 8.0])
+      b[1] = x
+      local e = push!(d, 1.0)
+      return (a[1] * x + f(a, x) + b[1] + length(a) + f(c, 1.0) + e[1], c)
+    end))
+  local code::Expr = Expr(:block, :(f(v, y) = v[2] * y), fn)
+  local out::Expr = APDE._literalArrayConstants(copy(code), Set{Symbol}([:f, :g]))
+  local body::String = string(out)
+  @test occursin("local a = $(table)", body) && !occursin("Base.copy($(table))", body)
+  @test occursin("Base.copy([3.0, 4.0])", body) && occursin("Base.copy([5.0, 6.0])", body) &&
+        occursin("Base.copy([7.0, 8.0])", body)
+  local m::Module = Module()
+  Core.eval(m, code)
+  local m2::Module = Module()
+  Core.eval(m2, out)
+  @test Base.invokelatest(m2.g, 2.0) == Base.invokelatest(m.g, 2.0)
+  @test table == [1.0, 2.0]
+  #= `vectorDot([a, b], [c, d])` as `a * c + b * d`: the same value to the bit; 16 elements and more as they were =#
+  local dot2::Expr = :(OMBackend.CodeGeneration.vectorDot([x, y], [0.1, 0.7]))
+  @test APDE._expandedVectorDots(Expr(:block, dot2)).args[1] == :(x * 0.1 + y * 0.7)
+  local xs::Vector{Float64} = [0.1 * k + 1 / 3 for k in 1:15]
+  local long::Expr = Expr(:call, :(OMBackend.CodeGeneration.vectorDot), Expr(:vect, xs...), Expr(:vect, reverse(xs)...))
+  local expanded::Any = APDE._expandedVectorDots(Expr(:block, long)).args[1]
+  @test expanded.args[1] === :+ && eval(expanded) === OMBackend.CodeGeneration.vectorDot(xs, reverse(xs))
+  local sixteen::Expr = Expr(:call, :(OMBackend.CodeGeneration.vectorDot), Expr(:vect, ones(16)...), Expr(:vect, ones(16)...))
+  @test APDE._expandedVectorDots(Expr(:block, sixteen)).args[1] == sixteen
 end

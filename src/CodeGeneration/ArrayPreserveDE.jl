@@ -5285,8 +5285,12 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   code = _withoutAliasCopies(code, Set{Symbol}(Symbol[_functionName(d) for d in modelFunctions]))
   _dropUnusedParameterLocals!(code, Set{Symbol}(Symbol[_localName(l) for l in paramLocals]))
   #= calls of a model function that share their literal arguments: one function of the others (`_specializedCalls`) =#
-  code = _specializedCalls(code, _definedFunctionNames(functionDefs))
-  return Expr(:module, true, Symbol(modelName), stripBeginBlocks(code))
+  local definedFunctions::Set{Symbol} = _definedFunctionNames(functionDefs)
+  code = _specializedCalls(code, definedFunctions)
+  #= the arrays of literals passed to the model's functions: module constants; after `stripBeginBlocks`, which takes
+     the literals out of their `begin #= line =# 1.0 end` =#
+  code = _expandedVectorDots(_literalArrayConstants(stripBeginBlocks(code), definedFunctions))
+  return Expr(:module, true, Symbol(modelName), code)
 end
 
 """

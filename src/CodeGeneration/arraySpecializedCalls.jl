@@ -199,3 +199,160 @@ function _definesOneOf(@nospecialize(x::Any), functions::Set{Symbol})::Bool
   x.head in (:block, :toplevel, :macrocall) && return any(a -> _definesOneOf(a, functions), x.args)
   return false
 end
+
+"""
+Whether `x` is an array written out of number literals only: `[0.0, 0.0, 1.0]`, `[1.0 0.0; 0.0 1.0]`, `[1 2 3]`
+(`:vect`, `:vcat`, `:hcat`, rows `:row`).
+"""
+function _literalArrayExpr(@nospecialize(x::Any))::Bool
+  (x isa Expr && x.head in (:vect, :vcat, :hcat)) || return false
+  return all(e::Any -> e isa Real || (e isa Expr && e.head === :row && all(r::Any -> r isa Real, e.args)), x.args) &&
+         !isempty(x.args)
+end
+
+"""
+    _literalArrayConstants(code, functions) -> Expr
+
+The model's code `code` with each array of number literals (`_literalArrayExpr`) passed to a model function
+(`functions`), directly or in a record (a tuple), read from a constant of the module (`_LIT1`, `_LIT2`, ...; one per
+array), defined at the module's start (`ColdCode` and `StartCode` import it). Such an array was code to compile and an
+allocation at each call: MSL EngineV6's `resolveDyade1([0.0 1.0 0.0; 1.0 -0.0 0.0; 0.0 0.0 -1.0], [0.0, 0.0, 0.0], ...)`
+in the solver's functions, Media's `h_Tlow(("H2O", 0.01801528, ..., [-39479.6083, ...], [...], ...), T)` in the model's
+functions (MoistAir's `h_pTX`, called at each iteration of `solveOneNonlinearEquation`: 150 kB per right-hand side of
+RoomCO2WithControls). A model function writes into no input (MLS 12.2: inputs are read-only; an external C function's
+are `const`; the code of the model's functions copies an array assigned whole). The specialized functions
+(`_specializedCalls`, where the compiler folds the literals) are left as they are.
+"""
+function _literalArrayConstants(code::Expr, functions::Set{Symbol})::Expr
+  isempty(functions) && return code
+  local constants::Dict{Expr, Symbol} = Dict{Expr, Symbol}()
+  local order::Vector{Expr} = Expr[]
+  local constant!(a::Expr)::Symbol = get!(constants, a) do
+    push!(order, a)
+    Symbol("_LIT", length(order))
+  end
+  #= the literal arrays of an argument: the argument itself or the fields of a record (a tuple, nested; splatted:
+     `h_Tlow(("H2O", 0.01801528, ..., [-39479.6083, ...], ...)..., T)`) =#
+  local argument!(x::Expr, i::Int)::Nothing = begin
+    local a::Any = x.args[i]
+    if _literalArrayExpr(a)
+      x.args[i] = constant!(a::Expr)
+    elseif a isa Expr && (a::Expr).head in (:tuple, :...)
+      for j::Int in eachindex((a::Expr).args)
+        argument!(a::Expr, j)
+      end
+    end
+    return nothing
+  end
+  local rewrite!(x::Expr)::Nothing = begin
+    _isSpecializedFunction(x) && return nothing
+    x.head in (:->, :function) && _uncopiedConstantLocals!(x, functions, constant!)
+    if x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in functions
+      for i::Int in 2:length(x.args)
+        argument!(x, i)
+      end
+    end
+    for a::Any in x.args
+      a isa Expr && rewrite!(a)
+    end
+    return nothing
+  end
+  rewrite!(code)
+  isempty(order) && return code
+  local definitions::Vector{Any} = Any[:(const $(constants[a]) = $a) for a in order]
+  splice!(code.args, 1:0, definitions)
+  return code
+end
+
+"""
+    _uncopiedConstantLocals!(f, functions, constant!)
+
+The locals of the function `f` (`:->`, `:function`) that hold a copy of literals (`local a = Base.copy([-7.85951783,
+...])`: MSL Media's protected constant arrays, `saturationPressureLiquid`'s `a` and `n`, 224 B at each call) and that
+`f` only reads (`_onlyReads`): the literals themselves, not copied at each call. An array value in the code is taken as
+it is; an array written out (`_literalArrayExpr`) becomes a constant of the module (`constant!`).
+"""
+function _uncopiedConstantLocals!(f::Expr, functions::Set{Symbol}, constant!::F)::Nothing where {F}
+  local found::Vector{Expr} = Expr[]
+  local collect!(x::Expr)::Nothing = begin
+    if x.head === :local && length(x.args) == 1 && x.args[1] isa Expr && (x.args[1]::Expr).head === :(=)
+      local assignment::Expr = x.args[1]::Expr
+      local value::Any = assignment.args[2]
+      if assignment.args[1] isa Symbol && value isa Expr && (value::Expr).head === :call && length((value::Expr).args) == 2 &&
+         (value::Expr).args[1] == :(Base.copy) &&
+         ((value::Expr).args[2] isa AbstractArray{<:Real} || _literalArrayExpr((value::Expr).args[2]))
+        push!(found, assignment)
+      end
+    end
+    for a::Any in x.args
+      a isa Expr && collect!(a)
+    end
+    return nothing
+  end
+  collect!(f)
+  for assignment::Expr in found
+    _onlyReads(f, assignment.args[1]::Symbol, functions) || continue
+    local literal::Any = (assignment.args[2]::Expr).args[2]
+    assignment.args[2] = literal isa Expr ? constant!(literal) : literal
+  end
+  return nothing
+end
+
+"""
+Whether the code `x` only reads the array `s`: its elements (`s[i]`, not on the left of an assignment), its size
+(`size`, `length`), an argument of a model function (`functions`; MLS 12.2: inputs are read-only). Any other use (a
+write into it, another name for it, a return of it, an argument of another function) is not a read only.
+"""
+function _onlyReads(x::Expr, s::Symbol, functions::Set{Symbol})::Bool
+  local assignment::Bool = endswith(String(x.head), "=")
+  for i::Int in eachindex(x.args)
+    local a::Any = x.args[i]
+    if a === s
+      local read::Bool = (x.head === :ref && i == 1) || (x.head === :local) || (x.head === :(=) && i == 1) ||
+                         (x.head === :call && i >= 2 && x.args[1] isa Symbol &&
+                          ((x.args[1]::Symbol) in functions || x.args[1] === :size || x.args[1] === :length))
+      read || return false
+    elseif a isa Expr
+      (assignment && i == 1 && (a::Expr).head === :ref && !isempty((a::Expr).args) && (a::Expr).args[1] === s) &&
+        return false
+      _onlyReads(a::Expr, s, functions) || return false
+    end
+  end
+  return true
+end
+
+"Whether the statement `x` defines a specialized function (`f__c1`, `_specializedCalls`)."
+_isSpecializedFunction(x::Expr)::Bool = x.head === :function && occursin(r"__c\d+$", String(_functionName(x)))
+
+"""
+    _expandedVectorDots(code) -> Expr
+
+The code `code` with each scalar product of two vectors written out (`vectorDot([a, b], [c, d])`, `sum([a, b] .* [c,
+d])` at each call: two vectors and their product allocated) as the sum of the products, `a * c + b * d`. MSL MoistAir's
+`h_pTX`: `vectorDot([h_Tlow(H2O, T), h_Tlow(Air, T)], [X_steam, X_air])`, 240 B at each call. Only for fewer than 16
+elements: there `sum` adds from the left (`(p1 + p2) + p3`), as `+(p1, p2, p3)` does, the same value to the bit.
+"""
+function _expandedVectorDots(code::Expr)::Expr
+  local rewrite!(x::Expr)::Nothing = begin
+    for i::Int in eachindex(x.args)
+      local a::Any = x.args[i]
+      a isa Expr || continue
+      rewrite!(a::Expr)
+      local c::Expr = a::Expr
+      if c.head === :call && length(c.args) == 3 && c.args[1] == :(OMBackend.CodeGeneration.vectorDot) &&
+         _writtenOutVector(c.args[2]) && _writtenOutVector(c.args[3]) &&
+         length((c.args[2]::Expr).args) == length((c.args[3]::Expr).args) && length((c.args[2]::Expr).args) < 16
+        local products::Vector{Any} = Any[Expr(:call, :*, l, r) for (l, r) in zip((c.args[2]::Expr).args, (c.args[3]::Expr).args)]
+        x.args[i] = length(products) == 1 ? products[1] : Expr(:call, :+, products...)
+      end
+    end
+    return nothing
+  end
+  rewrite!(code)
+  return code
+end
+
+"Whether `x` is a vector written out element by element (`[a, b]`), none of them splatted (`v...`)."
+_writtenOutVector(@nospecialize(x::Any))::Bool =
+  x isa Expr && x.head === :vect && !isempty(x.args) &&
+  !any(e::Any -> e isa Expr && (e.head === :... || e.head === :parameters), x.args)
