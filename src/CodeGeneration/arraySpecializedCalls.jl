@@ -410,3 +410,42 @@ end
 _writtenOutVector(@nospecialize(x::Any))::Bool =
   x isa Expr && x.head === :vect && !isempty(x.args) &&
   !any(e::Any -> e isa Expr && (e.head === :... || e.head === :parameters), x.args)
+
+"""
+    _cheaperLiteralArithmetic!(code) -> Expr
+
+The code `code` with the operations on a literal written as their cheaper equal, the same value to the bit, also in
+the model's functions (the solver's functions have `_power` from their IR already):
+- `a / c` with `c` a power of two (`a / 2.0`, MSL 4.1.0: 18313; `/ 4.0` 622, `/ 8.0` 207, `/ 1.0` 1097) as
+  `a * (1 / c)`: a division costs about four times a product, and multiplying by `2^-k` rounds as dividing by `2^k`
+  does (both are the exact quotient rounded, `c` and `1 / c` normal numbers);
+- `b ^ e` with `e` an integer from -8 to 8 (`_power`).
+"""
+function _cheaperLiteralArithmetic!(code::Expr)::Expr
+  local rewrite!(x::Expr)::Nothing = begin
+    for i::Int in eachindex(x.args)
+      local a::Any = x.args[i]
+      a isa Expr || continue
+      rewrite!(a::Expr)
+      local c::Expr = a::Expr
+      (c.head === :call && length(c.args) == 3) || continue
+      if c.args[1] === :/ && _powerOfTwo(c.args[3])
+        x.args[i] = Expr(:call, :*, c.args[2], 1.0 / Float64(c.args[3]::Real))
+      elseif c.args[1] === :^ && _smallIntegerExponent(c.args[3])
+        x.args[i] = _power(c.args[2], c.args[3])
+      end
+    end
+    return nothing
+  end
+  rewrite!(code)
+  return code
+end
+
+"Whether `c` is a Float64 or Int literal `±2^k` with `c` and `1 / c` normal numbers (`_cheaperLiteralArithmetic!`)."
+function _powerOfTwo(@nospecialize(c::Any))::Bool
+  (c isa Float64 || (c isa Int && c != 0)) || return false
+  local f::Float64 = Float64(c::Union{Float64, Int})
+  (isfinite(f) && f != 0.0) || return false
+  local m::Float64 = abs(f)
+  return m == 2.0^exponent(m) && -1022 <= exponent(m) <= 1022
+end

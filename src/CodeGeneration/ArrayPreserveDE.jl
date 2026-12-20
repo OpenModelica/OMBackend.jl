@@ -3248,13 +3248,18 @@ _negated(@nospecialize(e::Any))::Any =
   _isNegation(e) ? e.args[2] : (e isa Real && !(e isa Bool)) ? -e : Expr(:call, :-, e)
 
 """
-`b ^ e` as code: the exponent 2.0 written as the integer literal 2, which Julia lowers to `Base.literal_pow`, `b * b`
-(correctly rounded, as `pow` is for this exponent). `b ^ 2.0` is a branch and a call of `pow_body` (MSL 4.1.0: 2589 in
-the code of 156 array-route models). `float(b)` keeps the value Real where `b` is an Integer (Modelica's `n ^ 2.0`);
-for a Float64 or a Dual it is the identity.
+`b ^ e` as code: an integer exponent from -8 to 8 written as the integer literal (`b ^ 2.0` as `float(b) ^ 2`), which
+Julia lowers to `Base.literal_pow` (`b * b`, `b * b * b`, `inv(b) ^ 2`, `pow_body(b, n)`). `b ^ 2.0` is a branch and
+a call of `pow_body` with the same integer exponent (`^(::Float64, ::Float64)` takes `pow_body(x, yint)` for an
+integer `y`): the same value to the bit (checked for each exponent on 10^6 values, zeros, infinities, NaN and
+subnormals). MSL 4.1.0: 2589 `^ 2.0`, 627 `^ 3.0`, 180 `^ 4.0`, 139 `^ -2.0`. `float(b)` keeps the value Real where
+`b` is an Integer (Modelica's `n ^ 2.0`); for a Float64 or a Dual it is the identity.
 """
 _power(@nospecialize(b::Any), @nospecialize(e::Any))::Expr =
-  (e isa Float64 && e == 2.0) ? Expr(:call, :^, Expr(:call, :float, b), 2) : Expr(:call, :^, b, e)
+  _smallIntegerExponent(e) ? Expr(:call, :^, Expr(:call, :float, b), Int(e::Float64)) : Expr(:call, :^, b, e)
+
+"Whether `e` is a Float64 literal with an integer value from -8 to 8 (`_power`)."
+_smallIntegerExponent(@nospecialize(e::Any))::Bool = e isa Float64 && isinteger(e) && -8.0 <= e <= 8.0
 
 """
 The sum `e` (`+`, binary `-`) as code with terms that cancel left out: a term `t` and `-t` (or `- t`) of the same
@@ -5289,7 +5294,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   code = _specializedCalls(code, definedFunctions)
   #= the arrays of literals passed to the model's functions: module constants; after `stripBeginBlocks`, which takes
      the literals out of their `begin #= line =# 1.0 end` =#
-  code = _expandedVectorDots(_literalArrayConstants(stripBeginBlocks(code), definedFunctions))
+  code = _cheaperLiteralArithmetic!(_expandedVectorDots(_literalArrayConstants(stripBeginBlocks(code), definedFunctions)))
   return Expr(:module, true, Symbol(modelName), code)
 end
 

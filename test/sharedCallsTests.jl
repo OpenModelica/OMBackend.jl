@@ -458,3 +458,24 @@ end
   local sixteen::Expr = Expr(:call, :(OMBackend.CodeGeneration.vectorDot), Expr(:vect, ones(16)...), Expr(:vect, ones(16)...))
   @test APDE._expandedVectorDots(Expr(:block, sixteen)).args[1] == sixteen
 end
+
+@testset "Divisions by a power of two and integer powers written cheaper (array code)" begin
+  local APDE = OMBackend.CodeGeneration.ArrayPreserveDE
+  #= `a / 2.0` as `a * 0.5`, `b ^ 3.0` as `float(b) ^ 3`, also in a model function; `/ 3.0`, `^ 0.5`, `^ 9.0` as
+     they were =#
+  local code::Expr = Expr(:block, :(const f = ((x, n) -> begin
+      return x / 2.0 + x / -4.0 + n / 8 + x / 1.0 + x / 3.0 + x ^ 3.0 + x ^ -2.0 + abs(x) ^ 0.5 + x ^ 9.0 + n ^ 2.0
+    end)))
+  local out::Expr = APDE._cheaperLiteralArithmetic!(copy(code))
+  local body::String = string(out)
+  @test occursin("x * 0.5 + x * -0.25 + n * 0.125 + x * 1.0 + x / 3.0", body)
+  @test occursin("float(x) ^ 3 + float(x) ^ -2 + abs(x) ^ 0.5 + x ^ 9.0 + float(n) ^ 2", body)
+  @test !APDE._powerOfTwo(3.0) && !APDE._powerOfTwo(0) && !APDE._powerOfTwo(2.0^-1030) && APDE._powerOfTwo(-2)
+  local m::Module = Module()
+  Core.eval(m, code)
+  local m2::Module = Module()
+  Core.eval(m2, out)
+  for x in (0.7, -1.3e-5, 3.0e200, -0.0, 5.0e-324)
+    @test Base.invokelatest(m2.f, x, 3) === Base.invokelatest(m.f, x, 3)
+  end
+end
