@@ -2786,8 +2786,8 @@ ThyristorBridge2mPulse_DC_Drive's thyristors (`if off[i]`), 6 iteration variable
 events at the start did not settle. An algorithm of the block runs once its inputs are known, all its outputs at
 once (`_tearOrder`; they are not iteration variables, and no equation is solved for one): MSL Spice3's DIODE, its
 inner node's voltage torn, `(cc, m_dCap) = diodeNoBypassCode(..., {pin, n.v})` computed from it. The instances
-left are the residuals. Batches by level (an instance after those it reads), then (class, access); an algorithm's
-(its negated index, 0).
+left are the residuals. The others in batches of one (class, access): by level (`_levelBatches`) or along the
+longest chains (`_tornBatches`), the one of fewer statements (`_batchStatements`).
 """
 function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vector{Int})::TornBlock
   local n::Int = length(block)
@@ -2852,20 +2852,11 @@ function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vec
   end
   #= as many as iteration variables: each equation solved determines one unknown, each other unknown an equation
      determines is torn =#
-  #= levels: an instance after the instances that solve what it reads =#
-  local level::Vector{Int} = zeros(Int, nU)   #= by unknown: 0 for an iteration variable =#
-  local byKey::Dict{Tuple{Int, Int, Int}, Vector{Int}} = Dict{Tuple{Int, Int, Int}, Vector{Int}}()
-  for (e, v, access) in order
-    local at::Int = 1 + maximum((level[x] for (x, _) in reads[e] if x != v); init = 0)
-    if v == 0
-      foreach(o::Int -> (level[o] = at), outs[e])
-    else
-      level[v] = at
-    end
-    push!(get!(() -> Int[], byKey, (at, el.class[block[e]], access)), e)
-  end
-  local batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}} =
-    Tuple{Tuple{Int, Int}, Vector{Int}}[((k[2], k[3]), byKey[k]) for k in sort!(collect(keys(byKey)))]
+  #= the batches by level and along the longest chains (`_tornBatches`): the one of fewer statements =#
+  local classes::Vector{Int} = Int[el.class[r] for r in block]
+  local batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}} = _levelBatches(classes, order, reads, outs, nU)
+  local byChains::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}} = _tornBatches(classes, order, reads, outs, nU)
+  _batchStatements(byChains) < _batchStatements(batches) && (batches = byChains)
   #= the residuals' sparsity: the iteration variables each reads, directly or through the instances solved before =#
   local dep::Vector{BitSet} = BitSet[BitSet() for _ in 1:nU]
   for (t, v) in enumerate(tears)
@@ -2891,6 +2882,121 @@ function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vec
     end
   end
   return TornBlock(Int[unknownIds[v] for v in tears], residuals, batches, (I, J))
+end
+
+"""
+    _levelBatches(classes, order, reads, outs, nU) -> batches
+
+The batches of a torn block's solved instances (`_tearBlock`'s `order`; `classes`: each instance's class) by level (an
+instance after the instances that solve what it reads, an iteration variable at level 0), then (class, access); an
+algorithm's (its class, 0).
+"""
+function _levelBatches(classes::Vector{Int}, order::Vector{Tuple{Int, Int, Int}}, reads::Vector{Vector{Tuple{Int, Int}}},
+                       outs::Vector{Vector{Int}}, nU::Int)::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}}
+  local level::Vector{Int} = zeros(Int, nU)   #= by unknown: 0 for an iteration variable =#
+  local byKey::Dict{Tuple{Int, Int, Int}, Vector{Int}} = Dict{Tuple{Int, Int, Int}, Vector{Int}}()
+  for (e, v, access) in order
+    local at::Int = 1 + maximum((level[x] for (x, _) in reads[e] if x != v); init = 0)
+    if v == 0
+      foreach(o::Int -> (level[o] = at), outs[e])
+    else
+      level[v] = at
+    end
+    push!(get!(() -> Int[], byKey, (at, classes[e], access)), e)
+  end
+  return Tuple{Tuple{Int, Int}, Vector{Int}}[((k[2], k[3]), byKey[k]) for k in sort!(collect(keys(byKey)))]
+end
+
+"""
+The statements of a torn block's batches (`_tearBlock`): one for an instance alone, two for a loop over two or more
+(`_loopCode`'s loop, its indices computed from the column, about two instances' code).
+"""
+_batchStatements(batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}})::Int =
+  sum(b::Tuple{Tuple{Int, Int}, Vector{Int}} -> min(length(b[2]), 2), batches; init = 0)
+
+"""
+    _tornBatches(classes, order, reads, outs, nU) -> batches
+
+The batches of a torn block's solved instances (`_tearBlock`'s `order`; `classes`: each instance's class) along its
+longest chains: Kahn's algorithm (`ReadyQueues`, as `_schedule`'s: all ready instances of one (class, access) at a
+time, a key whose remaining instances are all ready first, consecutive equal keys merged), else the key whose ready
+instance has the longest chain of solves after it, so that the instances off the chains wait for the others of their
+class. An instance after those that solve what it reads; an iteration variable is known from the start; an
+algorithm's key is (its class, 0). Each batch's instances in the block's order. MSL EngineV6's large block of 1055
+instances: its six cylinders reached one after another along the crankshaft's cut torques (12 levels each), by level
+695 batches, along the chains 492 (BLOCK_13! 37429 nodes to 24377).
+"""
+function _tornBatches(classes::Vector{Int}, order::Vector{Tuple{Int, Int, Int}}, reads::Vector{Vector{Tuple{Int, Int}}},
+                      outs::Vector{Vector{Int}}, nU::Int)::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}}
+  local nN::Int = length(order)
+  local producer::Vector{Int} = zeros(Int, nU)   #= by unknown: its node in `order`, 0 for an iteration variable =#
+  for (k, (e, v, _)) in enumerate(order)
+    if v == 0
+      foreach(o::Int -> (producer[o] = k), outs[e])
+    else
+      producer[v] = k
+    end
+  end
+  local indeg::Vector{Int} = zeros(Int, nN)
+  local dependents::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:nN]
+  local seen::BitSet = BitSet()
+  for (k, (e, v, _)) in enumerate(order)
+    empty!(seen)
+    for (x, _) in reads[e]
+      x == v && continue
+      local q::Int = producer[x]
+      (q == 0 || q == k || q in seen) && continue
+      push!(seen, q)
+      push!(dependents[q], k)
+      indeg[k] += 1
+    end
+  end
+  #= each node's height: the longest chain of solves from it to the block's end (`order` is causal) =#
+  local height::Vector{Int} = ones(Int, nN)
+  for k in nN:-1:1, d in dependents[k]
+    height[k] = max(height[k], height[d] + 1)
+  end
+  local key::Function = (k::Int) -> (classes[order[k][1]], order[k][3])
+  local ready::ReadyQueues = ReadyQueues()
+  for k in 1:nN
+    ready.remaining[key(k)] = get(ready.remaining, key(k), 0) + 1
+  end
+  local entry::Function = function (q::Tuple{Int, Int})
+    local nodes::Vector{Int} = ready.queues[q]
+    return (length(nodes) != ready.remaining[q], -maximum((height[k] for k in nodes); init = 0), q)
+  end
+  local readyNode!::Function = function (k::Int)
+    push!(get!(() -> Int[], ready.queues, key(k)), k)
+    push!(ready.heap, entry(key(k)))
+    return nothing
+  end
+  for k in 1:nN
+    indeg[k] == 0 && readyNode!(k)
+  end
+  local batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}} = Tuple{Tuple{Int, Int}, Vector{Int}}[]
+  local done::Int = 0
+  while true
+    while !isempty(ready.heap)
+      local top::Tuple{Bool, Int, Tuple{Int, Int}} = first(ready.heap)
+      (!isempty(ready.queues[top[3]]) && top == entry(top[3])) && break
+      pop!(ready.heap)
+    end
+    isempty(ready.heap) && break
+    local (best::Tuple{Int, Int}, taken::Vector{Int}) = _takeBest!(ready)
+    done += length(taken)
+    local es::Vector{Int} = sort!(Int[order[k][1] for k in taken])
+    if !isempty(batches) && batches[end][1] == best
+      append!(batches[end][2], es)
+    else
+      push!(batches, (best, es))
+    end
+    for k in taken, d in dependents[k]
+      indeg[d] -= 1
+      indeg[d] == 0 && readyNode!(d)
+    end
+  end
+  done == nN || error("a torn block's solved instances in a cycle")
+  return batches
 end
 
 "The family of each block of `loops` (by its template)."

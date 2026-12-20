@@ -3971,6 +3971,24 @@ end DivideInLoop;
     @test !D._piecewiseInUnknowns(D.Op(:abs, D.IR[y]), readsX)
   end
 
+  @testset "Tearing: batches along the longest chains" begin
+    #= a chain a1 -> a2 -> a3 (instances 1-3, class 1) from the iteration variable z (unknown 1), each a_i read by b_i
+       (instances 4-6, class 2), the residual (7) reads z and the b's. By level a1; a2, b1; a3, b2; b3: six batches.
+       Along the chains (`_tornBatches`) the b's wait for each other: the a's in one batch (in order: each reads the
+       one before), then the b's =#
+    local D = OMBackend.SimCode.Domains
+    local classes::Vector{Int} = [1, 1, 1, 2, 2, 2, 3]
+    local order::Vector{Tuple{Int, Int, Int}} = [(1, 2, 1), (4, 5, 1), (2, 3, 1), (5, 6, 1), (3, 4, 1), (6, 7, 1)]
+    local reads::Vector{Vector{Tuple{Int, Int}}} = [[(1, 1), (2, 1)], [(2, 1), (3, 1)], [(3, 1), (4, 1)], [(2, 1), (5, 1)],
+                                                    [(3, 1), (6, 1)], [(4, 1), (7, 1)], [(1, 1), (5, 1), (6, 1), (7, 1)]]
+    local outs::Vector{Vector{Int}} = [Int[] for _ in 1:7]
+    local byLevel = D._levelBatches(classes, order, reads, outs, 7)
+    local byChains = D._tornBatches(classes, order, reads, outs, 7)
+    @test byLevel == [((1, 1), [1]), ((1, 1), [2]), ((2, 1), [4]), ((1, 1), [3]), ((2, 1), [5]), ((2, 1), [6])]
+    @test byChains == [((1, 1), [1, 2, 3]), ((2, 1), [4, 5, 6])]
+    @test D._batchStatements(byChains) == 4 && D._batchStatements(byLevel) == 6
+  end
+
   @testset "actualStream without events" begin
     #= `smooth(0, m * (if m > 0 then a else b))` (actualStream, both forms): OpenModelica makes no event in it. The
        array code computes flows from interpolated states; at the flow's hysteresis their round-off (1e-10 kg/s)
