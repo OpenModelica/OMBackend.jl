@@ -902,10 +902,10 @@ function _arrayModuleCodeOf(reduced::OMJLIR.Model, moduleName::String, owner::St
   #= the elements the reduction made (`REDUCED_ELEMENTS`), for the solve's first view =#
   local shared::Passes.IndexReduction.ElementCache = Passes.IndexReduction.takeReducedElements!(reduced, working)
   local (solved::OMJLIR.Model, _) = @BACKEND_PERFLOG "[backendAPI] solvedInArrays" Passes.IndexReduction.solvedInArrays(working; shared, forms)
-  Passes.arrayCodeForm!(solved)
+  @BACKEND_PERFLOG "[backendAPI] arrayCodeForm!" Passes.arrayCodeForm!(solved)
   local sc::SimCode.SIM_CODE = @BACKEND_PERFLOG "[backendAPI] array simulation code" SimCode.lowerArraySystem(solved; shared)
   #= the functions' parts that read their calls' constant arguments only: computed once =#
-  sc = SimCode.specializeConstantArguments(sc; parametersConstant = FIXED_PARAMETERS[])
+  sc = @BACKEND_PERFLOG "[backendAPI] specializeConstantArguments" SimCode.specializeConstantArguments(sc; parametersConstant = FIXED_PARAMETERS[])
   #= the observed filter's parameters (a validation's reference signals) held by the array code (`domainSystem`) =#
   observedFilter === nothing || (sc = SimCode.update(sc; observedFilter = _observedFilterStrings(observedFilter)))
   return @BACKEND_PERFLOG "[backendAPI] array code (after index reduction)" CodeGeneration.ArrayPreserveDE.generateArrayPreserveDECode(sc, moduleName; owner)
@@ -930,7 +930,7 @@ ARRAY_REDUCED_MODELS), `(name, modelCode)`; declined (`decline`, `nothing`) wher
 """
 function _registeredArrayModel(name::String, modelCode::Expr, decline::Function)::Union{Nothing, Tuple{String, Expr}}
   _registerArrayPreserveDEModule!(name, modelCode)
-  local failure::Union{Nothing, String} = _arrayStartFailure(name, modelCode)
+  local failure::Union{Nothing, String} = @BACKEND_PERFLOG "[backendAPI] array model's start checked" _arrayStartFailure(name, modelCode)
   if failure !== nothing
     delete!(ARRAY_PRESERVE_DE_MODELS, name)
     delete!(COMPILED_MODELS_ARRAY_PRESERVE_DE, name)
