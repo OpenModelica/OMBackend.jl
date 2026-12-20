@@ -9,6 +9,7 @@
    left every copy in place. =#
 using Test
 import OMBackend
+import OMFrontend
 
 "The copies `a[i] = ±a[j]` in the function `name` of `code`."
 function _copiesIn(code::Expr, name::Symbol)::Int
@@ -100,4 +101,47 @@ end
   local noTable::Expr = deepcopy(code)
   noTable.args = filter(x -> !(x isa Expr && x.head === :const && x.args[1].args[1] === :LOOP_COLS_1), noTable.args)
   @test APDE._withoutAliasCopies(noTable, Set{Symbol}([:f])) === noTable
+end
+
+@testset "Result-only aliases computed at the end of equations! (array code)" begin
+  #= the members of alias sets rooted at a state (y, z = -y; the array w), at a parameter array (q = -k) and at an
+     algebraic variable (s = r): read by the results only, so no statements of theirs; one `_aliasValues!` call =#
+  local program = OMFrontend.OpenModelicaParser.Modelica"""
+    package ResultAliases
+      model M
+        parameter Real k[2] = {2, 3};
+        Real x(start = 1, fixed = true);
+        Real v[2](each start = 1, each fixed = true);
+        Real y; Real z; Real w[2]; Real q[2]; Real r; Real s;
+      equation
+        der(x) = -x;
+        der(v) = -k .* v;
+        y = x;
+        z = -y;
+        w = v;
+        q = -k;
+        r = 2 * x;
+        s = r;
+      end M;
+    end ResultAliases;"""
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ResultAliases.M", OMFrontend.translateToSCode(program); scalarize = false)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = false)
+  local name::String = OMBackend.canonicalName("ResultAliases.M")
+  try
+    @test name in OMBackend.ARRAY_PRESERVE_DE_MODELS
+    local code::Expr = OMBackend.getCompiledModelArrayPreserveDE(name)
+    @test _copiesIn(code, :equations!) == 0
+    @test _copiesIn(code, :invariants!) == 0
+    @test occursin("_aliasValues!", string(code))
+    local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    local value = (n::String) -> OMBackend.variableValues(sol, n)[end]
+    local x1::Float64 = value("x")
+    @test value("y") === x1
+    @test value("z") === -x1
+    @test (value("w[1]"), value("w[2]")) === (value("v[1]"), value("v[2]"))
+    @test (value("q[1]"), value("q[2]")) === (-2.0, -3.0)
+    @test value("s") === value("r") === 2 * x1
+  finally
+    OMBackend.forgetModel(name)
+  end
 end

@@ -4051,6 +4051,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
      time-invariant ones; Schedule): the invariant rows are compiled in invariants! only. =#
   local body = Any[]; local rhsBody = Any[]
   local invariantBody = Any[]; local condBody = Any[]
+  #= the alias equations only the results read one side of (`_resultAliases`): computed at the end of equations!
+     (`_aliasValues!`), the classes so taken =#
+  local resultAliases::Dict{Int, Tuple{String, String, Bool}} =
+    SimCode.Domains._resultAliases(g, IR[r[3] for r in startRules])
+  local aliasClasses::Vector{Int} = Int[]
   #= the rows the asserts' checks during a solve compute (`assertRows!`, `_assertRows`) =#
   local assertRowBody = Any[]
   local emit! = function (nslots, domain, batch, code, independent::Bool)
@@ -4241,6 +4246,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       continue
     end
     local (target::Ref, value::IR) = solution
+    if haskey(resultAliases, ci) && target.name == resultAliases[ci][1] &&
+       _aliasRootTaken!(g, resultAliases[ci][2], prod(g.vars[target.name].dims; init = 1))
+      ci in aliasClasses || push!(aliasClasses, ci)
+      continue
+    end
     g.relBase = relBases[ci]; g.relCount = c.nrel
     local tinfo = g.vars[target.name]
     local assign = tinfo.kind === :discrete ?
@@ -4524,6 +4534,13 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     push!(layout, (g.paramSyms[nm], poff, len, v isa AbstractArray ? collect(size(v)) : Int[]))
     layoutOf[nm] = (poff, len)
     poff += len
+  end
+  #= the result-only alias equations taken out of the classes' code (`aliasClasses`): at the end of equations!, one call
+     with their table, after everything else there wrote the roots =#
+  if !isempty(aliasClasses)
+    local aliasTable::Vector{NTuple{5, Int}} =
+      _aliasTable(g, Tuple{String, String, Bool}[resultAliases[ci] for ci in aliasClasses], layoutOf)
+    push!(body, :($(_aliasValues!)(a, u, p.values, $(aliasTable))))
   end
   #= the translated values as the flat vector (FLAT_PARAMETERS, as flatParameters lays them out): a run without
      overrides takes a copy =#

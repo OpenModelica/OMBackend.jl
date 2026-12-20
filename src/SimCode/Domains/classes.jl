@@ -1547,6 +1547,119 @@ function _eliminateAliases!(g::Gen)::Int
   return length(alias)
 end
 
+"The names of the variables `x` mentions (its subscripts' and pre()'s too), into `names`."
+function _mentions!(names::Set{String}, x::IR)::Set{String}
+  if x isa Ref
+    push!(names, x.name)
+    foreach(s::IR -> _mentions!(names, s), x.subs)
+  elseif x isa Pre
+    _mentions!(names, x.ref)
+  elseif x isa Op
+    foreach(a::IR -> _mentions!(names, a), x.args)
+  elseif x isa Rel
+    _mentions!(names, x.lhs)
+    _mentions!(names, x.rhs)
+  elseif x isa EvFn
+    _mentions!(names, x.arg)
+  end
+  return names
+end
+
+"The names of the variables the statements `stmts` mention, into `names`."
+function _mentions!(names::Set{String}, stmts::Vector{Stmt})::Set{String}
+  for st::Stmt in stmts
+    if st isa SAssign || st isa SPreStart
+      _mentions!(names, st.target)
+      _mentions!(names, st.value)
+    elseif st isa SIf || st isa SWhen
+      for (c::IR, b::Vector{Stmt}) in st.branches
+        _mentions!(names, c)
+        _mentions!(names, b)
+      end
+    elseif st isa SFor
+      _mentions!(names, st.body)
+    elseif st isa SWhile
+      _mentions!(names, st.cond)
+      _mentions!(names, st.body)
+    elseif st isa SCall
+      _mentions!(names, st.call)
+    elseif st isa SAssert
+      _mentions!(names, st.cond)
+      _mentions!(names, st.msg)
+    end
+  end
+  return names
+end
+
+"""
+    _resultAliases(g, extra) -> Dict{Int, Tuple{String, String, Bool}}
+
+The alias equations only the results read one side of, per class: (member, root, negated), `member = ±root`. Most are
+those `_eliminateAliases!` leaves, one per member (MSL EngineV6: 491 statements, 7834 of the 37209 nodes of
+`equations!`). The code computes them all at once at the end of `equations!` (`_aliasValues!`), not as statements. The
+member: a Real algebraic variable no other equation, when-equation, algorithm, assert or `extra` (the start rules) reads.
+The initial equations may read it: their residuals are evaluated after `equations!`. The class covers each element of
+the member once, with the subscripts the root has. The root has the same dimensions and is a Real state, algebraic
+variable or parameter. A parameter has at most one dimension, so that its layout's column-major order is the member's
+row-major one.
+"""
+function _resultAliases(g::Gen, extra::Vector{IR})::Dict{Int, Tuple{String, String, Bool}}
+  local out::Dict{Int, Tuple{String, String, Bool}} = Dict{Int, Tuple{String, String, Bool}}()
+  #= the names each class mentions, how many classes mention each; the names read elsewhere =#
+  local byClass::Vector{Set{String}} = Set{String}[_mentions!(_mentions!(Set{String}(), c.lhs), c.rhs) for c in g.classes]
+  local count::Dict{String, Int} = Dict{String, Int}()
+  for names in byClass, n in names
+    count[n] = get(count, n, 0) + 1
+  end
+  local elsewhere::Set{String} = Set{String}()
+  for w::WhenClass in g.whens
+    _mentions!(elsewhere, w.cond)
+    for (_, target::Ref, value::IR) in w.body
+      _mentions!(elsewhere, target)
+      _mentions!(elsewhere, value)
+    end
+  end
+  for a::AlgClass in Iterators.flatten((g.algs, g.initAlgs))
+    _mentions!(elsewhere, a.body)
+  end
+  for a::AssertClass in Iterators.flatten((g.asserts, g.initAsserts))
+    _mentions!(elsewhere, a.cond)
+    _mentions!(elsewhere, a.msg)
+  end
+  foreach(x::IR -> _mentions!(elsewhere, x), extra)
+  foreach(x::IR -> _mentions!(elsewhere, x), values(g.startBindings))
+  local idx::Vector{Int} = Int[]
+  for (ci::Int, c::EqClass) in enumerate(g.classes)
+    (c.nrel == 0 && c.nsample == 0) || continue
+    local terms::Union{Nothing, Tuple{Ref, Ref, Bool}} = _aliasTerms(c)
+    terms === nothing && continue
+    local (x::Ref, y::Ref, negated::Bool) = terms
+    for (m::Ref, r::Ref) in ((x, y), (y, x))
+      local mi::Union{Nothing, VarInfo} = get(g.vars, m.name, nothing)
+      local ri::Union{Nothing, VarInfo} = get(g.vars, r.name, nothing)
+      (mi !== nothing && ri !== nothing && m.name != r.name && mi.kind === :alg && mi.vtype === :real &&
+       ri.kind in (:state, :alg, :param) && ri.vtype === :real && mi.dims == ri.dims &&
+       get(count, m.name, 0) == 1 && !(m.name in elsewhere)) || continue
+      (ri.kind !== :param || length(ri.dims) <= 1) || continue
+      (length(m.subs) == length(r.subs) && all(k::Int -> irKey(m.subs[k]) == irKey(r.subs[k]), eachindex(m.subs))) ||
+        continue
+      local n::Int = prod(mi.dims; init = 1)
+      local seen::BitVector = falses(n)
+      local complete::Bool = size(c.domain, 2) == n
+      for j in 1:size(c.domain, 2)
+        complete || break
+        local offset::IntValue = _elementValue(g, mi, m.name, m.subs, c.domain, j, idx)
+        complete = _hasValue(offset) && 0 <= offset.value < n && !seen[offset.value + 1]
+        complete && (seen[offset.value + 1] = true)
+      end
+      complete || continue
+      out[ci] = (m.name, r.name, negated)
+      break
+    end
+  end
+  return out
+end
+
 #= ---------------------------------------------------------------- semiLinear =#
 
 """

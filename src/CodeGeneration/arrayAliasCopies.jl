@@ -302,9 +302,77 @@ end
 The calls that take `a` whole and read no copied element of it: the block solves, which pass it to the blocks' residual
 functions (`BLOCK_k!`, scanned with the module's functions; what the solves read of it: their iteration variables, which
 the blocks write); the loop families' solves (`loopFamilySolve!`: their unknowns, to their residual functions, also
-scanned); `_erasedCall` (its type only) and `===`.
+scanned); `_erasedCall` (its type only) and `===`; `_aliasValues!` at the end of `equations!`, which writes only
+elements no code reads and reads the roots, which `equations!` computes with its copies.
 """
-const _BUFFER_CALLS = Set{Symbol}([:blockSolve!, :_passBlock!, :loopFamilySolve!, :_erasedCall, :(===)])
+const _BUFFER_CALLS = Set{Symbol}([:blockSolve!, :_passBlock!, :loopFamilySolve!, :_erasedCall, :(===), :_aliasValues!])
+
+"""
+    _aliasRootTaken!(g, root, n) -> Bool
+
+Whether `_aliasValues!` can read the root `root` of a result-only alias of `n` elements (`_resultAliases`). A state
+or an algebraic variable always can. A parameter can when its value has `n` elements; then it is in the layout
+(`_paramValue!`), as a read of it in the code would put it there.
+"""
+function _aliasRootTaken!(g::Gen, root::String, n::Int)::Bool
+  g.vars[root].kind === :param || return true
+  local v::Any = _paramValue!(g, root)
+  return (v isa AbstractArray ? length(v) : 1) == n
+end
+
+"""
+    _aliasTable(g, aliases, layoutOf) -> Vector{NTuple{5, Int}}
+
+The table of `_aliasValues!` for the result-only aliases `aliases` (member, root, negated): per member, its first
+place in `a` less one, its root's buffer (1: `a`, 2: `u`, 3: `p.values`), the root's first place there less one, the
+number of elements, 1 where negated. Sorted by the member's place.
+"""
+function _aliasTable(g::Gen, aliases::Vector{Tuple{String, String, Bool}},
+                     layoutOf::Dict{String, Tuple{Int, Int}})::Vector{NTuple{5, Int}}
+  local rows::Vector{NTuple{5, Int}} = NTuple{5, Int}[]
+  for (member::String, root::String, negated::Bool) in aliases
+    local mi::VarInfo = g.vars[member]
+    local ri::VarInfo = g.vars[root]
+    local (buffer::Int, base::Int) = ri.kind === :alg ? (1, ri.codeOffset) : ri.kind === :state ? (2, ri.codeOffset) :
+                                                        (3, layoutOf[root][1])
+    push!(rows, (mi.codeOffset, buffer, base, prod(mi.dims; init = 1), Int(negated)))
+  end
+  return sort!(rows)
+end
+
+"""
+    _aliasValues!(a, u, values, table)
+
+The result-only alias variables (`_resultAliases`), each `member = ±root` element by element (`_aliasTable`): their
+statements were 7834 of the 37209 nodes of MSL EngineV6's `equations!`. Copies and negations: the same bits.
+"""
+function _aliasValues!(a::AbstractVector, u::AbstractVector, values::AbstractVector,
+                       table::Vector{NTuple{5, Int}})::Nothing
+  @inbounds for (target::Int, buffer::Int, base::Int, n::Int, negated::Int) in table
+    if buffer == 1
+      _copyElements!(a, a, target, base, n, negated == 1)
+    elseif buffer == 2
+      _copyElements!(a, u, target, base, n, negated == 1)
+    else
+      _copyElements!(a, values, target, base, n, negated == 1)
+    end
+  end
+  return nothing
+end
+
+"`a[target + k] = ±from[base + k]` for `k` in `1:n`."
+function _copyElements!(a::AbstractVector, from::AbstractVector, target::Int, base::Int, n::Int, negated::Bool)::Nothing
+  if negated
+    @inbounds for k::Int in 1:n
+      a[target + k] = -from[base + k]
+    end
+  else
+    @inbounds for k::Int in 1:n
+      a[target + k] = from[base + k]
+    end
+  end
+  return nothing
+end
 
 "The name a call calls (`f`, `M.f`, a function or a global reference interpolated), or `Symbol(\"\")`."
 function _calleeName(@nospecialize(f::Any))::Symbol
