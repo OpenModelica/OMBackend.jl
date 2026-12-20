@@ -2206,7 +2206,8 @@ _isComparison(x::Expr)::Bool =
     _indexShape!(ints, x, inIndex) -> shape
 
 The shape of the code `x`: the integer literals of its subscripts (`a[2569]`, `P[1, 2]`, `a[13821 + (_col - 1)]`, the
-operands of their `+`, `-`, `*`), the integer literal operands of its comparisons (`i == 3`: the element an
+operands of their `+`, `-`, `*`), the entries of a column loop's table of slot values (`M[k, _c]`, `_tableRead`;
+the table's size stays in the shape), the integer literal operands of its comparisons (`i == 3`: the element an
 assignment at a computed subscript selects) and of its relations' numbers (`_isRelationCall`) replaced by `:_INT` and pushed to `ints` in order, line numbers dropped.
 Other literals (an exponent, a function's argument) stay in the shape: their values decide the code's types or methods.
 """
@@ -2215,7 +2216,14 @@ function _indexShape!(ints::Vector{Int}, @nospecialize(x::Any), inIndex::Bool)::
   x isa Expr || return x
   local args::Vector{Any} = Any[]
   if x.head === :ref
-    push!(args, _indexShape!(ints, x.args[1], false))
+    if x.args[1] isa Matrix{Int}
+      #= a column loop's table of slot values (`_loopCode`): its entries as literals =#
+      local table::Matrix{Int} = x.args[1]
+      append!(ints, vec(table))
+      push!(args, (:_TABLE, size(table)))
+    else
+      push!(args, _indexShape!(ints, x.args[1], false))
+    end
     for y in @view x.args[2:end]; push!(args, _indexShape!(ints, y, true)); end
   elseif inIndex && _isIndexArithmetic(x)
     push!(args, x.args[1])
@@ -2240,6 +2248,12 @@ function _withIndexInts(@nospecialize(x::Any), subs::Vector{Any}, at::Base.RefVa
   inIndex && x isa Int && return subs[at[] += 1]
   x isa Expr || return x
   if x.head === :ref
+    if x.args[1] isa Matrix{Int}
+      local table::Matrix{Int} = x.args[1]
+      local entries::Vector{Any} = subs[(at[] + 1):(at[] + length(table))]
+      at[] += length(table)
+      return _tableRead(table, entries, Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]])
+    end
     return Expr(:ref, _withIndexInts(x.args[1], subs, at, false),
                 Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]]...)
   elseif inIndex && _isIndexArithmetic(x)
@@ -2250,6 +2264,50 @@ function _withIndexInts(@nospecialize(x::Any), subs::Vector{Any}, at::Base.RefVa
     return Expr(x.head, Any[_withIndexInts(y, subs, at, j == 5) for (j, y) in enumerate(x.args)]...)
   end
   return Expr(x.head, Any[_withIndexInts(y, subs, at, false) for y in x.args]...)
+end
+
+"""
+    _tableRead(table, entries, subscripts) -> code
+
+A column loop's table of slot values (`M[k, _c]`, `_loopCode`) in a run's loop (`_runLoop`), read at `subscripts`.
+`entries`: the table's entries as the run gives them, column-major. All literals: the table. Each a literal or affine
+in the run's counter (`a + b * counter`): `A[k, _c] + B[k, _c] * counter`. Otherwise (an entry read from a run's
+table, `[...][counter + 1]`): one table per repetition, `T[k, _c, counter + 1]`. MSL EngineV6's torn block computes
+each cylinder's cut torques in the order 2, 3, 1, with the tables `[4 4 4; 2 3 1; 11 12 10]`, then
+`[3 3 3; 2 3 1; 8 9 7]`; before, each cylinder's loop had a shape of its own.
+"""
+function _tableRead(table::Matrix{Int}, entries::Vector{Any}, subscripts::Vector{Any})::Any
+  all(e -> e isa Int, entries) && return Expr(:ref, reshape(Int[e for e in entries], size(table)), subscripts...)
+  local base::Vector{Int} = zeros(Int, length(entries)); local step::Vector{Int} = zeros(Int, length(entries))
+  local counter::Union{Nothing, Symbol} = nothing
+  local reps::Int = 0
+  local tables::Vector{Union{Nothing, Vector{Int}}} = Union{Nothing, Vector{Int}}[nothing for _ in entries]
+  for (k, e) in enumerate(entries)
+    if e isa Int
+      base[k] = e
+    elseif e isa Expr && e.head === :call && e.args[1] === :+ && e.args[2] isa Int && e.args[3] isa Expr &&
+           (e.args[3]::Expr).args[1] === :* && (e.args[3]::Expr).args[2] isa Int
+      base[k] = e.args[2]
+      step[k] = (e.args[3]::Expr).args[2]
+      counter = (e.args[3]::Expr).args[3]
+    else
+      #= `[v...][counter + 1]` =#
+      local values::Vector{Int} = (e::Expr).args[1]
+      tables[k] = values
+      reps = length(values)
+      counter = ((e::Expr).args[2]::Expr).args[2]
+    end
+  end
+  if reps == 0
+    return :($(Expr(:ref, reshape(base, size(table)), subscripts...)) +
+             $(Expr(:ref, reshape(step, size(table)), subscripts...)) * $counter)
+  end
+  local all3::Array{Int, 3} = Array{Int, 3}(undef, size(table, 1), size(table, 2), reps)
+  for r in 1:reps, k in eachindex(entries)
+    local (i::Int, j::Int) = Tuple(CartesianIndices(table)[k])
+    all3[i, j, r] = tables[k] === nothing ? base[k] + step[k] * (r - 1) : tables[k][r]
+  end
+  return Expr(:ref, all3, subscripts..., :($counter + 1))
 end
 
 """

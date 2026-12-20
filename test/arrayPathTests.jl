@@ -1072,6 +1072,21 @@ end
     local tabled::Vector{Any} = AG._rollRuns(scattered)
     @test length(tabled) == 1 && tabled[1].head === :for
     @test valuesOf(tabled) == valuesOf(scattered)
+    #= column loops whose tables of slot values differ (`_loopCode`: a component's elements in the order 2, 3, 1, one
+       component after another, MSL EngineV6's cut torques): one shape, their tables' entries the literals. Affine in
+       the repetition: two tables, `A[k, _c] + B[k, _c] * _run`, also without tables of repetitions; else a table of
+       the repetitions (`_tableRead`) =#
+    local domain::Matrix{Int} = [3 3 3 2 2 2 1 1 1; 1 2 3 1 2 3 1 2 3]
+    local body::Expr = :(a[10 + s2 + 3 * s1] = (0.0 - a[s2 + 3 * s1]) * 2.0 + a[s2 + 3 * s1] * a[s2 + 3 * s1])
+    local tableLoops::Vector{Any} = Any[AG._loopCode(2, domain, cols, body) for cols in ([2, 3, 1], [5, 6, 4], [8, 9, 7])]
+    @test all(l -> l.head === :for && l.args[1].args[1] === :_c, tableLoops)
+    local affineRun::Vector{Any} = AG._rollRuns(tableLoops; tables = false)
+    @test length(affineRun) == 1 && affineRun[1].args[1] == :(_run = 0:2)
+    @test valuesOf(affineRun) == valuesOf(tableLoops)
+    local unevenLoops::Vector{Any} = Any[AG._loopCode(2, domain, cols, body) for cols in ([2, 3, 1], [8, 9, 7], [5, 6, 4])]
+    @test valuesOf(AG._rollRuns(unevenLoops; tables = false)) == valuesOf(unevenLoops)
+    local tableRun::Vector{Any} = AG._rollRuns(unevenLoops)
+    @test length(tableRun) == 1 && occursin(";;;", string(tableRun[1])) && valuesOf(tableRun) == valuesOf(unevenLoops)
   end
 
   @testset "A rod chain's torn block: code of one size for every length" begin
