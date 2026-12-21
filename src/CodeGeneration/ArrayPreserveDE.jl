@@ -308,12 +308,15 @@ mutable struct ArrayRuntimeState
   quiet::Bool
   #= `relationsChanged`'s copies of rel, wcond, evv and d, restored after its evaluation (reused at every step) =#
   afterStep::Tuple{Vector{Bool}, Vector{Bool}, Vector{Float64}, Vector{Float64}}
+  #= the algebraic variables with the time-invariant ones' values, once the initialization is over and the parameters
+     are final (`keepInvariants!`); empty before =#
+  invariantValues::Vector{Float64}
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
-                    fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]))
+                    fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]), Float64[])
 
 """
     InitialPass(on, x, r)
@@ -2849,6 +2852,39 @@ end
 _definedName(def::Expr)::Symbol = def.args[1].args[1]::Symbol
 
 """
+    keptInvariants!(a, p, ranges) -> Bool
+
+The time-invariant algebraic values of the run (`keepInvariants!`) into `a`, at their places `ranges`; false before the
+initialization is over (the parameters it computes can change them): they are computed then (`invariants!`). They read
+parameters only, and equations! computed them at each saved point, event iteration and step check (MSL MultiBody's
+frames, the media's constants of a Fluid model: more code than its right-hand side).
+"""
+function keptInvariants!(a::AbstractVector, p::ArrayModelParameters, ranges::Vector{UnitRange{Int}})::Bool
+  local kept::Vector{Float64} = p.state.invariantValues
+  isempty(kept) && return false
+  for r::UnitRange{Int} in ranges
+    copyto!(a, first(r), kept, first(r), length(r))
+  end
+  return true
+end
+
+"The sorted places `slots` as ranges."
+function _slotRanges(slots::Vector{Int})::Vector{UnitRange{Int}}
+  local out::Vector{UnitRange{Int}} = UnitRange{Int}[]
+  for k::Int in slots
+    (!isempty(out) && last(out[end]) == k - 1) ? (out[end] = first(out[end]):k) : push!(out, k:k)
+  end
+  return out
+end
+
+"The time-invariant values, computed by the model's `invariants!`, into the right-hand side's buffer and kept for the run."
+function keepInvariants!(@nospecialize(invariants!::Function), p::ArrayModelParameters)::Nothing
+  invariants!(p.abuf, p)
+  p.state.invariantValues = copy(p.abuf)
+  return nothing
+end
+
+"""
     importParentNames!(m, own)
 
 Imports into the model module's submodule `m` (`ColdCode`, `StartCode`) the names its parent defines or imports so far (the
@@ -3118,19 +3154,20 @@ function _linear(info::VarInfo, idx::Vector)
 end
 
 """
-    _algebraicCodeLayout!(g, batches, el, matchRow) -> Vector{Int}
+    _algebraicCodeLayout!(g, batches, el, matchRow, invariant) -> Vector{Int}
 
 The algebraic variables' places in the generated code's buffer `a` (`VarInfo.codeOffset`), and the permutation it is
 of their numbering (`slotOf[k]`: the code's place of the `k`-th algebraic element). The variables in the order of the
 statements that give them (`batches`), grouped by the form of those statements (`_irShape`: names and literals left
 out): the statements `_rollRuns` rolls into one loop then assign, and mostly read, consecutive places, an affine
 subscript instead of a table of places (MSL 4.1.0: 5099 such tables in 282 models; numbered in variable order none was
-affine). An array variable keeps its elements together. Only the code reads `codeOffset`; the causal structures keep
-the numbering of `offset` (the unknowns `nStates + k`), so matching and tearing are as before, and the code's
+affine). Variables whose elements are all time-invariant (`invariant`, by row) come first, so that their values are
+one range to copy (`keptInvariants!`). An array variable keeps its elements together. Only the code reads
+`codeOffset`; the causal structures keep the numbering of `offset` (the unknowns `nStates + k`), so matching and tearing are as before, and the code's
 structures made from them map an unknown through `slotOf` (`_codeUnknown`).
 """
 function _algebraicCodeLayout!(g::Gen, batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}}, el::InstanceTable,
-                               matchRow::Vector{Int})::Vector{Int}
+                               matchRow::Vector{Int}, invariant::BitVector)::Vector{Int}
   local nS::Int = g.nStates
   #= the algebraic variables by their elements' numbers =#
   local owner::Vector{String} = fill("", g.nAlg)
@@ -3164,8 +3201,18 @@ function _algebraicCodeLayout!(g::Gen, batches::Vector{Tuple{Tuple{Int, Int}, Ve
     (isempty(name) || (!isempty(names) && last(names) == name)) && continue
     push!(names, name)
   end
+  #= the variables with time-invariant elements only first: their values are copied as one range (`keptInvariants!`) =#
+  local dynamic::Set{String} = Set{String}(name for name in owner if !isempty(name))
+  local fixed::BitVector = falses(length(owner))
+  for r::Int in findall(invariant)
+    fixed[matchRow[r] - nS] = true
+  end
+  for name::String in names
+    local info::VarInfo = g.vars[name]
+    all(@view fixed[(info.offset + 1):(info.offset + prod(info.dims; init = 1))]) && delete!(dynamic, name)
+  end
   #= the variables no statement gives (a loop's, a start's) after the others, in their own order =#
-  sort!(names; by = nm::String -> get(rank, nm, (typemax(Int), g.vars[nm].offset)))
+  sort!(names; by = nm::String -> (nm in dynamic, get(rank, nm, (typemax(Int), g.vars[nm].offset))...))
   local slotOf::Vector{Int} = zeros(Int, g.nAlg)
   local next::Int = 0
   for nm::String in names
@@ -4020,7 +4067,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local initialSystem::InitialSystem = schedule.initialSystem
   #= the algebraic variables' places in the code (`_algebraicCodeLayout!`), before any code is made; what the code
      takes from the algebraic numbering (starts, names, the unknowns' ids of loops and blocks) in that order =#
-  local slotOf::Vector{Int} = _algebraicCodeLayout!(g, batches, el, matchRow)
+  local slotOf::Vector{Int} = _algebraicCodeLayout!(g, batches, el, matchRow, invariant)
   local a0Code::Vector{Float64} = _inCodeOrder(a0, slotOf)
   local algNamesCode::Vector{String} = _inCodeOrder(algNamesOrdered, slotOf)
   local (initBody::Vector{Any}, _) = _initialResiduals(g)
@@ -4820,6 +4867,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
          :(const BLOCK_RESIDUALS = $(BlockResidual){$(ErasedBlocks)}[
              $(BlockResidual)($(ErasedBlocks)(BLOCKS!), k) for k in 1:$(length(blockSplits))]) :
          :(const BLOCK_RESIDUALS = [$(BlockResidual)(BLOCKS!, k) for k in 1:$(length(blockSplits))])) : nothing)
+    #= the time-invariant algebraic variables' places (`keptInvariants!`) =#
+    const INVARIANT_SLOTS = $(_slotRanges(sort!(Int[slotOf[matchRow[r] - g.nStates] for r in findall(invariant)])))
     const STATE_NAMES = $(stateNamesOrdered)
     const ALGEBRAIC_NAMES = $(algNamesCode)
     const DISCRETE_NAMES = $(discreteNamesOrdered)
@@ -5095,7 +5144,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     function RHS!(du, u, p, t)
       $(paramLocals...)
       local a::AbstractVector = eltype(u) === Float64 ? p.abuf : similar(u, $nAlg)
-      a === p.abuf || invariants!(a, p)
+      a === p.abuf || $(keptInvariants!)(a, p, INVARIANT_SLOTS) || invariants!(a, p)
       local z = $(NO_CROSSINGS); local mode::Bool = false; local fire::Bool = false; local _fired::Bool = false
       @inbounds begin
         $(rhsStmts...)
@@ -5159,7 +5208,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       function equations!(du, a, u, p, t, z, mode::Bool, fire::Bool = false)
         $(paramLocals...)
         local _fired = false
-        invariants!(a, p)
+        $(keptInvariants!)(a, p, INVARIANT_SLOTS) || invariants!(a, p)
         @inbounds begin
           $(eqStmts...)
         end

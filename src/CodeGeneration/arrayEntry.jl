@@ -540,7 +540,7 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
   _logDiscretes!(p, t0)
   _logRoots!(p, t0)
   e.hasInitialAsserts && fs.checkInitialAsserts(u0, p, t0)
-  fs.invariants!(p.abuf, p)
+  keepInvariants!(fs.invariants!, p)
   local cbs::Vector{Any} = Any[]
   #= RightRootFind: the event lands just past the root, where the relation has its new value. The relations were set
      literally above; from the solve on they have the hysteresis =#

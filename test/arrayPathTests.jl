@@ -1172,6 +1172,18 @@ end
     @test ccall(:jl_get_module_optlevel, Cint, (Any,), mod) != 0
     @test parentmodule(getglobal(mod, :equations!)) === cold && parentmodule(getglobal(mod, :invariants!)) === cold
     @test parentmodule(getglobal(mod, :RHS!)) === mod
+    #= the time-invariant values, computed once the initialization is over, copied into equations!' values =#
+    local p = again.prob.p
+    @test !isempty(p.state.invariantValues) && !isempty(getglobal(mod, :INVARIANT_SLOTS))
+    local evaluated = () -> begin
+      local (du, a) = (zeros(length(again.u[end])), fill(NaN, length(p.abuf)))
+      Base.invokelatest(getglobal(mod, :equations!), du, a, again.u[end], p, 1.0,
+                        OMBackend.CodeGeneration.ArrayPreserveDE.NO_CROSSINGS, false)
+      (du, a)
+    end
+    local copied = evaluated()
+    p.state.invariantValues = Float64[]
+    @test isequal(evaluated(), copied)
     #= the start-only functions in StartCode at level 0 (long straight-line code, LLVM's SLP vectorizer) =#
     local start::Module = getglobal(mod, :StartCode)
     @test ccall(:jl_get_module_optlevel, Cint, (Any,), start) == 0
