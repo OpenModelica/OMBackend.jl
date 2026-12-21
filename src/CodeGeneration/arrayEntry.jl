@@ -589,6 +589,53 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
 end
 
 """
+    KeptStart(model, t0, p, u0, callbacks)
+
+The start of the array model `model` (its module) at `t0`, without overrides, as `entryProblemParts` gave it: made by the
+check that the model starts (`keepStart!`, at the translate) for the first simulation from `t0` (`takeStart!`).
+"""
+struct KeptStart
+  model::Module
+  t0::Float64
+  p::ArrayModelParameters
+  u0::AbstractVector
+  callbacks::Vector{Any}
+end
+
+"The start kept for the next simulation: the last translate's (one at a time); `nothing` once taken."
+const KEPT_START = Base.RefValue{Union{Nothing, KeptStart}}(nothing)
+
+"""
+    keepStart!(e, t0) -> Nothing
+
+The start of the model of `e` at `t0`, without overrides, kept for its first simulation: the initialization depends on
+the start time and the parameters only, and the simulation solved it again (MSL BranchingDynamicPipes: 10 s each time).
+"""
+function keepStart!(e::ArrayEntry, t0::Float64)::Nothing
+  KEPT_START[] = nothing
+  local (p::ArrayModelParameters, u0::AbstractVector, cbs::Vector{Any}) =
+    entryProblemParts(e, (t0, t0), Dict{String, Any}(), nothing)
+  KEPT_START[] = KeptStart(e.parameters.model, t0, p, u0, cbs)
+  return nothing
+end
+
+"""
+    takeStart!(e, tspan, parameters, starts) -> Union{Nothing, KeptStart}
+
+The kept start (`keepStart!`) where it is that of this problem: the same module, the same start time, no overrides and
+no values of a mode before; its stop time set. Given once: a run changes it. `nothing` otherwise.
+"""
+function takeStart!(e::ArrayEntry, tspan::Tuple{Real, Real}, parameters::AbstractDict,
+                    starts::Union{Nothing, AbstractDict{String, Float64}})::Union{Nothing, KeptStart}
+  local kept::Union{Nothing, KeptStart} = KEPT_START[]
+  (kept !== nothing && kept.model === e.parameters.model && kept.t0 === Float64(tspan[1]) && isempty(parameters) &&
+   starts === nothing) || return nothing
+  KEPT_START[] = nothing
+  kept.p.tend[1] = Float64(tspan[2])
+  return kept
+end
+
+"""
     entryProblem(e, tspan, parameters, starts; forwardJacobian = false) -> (ODEProblem, callbacks)
 
 The problem of the model of `e` over `tspan` and its event callbacks, as getMTKProblem returns them: one type for every
@@ -598,7 +645,9 @@ wrapped, the callbacks erased. The Jacobian by forward differences with `forward
 function entryProblem(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, parameters::AbstractDict,
                       starts::Union{Nothing, AbstractDict{String, Float64}}; forwardJacobian::Bool = false
                       )::Tuple{SciMLBase.ODEProblem, Any} where {C <: ArrayModelCode, F <: ArrayEntryFunctions}
-  local (p::ArrayModelParameters{C}, u0::AbstractVector, cbs::Vector{Any}) = entryProblemParts(e, tspan, parameters, starts)
+  local kept::Union{Nothing, KeptStart} = takeStart!(e, tspan, parameters, starts)
+  local (p::ArrayModelParameters{C}, u0::AbstractVector, cbs::Vector{Any}) =
+    kept === nothing ? entryProblemParts(e, tspan, parameters, starts) : (kept.p, kept.u0, kept.callbacks)
   local fs::F = e.functions
   local t0::Float64 = Float64(tspan[1])
   local wrap::typeof(DiffEqBase.wrapfun_jac_iip) = DiffEqBase.wrapfun_jac_iip

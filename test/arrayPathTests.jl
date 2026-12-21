@@ -5330,6 +5330,34 @@ end DivideInLoop;
     @test _values(sol, ["y", "z"]) ≈ [0.75 * 1100 * 1101 / 2, 0.75 * sum(-2 * i^2 for i in 1:600)] rtol = 1e-12
   end
 
+  @testset "The start checked at the translate is the first simulation's" begin
+    #= y^3 + y = x, a loop solved by Newton: the translate checks that the model starts (`_arrayStartFailure`) and keeps
+       that start for the first simulation from 0 without overrides; the next ones solve their own, to the same bits =#
+    local AP = OMBackend.CodeGeneration.ArrayPreserveDE
+    local program = Modelica"""
+      model KeptStart
+        parameter Real k = 1;
+        Real x(start = 2, fixed = true);
+        Real y(start = 1);
+      equation
+        der(x) = -k * y;
+        y^3 + y = x;
+      end KeptStart;
+      """
+    local name::String = _translateProgram(program, "KeptStart"; scalarized = false)
+    @test _arrayPathTaken(name)
+    @test AP.KEPT_START[] !== nothing && nameof(AP.KEPT_START[].model) === Symbol(name)
+    #= an override: not taken =#
+    local other = OMBackend.simulate(name; tspan = (0.0, 1.0), parameters = Dict{String, Any}("k" => 2.0))
+    @test AP.KEPT_START[] !== nothing
+    local first = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test AP.KEPT_START[] === nothing
+    local second = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test first.t == second.t && first.u == second.u
+    @test _values(first, ["x"]) != _values(other, ["x"])
+    @test _values(first, ["y"])[1]^3 + _values(first, ["y"])[1] ≈ _values(first, ["x"])[1] rtol = 1e-8
+  end
+
   @testset "An array of components, each with its own external object" begin
     #= MSL CCCV_Stack: the tableID of each cell, an array of external objects (index reduction refused it, the MTK
        fallback before): one object per element, each by its own constructor call (its component's shift), read at

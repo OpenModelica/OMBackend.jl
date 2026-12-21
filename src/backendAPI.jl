@@ -372,6 +372,7 @@ function clearCaches!(; models::Bool=true,
                       empty!(CodeGeneration.DAE_REINIT);
                       empty!(Runtime.RECOMPILED_MODES);
                       empty!(ARRAY_MODULES);
+                      CodeGeneration.ArrayPreserveDE.KEPT_START[] = nothing;
                       Cache.clear!();
                       push!(cleared, "models"))
   implementations && (empty!(CodeGeneration.MODELICA_FUNCTION_IMPLS); empty!(CodeGeneration.MODELICA_FUNCTION_OWNERS);
@@ -402,6 +403,8 @@ function forgetModel(modelName::String)::Nothing
   IMTKGen.forgetBuild(cname)
   Cache.remove!(cname)
   Runtime.forgetRecompiledModes!(cname)
+  local kept::Union{Nothing, CodeGeneration.ArrayPreserveDE.KeptStart} = CodeGeneration.ArrayPreserveDE.KEPT_START[]
+  (kept !== nothing && nameof(kept.model) === Symbol(cname)) && (CodeGeneration.ArrayPreserveDE.KEPT_START[] = nothing)
   for name in unique((modelName, cname))
     delete!(COMPILED_MODELS_MTK, name)
     delete!(COMPILED_MODELS_ARRAY_PRESERVE_DE, name)
@@ -1072,7 +1075,13 @@ function _arrayStartFailure(name::String, modelCode::Expr)::Union{Nothing, Strin
     return nothing
   ccall(:jl_generating_output, Cint, ()) == 1 && return nothing
   try
-    getMTKProblem(name)
+    local mod::Module = _evaluatedModel(name)
+    if Base.invokelatest(isdefined, mod, :ENTRY)
+      #= kept for the first simulation, which starts where most do; from another time it solves its own =#
+      Base.invokelatest(() -> CodeGeneration.ArrayPreserveDE.keepStart!(mod.ENTRY, 0.0))
+    else
+      getMTKProblem(name)
+    end
     return nothing
   catch err
     isFatal(err) && rethrow()
@@ -1310,6 +1319,24 @@ function _simulateArrayPreserveDE(modelName::String, tspan, solver, overwriteCac
 end
 
 """
+The module of the translated model `modelName` (canonical), evaluated where it is not or was translated again (or with
+`overwriteCache`); the replaced module's build and external objects go with it.
+"""
+function _evaluatedModel(modelName::String; overwriteCache::Bool = false)::Module
+  local arrayModel::Bool = modelName in ARRAY_PRESERVE_DE_MODELS
+  local modelCode::Expr = arrayModel ? getCompiledModelArrayPreserveDE(modelName) : getCompiledModel(modelName)
+  local needsEval::Bool = overwriteCache || !_modelDefined(Symbol(modelName)) ||
+    (arrayModel ? modelWasCompiledAgainArrayPreserveDE(modelName) : modelWasCompiledAgain(modelName))
+  if needsEval
+    arrayModel || IMTKGen.forgetBuild(modelName; keepTunable = true)
+    arrayModel ? _evalModelArrayPreserveDE(modelName, modelCode) : @eval($modelCode)
+  elseif !arrayModel
+    CodeGeneration.registerModelFunctions!(_modelModule(Symbol(modelName)))
+  end
+  return _modelModule(Symbol(modelName))
+end
+
+"""
     getMTKProblem(modelName; tspan=(0.0, 1.0), overwriteCache=false) -> Tuple
 
 Build the problem of an already-translated model without solving it. Call
@@ -1332,18 +1359,8 @@ function getMTKProblem(modelName::String;
                        overwriteCache::Bool = false)
   modelName = canonicalName(modelName)
   local arrayModel = modelName in ARRAY_PRESERVE_DE_MODELS
-  local modelCode::Expr = arrayModel ? getCompiledModelArrayPreserveDE(modelName) : getCompiledModel(modelName)
-  local needsEval = overwriteCache || !_modelDefined(Symbol(modelName)) ||
-    (arrayModel ? modelWasCompiledAgainArrayPreserveDE(modelName) : modelWasCompiledAgain(modelName))
-  if needsEval
-    #= the replaced module's build and external objects go with it =#
-    arrayModel || IMTKGen.forgetBuild(modelName; keepTunable = true)
-    arrayModel ? _evalModelArrayPreserveDE(modelName, modelCode) : @eval($modelCode)
-  elseif !arrayModel
-    CodeGeneration.registerModelFunctions!(_modelModule(Symbol(modelName)))
-  end
+  local mod::Module = _evaluatedModel(modelName; overwriteCache)
   Base.invokelatest() do
-    local mod::Module = getfield(OMBackend, Symbol(modelName))
     local modelFn = getfield(mod, Symbol(string(modelName, "Model")))
     local built::Tuple = modelFn(tspan)
     (arrayModel || !isdefined(mod, :problemFromBuild)) && return built
