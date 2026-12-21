@@ -131,4 +131,29 @@ import OMFrontend
     @test !divides(0.0)
     @test divides(1.0e-12)
   end
+
+  @testset "external objects of an array of components" begin
+    #= `c[2].table`, `c[2].id = Table.constructor(c[\$c1].name, c[\$c1].data)`: a variable per element (MSL CCCV_Stack) =#
+    local m = lowered()
+    local objectType = IR.T_EXTERNAL_OBJECT(:Table)
+    local component = (field, at, ty) -> IR.CREF(IR.ComponentRef(IR.CrefPart[
+      IR.CrefPart(:c, at, arrayType(IR.T_REAL(), 2)), IR.CrefPart(field, IR.Subscript[], ty)]), ty)
+    local declare = (field, ty, element, binding) -> push!(m.variables, IR.Variable(component(field, IR.Subscript[], element).cref, ty,
+      IR.PARAMETER(), binding, IR.NO_ATTRIBUTES, IR.NO_DIRECTION, false, IR.NOT_CONNECTOR, IR.NO_SOURCE, :model))
+    declare(:data, arrayType(IR.T_REAL(), 2, 3), arrayType(IR.T_REAL(), 3), nothing)
+    declare(:name, arrayType(IR.T_STRING(), 2), IR.T_STRING(),
+            IR.CALL(:fill, IR.Expression[IR.STRING("t"), IR.INTEGER(2)], arrayType(IR.T_STRING(), 2), IR.BUILTIN_CALL))
+    local c1 = IR.Subscript[IR.INDEX(iteratorRef(Symbol("\$c1")))]
+    local call = IR.CALL(Symbol("Table.constructor"), IR.Expression[component(:name, c1, IR.T_STRING()), component(:data, c1, arrayType(IR.T_REAL(), 3))],
+                         objectType, IR.CallAttributes(false, false, false))
+    local over = IR.Iterator[IR.Iterator(Symbol("\$c1"), IR.RANGE(IR.INTEGER(1), nothing, IR.INTEGER(2), arrayType(IR.T_INTEGER(), 2)))]
+    declare(:id, arrayType(objectType, 2), objectType, IR.ARRAY_CONSTRUCTOR(call, over, arrayType(objectType, 2)))
+    P.splitObjectArrays!(m)
+    local objects = [v for v in m.variables if v.ty isa IR.T_EXTERNAL_OBJECT]
+    @test length(objects) == 2
+    local arguments = objects[2].binding.arguments
+    @test arguments[1] isa IR.STRING && arguments[1].value == "t"
+    @test arguments[2] isa IR.ARRAY && length(arguments[2].elements) == 3
+    @test occursin("2", IR.toString(arguments[2].elements[3])) && occursin("3", IR.toString(arguments[2].elements[3]))
+  end
 end

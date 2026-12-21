@@ -43,9 +43,10 @@
 The conditions of if-equations over an array of components as the component's element (`subscriptConditions!`), the
 variables' values that fill an array with an expression of the components' iterators as the array over those
 iterators (`constructedFills!`), and the subscripts of a component's equation as that component's
-(`elementIndices!`).
+(`elementIndices!`); then the arrays of external objects as their elements (`splitObjectArrays!`).
 """
-elementsOfComponentArrays!(model::IR.Model)::IR.Model = elementIndices!(constructedFills!(subscriptConditions!(model)))
+elementsOfComponentArrays!(model::IR.Model)::IR.Model =
+  splitObjectArrays!(elementIndices!(constructedFills!(subscriptConditions!(model))))
 
 """
     subscriptConditions!(model) -> Model
@@ -219,4 +220,112 @@ function _referenceOfComponent(e::IR.CREF, element::IR.SUBSCRIPTED)::IR.CREF
     next += n
   end
   return IR.CREF(IR.ComponentRef(parts), e.ty)
+end
+
+"""
+    splitObjectArrays!(model) -> Model
+
+Each array of external objects (a table of each component of an array: MSL CCCV_Stack's
+`stack.cell[3, 2].cell.ocv_soc.tableID`) as one variable per element, its constructor the element's: the array code
+holds an object per variable. Only an array whose binding is an array constructor (omc's form); one of one call for all
+its elements the array code reads element by element (`SimCode.Domains._objectElementRead`). The for-equations that
+read one by an iterator are unrolled, and the array constructors over it
+(`{getTable1DAbscissaUmin(c[\$c1].tableID) for \$c1 in 1:n}`) written out.
+"""
+function splitObjectArrays!(model::IR.Model)::IR.Model
+  local split::Vector{IR.Variable} =
+    IR.Variable[v for v in model.variables if v.ty isa IR.T_ARRAY && v.ty.elementType isa IR.T_EXTERNAL_OBJECT &&
+                                              v.binding isa IR.ARRAY_CONSTRUCTOR &&
+                                              all((d::IR.Dimension) -> IR.dimensionSize(d) !== nothing, v.ty.dimensions)]
+  isempty(split) && return model
+  local names::Set{Symbol} = Set{Symbol}(v.name for v in split)
+  local reads::Function = (@nospecialize(e::IR.Expression)) -> e isa IR.CREF && IndexReduction.unsubscriptedName(e.cref) in names
+  local expanded::Function = (@nospecialize(e::IR.Expression)) ->
+    (e isa IR.ARRAY_CONSTRUCTOR && IR.anyExp(reads, e.body)) ? _writtenOut(e, e.ty.dimensions, IR.Subscript[]) : e
+  local variables::Vector{IR.Variable} = IR.Variable[]
+  for v::IR.Variable in model.variables
+    if !(v.name in names)
+      v.binding === nothing || (v.binding = expanded(v.binding))
+      push!(variables, v)
+      continue
+    end
+    for index::CartesianIndex in CartesianIndices(Tuple(IR.dimensionSize(d)::Int for d in v.ty.dimensions))
+      local at::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in Tuple(index)]
+      push!(variables, IR.Variable(IndexReduction.distributedCref(v, at), v.ty.elementType, v.kind,
+                                   v.binding === nothing ? nothing :
+                                     _componentArraysWritten(_elementOf(v.binding, at, v.ty.elementType), model.variables),
+                                   v.attributes, v.direction, v.isProtected, v.connector, v.source, v.origin))
+    end
+  end
+  empty!(model.variables.index); empty!(model.variables.variables)
+  foreach((v::IR.Variable) -> push!(model.variables, v), variables)
+  for p::IR.Partition in model.continuous
+    p.equations = _unrolledReaders(p.equations, reads)
+    p.initialEquations = _unrolledReaders(p.initialEquations, reads)
+  end
+  return model
+end
+
+"""
+`e` with each reference to an array of one component (`c[1].table`, a parameter `Real[2, 11, 2] c.table`) as the array
+literal of its elements, and to its String parameters as their values: what an object's constructor takes.
+"""
+function _componentArraysWritten(@nospecialize(e::IR.Expression), variables::IR.VariableSet)::IR.Expression
+  return IR.mapExp(e) do @nospecialize(x::IR.Expression)
+    (x isa IR.CREF && IR.hasSubscripts(x.cref)) || return x
+    local v::Union{Nothing, IR.Variable} = get(variables, IndexReduction.unsubscriptedName(x.cref), nothing)
+    local at::Vector{IR.Subscript} = IndexReduction.allSubscripts(x.cref)
+    (v !== nothing && v.ty isa IR.T_ARRAY) || return x
+    local given::Vector{IR.Subscript} = IR.Subscript[s for s in at if !(s isa IR.WHOLE)]
+    #= a String of the component, by its value (`delimiter = ","`): the array code has no array of Strings =#
+    if v.ty.elementType isa IR.T_STRING && length(given) == length(v.ty.dimensions) && v.binding !== nothing &&
+       IR.literalIndices(given) !== nothing
+      local text::IR.Expression = IR.isBuiltinCall(v.binding, :fill) ? v.binding.arguments[1] :
+                                                                       _elementOf(v.binding, given, v.ty.elementType)
+      return text isa IR.STRING ? text : x
+    end
+    (length(given) < length(v.ty.dimensions) && at[eachindex(given)] == given && IR.literalIndices(given) !== nothing) || return x
+    return _elementsWritten(v, given)
+  end
+end
+
+"The elements of the array `v` after the literal subscripts `at` as an array literal; an element's reference at all of them."
+function _elementsWritten(v::IR.Variable, at::Vector{IR.Subscript})::IR.Expression
+  local ty::IR.T_ARRAY = v.ty
+  length(at) == length(ty.dimensions) && return IR.CREF(IndexReduction.distributedCref(v, at), ty.elementType)
+  local n::Union{Nothing, Int} = IR.dimensionSize(ty.dimensions[length(at) + 1])
+  n === nothing && throw(IndexReduction.NotHandled("an external object's constructor reading $(v.name), an array of an unknown size"))
+  return IR.ARRAY(IR.Expression[_elementsWritten(v, IR.Subscript[at; IR.INDEX(IR.INTEGER(k))]) for k in 1:n],
+                  IR.T_ARRAY(ty.elementType, ty.dimensions[(length(at) + 1):end]))
+end
+
+"The element `at` (literal subscripts) of the binding `e`: an array constructor's body there, a literal's element."
+function _elementOf(@nospecialize(e::IR.Expression), at::Vector{IR.Subscript}, @nospecialize(ty::IR.ModelicaType))::IR.Expression
+  local body::Union{Nothing, IR.Expression} = e isa IR.ARRAY_CONSTRUCTOR ? IndexReduction.constructorAt(e, at) : nothing
+  return body === nothing ? Evaluation.selectElement(e, at, ty) : body
+end
+
+"The array constructor `e` as the array literal of its elements, `dimensions` left after the subscripts `at`."
+function _writtenOut(e::IR.ARRAY_CONSTRUCTOR, dimensions::Vector{IR.Dimension}, at::Vector{IR.Subscript})::IR.Expression
+  isempty(dimensions) && return _elementOf(e, at, e.ty.elementType)
+  local n::Union{Nothing, Int} = IR.dimensionSize(dimensions[1])
+  (n === nothing || length(e.iterators) != length(e.ty.dimensions)) && return e
+  return IR.ARRAY(IR.Expression[_writtenOut(e, dimensions[2:end], IR.Subscript[at; IR.INDEX(IR.INTEGER(k))]) for k in 1:n],
+                  IR.T_ARRAY(e.ty.elementType, dimensions))
+end
+
+"`equations` with each for-equation of a literal range that reads (`reads`) by its iterators as its body at each value."
+function _unrolledReaders(equations::Vector{IR.Equation}, reads::F)::Vector{IR.Equation} where {F <: Function}
+  local out::Vector{IR.Equation} = IR.Equation[]
+  for eq::IR.Equation in equations
+    local values::Union{Nothing, Vector{Int}} =
+      (eq isa IR.FOR_EQUATION && startswith(String(eq.iterator.name), "\$i") && IR.anyExp(reads, eq)) ?
+        rangeValues(eq.iterator.range) : nothing
+    values === nothing && (push!(out, eq); continue)
+    for v::Int in values
+      append!(out, _unrolledReaders(IR.Equation[withIterator(b, Dict{Symbol, Int}((eq::IR.FOR_EQUATION).iterator.name => v))
+                                                for b in (eq::IR.FOR_EQUATION).body], reads))
+    end
+  end
+  return out
 end
