@@ -42,4 +42,8 @@ import OMBackend
   local r::Vector{Float64} = zeros(n)
   residual!(r, z)
   @test maximum(abs, r) < 1e-8
+  #= at most `steps` steps: a step of homotopy()'s continuation gives up early (CONTINUATION_SOLVE_STEPS) =#
+  local cubic! = (r, z) -> (r[1] = z[1]^3 + z[1] - 31; nothing)
+  @test AG.scaledTrustRegionSolve(cubic!, [0.0], [1.0])[1]
+  @test !AG.scaledTrustRegionSolve(cubic!, [0.0], [1.0], 1)[1]
 end

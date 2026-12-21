@@ -72,12 +72,12 @@ function (r::_ScaledResidual)(res::AbstractVector, w::AbstractVector, ::Any)::No
 end
 
 """
-    scaledTrustRegionSolve(residual!, z0, scale) -> (ok, z, retcode)
+    scaledTrustRegionSolve(residual!, z0, scale, steps = INITIAL_SOLVE_STEPS) -> (ok, z, retcode)
 
 The solution of `residual!(res, z) = 0` from `z0`, as OpenModelica scales its nonlinear systems: each unknown by
 `scale` (its start's magnitude, 1 for a zero start), so the finite differences step relative to it (MSL
 LightningImpulse: T10 ~ 4e-7 and tau ~ 1e-5 beside eta ~ 1), each residual by its largest Jacobian entry at the guess;
-solved in a trust region (OpenModelica's hybrid dogleg): undamped Newton ran to LightningImpulse's degenerate root
+solved in a trust region of at most `steps` steps (OpenModelica's hybrid dogleg): undamped Newton ran to LightningImpulse's degenerate root
 (tau1 = tau2, eta = 0).
 
 `z0` itself where its residual is zero: the system is solved under any scaling, no unknown moved (SystemDynamics
@@ -86,7 +86,7 @@ assert stopped the initialization). Not a residual within the tolerance unscaled
 not solved there (MSL SMEE_LoadDump: its relations at the start then did not settle).
 """
 function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{Float64},
-                                scale::Vector{Float64})::Tuple{Bool, Vector{Float64}, Any}
+                                scale::Vector{Float64}, steps::Int = INITIAL_SOLVE_STEPS)::Tuple{Bool, Vector{Float64}, Any}
   local r0::Vector{Float64} = similar(z0)
   local rp::Vector{Float64} = similar(z0)
   local rows::Vector{Float64} = zeros(length(z0))
@@ -103,12 +103,12 @@ function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{F
   local prob = NonlinearSolve.NonlinearProblem(NonlinearSolve.NonlinearFunction{true}(_ScaledResidual(residual!, scale, rows)),
                                                z0 ./ scale)
   local sol = NonlinearSolve.solve(prob, NonlinearSolve.TrustRegion(autodiff = ADTypes.AutoFiniteDiff());
-                                   abstol = INITIAL_SOLVE_ABSTOL, reltol = 1e-10)
+                                   abstol = INITIAL_SOLVE_ABSTOL, reltol = 1e-10, maxiters = steps)
   NonlinearSolve.SciMLBase.successful_retcode(sol) && return (true, sol.u .* scale, sol.retcode)
   #= a start gives no magnitude where it is 0: the scales again from a Newton step, the solve once more =#
   local stepped::Vector{Float64} = _stepScale(residual!, z0, r0, scale)
   stepped == scale && return (false, sol.u .* scale, sol.retcode)
-  return scaledTrustRegionSolve(residual!, z0, stepped)
+  return scaledTrustRegionSolve(residual!, z0, stepped, steps)
 end
 
 """
@@ -151,6 +151,17 @@ end
 "The absolute tolerance of `scaledTrustRegionSolve`'s scaled residual."
 const INITIAL_SOLVE_ABSTOL = 1e-10
 
+"The most steps of one initial solve (`scaledTrustRegionSolve`)."
+const INITIAL_SOLVE_STEPS = 1000
+
+"""
+The most steps of one initial solve in the continuation of homotopy() (`homotopyStart!`, λ < 1). A step of the
+continuation that has no solution is given up and the initialization starts from the start values, so a solve that does
+not converge costs its time only: MSL BranchingDynamicPipes (194 unknowns, λ = 0) took 1000 steps twice, 29 s of the
+translate's 37 and again of the simulation. The solves that converge there take 16 steps at most (MSL 4.1.0, 11 models).
+"""
+const CONTINUATION_SOLVE_STEPS = 100
+
 """
     _ErasedResidual(residual!)
 
@@ -187,7 +198,7 @@ function newtonInitialSolve(@nospecialize(residual!::Function), z0::Vector{Float
 end
 
 """
-    sortedInitialSolve(residual!, z0, scale, reads) -> (ok, z, retcode)
+    sortedInitialSolve(residual!, z0, scale, reads, steps = INITIAL_SOLVE_STEPS) -> (ok, z, retcode)
 
 The initial system `residual!(res, z) = 0` solved in its blocks (`initialBlocks`; `reads`: each row's unknowns from the
 structure, `nothing`: from finite differences), each by `scaledTrustRegionSolve` with the unknowns of the blocks
@@ -195,7 +206,8 @@ before it known, a level of blocks at a time (`_blockLevels`, `_solveLevel!`); s
 block, is not structurally regular, or a block has no solution.
 """
 function sortedInitialSolve(@nospecialize(residual!::Function), z0::Vector{Float64}, scale::Vector{Float64},
-                            reads::Union{Nothing, Vector{Vector{Int}}})::Tuple{Bool, Vector{Float64}, Any}
+                            reads::Union{Nothing, Vector{Vector{Int}}},
+                            steps::Int = INITIAL_SOLVE_STEPS)::Tuple{Bool, Vector{Float64}, Any}
   local found::Union{Nothing, Tuple{Vector{Tuple{Vector{Int}, Vector{Int}}}, Vector{Vector{Int}}}} =
     initialBlocks(residual!, z0, scale, reads)
   if found !== nothing
@@ -203,11 +215,11 @@ function sortedInitialSolve(@nospecialize(residual!::Function), z0::Vector{Float
     local z::Vector{Float64} = copy(z0)
     local solved::Bool = true
     for level::Vector{Int} in _blockLevels(blocks, incidence)
-      _solveLevel!(z, residual!, scale, blocks[level]) || (solved = false; break)
+      _solveLevel!(z, residual!, scale, blocks[level], steps) || (solved = false; break)
     end
     solved && return (true, z, NonlinearSolve.SciMLBase.ReturnCode.Success)
   end
-  return scaledTrustRegionSolve(residual!, z0, scale)
+  return scaledTrustRegionSolve(residual!, z0, scale, steps)
 end
 
 """
@@ -242,17 +254,17 @@ function _blockLevels(blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, reads::Ve
 end
 
 """
-    _solveLevel!(z, residual!, scale, blocks) -> ok
+    _solveLevel!(z, residual!, scale, blocks, steps) -> ok
 
 The blocks of one level (`_blockLevels`) solved, `z` holding the unknowns of the lower levels and taking each block's
 solution; `false` where a block has none. One block alone (`_solveBlock!`); more in lockstep, `LOCKSTEP_BLOCKS` at a
 time (`_solveLockstep!`).
 """
 function _solveLevel!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
-                      blocks::Vector{Tuple{Vector{Int}, Vector{Int}}})::Bool
-  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1])
+                      blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, steps::Int = INITIAL_SOLVE_STEPS)::Bool
+  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1], steps)
   for part in Iterators.partition(eachindex(blocks), LOCKSTEP_BLOCKS)
-    _solveLockstep!(z, residual!, scale, blocks[part]) || return false
+    _solveLockstep!(z, residual!, scale, blocks[part], steps) || return false
   end
   return true
 end
@@ -261,13 +273,13 @@ end
 const LOCKSTEP_BLOCKS = 256
 
 """
-    _solveBlock!(z, residual!, scale, (rows, cols)) -> ok
+    _solveBlock!(z, residual!, scale, (rows, cols), steps) -> ok
 
 The block's unknowns `cols` solved from `z` (`scaledTrustRegionSolve`) for its residual rows `rows`, the other unknowns
 as in `z`; into `z` where solved.
 """
 function _solveBlock!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
-                      block::Tuple{Vector{Int}, Vector{Int}})::Bool
+                      block::Tuple{Vector{Int}, Vector{Int}}, steps::Int = INITIAL_SOLVE_STEPS)::Bool
   local (rows::Vector{Int}, cols::Vector{Int}) = block
   local full::Vector{Float64} = similar(z)
   local blockResidual::Function = function (res, w)
@@ -277,13 +289,13 @@ function _solveBlock!(z::Vector{Float64}, @nospecialize(residual!::Function), sc
     res .= view(full, rows)
     return nothing
   end
-  local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols])
+  local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols], steps)
   ok && (z[cols] .= w)
   return ok
 end
 
 """
-    _solveLockstep!(z, residual!, scale, blocks) -> ok
+    _solveLockstep!(z, residual!, scale, blocks, steps) -> ok
 
 Blocks of one level solved together: each by `scaledTrustRegionSolve` as `_solveBlock!`, in a coroutine of its own
 (a task switched to and from with `yieldto`), and each round of their residuals one evaluation of the system, with
@@ -295,8 +307,8 @@ each (`TW[i] = 300`), 11 evaluations of 24 us each per block, 1.06 s of the simu
 scheduler: a switch through a `Channel` cost about 10 us, as much as the evaluations it saved.
 """
 function _solveLockstep!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
-                         blocks::Vector{Tuple{Vector{Int}, Vector{Int}}})::Bool
-  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1])
+                         blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, steps::Int = INITIAL_SOLVE_STEPS)::Bool
+  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1], steps)
   local m::Int = length(blocks)
   local zz::Vector{Float64} = copy(z)
   local values::Vector{Any} = Vector{Any}(undef, m)
@@ -304,7 +316,7 @@ function _solveLockstep!(z::Vector{Float64}, @nospecialize(residual!::Function),
   local errors::Vector{Any} = Any[nothing for _ in 1:m]
   local coordinator::Task = current_task()
   local tasks::Vector{Task} =
-    Task[Task(() -> _lockstepBlock!(k, blocks[k], z, zz, scale, values, coordinator, solutions, errors)) for k in 1:m]
+    Task[Task(() -> _lockstepBlock!(k, blocks[k], z, zz, scale, values, coordinator, solutions, errors, steps)) for k in 1:m]
   #= each block runs to its first evaluation (`:wait`) or to its end =#
   local waiting::Vector{Int} = Int[k for k in 1:m if yieldto(tasks[k]) === :wait]
   local full::Vector{Float64} = similar(z)
@@ -330,7 +342,8 @@ coordinator (`:done`) and is not switched to again.
 """
 function _lockstepBlock!(k::Int, block::Tuple{Vector{Int}, Vector{Int}}, z::Vector{Float64}, zz::Vector{Float64},
                          scale::Vector{Float64}, values::Vector{Any}, coordinator::Task,
-                         solutions::Vector{Union{Nothing, Vector{Float64}}}, errors::Vector{Any})::Nothing
+                         solutions::Vector{Union{Nothing, Vector{Float64}}}, errors::Vector{Any},
+                         steps::Int)::Nothing
   local cols::Vector{Int} = block[2]
   local blockResidual::Function = function (res, w)
     zz[cols] .= w
@@ -341,7 +354,7 @@ function _lockstepBlock!(k::Int, block::Tuple{Vector{Int}, Vector{Int}}, z::Vect
     return nothing
   end
   try
-    local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols])
+    local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols], steps)
     ok && (solutions[k] = w)
   catch err
     errors[k] = err

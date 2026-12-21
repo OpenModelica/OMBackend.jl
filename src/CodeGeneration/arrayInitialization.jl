@@ -104,6 +104,7 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
   local whole::Function = (res::AbstractVector, w::AbstractVector) -> residual(res, w, nothing)
   local first::Union{Nothing, Vector{Float64}} = nothing
   local seen::Vector{Tuple{Vector{Bool}, Vector{Float64}}} = Tuple{Vector{Bool}, Vector{Float64}}[]
+  local steps::Int = p.homotopy[1] < 1 ? CONTINUATION_SOLVE_STEPS : INITIAL_SOLVE_STEPS
   for _ in 1:20
     c.equations!(du, a, setUnknowns!(u, z), p, t, NO_CROSSINGS, true)
     local rel0::Vector{Bool} = copy(p.rel); local e0::Vector{Float64} = copy(p.evv)
@@ -112,7 +113,7 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
       return u
     end
     push!(seen, (rel0, e0))
-    local (ok::Bool, zs::Vector{Float64}, _) = sortedInitialSolve(whole, z, scale, c.initReads)
+    local (ok::Bool, zs::Vector{Float64}, _) = sortedInitialSolve(whole, z, scale, c.initReads, steps)
     if ok
       z = zs
       first === nothing && (first = copy(z))
