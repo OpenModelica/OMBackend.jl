@@ -160,12 +160,15 @@ function shapeOf!(shapes::EquationShapes, @nospecialize(eq::IR.Equation))::Union
   (eq isa IR.SCALAR_EQUATION && !(eq.lhs isa IR.TUPLE) && eq.ty isa IR.T_REAL) || return nothing
   local kept::Union{Nothing, EquationShape} = get(shapes.ofEquation, eq, nothing)
   (kept !== nothing && kept.lhs === eq.lhs && kept.rhs === eq.rhs) && return kept
-  local names::Vector{Symbol} = Symbol[]
-  local h::UInt = IR.shapeHash(eq.rhs, IR.shapeHash(eq.lhs, zero(UInt), names), names)
+  #= the names with their table (`IR.ShapeNames`): found in O(1) each, an equation of n references in O(n) =#
+  local indexed::IR.ShapeNames = IR.ShapeNames()
+  local h::UInt = IR.shapeHash(eq.rhs, IR.shapeHash(eq.lhs, zero(UInt), indexed), indexed)
+  local names::Vector{Symbol} = indexed.list
   local classes::Vector{ShapeClass} = get!(() -> ShapeClass[], shapes.byHash, h)
   local class::Union{Nothing, ShapeClass} = nothing
   for c::ShapeClass in classes
-    if IR.sameShape(c.lhs, eq.lhs, c.names, names) && IR.sameShape(c.rhs, eq.rhs, c.names, names)
+    local own::IR.ShapeNameList = IR.indexedNames(c.names)
+    if IR.sameShape(c.lhs, eq.lhs, own, indexed) && IR.sameShape(c.rhs, eq.rhs, own, indexed)
       class = c
       break
     end

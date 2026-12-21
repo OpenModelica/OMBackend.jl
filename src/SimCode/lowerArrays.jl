@@ -187,10 +187,10 @@ function elementValues(variables::IR.VariableSet, E::Passes.IndexReduction.Eleme
     local fixedEvaluates::Bool = all(k -> fixedGiven[k] === nothing || fixed[k] !== nothing, eachindex(fixed))
     local vtype::Symbol = valueType(simType(v.ty))
     local paramValues::Union{Nothing, Vector{Any}} = nothing
-    if known && vtype != :other
+    if known && vtype !== :other
       local vals::Vector{Union{Nothing, Float64}} = Union{Nothing, Float64}[values(x) for x in names]
       all((x::Union{Nothing, Float64}) -> x !== nothing, vals) &&
-        (paramValues = Any[vtype == :int ? round(Int, x) : vtype == :bool ? x != 0 : x for x in vals])
+        (paramValues = Any[vtype === :int ? round(Int, x) : vtype === :bool ? x != 0 : x for x in vals])
     end
     #= the nominal values: of the unknowns only (the loop solves' scale) =#
     local nominalGiven::Vector{Union{Nothing, IR.Expression}} =

@@ -97,9 +97,9 @@ function _bindingDeps(g::Gen, v::SimVariable)::Vector{String}
   SC.foreachExp(b) do x::SC.Exp
     x isa SC.EXP_CREF || return nothing
     local info::Union{Nothing, VarInfo} = get(g.vars, String(x.cref.sym), nothing)
-    info !== nothing && info.kind == :param && info.vtype != :other && !(String(x.cref.sym) in deps) && push!(deps, String(x.cref.sym))
+    info !== nothing && info.kind === :param && info.vtype !== :other && !(String(x.cref.sym) in deps) && push!(deps, String(x.cref.sym))
     #= an external object: the parameters its constructor reads (the object is made from them, `_objectRead`) =#
-    if info !== nothing && info.kind == :param && info.vtype == :other
+    if info !== nothing && info.kind === :param && info.vtype === :other
       local root::Union{Nothing, Tuple{String, SC.CALL}} = _objectRoot(g, String(x.cref.sym))
       root === nothing || foreach((d::String) -> d in deps || push!(deps, d), _bindingDeps(g, g.vars[root[1]].var))
       info.var.simVar.elementType isa SC.TYPE_STRING && _stringCallDeps!(g, deps, String(x.cref.sym), Set{String}())
@@ -125,7 +125,7 @@ function _stringCallDeps!(g::Gen, deps::Vector{String}, nm::String, seen::Set{St
       local name::String = String(y.cref.sym)
       local v::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
       v === nothing && return nothing
-      if v.vtype != :other
+      if v.vtype !== :other
         name in deps || push!(deps, name)
       elseif v.var.simVar.elementType isa SC.TYPE_STRING
         _stringCallDeps!(g, deps, name, seen)
@@ -204,7 +204,7 @@ end
 function _wholeParameter(g::Gen, b::SC.Exp, dims::Vector{Int})::Bool
   (b isa SC.EXP_CREF && isempty(b.cref.subs)) || return false
   local v::Union{Nothing, VarInfo} = get(g.vars, String(b.cref.sym), nothing)
-  return v !== nothing && v.kind == :param && v.vtype != :other && v.dims == dims
+  return v !== nothing && v.kind === :param && v.vtype !== :other && v.dims == dims
 end
 
 "The binding of the parameter `nm` (`ParameterBinding`): `:none` where it reads no parameter or does not translate."
@@ -263,11 +263,11 @@ function _componentCall(g::Gen, b::SC.Exp, dims::Vector{Int})::Union{Nothing, Tu
     (x isa SC.EXP_CREF && isempty(x.cref.subs)) || return nothing
     local name::String = String(x.cref.sym)
     local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
-    (info !== nothing && info.kind == :param) || return nothing
+    (info !== nothing && info.kind === :param) || return nothing
     local own::Int = length(info.dims) - (x.ty isa SC.TYPE_ARRAY ? length(x.ty.dims) : 0)
     own == 0 && return nothing
     #= a String or an external object: not among the binding's parameters (`_bindingDeps`), its code has no value =#
-    info.vtype == :other && (consistent[] = false)
+    info.vtype === :other && (consistent[] = false)
     (own == ncomp && info.dims[1:ncomp] == dims[1:ncomp]) || (consistent[] = false)
     name in fields || push!(fields, name)
     nothing
@@ -287,7 +287,7 @@ function _readsComponentFields(g::Gen, b::SC.Exp)::Bool
     found[] && return nothing
     (x isa SC.EXP_CREF && isempty(x.cref.subs) && !(x.ty isa SC.TYPE_ARRAY)) || return nothing
     local info::Union{Nothing, VarInfo} = get(g.vars, String(x.cref.sym), nothing)
-    (info !== nothing && info.kind == :param && !isempty(info.dims)) && (found[] = true)
+    (info !== nothing && info.kind === :param && !isempty(info.dims)) && (found[] = true)
     nothing
   end
   return found[]
@@ -455,8 +455,9 @@ function toIR(g::Gen, e::SC.Exp, ctx::Ctx)::IR
 end
 
 """
-A reduction `sum(body for i in range)` (`product`, `min`, `max`) over iterators of known ranges: the body written out
-for each iterator value (the iterator replaced by it), the terms folded (MSL BooleanNetwork1's
+A reduction `sum(body for i in range)` (`product`, `min`, `max`) over iterators of known ranges: one of more than
+`Passes.FOLD_CHAIN` terms kept as one where it can (`_keptReductionIRx`); else the body written out
+for each iterator value (the iterator replaced by it), the terms folded (`Passes.balancedFold`; MSL BooleanNetwork1's
 `sum(if {u[1], u[2]}[i] then 1 else 0 for i in 1:2)`); over an empty range an Integer or Real sum 0, product 1
 (Buildings' MultiLayer, `T[sum(layers.nSta[k] for k in 1:(i-1)) + j]` of its first layer; Case600FF). NotSupported for
 an array constructor (`:array`), another reduction over an empty range (min, max; an array or record body), and more
@@ -465,6 +466,8 @@ than `Passes.MAX_REDUCTION_TERMS` terms.
 function _reductionIRx(g::Gen, e::SC.REDUCTION, ctx::Ctx)::IR
   local fold::Symbol = e.reducer === :sum ? :+ : e.reducer === :product ? :* :
     e.reducer in (:min, :max) ? e.reducer : ns("the reduction $(e.reducer): $(_str(e))")
+  local kept::Union{Nothing, Op} = _keptReductionIRx(g, e, fold, ctx)
+  kept === nothing || return kept
   local terms::Vector{SC.Exp} = _reductionTerms!(SC.Exp[], g, e.body, e.iterators, ctx)
   if isempty(terms)
     (fold in (:+, :*) && e.ty isa Union{SC.TYPE_INTEGER, SC.TYPE_REAL}) ||
@@ -472,8 +475,42 @@ function _reductionIRx(g::Gen, e::SC.REDUCTION, ctx::Ctx)::IR
     local integer::Bool = e.ty isa SC.TYPE_INTEGER
     return fold === :+ ? (integer ? Lit(0) : Lit(0.0)) : (integer ? Lit(1) : Lit(1.0))
   end
-  return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, t, ctx) for t in terms])
+  return Passes.balancedFold((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, t, ctx) for t in terms])
 end
+
+"""
+A reduction of one iterator over a range `lo:hi` of more than `Passes.FOLD_CHAIN` values kept as one (`Op(:reduce)`,
+`_reduction`): its body over a slot of its own (`_reductionSlot`), which the passes read element by element
+(`accesses!`) and the array code generates as a loop (ArrayPreserveDE). `nothing` for another, written out: a body of
+other than arithmetic on elements (`_reducibleBody`: a relation would need a number per term, a call a memo per
+term), one of parameters only (its value is static), one the array code does not take.
+"""
+function _keptReductionIRx(g::Gen, e::SC.REDUCTION, fold::Symbol, ctx::Ctx)::Union{Nothing, Op}
+  length(e.iterators) == 1 || return nothing
+  local range::SC.Exp = e.iterators[1].range
+  (range isa SC.RANGE && range.step === nothing) || return nothing
+  local lo::Int = _structuralInt(g, range.start, ctx)
+  local hi::Int = _structuralInt(g, range.stop, ctx)
+  hi - lo + 1 > Passes.FOLD_CHAIN || return nothing
+  local slot::Int = _reductionSlot(ctx)
+  local inner::Ctx = Ctx(merge(ctx.iters, Dict{String, Int}(String(e.iterators[1].name) => slot)), ctx.elem,
+                         Base.RefValue(ctx.nrel[]), ctx.noEvent, Base.RefValue(ctx.nsam[]), copy(ctx.relations),
+                         ctx.atStart)
+  local body::IR = try
+    toIR(g, e.body, inner)
+  catch err
+    err isa NotSupported || rethrow()
+    return nothing
+  end
+  (_reducibleBody(body) && !_parametersOnly(g, body)) || return nothing
+  return _reduction(fold, slot, lo, hi, body)
+end
+
+"""
+The slot of a reduction's iterator (`_keptReductionIRx`): `REDUCTION_SLOT`, one lower for each reduction it is in;
+negative as an algorithm's loop slots (`Gen.tmpSlot`, from -1 down), far from them.
+"""
+_reductionSlot(ctx::Ctx)::Int = REDUCTION_SLOT - count((k::Int) -> k <= REDUCTION_SLOT, values(ctx.iters))
 
 """
 The terms of a reduction (onto `out`): `body` for each value of the first of `iterators`, that iterator replaced by
@@ -526,7 +563,7 @@ function _stringRoot(g::Gen, name::String)::Union{Nothing, Tuple{String, SC.SCON
   while !(nm in seen)
     push!(seen, nm)
     local info::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
-    (info !== nothing && info.kind == :param && info.vtype == :other) || return nothing
+    (info !== nothing && info.kind === :param && info.vtype === :other) || return nothing
     local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
     b === nothing && return nothing
     b isa SC.SCONST && return (nm, b)
@@ -748,9 +785,9 @@ function _foldedElements(sc::SC.SIM_CODE, binding::SC.ARRAY_EXP, nm::String, n::
   local text::Bool = any((x::SC.Exp) -> SC.anyExp((y::SC.Exp) -> y isa SC.SCONST, x), elements)
   for x::SC.Exp in elements
     local v::Any = _stringFoldValue(sc, x, Set{String}((nm,)), own)
-    if vtype == :real && v isa Union{Int, Bool} && !(v isa Bool)
+    if vtype === :real && v isa Union{Int, Bool} && !(v isa Bool)
       push!(values, Float64(v))
-    elseif (vtype == :int && v isa Int && !(v isa Bool)) || (vtype == :bool && v isa Bool)
+    elseif (vtype === :int && v isa Int && !(v isa Bool)) || (vtype === :bool && v isa Bool)
       push!(values, v)
     else
       return nothing
@@ -774,7 +811,7 @@ for another parameter or binding. It and the parameters its values read are stru
 """
 function _stringElementValues(g::Gen, name::String)::Union{Nothing, Vector{String}}
   local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
-  (info !== nothing && info.kind == :param && info.vtype == :other && length(info.dims) == 1) || return nothing
+  (info !== nothing && info.kind === :param && info.vtype === :other && length(info.dims) == 1) || return nothing
   local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
   local elements::Vector{SC.Exp} = if b isa SC.ARRAY_EXP && length(b.elements) == info.dims[1]
     b.elements
@@ -807,7 +844,7 @@ numeric parameters (computed where it is read); nothing otherwise.
 """
 function _stringCall(g::Gen, name::String, k::Int; impure::Bool = false)::Union{Nothing, SC.CALL}
   local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
-  (info !== nothing && info.kind == :param && info.vtype == :other) || return nothing
+  (info !== nothing && info.kind === :param && info.vtype === :other) || return nothing
   (k == 0 ? isempty(info.dims) : (k >= 1 && length(info.dims) == 1)) || return nothing
   info.var.simVar.elementType isa SC.TYPE_STRING || return nothing
   local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
@@ -821,7 +858,7 @@ function _stringCall(g::Gen, name::String, k::Int; impure::Bool = false)::Union{
       nm in seen && return nothing
       push!(seen, nm)
       local v::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
-      (v !== nothing && v.kind == :param && v.vtype == :other && isempty(v.dims) &&
+      (v !== nothing && v.kind === :param && v.vtype === :other && isempty(v.dims) &&
        v.var.simVar.elementType isa SC.TYPE_STRING) || return nothing
       b = SC.bindingOf(v.var.simVar.varKind)
     end
@@ -835,7 +872,7 @@ function _stringCall(g::Gen, name::String, k::Int; impure::Bool = false)::Union{
   local other::Bool = SC.anyExp(b) do y::SC.Exp
     y isa SC.EXP_CREF || return false
     local v::Union{Nothing, VarInfo} = get(g.vars, String(y.cref.sym), nothing)
-    return v === nothing || v.kind != :param || (v.vtype == :other && !(v.var.simVar.elementType isa SC.TYPE_STRING))
+    return v === nothing || v.kind !== :param || (v.vtype === :other && !(v.var.simVar.elementType isa SC.TYPE_STRING))
   end
   return other ? nothing : b
 end
@@ -850,7 +887,7 @@ function _objectRoot(g::Gen, name::String)::Union{Nothing, Tuple{String, SC.CALL
   while !(nm in seen)
     push!(seen, nm)
     local info::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
-    (info !== nothing && info.kind == :param && info.vtype == :other) || return nothing
+    (info !== nothing && info.kind === :param && info.vtype === :other) || return nothing
     local ty::SC.SType = info.var.simVar.elementType
     (ty isa SC.TYPE_COMPLEX && !ty.isRecord && isempty(info.dims)) || return nothing
     local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
@@ -958,7 +995,7 @@ parameter.
 """
 function _objectArrayRoot(g::Gen, name::String)::Union{Nothing, Tuple{Vector{Int}, SC.CALL}}
   local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
-  (info !== nothing && info.kind == :param && info.vtype == :other && !isempty(info.dims)) || return nothing
+  (info !== nothing && info.kind === :param && info.vtype === :other && !isempty(info.dims)) || return nothing
   local ty::SC.SType = info.var.simVar.elementType
   (ty isa SC.TYPE_COMPLEX && !ty.isRecord) || return nothing
   local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
@@ -1022,7 +1059,7 @@ nothing for another parameter or binding.
 """
 function _stringElementRead(g::Gen, name::String)::Union{Nothing, IR}
   local info::Union{Nothing, VarInfo} = get(g.vars, name, nothing)
-  (info !== nothing && info.kind == :param && info.vtype == :other && !isempty(info.dims)) || return nothing
+  (info !== nothing && info.kind === :param && info.vtype === :other && !isempty(info.dims)) || return nothing
   local b::Union{Nothing, SC.Exp} = SC.bindingOf(info.var.simVar.varKind)
   if b isa SC.ARRAY_EXP && !isempty(b.elements) && b.elements[1] isa SC.SCONST
     local value::String = (b.elements[1]::SC.SCONST).value
@@ -1084,7 +1121,7 @@ function _elementRefIR(g::Gen, name::String, subs::Vector{IR}; der::Bool = false
   info === nothing && ns("unknown variable $(target)")
   isempty(subs) && !isempty(info.dims) && ns("the array $(target) as a whole in an equation of scalars")
   length(subs) == length(info.dims) || ns("partial subscripts on $(target)")
-  (der || link) && info.kind != :state && ns("der of non-state $(target)")
+  (der || link) && info.kind !== :state && ns("der of non-state $(target)")
   return Ref(target, subs, der || link)
 end
 
@@ -1235,7 +1272,7 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     #= a parameter array as a whole (a table's `table` given to its constructor, MSL ComparisonPullInStroke's 530 x 4):
        its value =#
     local param::Union{Nothing, VarInfo} = get(g.vars, String(e.cref.sym), nothing)
-    (param !== nothing && param.kind == :param && param.vtype != :other && !isempty(param.dims)) &&
+    (param !== nothing && param.kind === :param && param.vtype !== :other && !isempty(param.dims)) &&
       return Ref(String(e.cref.sym), IR[], false)
   end
   #= pre() of an array variable as a whole (`random(pre(state))`, MSL's random number generators): the array of
@@ -1268,7 +1305,7 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
       local whole::SC.Exp = (a isa SC.ASUB && all((x::SC.Exp) -> x isa SC.WHOLE_DIMENSION, a.subs)) ? a.exp : a
       local vector::Union{Nothing, VarInfo} =
         (whole isa SC.EXP_CREF && isempty(whole.cref.subs)) ? get(g.vars, String(whole.cref.sym), nothing) : nothing
-      if vector !== nothing && vector.kind == :param && length(vector.dims) == 1
+      if vector !== nothing && vector.kind === :param && length(vector.dims) == 1
         append!(parts, IR[Ref(String(whole.cref.sym), IR[Lit(i)], false) for i in 1:vector.dims[1]])
         continue
       end
@@ -1403,10 +1440,10 @@ An array variable of the equations as a whole (a function's argument, `f(x)`): t
 """
 function _wholeArrayIRx(g::Gen, name::String)::Union{Nothing, IR}
   local info::Union{Nothing, VarInfo} = get(g.vars, get(g.derOf, name, name), nothing)
-  (info === nothing || isempty(info.dims) || info.kind == :param) && return nothing
+  (info === nothing || isempty(info.dims) || info.kind === :param) && return nothing
   #= more elements than a literal takes: a Real array, which the code reads as one slice of its buffer (ArrayPreserveDE
      `_storageSlice`: MSL RealFFT's 4000-element buffer) =#
-  (prod(info.dims) <= Passes.MAX_ELEMENT_TERMS || info.vtype == :real) ||
+  (prod(info.dims) <= Passes.MAX_ELEMENT_TERMS || info.vtype === :real) ||
     ns("an array argument of $(prod(info.dims)) elements")
   local elements::Vector{IR} = IR[]
   for t in Iterators.product((1:d for d in info.dims)...)   #= column-major: the first index fastest =#
@@ -1724,7 +1761,7 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
     local fold::Symbol = fname == "sum" ? :+ : fname == "product" ? :* : Symbol(fname)
     local elements::Vector{SC.Exp} = _literalElements!(SC.Exp[], args[1])
     (args[1] isa SC.ARRAY_EXP && !isempty(elements) && !any((x::SC.Exp) -> _expType(x) isa SC.TYPE_ARRAY, elements)) &&
-      return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, x, ctx) for x in elements])
+      return Passes.balancedFold((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[toIR(g, x, ctx) for x in elements])
     local argType::SC.SType = _expType(args[1])
     local dims::Vector{Int} = _knownDims(argType, "$(fname) of $(_str(args[1]))")
     #= of an empty array: sum 0, product 1 (min and max have no value) =#
@@ -1737,7 +1774,7 @@ function _callIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
     SC.anyExp((x::SC.Exp) -> x isa SC.CALL && x.kind == SC.CALL_IMPURE_FUNCTION, args[1]) &&
       ns("$(fname) of an impure call's result: $(_str(args[1]))")
     local terms::Vector{IR} = IR[_elementIRx(g, args[1], collect(Int, t), ctx) for t in Iterators.product((1:d for d in dims)...)]
-    return foldl((a::IR, b::IR) -> Op(fold, IR[a, b]), terms)
+    return Passes.balancedFold((a::IR, b::IR) -> Op(fold, IR[a, b]), terms)
   elseif fname == "String"
     #= String(r, significantDigits, minimumLength, leftJustified), String(r, format), String(i|b|e, minimumLength,
        leftJustified): OpenModelica's formatting (modelica_String) =#
@@ -2016,11 +2053,11 @@ function _initialAssignment(g::Gen, lhs::IR, rhs::IR;
     elements !== nothing ? elements :
     any(r::Ref -> r.name in g.freeParams, reads) ? _initAssignedElements(g, g.initAlgs) : Dict{String, Union{Nothing, Set{Vector{Int}}}}()
   local known::Function = (r::Ref) -> !(r.name in g.freeParams) || _initAssigned(g, assigned, r)
-  g.vars[lhs.name].kind == :discrete &&
-    return all(r::Ref -> r.name != lhs.name && (g.vars[r.name].kind != :param || known(r)), reads)
+  g.vars[lhs.name].kind === :discrete &&
+    return all(r::Ref -> r.name != lhs.name && (g.vars[r.name].kind !== :param || known(r)), reads)
   lhs.name in g.freeParams || return false
   #= of its own array an element an earlier assignment gives (a radial grid's `r[5] = r[4] + dr`) =#
-  return all(r::Ref -> g.vars[r.name].kind == :param && (r.name != lhs.name || r.subs != lhs.subs) && known(r), reads)
+  return all(r::Ref -> g.vars[r.name].kind === :param && (r.name != lhs.name || r.subs != lhs.subs) && known(r), reads)
 end
 
 """
@@ -2072,13 +2109,13 @@ function _atStart(g::Gen, x::IR)::Bool
   (x isa Lit || x isa TimeIR) && return true
   if x isa Ref
     local info::Union{Nothing, VarInfo} = get(g.vars, x.name, nothing)
-    return !x.der && info !== nothing && info.kind == :param && info.vtype != :other && !(x.name in g.freeParams) &&
+    return !x.der && info !== nothing && info.kind === :param && info.vtype !== :other && !(x.name in g.freeParams) &&
            all((s::IR) -> s isa Lit, x.subs)
   end
   x isa Op || return false
   x.op in (:object, :stringparam, :pre, :sample, :sampleof, :initial, :terminal, :delay, :structural, :terminate,
            :assertcall, :setlocal, :seq, :homotopy, :probed) && return false
-  (x.op == :fcall && replace(String((x.args[1]::Lit).v), "." => "_") in
+  (x.op === :fcall && replace(String((x.args[1]::Lit).v), "." => "_") in
                      Set{String}(replace(f, "." => "_") for f in g.impure)) && return false
   return all((a::IR) -> _atStart(g, a), x.args)
 end
@@ -2099,7 +2136,7 @@ function _initialDiscreteTuple(g::Gen, assignments::Vector{Stmt}, call::IR)::Boo
   #= the call into its local first (`_tupleAssignments`), then the targets =#
   local targets::Vector{Stmt} = filter((st::Stmt) -> st isa SAssign, assignments)
   (!isempty(targets) && length(targets) == length(assignments) - 1) || return false
-  all((st::Stmt) -> g.vars[st.target.name].kind == :discrete, targets) || return false
+  all((st::Stmt) -> g.vars[st.target.name].kind === :discrete, targets) || return false
   local names::Set{String} = Set{String}(st.target.name for st in targets)
   any((r::Ref) -> r.name in names, accesses!(Ref[], call)) && return false
   return all((st::Stmt) -> _initialAssignment(g, st.target, call), targets)
@@ -2115,7 +2152,7 @@ function _initialPreStart(g::Gen, lhs::IR, rhs::IR)::Bool
   lhs isa Pre || return false
   local target::Ref = lhs.ref
   local info::VarInfo = g.vars[target.name]
-  (info.kind == :discrete && !target.der && length(target.subs) == length(info.dims)) || return false
+  (info.kind === :discrete && !target.der && length(target.subs) == length(info.dims)) || return false
   all(x::IR -> x isa Union{Lit, Slot}, target.subs) || return false
   return all(r::Ref -> r.name != target.name && !(r.name in g.freeParams), accesses!(Ref[], rhs))
 end
@@ -2128,7 +2165,7 @@ Whether the initial equation `lhs = rhs` of a for-equation's body gives a discre
 function _initialElementAssignment(g::Gen, lhs::IR, rhs::IR)::Bool
   (lhs isa Ref && !lhs.der) || return false
   local info::VarInfo = g.vars[lhs.name]
-  (info.kind == :discrete && length(lhs.subs) == length(info.dims)) || return false
+  (info.kind === :discrete && length(lhs.subs) == length(info.dims)) || return false
   all(x::IR -> x isa Union{Lit, Slot}, lhs.subs) || return false
   #= one an equation computes (`d = pre(e)`) is not assigned at the start: that equation would overwrite it =#
   _whenAssigned(g, lhs.name) || return false
@@ -2137,12 +2174,12 @@ end
 
 "Whether `x` is a discrete variable or element, or pre() of one: what an initial assignment gives its value."
 _isDiscreteTarget(g::Gen, x::IR)::Bool =
-  (x isa Ref && !x.der && g.vars[x.name].kind == :discrete) || (x isa Pre && g.vars[x.ref.name].kind == :discrete)
+  (x isa Ref && !x.der && g.vars[x.name].kind === :discrete) || (x isa Pre && g.vars[x.ref.name].kind === :discrete)
 
 "Whether the expression reads parameters, literals and iterators only (no variable, no time, no pre() or event)."
 function _ofParameters(g::Gen, x::IR)::Bool
   x isa Union{Lit, Slot} && return true
-  x isa Ref && return !x.der && g.vars[x.name].kind == :param && all(s::IR -> _ofParameters(g, s), x.subs)
+  x isa Ref && return !x.der && g.vars[x.name].kind === :param && all(s::IR -> _ofParameters(g, s), x.subs)
   x isa Op && return all(a::IR -> _ofParameters(g, a), x.args)
   x isa Rel && return _ofParameters(g, x.lhs) && _ofParameters(g, x.rhs)
   return false
@@ -2150,7 +2187,7 @@ end
 
 "Whether a when-equation assigns the variable `name` (an element of it)."
 _whenAssigned(g::Gen, name::String)::Bool =
-  any(w::WhenClass -> any(b::Tuple -> b[1] == :assign && b[2] isa Ref && b[2].name == name, w.body), g.whens)
+  any(w::WhenClass -> any(b::Tuple -> b[1] === :assign && b[2] isa Ref && b[2].name == name, w.body), g.whens)
 
 """
 Whether a when-equation other than a lifted cluster (`everyEvent`) assigns the variable `name`: `pre(v) = value` gives
@@ -2159,7 +2196,7 @@ hysteresis `y = not pre(y) and u > t or ...`, `pre(y) = pre_y_start`): assigned,
 computed, and a Latch on it stayed false (G36 PlantRequests' chiller request).
 """
 _heldWhenAssigned(g::Gen, name::String)::Bool =
-  any(w::WhenClass -> !w.everyEvent && any(b::Tuple -> b[1] == :assign && b[2] isa Ref && b[2].name == name, w.body),
+  any(w::WhenClass -> !w.everyEvent && any(b::Tuple -> b[1] === :assign && b[2] isa Ref && b[2].name == name, w.body),
       g.whens)
 
 """
@@ -2174,7 +2211,7 @@ unknowns, and `active = localActive` was an equation too many ("52 equations for
 and one equal to several such, as it is.
 """
 function _throughDefinitions(g::Gen, lhs::IR)::IR
-  local discrete::Function = (x::IR) -> x isa Ref && !x.der && isempty(x.subs) && g.vars[x.name].kind == :discrete
+  local discrete::Function = (x::IR) -> x isa Ref && !x.der && isempty(x.subs) && g.vars[x.name].kind === :discrete
   (lhs isa Ref && !isempty(lhs.subs)) && return _elementThroughDefinitions(g, lhs)
   (discrete(lhs) && !_whenAssigned(g, (lhs::Ref).name)) || return lhs
   local equal::Set{String} = Set{String}([lhs.name])
@@ -2215,7 +2252,7 @@ through the equations at that element, rolled ones at their instance there (`loc
 another left side, as it is.
 """
 function _elementThroughDefinitions(g::Gen, lhs::Ref)::IR
-  local discrete::Function = (x::IR) -> x isa Ref && !x.der && g.vars[x.name].kind == :discrete
+  local discrete::Function = (x::IR) -> x isa Ref && !x.der && g.vars[x.name].kind === :discrete
   (discrete(lhs) && all((s::IR) -> s isa Lit && s.v isa Integer, lhs.subs) && !_whenAssigned(g, lhs.name)) ||
     return lhs
   local equal::Set{Tuple{String, Vector{Int}}} = Set([(lhs.name, Int[s.v for s in lhs.subs])])
@@ -2738,7 +2775,7 @@ function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statemen
     elseif st isa SC.ASSIGN
       _isReference(st.left) || ns("a when-statement assigning $(_str(st.left))")
       local target::IR = toIR(g, st.left, ctx)
-      (target isa Ref && g.vars[target.name].kind == :discrete) ||
+      (target isa Ref && g.vars[target.name].kind === :discrete) ||
         ns("when assigns a non-discrete variable: $(_str(st.left))")
       push!(entries, (:assign, target, toIR(g, st.right, ctx)))
     elseif st isa SC.REINIT
@@ -2746,7 +2783,7 @@ function _whenStatements!(body::Vector{Tuple{Symbol, Ref, IR}}, g::Gen, statemen
       #= of an element of an array state: the state at the element's subscripts =#
       local stateRef::SC.Exp = SC.EXP_CREF(st.stateVar, SC.TYPE_REAL())
       local state::IR = toIR(g, isempty(st.subscripts) ? stateRef : SC.ASUB(stateRef, st.subscripts), ctx)
-      (state isa Ref && g.vars[state.name].kind == :state) || ns("reinit of a non-state: $(_str(eq))")
+      (state isa Ref && g.vars[state.name].kind === :state) || ns("reinit of a non-state: $(_str(eq))")
       #= of a dynamic state set's state: the set's switch, in effect with the selection the body assigns =#
       local ref::Union{Nothing, SC.IR.ComponentRef} = st.stateVar.ref
       local switch::Bool = ref !== nothing && Passes.IndexReduction.isStateSetRef(ref)
@@ -2822,7 +2859,7 @@ function _tupleOfPreAssignments(g::Gen, st::SC.ASSIGN, ctx::Ctx)::Vector{Tuple{S
       append!(out, _wholeArrayAssignments(g, single, ctx))
     else
       local target::IR = toIR(g, t, ctx)
-      (target isa Ref && g.vars[target.name].kind == :discrete) ||
+      (target isa Ref && g.vars[target.name].kind === :discrete) ||
         ns("when assigns a non-discrete variable: $(_str(t))")
       push!(out, (:assign, target, toIR(g, v, ctx)))
     end
@@ -2922,7 +2959,7 @@ function _wholeArrayAssignments(g::Gen, st::SC.ASSIGN, ctx::Ctx)::Vector{Tuple{S
   local out::Vector{Tuple{Symbol, Ref, IR}} = Tuple{Symbol, Ref, IR}[]
   for (t::SC.Exp, v::SC.Exp) in zip(targets, values)
     local target::IR = toIR(g, t, ctx)
-    (target isa Ref && g.vars[target.name].kind == :discrete) || ns("when assigns a non-discrete variable: $(_str(t))")
+    (target isa Ref && g.vars[target.name].kind === :discrete) || ns("when assigns a non-discrete variable: $(_str(t))")
     push!(out, (:assign, target, toIR(g, v, ctx)))
   end
   return out
@@ -2944,7 +2981,7 @@ function _arrayValueAssignments(g::Gen, targets::Vector{SC.Exp}, st::SC.ASSIGN,
     Tuple{Symbol, Ref, IR}[(:call, Ref("", IR[], false), Op(:setlocal, IR[value, _arrayValueIRx(g, st.right, ctx)]))]
   for (t::SC.Exp, subs) in zip(targets, _elementSubscripts(dims))
     local target::IR = toIR(g, t, ctx)
-    (target isa Ref && g.vars[target.name].kind == :discrete) || ns("when assigns a non-discrete variable: $(_str(t))")
+    (target isa Ref && g.vars[target.name].kind === :discrete) || ns("when assigns a non-discrete variable: $(_str(t))")
     push!(out, (:assign, target, Op(:index, IR[value; IR[Lit(k) for k in subs]])))
   end
   return out
@@ -3117,7 +3154,7 @@ function _whenTupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.STy
     local fields::Union{Nothing, Vector{String}} = _recordTargetFields(g, e)
     if fields !== nothing
       for (k::Int, f::String) in enumerate(fields)
-        g.vars[f].kind == :discrete || ns("when assigns a non-discrete variable: $(f)")
+        g.vars[f].kind === :discrete || ns("when assigns a non-discrete variable: $(f)")
         push!(out, (:assign, Ref(f, IR[], false), Op(:index, IR[res, Lit(SC.outputPosition(callType, i) + k - 1)])))
       end
       continue
@@ -3125,7 +3162,7 @@ function _whenTupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.STy
     local rows::Union{Nothing, ArrayTarget} = _arrayTarget(g, e, ctx)
     if rows !== nothing
       local (name::String, leading::Vector{IR}, rest::Vector{Int}) = rows
-      g.vars[name].kind == :discrete || ns("when assigns a non-discrete variable: $(_str(e))")
+      g.vars[name].kind === :discrete || ns("when assigns a non-discrete variable: $(_str(e))")
       for t in Iterators.product((1:d for d in rest)...)
         local subs::Vector{IR} = IR[Lit(k) for k in t]
         push!(out, (:assign, Ref(name, IR[leading; subs], false), Op(:index, IR[output; subs])))
@@ -3133,7 +3170,7 @@ function _whenTupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.STy
       continue
     end
     local target::IR = toIR(g, e, ctx)
-    (target isa Ref && g.vars[target.name].kind == :discrete) || ns("when assigns a non-discrete variable: $(_str(e))")
+    (target isa Ref && g.vars[target.name].kind === :discrete) || ns("when assigns a non-discrete variable: $(_str(e))")
     push!(out, (:assign, target, output))
   end
   isempty(out) || pushfirst!(out, (:call, Ref("", IR[], false), Op(:setlocal, IR[res, call])))
@@ -3161,7 +3198,7 @@ function _isBooleanIR(g::Gen, x::IR)::Bool
   x isa Rel && return true
   x isa Lit && return x.v isa Bool
   x isa Op && return x.op in (:!, :&&, :||, :initial, :terminal, :probed, :<, :<=, :>, :>=, :(==), :!=)
-  x isa Ref && return g.vars[x.name].vtype == :bool
+  x isa Ref && return g.vars[x.name].vtype === :bool
   x isa Pre && return _isBooleanIR(g, x.ref)
   return false
 end
@@ -3530,7 +3567,7 @@ function _startIRs(g::Gen, sv::SC.SIMVAR, fixed::Set{String})::Union{Nothing, Ve
       nothing
     end
   end
-  local parametersOnly::Bool = all((nm::String) -> haskey(g.vars, nm) && g.vars[nm].kind == :param, read)
+  local parametersOnly::Bool = all((nm::String) -> haskey(g.vars, nm) && g.vars[nm].kind === :param, read)
   if parametersOnly
     try
       return IR[toIR(g, x, Ctx(Dict{String, Int}(), Int[])) for x in exps]
@@ -3554,16 +3591,16 @@ function _freeBindings!(g::Gen)::Nothing
     changed = false
     for nm::String in sort!(collect(keys(g.vars)))
       local info::VarInfo = g.vars[nm]
-      (info.kind == :param && info.vtype != :other && !(nm in g.freeParams) && !haskey(g.startBindings, nm)) || continue
+      (info.kind === :param && info.vtype !== :other && !(nm in g.freeParams) && !haskey(g.startBindings, nm)) || continue
       any((d::String) -> d in g.freeParams, _bindingDeps(g, info.var)) || continue
-      info.vtype == :real || ns("parameter $(nm), not Real, bound to a parameter with fixed = false")
+      info.vtype === :real || ns("parameter $(nm), not Real, bound to a parameter with fixed = false")
       nm in g.structural && ns("parameter $(nm), bound to a parameter with fixed = false, used structurally")
       local binding::ParameterBinding = _parameterBinding(g, nm)
       binding.kind in (:scalar, :each, :elements) ||
         ns("the binding of $(nm), which reads a parameter with fixed = false ($(binding.kind))")
       for (k, t) in enumerate(_elementSubscripts(info.dims))
         push!(g.initClasses, EqClass(Ref(nm, IR[Lit(i) for i in t], false),
-                                     binding.kind == :elements ? binding.values[k] : binding.values[1], 0, NO_SLOTS, 0,
+                                     binding.kind === :elements ? binding.values[k] : binding.values[1], 0, NO_SLOTS, 0,
                                      "$(info.var.names[k]) = binding"))
       end
       push!(g.freeParams, nm)
@@ -3683,7 +3720,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
       push!(placeholders, nm)
       zeros(n)
     end
-    if category == :known
+    if category === :known
       #= fixed = false: an unknown of the initialization (its initial equations), from its start =#
       local free::Vector{Bool} = Bool[!x for x in fixedOf(true)]
       (any(free) && !all(free)) && ns("parameter $(nm) with fixed = false on some elements")
@@ -3699,7 +3736,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
         local starts::Vector{Float64} = startOf()
         value = isempty(dims) ? starts[1] :
           length(dims) == 1 ? starts : permutedims(reshape(starts, reverse(dims)...), length(dims):-1:1)
-      elseif vtype != :other
+      elseif vtype !== :other
         local constant::Union{Nothing, SC.Exp} = sv.varKind isa SC.PARAMETER ? sv.varKind.value : nothing
         #= a binding that reads Strings (a table's isCsvExt): its value at the translation =#
         local reads::Set{String} = Set{String}()
@@ -3710,7 +3747,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
         local foldedArray::Union{Nothing, Vector{Any}} =
           (constant === nothing && !isempty(dims) && sv.varKind isa SC.PARAMETER && sv.varKind.bindExp isa SC.ARRAY_EXP) ?
             _foldedElements(sc, sv.varKind.bindExp, nm, n, vtype, reads) : nothing
-        if folded isa (vtype == :int ? Int : Bool)
+        if folded isa (vtype === :int ? Int : Bool)
           value = folded
           union!(g.structural, reads)
         elseif foldedArray !== nothing
@@ -3721,7 +3758,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
           #= no value the translation evaluates, but a binding (an impure call: Borefields' TemperatureResponseMatrix):
              computed from it at each start (`parameterBindings`), a placeholder of its shape until then =#
           SC.bindingOf(sv.varKind) === nothing && ns("the value of parameter $(elementNames[1])")
-          local T::Type = vtype == :int ? Int : vtype == :bool ? Bool : Float64
+          local T::Type = vtype === :int ? Int : vtype === :bool ? Bool : Float64
           value = isempty(dims) ? zero(T) : zeros(T, dims...)
           push!(g.startComputed, nm)
         else
@@ -3734,16 +3771,16 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
       continue
     end
     #= a variable's binding is an equation of the partition already (Passes.addBindingEquations!) =#
-    if category == :state
-      vtype == :real || ns("the state $(nm), not Real")
+    if category === :state
+      vtype === :real || ns("the state $(nm), not Real")
       g.vars[nm] = VarInfo(:state, dims, perPart, g.nStates, :real, SimVariable(sv, elementNames, nothing))
       sv.attributes.startExps === nothing || push!(startOwners, (:u, g.nStates, sv))
       g.nStates += n
       append!(u0, startOrRule())
       append!(fixedMask, fixedOf(false))
       append!(stateNamesOrdered, elementNames)
-    elseif category == :discrete || (category == :algebraic && vtype in (:int, :bool))
-      vtype == :other && ns("the discrete variable $(nm) of type $(sv.elementType)")
+    elseif category === :discrete || (category === :algebraic && vtype in (:int, :bool))
+      vtype === :other && ns("the discrete variable $(nm) of type $(sv.elementType)")
       #= an Integer or Boolean an equation computes (MultiBody's colors): discrete, in the discrete buffer =#
       g.vars[nm] = VarInfo(:discrete, dims, perPart, g.nDiscrete, vtype, SimVariable(sv, elementNames, nothing))
       sv.attributes.startExps === nothing || push!(startOwners, (:d, g.nDiscrete, sv))
@@ -3751,7 +3788,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
       append!(d0, startOrRule())
       append!(discreteNamesOrdered, elementNames)
     elseif category in (:algebraic, :derivative, :dummyState)
-      vtype == :real || ns("the algebraic variable $(nm), not Real")
+      vtype === :real || ns("the algebraic variable $(nm), not Real")
       local fixed::Vector{Bool} = fixedOf(false)
       #= a guess that does not evaluate at the translation (it reads a parameter computed at the start: MSL Fluid's
          `medium.h(start = h_start)`, h_start the enthalpy at the start pressure and temperature, a function's): a
@@ -3833,7 +3870,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
      (Buildings HeatPumpDHWTank's heaPum.COP_nominal, 2.3 in heaPum.heaPum.etaCarnot_nominal_internal) =#
   for nm in SC.requestedNames(sc)
     local info::Union{Nothing, VarInfo} = get(g.vars, nm, nothing)
-    (info !== nothing && info.kind == :param && info.vtype != :other && info.var.value !== nothing &&
+    (info !== nothing && info.kind === :param && info.vtype !== :other && info.var.value !== nothing &&
      (!(nm in g.startComputed) || haskey(g.startBindings, nm))) && _paramValue!(g, nm)
   end
   domainPasses!(g)

@@ -38,7 +38,8 @@ The domain and causal levels of the simulation code (2026-11-01): what the array
 
   - The domain level: a model's equations as classes over domains (`EqClass`, `WhenClass`, `AlgClass`, `AssertClass`:
     a template over iterator slots and the table of the slots' values per instance), in the expression form of the
-    generated code (`IR`: literals, slots, element references, operations, numbered relations and event functions),
+    generated code (`IR`: literals, slots, element references, operations, numbered relations and event functions;
+    a reduction of more than `Passes.FOLD_CHAIN` terms kept as one, `Op(:reduce)`, a loop in the code),
     the variables laid out (`VarInfo`, `Gen`). Built from the model level of a model with its arrays kept
     (`SimCode.lowerArraySystem`) by `domainSystem` (translate.jl), from the simulation code alone; its passes
     (`domainPasses!`): rerolling (`_reroll`), folding (`_folded`), alias elimination (`_eliminateAliases!`), semiLinear

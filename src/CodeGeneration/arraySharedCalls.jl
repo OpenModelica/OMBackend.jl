@@ -55,6 +55,13 @@ const _SHARED_BUFFERS = (:u, :a, :du, :y, :res, :_rv)
 const _PLAIN_OPERATIONS = (:round, :Int, :Float64, :Bool, :float, :+, :-, :*, :/, :^, :abs, :!, :(==), :!=, :min, :max)
 
 """
+The elementary functions the generated code calls by name, shared as the model's pure functions are (`_shareCalls`):
+the same `sin(a[3])` in several statements of a function evaluated once (CodeShapes on the MSL 4.1.0 dumps: sin 669,
+cos 636, log10 408, exp 131, sqrt 108 such repeats).
+"""
+const _PURE_MATH = Set{Symbol}([:sin, :cos, :tan, :asin, :acos, :atan, :sinh, :cosh, :tanh, :exp, :log, :log10, :sqrt])
+
+"""
     _bufferOf(x) -> Symbol
 
 The buffer `x` names (`StateRead`): one of `_SHARED_BUFFERS`, `p.d` as `:pd`, `p.values` as `:pv`; `:none` for
@@ -91,7 +98,8 @@ end
     _plainArgument!(reads, x, counters = NO_COUNTERS) -> Bool
 
 Whether `x` is an argument a shared call may take (`_isSharedCall`): literals, `t`, the parameter locals (`P_...`), the
-shared values (`_call...`), elements of the buffers at literal subscripts, and `_PLAIN_OPERATIONS` of these; the
+shared values (`_call...`), elements of the buffers and of the parameter views at literal subscripts, and
+`_PLAIN_OPERATIONS` of these; the
 elements it reads onto `reads`. In a loop's body (`counters`: the counters of the loops around it) also the counters
 and the elements at subscripts in them (`_counterIndex`), read as any element of their buffer.
 """
@@ -108,21 +116,83 @@ function _plainArgument!(reads::Vector{StateRead}, @nospecialize(x::Any), counte
   #= an array argument of plain elements (`[a[9693], a[9612]]`, a Spice3 device's terminal voltages) =#
   x.head === :vect && return all(a::Any -> _plainArgument!(reads, a, counters), x.args)
   if x.head === :ref
+    #= an element of a parameter view (`P_mp1_mp2_c2_m_vds[2]`, a parameter of a component array's instance), read as
+       any element of p.values: a write through a view is `(:all, 0)` (`_assignmentWrites!`) =#
+    if x.args[1] isa Symbol && startswith(String(x.args[1]::Symbol), "P_")
+      all(i::Any -> _counterIndex(i, counters), @view x.args[2:end]) || return false
+      push!(reads, (:pv, 0))
+      return true
+    end
     local buffer::Symbol = _bufferOf(x.args[1])
     buffer === :none && return false
     all(i::Any -> _counterIndex(i, counters), @view x.args[2:end]) || return false
     push!(reads, (buffer, length(x.args) == 2 && x.args[2] isa Int ? x.args[2]::Int : 0))
     return true
   end
+  if x.head === :->
+    #= a closure calling a function on plain arguments and its own (`solveOneNonlinearEquation(x -> T_phX_f_nonlinear(x,
+       u[1], a[584], [u[2]]), ...)`); `_isSharedCall` checks that the function is pure =#
+    _isPlainClosure(x) || return false
+    local call::Expr = _closureCall(x)
+    local inner::Vector{Symbol} = vcat(counters, _closureParameters(x))
+    return all(a::Any -> _plainArgument!(reads, a, inner), @view call.args[2:end])
+  end
   (x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in _PLAIN_OPERATIONS) || return false
   return all(a::Any -> _plainArgument!(reads, a, counters), @view x.args[2:end])
+end
+
+"The parameters of the closure `x` (`(p1, p2) -> ...`, `p -> ...`)."
+function _closureParameters(x::Expr)::Vector{Symbol}
+  local spec::Any = x.args[1]
+  spec isa Symbol && return Symbol[spec]
+  return Symbol[p::Symbol for p in (spec::Expr).args]
+end
+
+"The call the body of the closure `x` is (`_isPlainClosure`), its line numbers left out."
+function _closureCall(x::Expr)::Expr
+  local body::Any = x.args[2]
+  (body isa Expr && body.head === :block) || return body::Expr
+  for b::Any in body.args
+    b isa LineNumberNode || return b::Expr
+  end
+  error("_closureCall: an empty closure body")
+end
+
+"""
+Whether `x` is a closure of named parameters (`p -> ...`, `(p1, p2) -> ...`) whose body is one call of a named
+function (line numbers aside).
+"""
+function _isPlainClosure(x::Expr)::Bool
+  local spec::Any = x.args[1]
+  (spec isa Symbol || (spec isa Expr && spec.head === :tuple && all(p::Any -> p isa Symbol, spec.args))) || return false
+  local body::Any = x.args[2]
+  local stmts::Vector{Any} = body isa Expr && body.head === :block ?
+    Any[b for b in body.args if !(b isa LineNumberNode)] : Any[body]
+  length(stmts) == 1 || return false
+  local call::Any = stmts[1]
+  return call isa Expr && call.head === :call && call.args[1] isa Symbol
+end
+
+"Whether the closures in the plain arguments `args` (`_plainArgument!`), at any depth, call only the pure functions `pure`."
+function _pureClosures(args::AbstractVector{Any}, pure::Set{Symbol})::Bool
+  for a::Any in args
+    a isa Expr || continue
+    if a.head === :->
+      local call::Expr = _closureCall(a)
+      ((call.args[1]::Symbol) in pure && _pureClosures(@view(call.args[2:end]), pure)) || return false
+    else
+      _pureClosures(a.args, pure) || return false
+    end
+  end
+  return true
 end
 
 "Whether `x` is a call of one of the pure functions `pure` whose arguments are all plain (`_plainArgument!`)."
 function _isSharedCall(@nospecialize(x::Any), pure::Set{Symbol}, counters::Vector{Symbol} = NO_COUNTERS)::Bool
   (x isa Expr && x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in pure) || return false
   local reads::Vector{StateRead} = StateRead[]
-  return all(a::Any -> _plainArgument!(reads, a, counters), @view x.args[2:end])
+  all(a::Any -> _plainArgument!(reads, a, counters), @view x.args[2:end]) || return false
+  return _pureClosures(@view(x.args[2:end]), pure)
 end
 
 "The elements the shared call `call` reads (`_plainArgument!`)."
@@ -392,17 +462,51 @@ writes. MSL BatchPlant_StandardWater: one statement of a two-instance class read
 `own` (`passes`: its counter's values) an element at a subscript in `own` alone is each pass's element, for the reads
 and the writes (`_loopReads!`, `_loopWrites!`): a rolled run's `a[8499 + -47 * _run] = bjtNoBypassCode(...)[1]` writes
 no argument of the call it shares with the run's next statements (MSL Spice3BenchmarkFourBitBinaryAdder).
+
+A call whose arguments are shared calls (`f(g(x), h(x), x - c)`) is plain only once they are locals: the statements are
+shared again while a call made more than once reads a local of the round before (`_readsSharedLocal`). MSL
+RoomCO2WithControls' `spliceFunction(_call1, _call2, u[21] - 273.16, 1.0)`, three per moist-air volume.
 """
 function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefValue{Int},
                      counters::Vector{Symbol} = NO_COUNTERS, own::Symbol = :none,
                      passes::Vector{Int} = Int[])::Vector{Any}
   isempty(pure) && return stmts
+  local counts::Dict{Expr, Int} = _sharedCallCounts(stmts, pure, counters)
+  local before::Int = counter[]
+  local out::Vector{Any} = _shareCallsRound(stmts, counts, pure, counter, counters, own, passes, true)
+  while counter[] != before
+    before = counter[]
+    #= only the calls of a shared value: another's `local _callN = f(x)` definitions are no repeats of f(x) =#
+    counts = filter!(c::Pair{Expr, Int} -> _readsSharedLocal(c.first), _sharedCallCounts(out, pure, counters))
+    any(c::Pair{Expr, Int} -> c.second > 1, counts) || break
+    out = _shareCallsRound(out, counts, pure, counter, counters, own, passes, false)
+  end
+  return out
+end
+
+"The calls of the pure functions `pure` in the statements `stmts`, counted by their expression (`_countSharedCalls!`)."
+function _sharedCallCounts(stmts::Vector{Any}, pure::Set{Symbol}, counters::Vector{Symbol})::Dict{Expr, Int}
   local counts::Dict{Expr, Int} = Dict{Expr, Int}()
   for st::Any in stmts
     _countSharedCalls!(counts, st, pure, counters)
   end
+  return counts
+end
+
+"Whether an argument of the call `call` names a shared call's local (`_callN`)."
+_readsSharedLocal(call::Expr)::Bool =
+  any(a::Any -> (a isa Symbol && startswith(String(a), "_call")) || (a isa Expr && _readsSharedLocal(a)),
+      @view call.args[2:end])
+
+"""
+One round of `_shareCalls` over `stmts` with the calls `counts` counts; `withLoops`: the loops' bodies shared too (the
+first round; a later round leaves them as they are).
+"""
+function _shareCallsRound(stmts::Vector{Any}, counts::Dict{Expr, Int}, pure::Set{Symbol}, counter::Base.RefValue{Int},
+                          counters::Vector{Symbol}, own::Symbol, passes::Vector{Int}, withLoops::Bool)::Vector{Any}
   #= none shared among these statements: only their loops' bodies, and `stmts` itself where none of those shares =#
   if !any(n::Int -> n > 1, values(counts))
+    withLoops || return stmts
     any(_isSharingLoop, stmts) || return stmts
     local loops::Vector{Any} = Any[]
     local changed::Bool = false
@@ -441,7 +545,8 @@ function _shareCalls(stmts::Vector{Any}, pure::Set{Symbol}, counter::Base.RefVal
       added = true
     end
     added && (current = _replaceShared(current, shared, pure, counters))
-    _isSharingLoop(current) ? append!(out, _sharedLoop(current::Expr, pure, counter, counters)) : push!(out, current)
+    (withLoops && _isSharingLoop(current)) ? append!(out, _sharedLoop(current::Expr, pure, counter, counters)) :
+                                              push!(out, current)
   end
   return out
 end

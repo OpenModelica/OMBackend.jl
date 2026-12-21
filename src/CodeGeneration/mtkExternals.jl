@@ -2216,11 +2216,11 @@ Check if an Expr represents a qualified call to OMBackend.CodeGeneration.X
 by inspecting the Expr structure directly instead of stringifying.
 """
 function _isOMBackendQualifiedCall(e::Expr)
-  e.head == :. || return false
+  e.head === :. || return false
   length(e.args) >= 1 || return false
   local lhs = e.args[1]
   #= Check for nested dot: OMBackend.CodeGeneration =#
-  if lhs isa Expr && lhs.head == :.
+  if lhs isa Expr && lhs.head === :.
     return lhs == :(OMBackend.CodeGeneration)
   end
   return false
@@ -2232,7 +2232,7 @@ _isOMBackendQualifiedCall(_) = false
   to avoid world-age issues.
 """
 function wrapWithInvokelatest(expr::Expr)
-  if expr.head == :call
+  if expr.head === :call
     func = expr.args[1]
     #= Check if the function is a qualified call to OMBackend.CodeGeneration =#
     if func isa Expr && _isOMBackendQualifiedCall(func)
@@ -3665,18 +3665,18 @@ end
 "`namedStateLookups` of the expression `e` (its subexpressions too) onto `names`."
 function _namedStateLookups!(names::OrderedSet{String}, @nospecialize(e), simCode::SC.SIM_CODE)::Nothing
   e isa Expr || return nothing
-  if e.head == :call && length(e.args) == 3 && e.args[1] == :(OMBackend.CodeGeneration.WhenCondition) &&
+  if e.head === :call && length(e.args) == 3 && e.args[1] == :(OMBackend.CodeGeneration.WhenCondition) &&
      e.args[2] isa Vector{String}
     union!(names, Iterators.filter(n -> !SC.isScalarParameter(last(simCode.stringToSimVarHT[n])), e.args[2]))
   end
-  local key = if e.head == :ref && length(e.args) == 2 && e.args[1] === :lookuptableStates
+  local key = if e.head === :ref && length(e.args) == 2 && e.args[1] === :lookuptableStates
     e.args[2]
-  elseif e.head == :call && length(e.args) == 3 && e.args[1] in (:getindex, getindex) && e.args[2] === :lookuptableStates
+  elseif e.head === :call && length(e.args) == 3 && e.args[1] in (:getindex, getindex) && e.args[2] === :lookuptableStates
     e.args[3]
   else
     nothing
   end
-  if key isa Expr && key.head == :call && length(key.args) == 2 && key.args[1] === :Symbol && key.args[2] isa String
+  if key isa Expr && key.head === :call && length(key.args) == 2 && key.args[1] === :Symbol && key.args[2] isa String
     push!(names, key.args[2])
   elseif key isa QuoteNode && key.value isa Symbol
     push!(names, string(key.value))

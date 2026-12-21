@@ -2157,10 +2157,14 @@ function _sinkBranchAssignments!(ex::Expr)::Expr
   return ex
 end
 
-"The CSE temporary (`##cse#k`) a statement assigns, or `nothing`."
+"""
+The CSE temporary a statement assigns, or `nothing`: `##cse_binding#k` (SymbolicUtils 4.57.3 and later: CSE's
+bindings) or `##cse#k` (before; the fast emitter's numbered locals).
+"""
 function _assignedTemporary(@nospecialize(st))::Union{Nothing, Symbol}
   (st isa Expr && st.head === :(=) && length(st.args) == 2 && st.args[1] isa Symbol) || return nothing
-  return startswith(String(st.args[1]), "##cse#") ? st.args[1] : nothing
+  local name::String = String(st.args[1]::Symbol)
+  return (startswith(name, "##cse_binding#") || startswith(name, "##cse#")) ? st.args[1] : nothing
 end
 
 "The two-branch `if` a temporary's statement assigns, or `nothing` (an `elseif` chain is not split)."
@@ -2263,11 +2267,11 @@ issues that would occur with a plain `eval`.
 function _exprToRTGFunction(f_expr)
   local arrow_expr = f_expr
   # Convert :(function (args...) body end) to :((args...) -> body) if needed
-  if f_expr isa Expr && f_expr.head == :function
+  if f_expr isa Expr && f_expr.head === :function
     local args_part = f_expr.args[1]
     local body_part = f_expr.args[2]
     # Handle named function: :(fname(a, b, c))
-    if args_part isa Expr && args_part.head == :call
+    if args_part isa Expr && args_part.head === :call
       args_part = Expr(:tuple, args_part.args[2:end]...)
     end
     arrow_expr = Expr(:->, args_part, body_part)

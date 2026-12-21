@@ -127,6 +127,20 @@ const PRECOMPILE_TRANSLATE_MODELS = ((TRANSLATE_WORKLOAD, "OMBackendTranslateWor
                                      (ARRAYS_KEPT_WORKLOAD, "OMBackendWorkload",
                                       ("Chain" => true, "Volumes" => true, "LoopEvents" => true)))
 
+"""
+The flatten of an MSL 4.1.0 model with the arrays kept (`flattenModelWithMSL`), compiled into the extension's image. The
+frontend's own workload flattens MSL models, but OMBackend's dependencies loaded after it (StaticArrays' `convert`,
+CommonWorldInvalidations, DataStructures' `zip`, SparseArrays' `_cat`) invalidate that code; the extension is compiled
+with all of them loaded, so what it compiles stays valid. MultiBody's DoublePendulum reaches what EngineV6 needs: its
+first flatten in a session 1.9 s before (96 % recompilation), 0.15 s after DoublePendulum's.
+"""
+function _precompileFlattenInMSL(io::IOContext)::Bool
+  return OMBackend._precompileStep(io, "DoublePendulum (MSL 4.1.0 flatten)"; quiet = true) do
+    OMFrontend.flattenModelWithMSL("Modelica.Mechanics.MultiBody.Examples.Elementary.DoublePendulum";
+                                   MSL_Version = "MSL_4_1_0", scalarize = false)
+  end
+end
+
 """The time the extension's display started (`time_ns`), 0 when its workload did not run."""
 const PRECOMPILE_START = Base.RefValue{UInt64}(0)
 
@@ -145,6 +159,7 @@ const PRECOMPILE_START = Base.RefValue{UInt64}(0)
       catch err
         @warn "[OMBackend] precompile workload: the translate workload failed" exception = (err, catch_backtrace())
       end
+      _precompileFlattenInMSL(io)
     end
   end
 end

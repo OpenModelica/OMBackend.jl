@@ -146,13 +146,90 @@ function _irKeys!(io::IO, xs::Vector{IR})::Nothing
   return nothing
 end
 
+#= Reductions kept as one: `Op(:reduce, [Lit(fold), Lit(slot), Lit(lo), Lit(hi), body])`, `fold` (`:+`, `:*`, `:min`,
+   `:max`) of `body` over the values `lo:hi` of its slot (translate.jl `_keptReductionIRx`). =#
+
+"The first slot of a reduction's iterator (`_reductionSlot`), those of reductions inside it below."
+const REDUCTION_SLOT = -1_000_000
+
+"The reduction `fold` of `body` over the values `lo:hi` of the slot `slot`."
+_reduction(fold::Symbol, slot::Int, lo::Int, hi::Int, body::IR)::Op =
+  Op(:reduce, IR[Lit(fold), Lit(slot), Lit(lo), Lit(hi), body])
+
+"Whether `x` is a reduction kept as one (`_reduction`)."
+_isReduction(x::IR)::Bool = x isa Op && x.op === :reduce
+
+"Whether `x` holds a reduction kept as one."
+_holdsReduction(x::IR)::Bool = x isa Op && (x.op === :reduce || any(_holdsReduction, x.args))
+
+"A reduction's fold (`:+`, `:*`, `:min`, `:max`)."
+_reductionFold(x::Op)::Symbol = (x.args[1]::Lit).v::Symbol
+
+"A reduction's terms: its body at each value of its slot, in order."
+function _reductionTerms(x::Op)::Vector{IR}
+  local slot::Int = (x.args[2]::Lit).v::Int
+  local (lo::Int, hi::Int) = ((x.args[3]::Lit).v::Int, (x.args[4]::Lit).v::Int)
+  local at::Dict{Int, Int} = Dict{Int, Int}(slot => lo)
+  local terms::Vector{IR} = Vector{IR}(undef, hi - lo + 1)
+  for v::Int in lo:hi
+    at[slot] = v
+    terms[v - lo + 1] = _substSlots(x.args[5], at)
+  end
+  return terms
+end
+
+"""
+`x` with its reductions kept as one written out (`_reductionTerms` folded by `Passes.balancedFold`, as a reduction of
+an array literal is), those in their terms too.
+"""
+function _writtenOut(x::IR)::IR
+  x isa Op || return x
+  if x.op === :reduce
+    local fold::Symbol = _reductionFold(x)
+    return Passes.balancedFold((a::IR, b::IR) -> Op(fold, IR[a, b]), IR[_writtenOut(t) for t in _reductionTerms(x)])
+  end
+  return _holdsReduction(x) ? Op(x.op, IR[_writtenOut(a) for a in x.args]) : x
+end
+
+"""
+`x` with the reductions kept as one that read the access of key `key` written out (`_writtenOut`): what `_solveFor`
+solves through; the others as they are. Their accesses in the same order (`accesses!`).
+"""
+function _writtenOutReading(x::IR, key::String)::IR
+  (x isa Op && _holdsReduction(x)) || return x
+  x.op === :reduce && return any((r::Ref) -> irKey(r) == key, accesses!(Ref[], x)) ? _writtenOut(x) : x
+  local args::Vector{IR} = IR[_writtenOutReading(a, key) for a in x.args]
+  return all(k::Int -> args[k] === x.args[k], eachindex(args)) ? x : Op(x.op, args)
+end
+
+"""
+Whether `x` is a body a reduction is kept with (`_keptReductionIRx`): literals, slots, time, variables' elements (their
+subscripts of slots and literals) and pre() of them, through +, -, *, /, ^ and negation. No relation (one number for
+all terms), no call (`_branchCallMemos` would compute it once for all terms), no reduction.
+"""
+function _reducibleBody(x::IR)::Bool
+  (x isa Lit || x isa Slot || x isa TimeIR) && return true
+  x isa Ref && return all(_reducibleSubscript, x.subs)
+  x isa Pre && return all(_reducibleSubscript, x.ref.subs)
+  x isa Op && return x.op in (:+, :-, :*, :/, :^, :neg) && all(_reducibleBody, x.args)
+  return false
+end
+
+"Whether a subscript in a reduction's body is of literals and slots through +, - and *."
+_reducibleSubscript(x::IR)::Bool = (x isa Lit && x.v isa Integer) || x isa Slot ||
+  (x isa Op && x.op in (:+, :-, :*) && all(_reducibleSubscript, x.args))
+
 """
 The variable accesses of an expression, in a fixed order (not those inside subscripts,
-not pre values).
+not pre values); a reduction kept as one's of each of its terms (`_reductionTerms`).
 """
 function accesses!(acc::Vector{Ref}, x::IR)
   if x isa Ref
     push!(acc, x)
+  elseif x isa Op && x.op === :reduce
+    for t::IR in _reductionTerms(x)
+      accesses!(acc, t)
+    end
   elseif x isa Op
     for a in x.args
       accesses!(acc, a)
@@ -186,7 +263,14 @@ mutable struct VarInfo
   offset::Int             #= first element in u, the algebraic buffer or the discrete buffer =#
   vtype::Symbol           #= :real, :int or :bool =#
   var::SimVariable
+  #= first element in the generated code's buffer: `offset`, but for an algebraic variable the place the array code's
+     layout gives it (`_algebraicCodeLayout!`: the variables a run of statements of one shape assigns or reads next to
+     each other) =#
+  codeOffset::Int
 end
+
+VarInfo(kind::Symbol, dims::Vector{Int}, perPart::Vector{Int}, offset::Int, vtype::Symbol, var::SimVariable) =
+  VarInfo(kind, dims, perPart, offset, vtype, var, offset)
 
 """
     EqClass(lhs, rhs, nslots, domain, nrel, text, nsample)
@@ -468,7 +552,7 @@ function _substSlots(x::IR, vals::Dict{Int, Int})::IR
   elseif x isa Op
     local args = IR[_substSlots(a, vals) for a in x.args]
     #= {a, b, c}[2] is b =#
-    if x.op == :index && length(args) == 2 && args[1] isa Op && args[1].op == :vect && args[2] isa Lit
+    if x.op === :index && length(args) == 2 && args[1] isa Op && args[1].op === :vect && args[2] isa Lit
       return args[1].args[args[2].v]
     end
     return Op(x.op, args)
@@ -501,14 +585,14 @@ function _callOfParameters(g::Gen, x::IR)::Bool
 end
 
 "Whether `x` is or holds (through operators) a call of a Modelica function (`:fcall`)."
-_holdsFunctionCall(x::IR)::Bool = x isa Op && (x.op == :fcall || any(_holdsFunctionCall, x.args))
+_holdsFunctionCall(x::IR)::Bool = x isa Op && (x.op === :fcall || any(_holdsFunctionCall, x.args))
 
 """
 Whether x reads only literals, iterators and parameters (no variable, no time).
 """
 function _parametersOnly(g::Gen, x::IR)::Bool
   (x isa Lit || x isa Slot) && return true
-  x isa Ref && return g.vars[x.name].kind == :param && !x.der && all(s -> _parametersOnly(g, s), x.subs)
+  x isa Ref && return g.vars[x.name].kind === :param && !x.der && all(s -> _parametersOnly(g, s), x.subs)
   x isa Op && return !(x.op in (:sample, :initial)) && all(a -> _parametersOnly(g, a), x.args)
   return false
 end
@@ -535,9 +619,10 @@ error) is the caller's.
 """
 function _staticValue(g::Gen, x::IR, d::Matrix{Int}, col::Int, structural::Bool)
   x isa Lit && return x.v
-  x isa Slot && return d[x.k, col]
+  #= a reduction's slot (`_reduction`) has no value at a column =#
+  x isa Slot && return x.k >= 1 ? d[x.k, col] : NOT_STATIC
   if x isa Ref
-    (g.vars[x.name].kind == :param && !x.der) || return NOT_STATIC
+    (g.vars[x.name].kind === :param && !x.der) || return NOT_STATIC
     structural && push!(g.structural, x.name)
     _hasParamValue(g, x.name) || return NOT_STATIC
     local v = _paramValue!(g, x.name)
@@ -550,16 +635,16 @@ function _staticValue(g::Gen, x::IR, d::Matrix{Int}, col::Int, structural::Bool)
   local a::Vector{Any} = _staticValues(g, x.args, d, col, structural)
   any(v -> v === NOT_STATIC, a) && return NOT_STATIC
   #= a String parameter's translated value: the code depends on it =#
-  x.op == :stringparam && (structural && push!(g.structural, a[3]); return a[2])
-  x.op == :neg && return -a[1]
-  x.op == :! && return !a[1]
-  x.op == :&& && return a[1] && a[2]
-  x.op == :|| && return a[1] || a[2]
-  x.op == :if && return a[1] ? a[2] : a[3]
-  x.op == :index && return a[1][a[2:end]...]
-  x.op == :vect && return a
+  x.op === :stringparam && (structural && push!(g.structural, a[3]); return a[2])
+  x.op === :neg && return -a[1]
+  x.op === :! && return !a[1]
+  x.op === :&& && return a[1] && a[2]
+  x.op === :|| && return a[1] || a[2]
+  x.op === :if && return a[1] ? a[2] : a[3]
+  x.op === :index && return a[1][a[2:end]...]
+  x.op === :vect && return a
   #= an array by its elements, column-major, its dimensions first (`_valueIRx`) =#
-  x.op == :arrayval && return length(a[1]) == 1 ? a[2:end] : reshape(a[2:end], a[1]...)
+  x.op === :arrayval && return length(a[1]) == 1 ? a[2:end] : reshape(a[2:end], a[1]...)
   _isBaseOp(x.op) || return NOT_STATIC
   return getfield(Base, x.op)(a...)
 end
@@ -589,7 +674,7 @@ evaluation order) it cannot evaluate.
 function _notStaticReason(g::Gen, x::IR)::String
   (x isa Lit || x isa Slot) && return ""
   if x isa Ref
-    (g.vars[x.name].kind == :param && !x.der) || return "condition on variable $(x.name)"
+    (g.vars[x.name].kind === :param && !x.der) || return "condition on variable $(x.name)"
     _hasParamValue(g, x.name) || return "the value of parameter $(x.name)"
     return _firstReason(g, x.subs)
   end
@@ -619,7 +704,7 @@ file's time span (omc: a condition whose binding has an external call is not str
 """
 _isStatic(g::Gen, x::IR)::Bool =
   x isa Lit || x isa Slot ||
-  (x isa Ref && !x.der && g.vars[x.name].kind == :param && !(x.name in g.freeParams) && !(x.name in g.startComputed) &&
+  (x isa Ref && !x.der && g.vars[x.name].kind === :param && !(x.name in g.freeParams) && !(x.name in g.startComputed) &&
    all(s -> _isStatic(g, s), x.subs)) ||
   (x isa Op && !(x.op in (:initial, :sample, :fcall)) && all(a -> _isStatic(g, a), x.args))
 
@@ -627,23 +712,23 @@ _isStatic(g::Gen, x::IR)::Bool =
 initial() activates a when at the initialization only as its condition (MLS 8.6, as
 OpenModelica): inside an expression (initial() or x > 0.6) it is false.
 """
-_topLevelInitial(x::IR) = (x isa Op && x.op == :initial) ? x : _noInitial(x)
+_topLevelInitial(x::IR) = (x isa Op && x.op === :initial) ? x : _noInitial(x)
 
 """
 The condition elements of a when (one for a scalar condition).
 """
-_condElements(c::IR)::Vector{IR} = (c isa Op && c.op == :elsewhen) ? IR[e for b in c.args for e in _condElements(b)] :
-                                   (c isa Op && c.op == :vect) ? c.args : IR[c]
+_condElements(c::IR)::Vector{IR} = (c isa Op && c.op === :elsewhen) ? IR[e for b in c.args for e in _condElements(b)] :
+                                   (c isa Op && c.op === :vect) ? c.args : IR[c]
 
-_noInitial(x::IR) = !(x isa Op) ? x : x.op == :initial ? Lit(false) : Op(x.op, IR[_noInitial(a) for a in x.args])
+_noInitial(x::IR) = !(x isa Op) ? x : x.op === :initial ? Lit(false) : Op(x.op, IR[_noInitial(a) for a in x.args])
 
 function _initAlgTargets(g::Gen, stmts::Vector{Stmt})
   for st in stmts
     if st isa SAssign
-      (g.vars[st.target.name].kind == :discrete || st.target.name in g.freeParams) ||
+      (g.vars[st.target.name].kind === :discrete || st.target.name in g.freeParams) ||
         ns("initial algorithm assigns $(st.target.name), not a discrete variable or a parameter with fixed = false")
     elseif st isa SPreStart
-      g.vars[st.target.name].kind == :discrete ||
+      g.vars[st.target.name].kind === :discrete ||
         ns("pre() of $(st.target.name), not a discrete variable, given a value")
     elseif st isa SIf
       foreach(b -> _initAlgTargets(g, b[2]), st.branches)
@@ -655,7 +740,7 @@ end
 
 "The terms of `t` into `terms`: a sum's, its nested sums' flattened; another expression itself."
 function _sumTerms!(terms::Vector{IR}, t::IR)::Vector{IR}
-  if t isa Op && t.op == :+
+  if t isa Op && t.op === :+
     for a::IR in t.args
       _sumTerms!(terms, a)
     end
@@ -669,20 +754,17 @@ end
 Sums as sorted term lists, so connection sums that list their terms in another order share
 a shape. A sum's terms are those of its nested sums, each canonical, sorted once (`sortperm`: equal keys in their
 order, as a sort of each nested sum before gave). Sorted again at each level of a left-deep sum of N terms, it was
-O(N^2 log N): the ladder's ground node of 3200 cells, 2.18 s of `_reroll`.
+O(N^2 log N): the ladder's ground node of 3200 cells, 2.18 s of `_reroll`. The sorted terms are added as a balanced
+tree (`Passes.balancedFold`); `_sumTerms!` flattens it as it does a chain.
 """
 function _canonical(x::IR)::IR
   x isa Op || return x
-  x.op == :+ || return Op(x.op, IR[_canonical(a) for a in x.args])
+  x.op === :+ || return Op(x.op, IR[_canonical(a) for a in x.args])
   local terms::Vector{IR} = IR[_canonical(t) for t in _sumTerms!(IR[], x)]
   #= each term's key once (sort!'s `by` computes it per comparison) =#
   local keys::Vector{String} = String[irKey(_abstracted(t, Int[])) for t in terms]
   local sorted::Vector{IR} = terms[sortperm(keys)]
-  local acc::IR = sorted[1]
-  for t::IR in @view sorted[2:end]
-    acc = Op(:+, IR[acc, t])
-  end
-  return acc
+  return Passes.balancedFold((a::IR, b::IR) -> Op(:+, IR[a, b]), sorted)
 end
 
 """
@@ -791,7 +873,7 @@ function _intValue(g::Gen, x::IR, d::Matrix{Int}, col::Int)::IntValue
     return _intOk(d[x.k, col])
   elseif x isa Op
     #= an element of a literal index vector (`u[{1, 3}[\$i1]]`, a selection) =#
-    if x.op == :index && x.args[1] isa Lit && x.args[1].v isa AbstractArray{<:Integer}
+    if x.op === :index && x.args[1] isa Lit && x.args[1].v isa AbstractArray{<:Integer}
       local values = x.args[1].v
       local ks::Vector{Int} = Vector{Int}(undef, length(x.args) - 1)
       for k in 2:length(x.args)
@@ -808,14 +890,14 @@ function _intValue(g::Gen, x::IR, d::Matrix{Int}, col::Int)::IntValue
       _hasValue(v) || return v
       a[k] = v.value
     end
-    x.op == :+ && return _intOk(a[1] + a[2])
-    x.op == :- && return _intOk(a[1] - a[2])
-    x.op == :* && return _intOk(a[1] * a[2])
-    x.op == :neg && return _intOk(-a[1])
+    x.op === :+ && return _intOk(a[1] + a[2])
+    x.op === :- && return _intOk(a[1] - a[2])
+    x.op === :* && return _intOk(a[1] * a[2])
+    x.op === :neg && return _intOk(-a[1])
     return _intFailed("subscript operator $(x.op)")
   elseif x isa Ref
     local info = g.vars[x.name]
-    (info.kind == :param && isempty(info.dims)) || return _intFailed("subscript depends on variable $(x.name)")
+    (info.kind === :param && isempty(info.dims)) || return _intFailed("subscript depends on variable $(x.name)")
     push!(g.structural, x.name)
     _hasParamValue(g, x.name) || return _intFailed("the value of parameter $(x.name)")
     local v = _paramValue!(g, x.name)
@@ -1017,11 +1099,11 @@ function _folded(x::IR)::IR
   if x isa Op
     local args::Vector{IR} = IR[_folded(a) for a in x.args]
     local literal::Function = (a::IR) -> a isa Lit && a.v isa Number
-    if x.op == :if && args[1] isa Lit && args[1].v isa Bool
+    if x.op === :if && args[1] isa Lit && args[1].v isa Bool
       return args[1].v ? args[2] : args[3]
     elseif x.op in (:&&, :||) && all(a::IR -> a isa Lit && a.v isa Bool, args)
-      return Lit(x.op == :&& ? all(a::IR -> a.v, args) : any(a::IR -> a.v, args))
-    elseif x.op == :neg && literal(args[1])
+      return Lit(x.op === :&& ? all(a::IR -> a.v, args) : any(a::IR -> a.v, args))
+    elseif x.op === :neg && literal(args[1])
       return Lit(-args[1].v)
     elseif x.op in _FOLDABLE && all(literal, args)
       return Lit(getfield(Base, x.op)(Any[a.v for a in args]...))
@@ -1044,11 +1126,11 @@ end
 """
 function _signedTerms!(acc::Vector{Tuple{Bool, IR}}, e::IR, negated::Bool)::Bool
   length(acc) > 3 && return false
-  if e isa Op && e.op == :+
+  if e isa Op && e.op === :+
     return all(a::IR -> _signedTerms!(acc, a, negated), e.args)
-  elseif e isa Op && e.op == :- && length(e.args) == 2
+  elseif e isa Op && e.op === :- && length(e.args) == 2
     return _signedTerms!(acc, e.args[1], negated) && _signedTerms!(acc, e.args[2], !negated)
-  elseif e isa Op && e.op == :neg
+  elseif e isa Op && e.op === :neg
     return _signedTerms!(acc, e.args[1], !negated)
   end
   push!(acc, (negated, e))
@@ -1123,7 +1205,7 @@ function _parameterAlgorithms(g::Gen)::BitVector
   #= the discrete variables of lifted clusters: their initialized values come with the clusters (`initialClusters!`) =#
   local clusterNames::Set{String} = Set{String}()
   for w::WhenClass in g.whens, (kind::Symbol, target::Ref, _) in w.body
-    (w.everyEvent && kind == :assign) && push!(clusterNames, target.name)
+    (w.everyEvent && kind === :assign) && push!(clusterNames, target.name)
   end
   local isDiscrete::Function = (r::Ref) -> _isVarKind(g, r, :discrete)
   local isParam::Function = (r::Ref) -> _isVarKind(g, r, :param)
@@ -1169,7 +1251,7 @@ function _parameterAlgorithmBody!(acc::Vector{Ref}, body::Vector{Stmt}, g::Gen, 
                                         _parameterAlgorithmBody!(acc, b[2], g, clusterNames), st.branches)
     elseif st isa SFor
       _parameterAlgorithmBody!(acc, st.body, g, clusterNames)
-    elseif st isa SCall && st.call isa Op && st.call.op == :setlocal
+    elseif st isa SCall && st.call isa Op && st.call.op === :setlocal
       #= the local of a tuple-valued call, its outputs assigned from it: (cr, c0, c1) = f(...) (MSL
          Blocks.Continuous.Filter's coefficients, read by its steady-state initial equations der(x) = 0) =#
       _parameterAlgorithmReads!(acc, st.call)
@@ -1267,7 +1349,7 @@ end
 function _numberedDelays!(g::Gen, x::IR, nslots::Int, domain::Matrix{Int})::IR
   if x isa Op
     local args::Vector{IR} = IR[_numberedDelays!(g, a, nslots, domain) for a in x.args]
-    x.op == :delay || return Op(x.op, args)
+    x.op === :delay || return Op(x.op, args)
     (_holdsEvent(args[2]) || _holdsEvent(args[3])) && ns("a relation or an event function in delay()")
     local base::Int = isempty(g.delays) ? 0 : g.delays[end].base + size(g.delays[end].domain, 2)
     push!(g.delays, DelaySite(base, nslots, domain, args[2], args[3]))
@@ -1348,9 +1430,9 @@ function _eliminateAliases!(g::Gen)::Int
   local assigned::Set{String} = _assignedNames(g)
   local eligible::Function = function (name::String)
     local info::VarInfo = g.vars[name]
-    return info.kind in (:state, :param, :alg) && info.vtype == :real && !(name in assigned)
+    return info.kind in (:state, :param, :alg) && info.vtype === :real && !(name in assigned)
   end
-  local known::Function = (name::String) -> g.vars[name].kind != :alg
+  local known::Function = (name::String) -> g.vars[name].kind !== :alg
   #= the pairs: (x, y) by name => (negated, classes, the elements of x they cover) =#
   local pairs::Dict{Tuple{String, String}, Tuple{Bool, Vector{Int}, Vector{Int}}} = Dict{Tuple{String, String}, Tuple{Bool, Vector{Int}, Vector{Int}}}()
   local conflicting::Set{Tuple{String, String}} = Set{Tuple{String, String}}()
@@ -1465,6 +1547,119 @@ function _eliminateAliases!(g::Gen)::Int
   return length(alias)
 end
 
+"The names of the variables `x` mentions (its subscripts' and pre()'s too), into `names`."
+function _mentions!(names::Set{String}, x::IR)::Set{String}
+  if x isa Ref
+    push!(names, x.name)
+    foreach(s::IR -> _mentions!(names, s), x.subs)
+  elseif x isa Pre
+    _mentions!(names, x.ref)
+  elseif x isa Op
+    foreach(a::IR -> _mentions!(names, a), x.args)
+  elseif x isa Rel
+    _mentions!(names, x.lhs)
+    _mentions!(names, x.rhs)
+  elseif x isa EvFn
+    _mentions!(names, x.arg)
+  end
+  return names
+end
+
+"The names of the variables the statements `stmts` mention, into `names`."
+function _mentions!(names::Set{String}, stmts::Vector{Stmt})::Set{String}
+  for st::Stmt in stmts
+    if st isa SAssign || st isa SPreStart
+      _mentions!(names, st.target)
+      _mentions!(names, st.value)
+    elseif st isa SIf || st isa SWhen
+      for (c::IR, b::Vector{Stmt}) in st.branches
+        _mentions!(names, c)
+        _mentions!(names, b)
+      end
+    elseif st isa SFor
+      _mentions!(names, st.body)
+    elseif st isa SWhile
+      _mentions!(names, st.cond)
+      _mentions!(names, st.body)
+    elseif st isa SCall
+      _mentions!(names, st.call)
+    elseif st isa SAssert
+      _mentions!(names, st.cond)
+      _mentions!(names, st.msg)
+    end
+  end
+  return names
+end
+
+"""
+    _resultAliases(g, extra) -> Dict{Int, Tuple{String, String, Bool}}
+
+The alias equations only the results read one side of, per class: (member, root, negated), `member = ±root`. Most are
+those `_eliminateAliases!` leaves, one per member (MSL EngineV6: 491 statements, 7834 of the 37209 nodes of
+`equations!`). The code computes them all at once at the end of `equations!` (`_aliasValues!`), not as statements. The
+member: a Real algebraic variable no other equation, when-equation, algorithm, assert or `extra` (the start rules) reads.
+The initial equations may read it: their residuals are evaluated after `equations!`. The class covers each element of
+the member once, with the subscripts the root has. The root has the same dimensions and is a Real state, algebraic
+variable or parameter. A parameter has at most one dimension, so that its layout's column-major order is the member's
+row-major one.
+"""
+function _resultAliases(g::Gen, extra::Vector{IR})::Dict{Int, Tuple{String, String, Bool}}
+  local out::Dict{Int, Tuple{String, String, Bool}} = Dict{Int, Tuple{String, String, Bool}}()
+  #= the names each class mentions, how many classes mention each; the names read elsewhere =#
+  local byClass::Vector{Set{String}} = Set{String}[_mentions!(_mentions!(Set{String}(), c.lhs), c.rhs) for c in g.classes]
+  local count::Dict{String, Int} = Dict{String, Int}()
+  for names in byClass, n in names
+    count[n] = get(count, n, 0) + 1
+  end
+  local elsewhere::Set{String} = Set{String}()
+  for w::WhenClass in g.whens
+    _mentions!(elsewhere, w.cond)
+    for (_, target::Ref, value::IR) in w.body
+      _mentions!(elsewhere, target)
+      _mentions!(elsewhere, value)
+    end
+  end
+  for a::AlgClass in Iterators.flatten((g.algs, g.initAlgs))
+    _mentions!(elsewhere, a.body)
+  end
+  for a::AssertClass in Iterators.flatten((g.asserts, g.initAsserts))
+    _mentions!(elsewhere, a.cond)
+    _mentions!(elsewhere, a.msg)
+  end
+  foreach(x::IR -> _mentions!(elsewhere, x), extra)
+  foreach(x::IR -> _mentions!(elsewhere, x), values(g.startBindings))
+  local idx::Vector{Int} = Int[]
+  for (ci::Int, c::EqClass) in enumerate(g.classes)
+    (c.nrel == 0 && c.nsample == 0) || continue
+    local terms::Union{Nothing, Tuple{Ref, Ref, Bool}} = _aliasTerms(c)
+    terms === nothing && continue
+    local (x::Ref, y::Ref, negated::Bool) = terms
+    for (m::Ref, r::Ref) in ((x, y), (y, x))
+      local mi::Union{Nothing, VarInfo} = get(g.vars, m.name, nothing)
+      local ri::Union{Nothing, VarInfo} = get(g.vars, r.name, nothing)
+      (mi !== nothing && ri !== nothing && m.name != r.name && mi.kind === :alg && mi.vtype === :real &&
+       ri.kind in (:state, :alg, :param) && ri.vtype === :real && mi.dims == ri.dims &&
+       get(count, m.name, 0) == 1 && !(m.name in elsewhere)) || continue
+      (ri.kind !== :param || length(ri.dims) <= 1) || continue
+      (length(m.subs) == length(r.subs) && all(k::Int -> irKey(m.subs[k]) == irKey(r.subs[k]), eachindex(m.subs))) ||
+        continue
+      local n::Int = prod(mi.dims; init = 1)
+      local seen::BitVector = falses(n)
+      local complete::Bool = size(c.domain, 2) == n
+      for j in 1:size(c.domain, 2)
+        complete || break
+        local offset::IntValue = _elementValue(g, mi, m.name, m.subs, c.domain, j, idx)
+        complete = _hasValue(offset) && 0 <= offset.value < n && !seen[offset.value + 1]
+        complete && (seen[offset.value + 1] = true)
+      end
+      complete || continue
+      out[ci] = (m.name, r.name, negated)
+      break
+    end
+  end
+  return out
+end
+
 #= ---------------------------------------------------------------- semiLinear =#
 
 """
@@ -1472,10 +1667,10 @@ end
 another expression.
 """
 function _semiLinearForm(e::IR)::Union{Nothing, NTuple{3, IR}}
-  (e isa Op && e.op == :if && length(e.args) == 3) || return nothing
+  (e isa Op && e.op === :if && length(e.args) == 3) || return nothing
   local (cond::IR, kpos::IR, kneg::IR) = (e.args[1], e.args[2], e.args[3])
-  (cond isa Op && cond.op == :>= && length(cond.args) == 2 && _isLit(cond.args[2], 0.0)) || return nothing
-  (kpos isa Op && kpos.op == :* && length(kpos.args) == 2 && kneg isa Op && kneg.op == :* && length(kneg.args) == 2) ||
+  (cond isa Op && cond.op === :>= && length(cond.args) == 2 && _isLit(cond.args[2], 0.0)) || return nothing
+  (kpos isa Op && kpos.op === :* && length(kpos.args) == 2 && kneg isa Op && kneg.op === :* && length(kneg.args) == 2) ||
     return nothing
   local key::String = irKey(cond.args[1])
   (irKey(kpos.args[1]) == key && irKey(kneg.args[1]) == key) || return nothing
@@ -1602,7 +1797,7 @@ function _simplifySemiLinear!(g::Gen)::Int
   #= an expression's root element and sign, if it is a (negated) variable =#
   local signed::Function = function (e::IR, c::EqClass, j::Int)
     local negated::Bool = false
-    while e isa Op && e.op == :neg
+    while e isa Op && e.op === :neg
       negated = !negated
       e = e.args[1]
     end
@@ -1711,9 +1906,9 @@ The unknown id of a variable element, or 0 (parameters, states read, when-assign
 discretes).
 """
 function _unknownOf(g::Gen, info::VarInfo, off::Int, der::Bool)::Int
-  info.kind == :alg && return g.nStates + off
-  info.kind == :discrete && return get(g.discUnknown, off, 0)
-  info.kind == :state && der && return off
+  info.kind === :alg && return g.nStates + off
+  info.kind === :discrete && return get(g.discUnknown, off, 0)
+  info.kind === :state && der && return off
   return 0
 end
 
@@ -1761,12 +1956,12 @@ end
 function _algReads!(g::Gen, x::IR, env::Dict{Int, Int}, d::Matrix{Int}, col::Int, ins::Set{Int}, sids::Set{Int})::Nothing
   if x isa Ref
     local info = g.vars[x.name]
-    if info.kind != :param
+    if info.kind !== :param
       local idx = Int[_evalIntEnv(g, s, env, d, col) for s in x.subs]
       local off = info.offset + _elementOffset(info, idx, x.name) + 1
       local u = _unknownOf(g, info, off, x.der)
       u > 0 && push!(ins, u)
-      info.kind == :state && !x.der && push!(sids, off)
+      info.kind === :state && !x.der && push!(sids, off)
     end
   elseif x isa Op
     for a::IR in x.args
@@ -1811,16 +2006,16 @@ function _elements(g::Gen)::InstanceTable
       local firstAccess::Int = length(uid) + 1
       for (pos, r) in enumerate(acc)
         local info = g.vars[r.name]
-        info.kind == :param && continue
+        info.kind === :param && continue
         empty!(idx)
         for s in r.subs
           push!(idx, _evalInt(g, s, c.domain, j))
         end
         local off = info.offset + _elementOffset(info, idx, r.name) + 1
-        if info.kind == :discrete
+        if info.kind === :discrete
           local du = get(g.discUnknown, off, 0)
           du > 0 && (push!(uid, du); push!(upos, pos))
-        elseif info.kind == :alg
+        elseif info.kind === :alg
           push!(uid, g.nStates + off); push!(upos, pos)
         elseif r.der
           push!(uid, off); push!(upos, pos)
@@ -2165,7 +2360,7 @@ searched.
 """
 function _dividesByUnknowns(x::IR, reads::F)::Bool where {F <: Function}
   x isa Op || return false
-  x.op == :/ && length(x.args) == 2 && any(reads, accesses!(Ref[], x.args[2])) && return true
+  x.op === :/ && length(x.args) == 2 && any(reads, accesses!(Ref[], x.args[2])) && return true
   return any(a::IR -> _dividesByUnknowns(a, reads), x.args)
 end
 
@@ -2220,9 +2415,14 @@ an operation it does not invert, is not solved for).
 function _divisorsWalk!(out::Vector{Union{Nothing, Vector{IR}}}, g::Gen, x::IR, divisors::Vector{IR}, solvable::Bool)::Nothing
   if x isa Ref
     push!(out, solvable ? divisors : nothing)
+  elseif x isa Op && x.op === :reduce
+    #= its terms' accesses (`accesses!`): through a sum as through `+`, `_solveFor` writes it out =#
+    for t::IR in _reductionTerms(x)
+      _divisorsWalk!(out, g, t, divisors, solvable && _reductionFold(x) === :+)
+    end
   elseif x isa Op
-    local binaryProduct::Bool = x.op == :* && length(x.args) == 2
-    local inverted::Bool = x.op in (:+, :neg) || (x.op == :- && length(x.args) == 2)
+    local binaryProduct::Bool = x.op === :* && length(x.args) == 2
+    local inverted::Bool = x.op in (:+, :neg) || (x.op === :- && length(x.args) == 2)
     for (j::Int, a::IR) in enumerate(x.args)
       if !solvable
         _divisorsWalk!(out, g, a, divisors, false)
@@ -2230,7 +2430,7 @@ function _divisorsWalk!(out::Vector{Union{Nothing, Vector{IR}}}, g::Gen, x::IR, 
         local other::IR = x.args[3 - j]
         _parametersOnly(g, other) ? _divisorsWalk!(out, g, a, IR[divisors; other], true) : _divisorsWalk!(out, g, a, divisors, false)
       else
-        _divisorsWalk!(out, g, a, divisors, inverted || (x.op == :/ && j == 1))
+        _divisorsWalk!(out, g, a, divisors, inverted || (x.op === :/ && j == 1))
       end
     end
   elseif x isa Rel
@@ -2298,7 +2498,7 @@ i[k].im + sTM.im[3, k] * i[k].re)` solved for `i[2].re`, had a Jacobian of 1e16 
 at 0.18 (the phase's imaginary current off by a factor of two, the run a Success).
 """
 function _roundoffElement(g::Gen, d::IR, value::Real)::Bool
-  (d isa Op && d.op == :neg && length(d.args) == 1) && return _roundoffElement(g, d.args[1], value)
+  (d isa Op && d.op === :neg && length(d.args) == 1) && return _roundoffElement(g, d.args[1], value)
   (d isa Ref && !isempty(d.subs)) || return false
   local whole::Any = _paramValue!(g, d.name)
   (whole isa AbstractArray{<:Real} && !isempty(whole)) || return false
@@ -2437,7 +2637,7 @@ function _piecewiseInUnknowns(x::IR, reads::F)::Bool where {F <: Function}
   x isa Op || return false
   if x.op in (:<, :<=, :>, :>=, :abs, :min, :max, :sign, :floor, :ceil, :trunc)
     any(a::IR -> _affineIn(a, reads)[2], x.args) && return true
-  elseif x.op == :if
+  elseif x.op === :if
     _affineIn(x.args[1], reads)[2] && return true
   end
   return any(a::IR -> _piecewiseInUnknowns(a, reads), x.args)
@@ -2586,8 +2786,8 @@ ThyristorBridge2mPulse_DC_Drive's thyristors (`if off[i]`), 6 iteration variable
 events at the start did not settle. An algorithm of the block runs once its inputs are known, all its outputs at
 once (`_tearOrder`; they are not iteration variables, and no equation is solved for one): MSL Spice3's DIODE, its
 inner node's voltage torn, `(cc, m_dCap) = diodeNoBypassCode(..., {pin, n.v})` computed from it. The instances
-left are the residuals. Batches by level (an instance after those it reads), then (class, access); an algorithm's
-(its negated index, 0).
+left are the residuals. The others in batches of one (class, access): by level (`_levelBatches`) or along the
+longest chains (`_tornBatches`), the one of fewer statements (`_batchStatements`).
 """
 function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vector{Int})::TornBlock
   local n::Int = length(block)
@@ -2652,20 +2852,11 @@ function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vec
   end
   #= as many as iteration variables: each equation solved determines one unknown, each other unknown an equation
      determines is torn =#
-  #= levels: an instance after the instances that solve what it reads =#
-  local level::Vector{Int} = zeros(Int, nU)   #= by unknown: 0 for an iteration variable =#
-  local byKey::Dict{Tuple{Int, Int, Int}, Vector{Int}} = Dict{Tuple{Int, Int, Int}, Vector{Int}}()
-  for (e, v, access) in order
-    local at::Int = 1 + maximum((level[x] for (x, _) in reads[e] if x != v); init = 0)
-    if v == 0
-      foreach(o::Int -> (level[o] = at), outs[e])
-    else
-      level[v] = at
-    end
-    push!(get!(() -> Int[], byKey, (at, el.class[block[e]], access)), e)
-  end
-  local batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}} =
-    Tuple{Tuple{Int, Int}, Vector{Int}}[((k[2], k[3]), byKey[k]) for k in sort!(collect(keys(byKey)))]
+  #= the batches by level and along the longest chains (`_tornBatches`): the one of fewer statements =#
+  local classes::Vector{Int} = Int[el.class[r] for r in block]
+  local batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}} = _levelBatches(classes, order, reads, outs, nU)
+  local byChains::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}} = _tornBatches(classes, order, reads, outs, nU)
+  _batchStatements(byChains) < _batchStatements(batches) && (batches = byChains)
   #= the residuals' sparsity: the iteration variables each reads, directly or through the instances solved before =#
   local dep::Vector{BitSet} = BitSet[BitSet() for _ in 1:nU]
   for (t, v) in enumerate(tears)
@@ -2691,6 +2882,121 @@ function _tearBlock(g::Gen, el::InstanceTable, block::Vector{Int}, matchRow::Vec
     end
   end
   return TornBlock(Int[unknownIds[v] for v in tears], residuals, batches, (I, J))
+end
+
+"""
+    _levelBatches(classes, order, reads, outs, nU) -> batches
+
+The batches of a torn block's solved instances (`_tearBlock`'s `order`; `classes`: each instance's class) by level (an
+instance after the instances that solve what it reads, an iteration variable at level 0), then (class, access); an
+algorithm's (its class, 0).
+"""
+function _levelBatches(classes::Vector{Int}, order::Vector{Tuple{Int, Int, Int}}, reads::Vector{Vector{Tuple{Int, Int}}},
+                       outs::Vector{Vector{Int}}, nU::Int)::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}}
+  local level::Vector{Int} = zeros(Int, nU)   #= by unknown: 0 for an iteration variable =#
+  local byKey::Dict{Tuple{Int, Int, Int}, Vector{Int}} = Dict{Tuple{Int, Int, Int}, Vector{Int}}()
+  for (e, v, access) in order
+    local at::Int = 1 + maximum((level[x] for (x, _) in reads[e] if x != v); init = 0)
+    if v == 0
+      foreach(o::Int -> (level[o] = at), outs[e])
+    else
+      level[v] = at
+    end
+    push!(get!(() -> Int[], byKey, (at, classes[e], access)), e)
+  end
+  return Tuple{Tuple{Int, Int}, Vector{Int}}[((k[2], k[3]), byKey[k]) for k in sort!(collect(keys(byKey)))]
+end
+
+"""
+The statements of a torn block's batches (`_tearBlock`): one for an instance alone, two for a loop over two or more
+(`_loopCode`'s loop, its indices computed from the column, about two instances' code).
+"""
+_batchStatements(batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}})::Int =
+  sum(b::Tuple{Tuple{Int, Int}, Vector{Int}} -> min(length(b[2]), 2), batches; init = 0)
+
+"""
+    _tornBatches(classes, order, reads, outs, nU) -> batches
+
+The batches of a torn block's solved instances (`_tearBlock`'s `order`; `classes`: each instance's class) along its
+longest chains: Kahn's algorithm (`ReadyQueues`, as `_schedule`'s: all ready instances of one (class, access) at a
+time, a key whose remaining instances are all ready first, consecutive equal keys merged), else the key whose ready
+instance has the longest chain of solves after it, so that the instances off the chains wait for the others of their
+class. An instance after those that solve what it reads; an iteration variable is known from the start; an
+algorithm's key is (its class, 0). Each batch's instances in the block's order. MSL EngineV6's large block of 1055
+instances: its six cylinders reached one after another along the crankshaft's cut torques (12 levels each), by level
+695 batches, along the chains 492 (BLOCK_13! 37429 nodes to 24377).
+"""
+function _tornBatches(classes::Vector{Int}, order::Vector{Tuple{Int, Int, Int}}, reads::Vector{Vector{Tuple{Int, Int}}},
+                      outs::Vector{Vector{Int}}, nU::Int)::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}}
+  local nN::Int = length(order)
+  local producer::Vector{Int} = zeros(Int, nU)   #= by unknown: its node in `order`, 0 for an iteration variable =#
+  for (k, (e, v, _)) in enumerate(order)
+    if v == 0
+      foreach(o::Int -> (producer[o] = k), outs[e])
+    else
+      producer[v] = k
+    end
+  end
+  local indeg::Vector{Int} = zeros(Int, nN)
+  local dependents::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:nN]
+  local seen::BitSet = BitSet()
+  for (k, (e, v, _)) in enumerate(order)
+    empty!(seen)
+    for (x, _) in reads[e]
+      x == v && continue
+      local q::Int = producer[x]
+      (q == 0 || q == k || q in seen) && continue
+      push!(seen, q)
+      push!(dependents[q], k)
+      indeg[k] += 1
+    end
+  end
+  #= each node's height: the longest chain of solves from it to the block's end (`order` is causal) =#
+  local height::Vector{Int} = ones(Int, nN)
+  for k in nN:-1:1, d in dependents[k]
+    height[k] = max(height[k], height[d] + 1)
+  end
+  local key::Function = (k::Int) -> (classes[order[k][1]], order[k][3])
+  local ready::ReadyQueues = ReadyQueues()
+  for k in 1:nN
+    ready.remaining[key(k)] = get(ready.remaining, key(k), 0) + 1
+  end
+  local entry::Function = function (q::Tuple{Int, Int})
+    local nodes::Vector{Int} = ready.queues[q]
+    return (length(nodes) != ready.remaining[q], -maximum((height[k] for k in nodes); init = 0), q)
+  end
+  local readyNode!::Function = function (k::Int)
+    push!(get!(() -> Int[], ready.queues, key(k)), k)
+    push!(ready.heap, entry(key(k)))
+    return nothing
+  end
+  for k in 1:nN
+    indeg[k] == 0 && readyNode!(k)
+  end
+  local batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}} = Tuple{Tuple{Int, Int}, Vector{Int}}[]
+  local done::Int = 0
+  while true
+    while !isempty(ready.heap)
+      local top::Tuple{Bool, Int, Tuple{Int, Int}} = first(ready.heap)
+      (!isempty(ready.queues[top[3]]) && top == entry(top[3])) && break
+      pop!(ready.heap)
+    end
+    isempty(ready.heap) && break
+    local (best::Tuple{Int, Int}, taken::Vector{Int}) = _takeBest!(ready)
+    done += length(taken)
+    local es::Vector{Int} = sort!(Int[order[k][1] for k in taken])
+    if !isempty(batches) && batches[end][1] == best
+      append!(batches[end][2], es)
+    else
+      push!(batches, (best, es))
+    end
+    for k in taken, d in dependents[k]
+      indeg[d] -= 1
+      indeg[d] == 0 && readyNode!(d)
+    end
+  end
+  done == nN || error("a torn block's solved instances in a cycle")
+  return batches
 end
 
 "The family of each block of `loops` (by its template)."
@@ -3000,6 +3306,11 @@ the laminar region, and omc and Dymola take the annotated one). An access read t
 function _solveFor(lhs::IR, rhs::IR, pos::Int, text::String, inverses::Dict{String, Vector{SC.FunctionInverse}})
   local acc::Vector{Ref} = accesses!(accesses!(Ref[], lhs), rhs)
   local key::String = irKey(acc[pos])
+  #= an access in a reduction kept as one: solved through it written out (its accesses in the same order) =#
+  if _holdsReduction(lhs) || _holdsReduction(rhs)
+    local (l::IR, r::IR) = (_writtenOutReading(lhs, key), _writtenOutReading(rhs, key))
+    (l === lhs && r === rhs) || return _solveFor(l, r, pos, text, inverses)
+  end
   local reads::Int = count(r::Ref -> irKey(r) == key, acc)
   #= read more than once: affine, or (below) twice under one homotopy() =#
   local twice::Bool = false
@@ -3019,7 +3330,7 @@ function _solveFor(lhs::IR, rhs::IR, pos::Int, text::String, inverses::Dict{Stri
       return (s, o)
     end
     s isa Op || ns("cannot solve for an unknown in: $(text)")
-    if twice && s.op == :homotopy
+    if twice && s.op === :homotopy
       local positions::Vector{Int} = Int[]
       for a::IR in s.args
         local inArgument::Vector{Int} = findall(r::Ref -> irKey(r) == key, accesses!(Ref[], a))
@@ -3041,21 +3352,21 @@ function _solveFor(lhs::IR, rhs::IR, pos::Int, text::String, inverses::Dict{Stri
     local a::IR = s.args[j]
     #= without a comprehension: its filter would box the reassigned s and j =#
     local others::Vector{IR} = deleteat!(copy(s.args), j)
-    if s.op == :+
+    if s.op === :+
       o = Op(:-, IR[o, length(others) == 1 ? others[1] : Op(:+, others)])
-    elseif s.op == :- && j == 1
+    elseif s.op === :- && j == 1
       o = Op(:+, IR[o, s.args[2]])
-    elseif s.op == :- && j == 2
+    elseif s.op === :- && j == 2
       o = Op(:-, IR[s.args[1], o])
-    elseif s.op == :neg
+    elseif s.op === :neg
       o = Op(:neg, IR[o])
-    elseif s.op == :* && length(s.args) == 2
+    elseif s.op === :* && length(s.args) == 2
       o = Op(:/, IR[o, others[1]])
-    elseif s.op == :/ && j == 1
+    elseif s.op === :/ && j == 1
       o = Op(:*, IR[o, s.args[2]])
-    elseif s.op == :/ && j == 2
+    elseif s.op === :/ && j == 2
       o = Op(:/, IR[s.args[1], o])
-    elseif s.op == :fcall
+    elseif s.op === :fcall
       local inverse::Union{Nothing, IR} = _inverseCall(s, j - 1, o, inverses)
       inverse === nothing && ns("cannot solve for an unknown under $(s.op) in: $(text)")
       o = inverse
@@ -3125,22 +3436,22 @@ function _affine(x::IR, key::String)::Union{Nothing, Tuple{IR, IR}}
       ab === nothing && return nothing
       push!(parts, ab)
     end
-    x.op == :neg && return (_neg(parts[1][1]), _neg(parts[1][2]))
-    x.op == :- && length(parts) == 2 && return (_sub(parts[1][1], parts[2][1]), _sub(parts[1][2], parts[2][2]))
-    x.op == :- && return nothing
+    x.op === :neg && return (_neg(parts[1][1]), _neg(parts[1][2]))
+    x.op === :- && length(parts) == 2 && return (_sub(parts[1][1], parts[2][1]), _sub(parts[1][2], parts[2][2]))
+    x.op === :- && return nothing
     return (foldl(_add, first.(parts)), foldl(_add, last.(parts)))
-  elseif x.op == :*
+  elseif x.op === :*
     local reading::Vector{Int} = findall(a::IR -> any(r::Ref -> irKey(r) == key, accesses!(Ref[], a)), x.args)
     length(reading) == 1 || return nothing
     local abFactor::Union{Nothing, Tuple{IR, IR}} = _affine(x.args[reading[1]], key)
     abFactor === nothing && return nothing
     local factor::IR = foldl(_mul, IR[a for (i, a) in enumerate(x.args) if i != reading[1]])
     return (_mul(factor, abFactor[1]), _mul(factor, abFactor[2]))
-  elseif x.op == :/ && length(x.args) == 2 && !any(r::Ref -> irKey(r) == key, accesses!(Ref[], x.args[2]))
+  elseif x.op === :/ && length(x.args) == 2 && !any(r::Ref -> irKey(r) == key, accesses!(Ref[], x.args[2]))
     local abNumerator::Union{Nothing, Tuple{IR, IR}} = _affine(x.args[1], key)
     abNumerator === nothing && return nothing
     return (Op(:/, IR[abNumerator[1], x.args[2]]), Op(:/, IR[abNumerator[2], x.args[2]]))
-  elseif x.op == :if && length(x.args) == 3 && !any(r::Ref -> irKey(r) == key, accesses!(Ref[], x.args[1]))
+  elseif x.op === :if && length(x.args) == 3 && !any(r::Ref -> irKey(r) == key, accesses!(Ref[], x.args[1]))
     #= an if-expression on a condition that does not read it (an if-equation's residual, `_ifResidual`): affine in
        each branch; not where it is missing from one branch only (its coefficient zero there: no explicit solution) =#
     local abThen::Union{Nothing, Tuple{IR, IR}} = _affine(x.args[2], key)
@@ -3169,9 +3480,9 @@ function _unknownVariables(g::Gen, ids::AbstractArray{Int})::Set{Tuple{String, B
   local algs::Vector{Int} = sort!(Int[u - nS for u in ids if u > nS])
   for (name::String, info::VarInfo) in g.vars
     local n::Int = prod(info.dims; init = 1)
-    if info.kind == :state
+    if info.kind === :state
       _holdsPosition(states, info.offset, n) && push!(found, (name, true))
-    elseif info.kind == :alg
+    elseif info.kind === :alg
       _holdsPosition(algs, info.offset, n) && push!(found, (name, false))
     end
   end
@@ -3202,15 +3513,15 @@ function _affineIn(x::IR, reads::F)::Tuple{Bool, Bool} where {F <: Function}
   local parts::Vector{Tuple{Bool, Bool}} = Tuple{Bool, Bool}[_affineIn(a, reads) for a in x.args]
   any(last, parts) || return (true, false)
   local n::Int = length(parts)
-  if x.op in (:+, :-, :neg, :noEvent, :homotopy)
+  if x.op in (:+, :-, :neg, :noEvent, :homotopy) || (x.op === :reduce && _reductionFold(x) === :+)
     return (all(first, parts), true)
-  elseif x.op == :*
+  elseif x.op === :*
     return (all(first, parts) && count(last, parts) == 1, true)
-  elseif x.op == :/
+  elseif x.op === :/
     return (n == 2 && parts[1][1] && !parts[2][2], true)
-  elseif x.op == :if
+  elseif x.op === :if
     return (n == 3 && !parts[1][2] && parts[2][1] && parts[3][1], true)
-  elseif x.op == :probed
+  elseif x.op === :probed
     #= a relation's value with its abs() argument's probe, evaluated for its crossing only =#
     return (parts[1][1], true)
   end

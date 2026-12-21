@@ -1708,6 +1708,71 @@ isArray(ty::ModelicaType)::Bool = ty isa T_ARRAY
    name only to tell it from another (inlining a call, folding, differentiating) gives the same result for each
    member up to the renaming, so it is made once per shape. =#
 
+"""
+    ShapeNames(list)
+
+The references of a shape in the order first met (`list`, as `shapeHash` gives them), past `SHAPE_NAMES_WALKED` of
+them with a table of their positions (`at`): `shapeIndex!` and `shapePosition` find a name of many in the table, not
+by a walk of the list. A sum of 4000 elements in the index reduction's element view (`t = sum({x[1], ..., x[4000]})`)
+took `shapeHash` and `sameShape` O(n^2), 2.2 ms each; a few names are walked, as before (no table made).
+"""
+mutable struct ShapeNames
+  const list::Vector{Symbol}
+  at::Union{Nothing, Dict{Symbol, Int}}
+end
+
+ShapeNames() = ShapeNames(Symbol[], nothing)
+
+"`list` (names each once) with its table where it has more than `SHAPE_NAMES_WALKED`."
+function ShapeNames(list::Vector{Symbol})
+  local names::ShapeNames = ShapeNames(list, nothing)
+  length(list) > SHAPE_NAMES_WALKED && indexNames!(names)
+  return names
+end
+
+"The names a walk of the list finds: up to this many; past them, a table (`ShapeNames`)."
+const SHAPE_NAMES_WALKED = 32
+
+"The table of `names`' list."
+function indexNames!(names::ShapeNames)::Dict{Symbol, Int}
+  local at::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  sizehint!(at, 2 * length(names.list))
+  for (k::Int, n::Symbol) in enumerate(names.list)
+    at[n] = k
+  end
+  names.at = at
+  return at
+end
+
+"""
+The names of a shape's references (`shapeHash`, `sameShape`): the list, or the list with its table (`ShapeNames`).
+"""
+const ShapeNameList = Union{Vector{Symbol}, ShapeNames}
+
+"`names` as `shapeHash` and `sameShape` read them: with a table (`ShapeNames`) where they are many."
+indexedNames(names::Vector{Symbol})::ShapeNameList = length(names) > SHAPE_NAMES_WALKED ? ShapeNames(names) : names
+
+function shapeIndex!(names::ShapeNames, name::Symbol)::Int
+  local at::Union{Nothing, Dict{Symbol, Int}} = names.at
+  if at === nothing
+    local k::Int = shapePosition(names.list, name)
+    k == 0 || return k
+    push!(names.list, name)
+    length(names.list) > SHAPE_NAMES_WALKED && indexNames!(names)
+    return length(names.list)
+  end
+  local found::Int = get(at, name, 0)
+  found == 0 || return found
+  push!(names.list, name)
+  at[name] = length(names.list)
+  return length(names.list)
+end
+
+function shapePosition(names::ShapeNames, name::Symbol)::Int
+  local at::Union{Nothing, Dict{Symbol, Int}} = names.at
+  return at === nothing ? shapePosition(names.list, name) : get(at, name, 0)
+end
+
 "The position of `name` among `names` (the references of a shape in the order first met), added where new."
 function shapeIndex!(names::Vector{Symbol}, name::Symbol)::Int
   for k::Int in eachindex(names)
@@ -1732,14 +1797,14 @@ The hash of `a` up to the names of its references (`CREF`): a reference by its p
 (`names`, which it adds to: after the call the references of `a` in the order first met) and its type; any other
 node as `hash`, its fields in turn. Equal for two values of the same shape (`sameShape`).
 """
-@generated function shapeHash(a::T, h::UInt, names::Vector{Symbol})::UInt where {T <: Node}
+@generated function shapeHash(a::T, h::UInt, names::ShapeNameList)::UInt where {T <: Node}
   local ex::Expr = :(hash($(QuoteNode(nameof(T))), h))
   for f in fieldnames(T)
     ex = :(shapeFieldHash(getfield(a, $(QuoteNode(f))), $ex, names))
   end
   return ex
 end
-function shapeHash(a::CREF, h::UInt, names::Vector{Symbol})::UInt
+function shapeHash(a::CREF, h::UInt, names::ShapeNameList)::UInt
   local out::UInt = hash(a.ty, hash(shapeIndex!(names, a.cref.name), hash(:CREF, h)))
   #= a subscript that is no literal is not in the name alone: its references are the value's too =#
   for p::CrefPart in a.cref.parts, s::Subscript in p.subscripts
@@ -1751,19 +1816,19 @@ end
 "Whether the subscript is a literal index: part of its reference's name (`x[2]`), with no reference of its own."
 literalSubscript(s::Subscript)::Bool = s isa INDEX && s.exp isa Union{INTEGER, BOOLEAN, ENUM_LITERAL}
 #= a reference that is no expression of its own (a reinit's state), and a type: as they are =#
-shapeHash(a::ComponentRef, h::UInt, ::Vector{Symbol})::UInt = hash(a, h)
-shapeHash(a::ModelicaType, h::UInt, ::Vector{Symbol})::UInt = hash(a, h)
+shapeHash(a::ComponentRef, h::UInt, ::ShapeNameList)::UInt = hash(a, h)
+shapeHash(a::ModelicaType, h::UInt, ::ShapeNameList)::UInt = hash(a, h)
 
 "A field's value hashed for `shapeHash`: a node and a vector of nodes by their shapes, another value as `fieldHash`."
-shapeFieldHash(x::Node, h::UInt, names::Vector{Symbol})::UInt = shapeHash(x, h, names)
-function shapeFieldHash(xs::Vector{<:Node}, h::UInt, names::Vector{Symbol})::UInt
+shapeFieldHash(x::Node, h::UInt, names::ShapeNameList)::UInt = shapeHash(x, h, names)
+function shapeFieldHash(xs::Vector{<:Node}, h::UInt, names::ShapeNameList)::UInt
   local out::UInt = hash(length(xs), h)
   for x in xs
     out = shapeHash(x, out, names)
   end
   return out
 end
-shapeFieldHash(x::Any, h::UInt, ::Vector{Symbol})::UInt = fieldHash(x, h)
+shapeFieldHash(x::Any, h::UInt, ::ShapeNameList)::UInt = fieldHash(x, h)
 
 """
     mapReference(map, x) -> Expression
@@ -1779,27 +1844,27 @@ function mapReference end
 of a value made of `a` by mapping its references alone (a for-equation's regular body at an iteration, its references
 the elements the iteration reads), the value not built.
 """
-@generated function mappedShapeHash(a::T, h::UInt, names::Vector{Symbol}, map::M)::UInt where {T <: Node, M}
+@generated function mappedShapeHash(a::T, h::UInt, names::ShapeNameList, map::M)::UInt where {T <: Node, M}
   local ex::Expr = :(hash($(QuoteNode(nameof(T))), h))
   for f in fieldnames(T)
     ex = :(mappedFieldHash(getfield(a, $(QuoteNode(f))), $ex, names, map))
   end
   return ex
 end
-mappedShapeHash(a::CREF, h::UInt, names::Vector{Symbol}, map::M) where {M} = shapeHash(mapReference(map, a), h, names)
-mappedShapeHash(a::ComponentRef, h::UInt, ::Vector{Symbol}, ::M) where {M} = hash(a, h)
-mappedShapeHash(a::ModelicaType, h::UInt, ::Vector{Symbol}, ::M) where {M} = hash(a, h)
+mappedShapeHash(a::CREF, h::UInt, names::ShapeNameList, map::M) where {M} = shapeHash(mapReference(map, a), h, names)
+mappedShapeHash(a::ComponentRef, h::UInt, ::ShapeNameList, ::M) where {M} = hash(a, h)
+mappedShapeHash(a::ModelicaType, h::UInt, ::ShapeNameList, ::M) where {M} = hash(a, h)
 
 "A field's value hashed for `mappedShapeHash`: as `shapeFieldHash`, its references mapped."
-mappedFieldHash(x::Node, h::UInt, names::Vector{Symbol}, map::M) where {M} = mappedShapeHash(x, h, names, map)
-function mappedFieldHash(xs::Vector{<:Node}, h::UInt, names::Vector{Symbol}, map::M)::UInt where {M}
+mappedFieldHash(x::Node, h::UInt, names::ShapeNameList, map::M) where {M} = mappedShapeHash(x, h, names, map)
+function mappedFieldHash(xs::Vector{<:Node}, h::UInt, names::ShapeNameList, map::M)::UInt where {M}
   local out::UInt = hash(length(xs), h)
   for x in xs
     out = mappedShapeHash(x, out, names, map)
   end
   return out
 end
-mappedFieldHash(x::Any, h::UInt, ::Vector{Symbol}, ::M) where {M} = fieldHash(x, h)
+mappedFieldHash(x::Any, h::UInt, ::ShapeNameList, ::M) where {M} = fieldHash(x, h)
 
 """
     mappedSameShape(a, b, namesA, namesB, map) -> Bool
@@ -1807,32 +1872,32 @@ mappedFieldHash(x::Any, h::UInt, ::Vector{Symbol}, ::M) where {M} = fieldHash(x,
 `sameShape` of `a` and the value made of `b` by mapping its references (`mappedShapeHash`; `namesB` its names), that
 value not built.
 """
-@generated function mappedSameShape(a::T, b::T, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M)::Bool where {T <: Node, M}
+@generated function mappedSameShape(a::T, b::T, namesA::ShapeNameList, namesB::ShapeNameList, map::M)::Bool where {T <: Node, M}
   local ex::Union{Bool, Expr} = true
   for f in reverse(fieldnames(T))
     ex = :(mappedSameField(getfield(a, $(QuoteNode(f))), getfield(b, $(QuoteNode(f))), namesA, namesB, map) && $ex)
   end
   return ex
 end
-mappedSameShape(::Node, ::Node, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {M} = false
-mappedSameShape(a::Node, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M) where {M} =
+mappedSameShape(::Node, ::Node, ::ShapeNameList, ::ShapeNameList, ::M) where {M} = false
+mappedSameShape(a::Node, b::CREF, namesA::ShapeNameList, namesB::ShapeNameList, map::M) where {M} =
   sameShape(a, mapReference(map, b), namesA, namesB)
-mappedSameShape(a::CREF, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M) where {M} =
+mappedSameShape(a::CREF, b::CREF, namesA::ShapeNameList, namesB::ShapeNameList, map::M) where {M} =
   sameShape(a, mapReference(map, b), namesA, namesB)
-mappedSameShape(a::ComponentRef, b::ComponentRef, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {M} = isequal(a, b)
-mappedSameShape(a::T, b::T, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {T <: ModelicaType, M} = isequal(a, b)
+mappedSameShape(a::ComponentRef, b::ComponentRef, ::ShapeNameList, ::ShapeNameList, ::M) where {M} = isequal(a, b)
+mappedSameShape(a::T, b::T, ::ShapeNameList, ::ShapeNameList, ::M) where {T <: ModelicaType, M} = isequal(a, b)
 
 "Two fields' values compared for `mappedSameShape`: as `sameShapeField`, the second's references mapped."
-mappedSameField(a::Node, b::Node, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M) where {M} =
+mappedSameField(a::Node, b::Node, namesA::ShapeNameList, namesB::ShapeNameList, map::M) where {M} =
   mappedSameShape(a, b, namesA, namesB, map)
-function mappedSameField(a::Vector{<:Node}, b::Vector{<:Node}, namesA::Vector{Symbol}, namesB::Vector{Symbol}, map::M)::Bool where {M}
+function mappedSameField(a::Vector{<:Node}, b::Vector{<:Node}, namesA::ShapeNameList, namesB::ShapeNameList, map::M)::Bool where {M}
   length(a) == length(b) || return false
   for k::Int in eachindex(a)
     mappedSameShape(a[k], b[k], namesA, namesB, map) || return false
   end
   return true
 end
-mappedSameField(a::Any, b::Any, ::Vector{Symbol}, ::Vector{Symbol}, ::M) where {M} = isequal(a, b)
+mappedSameField(a::Any, b::Any, ::ShapeNameList, ::ShapeNameList, ::M) where {M} = isequal(a, b)
 
 """
     sameShape(a, b, namesA, namesB) -> Bool
@@ -1842,15 +1907,15 @@ Whether `a` and `b` are the same up to the names of their references: field by f
 whole values `a` and `b` are parts of), of the same type and form (`sameReferenceForm`). Then `b` is `a` with the
 k-th name of `namesA` replaced by the k-th of `namesB`, one to one.
 """
-@generated function sameShape(a::T, b::T, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool where {T <: Node}
+@generated function sameShape(a::T, b::T, namesA::ShapeNameList, namesB::ShapeNameList)::Bool where {T <: Node}
   local ex::Union{Bool, Expr} = true
   for f in reverse(fieldnames(T))
     ex = :(sameShapeField(getfield(a, $(QuoteNode(f))), getfield(b, $(QuoteNode(f))), namesA, namesB) && $ex)
   end
   return ex
 end
-sameShape(::Node, ::Node, ::Vector{Symbol}, ::Vector{Symbol})::Bool = false
-sameShape(a::CREF, b::CREF, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool =
+sameShape(::Node, ::Node, ::ShapeNameList, ::ShapeNameList)::Bool = false
+sameShape(a::CREF, b::CREF, namesA::ShapeNameList, namesB::ShapeNameList)::Bool =
   shapePosition(namesA, a.cref.name) == shapePosition(namesB, b.cref.name) && isequal(a.ty, b.ty) &&
   sameReferenceForm(a.cref, b.cref) && sameOpenSubscripts(a.cref, b.cref, namesA, namesB)
 
@@ -1869,7 +1934,7 @@ end
 const NO_SUBSCRIPTS = Subscript[]
 
 "Whether the subscripts of `a` and `b` that are no literals are the same up to the names of their references."
-function sameOpenSubscripts(a::ComponentRef, b::ComponentRef, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool
+function sameOpenSubscripts(a::ComponentRef, b::ComponentRef, namesA::ShapeNameList, namesB::ShapeNameList)::Bool
   local (sa::Vector{Subscript}, sb::Vector{Subscript}) = (openSubscripts(a), openSubscripts(b))
   length(sa) == length(sb) || return false
   for k::Int in eachindex(sa)
@@ -1877,8 +1942,8 @@ function sameOpenSubscripts(a::ComponentRef, b::ComponentRef, namesA::Vector{Sym
   end
   return true
 end
-sameShape(a::ComponentRef, b::ComponentRef, ::Vector{Symbol}, ::Vector{Symbol})::Bool = isequal(a, b)
-sameShape(a::T, b::T, ::Vector{Symbol}, ::Vector{Symbol}) where {T <: ModelicaType} = isequal(a, b)
+sameShape(a::ComponentRef, b::ComponentRef, ::ShapeNameList, ::ShapeNameList)::Bool = isequal(a, b)
+sameShape(a::T, b::T, ::ShapeNameList, ::ShapeNameList) where {T <: ModelicaType} = isequal(a, b)
 
 """
 Whether a field or subscripts appended to `a` and to `b` give names made the same way (the appended text after the
@@ -1890,15 +1955,15 @@ function sameReferenceForm(a::ComponentRef, b::ComponentRef)::Bool
 end
 
 "Two fields' values compared for `sameShape`: nodes and vectors of nodes by their shapes, other values as `isequal`."
-sameShapeField(a::Node, b::Node, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool = sameShape(a, b, namesA, namesB)
-function sameShapeField(a::Vector{<:Node}, b::Vector{<:Node}, namesA::Vector{Symbol}, namesB::Vector{Symbol})::Bool
+sameShapeField(a::Node, b::Node, namesA::ShapeNameList, namesB::ShapeNameList)::Bool = sameShape(a, b, namesA, namesB)
+function sameShapeField(a::Vector{<:Node}, b::Vector{<:Node}, namesA::ShapeNameList, namesB::ShapeNameList)::Bool
   length(a) == length(b) || return false
   for k::Int in eachindex(a)
     sameShape(a[k], b[k], namesA, namesB) || return false
   end
   return true
 end
-sameShapeField(a::Any, b::Any, ::Vector{Symbol}, ::Vector{Symbol})::Bool = isequal(a, b)
+sameShapeField(a::Any, b::Any, ::ShapeNameList, ::ShapeNameList)::Bool = isequal(a, b)
 
 #= Traversal =#
 

@@ -433,8 +433,12 @@ function expToJuliaExpMTK(e::SC.BINARY, simCode::SC.SIM_CODE)::Expr
   return :($op($(expToJuliaExpMTK(e.exp1, simCode)), $(expToJuliaExpMTK(e.exp2, simCode))))
 end
 
-expToJuliaExpMTK(e::SC.UNARY, simCode::SC.SIM_CODE)::Expr =
-  :($(opKindToJuliaOperator(e.op))($(expToJuliaExpMTK(e.exp, simCode))))
+"`-a`; `-(-a)` written `a` (Symbolics folds it as well, but only after the module's text is built and parsed)."
+function expToJuliaExpMTK(e::SC.UNARY, simCode::SC.SIM_CODE)::Expr
+  (e.op === SC.OP_UMINUS && e.exp isa SC.UNARY && e.exp.op === SC.OP_UMINUS) &&
+    return expToJuliaExpMTK(e.exp.exp, simCode)
+  return :($(opKindToJuliaOperator(e.op))($(expToJuliaExpMTK(e.exp, simCode))))
+end
 
 "`not a`: `1 - a`."
 expToJuliaExpMTK(e::SC.LUNARY, simCode::SC.SIM_CODE)::Expr = :(1 - $(expToJuliaExpMTK(e.exp, simCode)))
@@ -1776,8 +1780,8 @@ qualified references are code, not variables.
 function _exprSymbolsExplicit(@nospecialize(e), explicit::Union{Set{Symbol}, T0ExplicitOverlay})::Bool
   e isa Symbol && return e in explicit
   e isa Expr || return true
-  e.head == :. && return true
-  for a in (e.head == :call ? e.args[2:end] : e.args)
+  e.head === :. && return true
+  for a in (e.head === :call ? e.args[2:end] : e.args)
     a isa LineNumberNode && continue
     _exprSymbolsExplicit(a, explicit) || return false
   end
@@ -1793,10 +1797,10 @@ positions: a reference's subscripts, the output index of `tupleElementCall` and
 """
 _intifyFloatIndices(@nospecialize(x)) = x
 function _intifyFloatIndices(x::Expr)
-  if x.head == :ref && length(x.args) >= 2
+  if x.head === :ref && length(x.args) >= 2
     return Expr(x.head, _intifyFloatIndices(x.args[1]), (_intIndex(i) for i in x.args[2:end])...)
   end
-  if x.head == :call && length(x.args) >= 3 && _takesOutputIndex(x.args[1])
+  if x.head === :call && length(x.args) >= 3 && _takesOutputIndex(x.args[1])
     return Expr(:call, x.args[1], x.args[2], _intIndex(x.args[3]), (_intifyFloatIndices(a) for a in x.args[4:end])...)
   end
   return Expr(x.head, (_intifyFloatIndices(a) for a in x.args)...)
@@ -1834,7 +1838,7 @@ function evalCausalRHSAtT0(@nospecialize(rhsExpr), valMap::Union{Dict{Symbol, Fl
 end
 
 _t0ContainsDer(@nospecialize(_x)) = false
-_t0ContainsDer(x::Expr) = (x.head == :call && !isempty(x.args) && x.args[1] in (:der, :D)) || any(_t0ContainsDer, x.args)
+_t0ContainsDer(x::Expr) = (x.head === :call && !isempty(x.args) && x.args[1] in (:der, :D)) || any(_t0ContainsDer, x.args)
 
 """
 The explicit residuals `0 = x - rhs` evaluated forward at t0, extending the value map
@@ -1936,7 +1940,7 @@ end
 
 "The left side of a zero-crossing equation `lhs ~ 0`; another expression itself."
 function _extractZeroCrossingLHS(expr::Expr)
-  (expr.head == :call && length(expr.args) == 3 && expr.args[1] == :~) && return expr.args[2]
+  (expr.head === :call && length(expr.args) == 3 && expr.args[1] === :~) && return expr.args[2]
   return expr
 end
 
@@ -2635,7 +2639,7 @@ boundary; ordinary powers keep their native domain semantics.
 function _guardNonIntegerPowerBasesForEagerBranch(@nospecialize(e))
   e isa Expr || return e
   local args = Any[_guardNonIntegerPowerBasesForEagerBranch(a) for a in e.args]
-  if e.head === :call && length(args) == 3 && args[1] == :^ && _isNonIntegerJuliaConstant(args[3])
+  if e.head === :call && length(args) == 3 && args[1] === :^ && _isNonIntegerJuliaConstant(args[3])
     return :(max($(args[2]), 0.0) ^ $(args[3]))
   end
   return Expr(e.head, args...)

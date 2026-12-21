@@ -908,6 +908,40 @@ end
     @test occursin("local s1 = 4 + _k", string(kept)) && occursin("a[4 + _k]", string(kept))
   end
 
+  @testset "Emission: columns that run in any order sorted into a range" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local assign::Expr = :(du[s1] = a[s1])
+    #= a loop class's columns, then its boundary instances: a table in this order, a range sorted =#
+    @test occursin("_c", string(AG._loopCode(1, [2 3 4 1], [1, 2, 3, 4], assign)))
+    @test Base.remove_linenums!(AG._loopCode(1, [2 3 4 1], [1, 2, 3, 4], assign, true)) ==
+      Base.remove_linenums!(:(for _k in 0:3; du[1 + _k] = a[1 + _k]; $(AG._noUnroll()); end))
+    #= the column (`_col`) is not read: the slots read decide =#
+    @test !occursin("_c", string(AG._loopCode(1, [6 7 5], [3, 1, 2], assign)))
+    #= sorted and still not a range: the table in the order given =#
+    @test occursin("[1 4 2; 1 2 3]", string(AG._loopCode(1, [1 4 2], [1, 2, 3], assign, true)))
+    #= a rod's boundary instances and its interior copied into du as one range; the same values as scalarized =#
+    local rod = Modelica"""
+      model SortedRod
+        parameter Integer N = 6;
+        Real T[N](each start = 300.0, each fixed = true);
+      equation
+        der(T[1]) = 0.5 * (400.0 - 2 * T[1] + T[2]);
+        for i in 2:N-1 loop
+          der(T[i]) = 0.5 * (T[i-1] - 2 * T[i] + T[i+1]);
+        end for;
+        der(T[N]) = 0.5 * (T[N-1] - 2 * T[N] + 300.0);
+      end SortedRod;
+    """
+    local name::String = _translateProgram(rod, "SortedRod"; scalarized = false)
+    @test _arrayPathTaken(name)
+    local code::String = string(OMBackend.COMPILED_MODELS_ARRAY_PRESERVE_DE[name][1])
+    @test occursin("du[1 + _k] = a[1 + _k]", code) && !occursin(r"du\[s1\] = a\[s1\]", code)
+    local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    local ref = OMBackend.simulate(_translateProgram(rod, "SortedRod"; scalarized = true); tspan = (0.0, 1.0))
+    local names::Vector{String} = ["T[$k]" for k in 1:6]
+    @test maximum(abs.(_values(sol, names) .- _values(ref, names))) < 1e-6
+  end
+
   @testset "Emission: subscripts folded, column loops rolled, statements of a shape grouped" begin
     local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
     local one(x::Expr)::Expr = Expr(:let, Expr(:block), x)
@@ -958,6 +992,45 @@ end
     local paired::Vector{Any} = AG._rollRuns(pairs; tables = false)
     @test length(paired) == 1 && length(paired[1].args[2].args) == 2
     @test valuesOf(paired) == valuesOf(pairs)
+    #= a run of statements that are runs' loops already (a when-condition's elements rolled by _rollWhenBody, the
+       conditions of when-equations of one shape: MSL MultiBody Elementary.HeatLosses' state sets): the outer loop
+       counts with `_run2`, its literals read at its own counter, from a table or affine =#
+    local runOf(k::Int, b::Int)::Expr = one(Base.remove_linenums!(:(for _run = 0:3
+      a[$k + _run] = abs(a[$b + _run] + a[$b + _run]) * 2.0 +
+        (abs(a[$b] + a[$b]) + abs(a[$(b + 1)] + a[$(b + 1)]) + abs(a[$(b + 2)] + a[$(b + 2)]) + abs(a[$(b + 3)] + a[$(b + 3)]))
+    end)))
+    #= bounds checked: the counter's mistake reads past a table's end =#
+    local checkedValuesOf(stmts::Vector{Any})::Vector{Float64} =
+      Base.invokelatest(eval(:(a -> (begin; $(stmts...); end; a))), collect(1.0:40.0))
+    local tabled::Vector{Any} = Any[runOf(k, b) for (k, b) in ((1, 28), (5, 20), (9, 24))]
+    local nested::Vector{Any} = AG._rollRuns(tabled; regroup = false)
+    @test length(nested) == 1 && nested[1].args[1] == :(_run2 = 0:2)
+    @test checkedValuesOf(nested) == checkedValuesOf(tabled)
+    local stepped::Vector{Any} = Any[runOf(k, b) for (k, b) in ((1, 20), (5, 24), (9, 28))]
+    local affine::Vector{Any} = AG._rollRuns(stepped; tables = false, regroup = false)
+    @test length(affine) == 1 && affine[1].args[1] == :(_run2 = 0:2)
+    @test checkedValuesOf(affine) == checkedValuesOf(stepped)
+    @test AG._runLevel(nested[1]) == 2 && AG._runLevel(:(a[_run3 + 1])) == 3 && AG._runLevel(:(_running + 1)) == 0
+  end
+
+  #= forms the MSL 4.1.0 code had thousands of (`-(-x)`, `x ^ 2.0`, `(x + e) + -e`): written as their cheaper equal =#
+  @testset "Emission: double negations, squares and cancelling terms" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    @test AG._negated(:(-(a[1]))) == :(a[1]) && AG._negated(2.0) === -2.0 && AG._negated(:(a[1] + a[2])) == :(-(a[1] + a[2]))
+    local square::Expr = AG._power(:(a[3]), 2.0)
+    @test square == :(float(a[3]) ^ 2) && AG._power(:(a[3]), 0.5) == :(a[3] ^ 0.5)
+    local a::Vector{Float64} = [0.1, -3.7, 1.3e-8]
+    @test Core.eval(Main, :(let a = $a; $square end)) === a[3] * a[3] && Core.eval(Main, :(let a = [0, 0, 3]; $square end)) === 9.0
+    local e::Expr = :(-(a[2]) * -0.1)
+    @test AG._cancelled(:((a[1] + $e) + -($e))) == :(a[1])
+    @test AG._cancelled(:(((a[1] + $e) + a[3]) - $e)) == :(a[1] + a[3])
+    @test AG._cancelled(:($e - (a[1] + $e))) == :(-(a[1]))
+    @test AG._cancelled(:(a[1] - a[1])) === 0.0
+    #= nothing cancels: the code as it was; a call that may act (a relation) is never left out =#
+    local kept::Expr = :((a[1] + a[2]) - a[3])
+    @test AG._cancelled(kept) === kept
+    local acts::Expr = :(f(a[1]) + -(f(a[1])))
+    @test AG._cancelled(acts) === acts
   end
 
   @testset "Emission: repeated subexpressions of an assignment shared" begin
@@ -999,6 +1072,21 @@ end
     local tabled::Vector{Any} = AG._rollRuns(scattered)
     @test length(tabled) == 1 && tabled[1].head === :for
     @test valuesOf(tabled) == valuesOf(scattered)
+    #= column loops whose tables of slot values differ (`_loopCode`: a component's elements in the order 2, 3, 1, one
+       component after another, MSL EngineV6's cut torques): one shape, their tables' entries the literals. Affine in
+       the repetition: two tables, `A[k, _c] + B[k, _c] * _run`, also without tables of repetitions; else a table of
+       the repetitions (`_tableRead`) =#
+    local domain::Matrix{Int} = [3 3 3 2 2 2 1 1 1; 1 2 3 1 2 3 1 2 3]
+    local body::Expr = :(a[10 + s2 + 3 * s1] = (0.0 - a[s2 + 3 * s1]) * 2.0 + a[s2 + 3 * s1] * a[s2 + 3 * s1])
+    local tableLoops::Vector{Any} = Any[AG._loopCode(2, domain, cols, body) for cols in ([2, 3, 1], [5, 6, 4], [8, 9, 7])]
+    @test all(l -> l.head === :for && l.args[1].args[1] === :_c, tableLoops)
+    local affineRun::Vector{Any} = AG._rollRuns(tableLoops; tables = false)
+    @test length(affineRun) == 1 && affineRun[1].args[1] == :(_run = 0:2)
+    @test valuesOf(affineRun) == valuesOf(tableLoops)
+    local unevenLoops::Vector{Any} = Any[AG._loopCode(2, domain, cols, body) for cols in ([2, 3, 1], [8, 9, 7], [5, 6, 4])]
+    @test valuesOf(AG._rollRuns(unevenLoops; tables = false)) == valuesOf(unevenLoops)
+    local tableRun::Vector{Any} = AG._rollRuns(unevenLoops)
+    @test length(tableRun) == 1 && occursin(";;;", string(tableRun[1])) && valuesOf(tableRun) == valuesOf(unevenLoops)
   end
 
   @testset "A rod chain's torn block: code of one size for every length" begin
@@ -3896,6 +3984,24 @@ end DivideInLoop;
     @test !D._piecewiseInUnknowns(D.Op(:if, D.IR[off, D.Op(:*, D.IR[x, D.Lit(1.0e-5)]), x]), readsX)
     @test !D._piecewiseInUnknowns(D.Op(:if, D.IR[D.Rel(:<, x, D.Lit(0.0), 1), x, y]), readsX)
     @test !D._piecewiseInUnknowns(D.Op(:abs, D.IR[y]), readsX)
+  end
+
+  @testset "Tearing: batches along the longest chains" begin
+    #= a chain a1 -> a2 -> a3 (instances 1-3, class 1) from the iteration variable z (unknown 1), each a_i read by b_i
+       (instances 4-6, class 2), the residual (7) reads z and the b's. By level a1; a2, b1; a3, b2; b3: six batches.
+       Along the chains (`_tornBatches`) the b's wait for each other: the a's in one batch (in order: each reads the
+       one before), then the b's =#
+    local D = OMBackend.SimCode.Domains
+    local classes::Vector{Int} = [1, 1, 1, 2, 2, 2, 3]
+    local order::Vector{Tuple{Int, Int, Int}} = [(1, 2, 1), (4, 5, 1), (2, 3, 1), (5, 6, 1), (3, 4, 1), (6, 7, 1)]
+    local reads::Vector{Vector{Tuple{Int, Int}}} = [[(1, 1), (2, 1)], [(2, 1), (3, 1)], [(3, 1), (4, 1)], [(2, 1), (5, 1)],
+                                                    [(3, 1), (6, 1)], [(4, 1), (7, 1)], [(1, 1), (5, 1), (6, 1), (7, 1)]]
+    local outs::Vector{Vector{Int}} = [Int[] for _ in 1:7]
+    local byLevel = D._levelBatches(classes, order, reads, outs, 7)
+    local byChains = D._tornBatches(classes, order, reads, outs, 7)
+    @test byLevel == [((1, 1), [1]), ((1, 1), [2]), ((2, 1), [4]), ((1, 1), [3]), ((2, 1), [5]), ((2, 1), [6])]
+    @test byChains == [((1, 1), [1, 2, 3]), ((2, 1), [4, 5, 6])]
+    @test D._batchStatements(byChains) == 4 && D._batchStatements(byLevel) == 6
   end
 
   @testset "actualStream without events" begin
