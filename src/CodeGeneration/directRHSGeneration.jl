@@ -2157,10 +2157,14 @@ function _sinkBranchAssignments!(ex::Expr)::Expr
   return ex
 end
 
-"The CSE temporary (`##cse#k`) a statement assigns, or `nothing`."
+"""
+The CSE temporary a statement assigns, or `nothing`: `##cse_binding#k` (SymbolicUtils 4.57.3 and later: CSE's
+bindings) or `##cse#k` (before; the fast emitter's numbered locals).
+"""
 function _assignedTemporary(@nospecialize(st))::Union{Nothing, Symbol}
   (st isa Expr && st.head === :(=) && length(st.args) == 2 && st.args[1] isa Symbol) || return nothing
-  return startswith(String(st.args[1]), "##cse#") ? st.args[1] : nothing
+  local name::String = String(st.args[1]::Symbol)
+  return (startswith(name, "##cse_binding#") || startswith(name, "##cse#")) ? st.args[1] : nothing
 end
 
 "The two-branch `if` a temporary's statement assigns, or `nothing` (an `elseif` chain is not split)."

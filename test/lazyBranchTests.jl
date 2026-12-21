@@ -31,6 +31,24 @@ import OMFrontend
     @test elseNames == [Symbol("##cse#2"), Symbol("##cse#3")]
   end
 
+  @testset "CSE bindings of SymbolicUtils 4.57.3 (##cse_binding#k) moved into their branch" begin
+    local ex = :(function (out, u, p)
+      var"##cse_binding#1" = u[1] < 0.5
+      var"##cse_binding#2" = f(u[1])
+      var"##cse_binding#3" = if var"##cse_binding#1"
+        u[1]
+      else
+        var"##cse_binding#2"
+      end
+      out[1] = var"##cse_binding#3"
+      out
+    end)
+    OMBackend.CodeGeneration._sinkBranchAssignments!(ex)
+    local body = ex.args[2]
+    local tops = [st.args[1] for st in body.args if st isa Expr && st.head === :(=) && st.args[1] isa Symbol]
+    @test tops == [Symbol("##cse_binding#1"), Symbol("##cse_binding#3")]
+  end
+
   @testset "a failing call in the branch not taken" begin
     local file = joinpath(@__DIR__, "Models", "LazyBranches.mo")
     local (fm, cache) = OMFrontend.instantiateSCodeToFM("LazyBranches.Guarded", OMFrontend.translateToSCode(OMFrontend.parseFile(file)))
