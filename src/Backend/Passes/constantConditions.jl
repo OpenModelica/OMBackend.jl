@@ -250,6 +250,8 @@ function _foldConstant(@nospecialize(x::IR.Expression), constants::Dict{Symbol, 
       (a isa IR.BOOLEAN && b isa IR.BOOLEAN) && return IR.BOOLEAN(false)
     end
     return x
+  elseif x isa IR.SUBSCRIPTED && IR.literalIndices(x.subscripts) !== nothing
+    return Evaluation.selectElement(x.exp, x.subscripts, x.ty)
   end
   return Evaluation.foldScalar(x)
 end
@@ -309,7 +311,8 @@ end
     _resolveIfsForAll(body, constants, iterations) -> Tuple{Vector{Equation}, Bool}
 
 A for-equation's `body` with each if-equation that takes the same branch at every one of `iterations` (the
-iterators' values) replaced by that branch's equations; whether any was. Nested for-equations are left.
+iterators' values) replaced by that branch's equations; whether any was. In a nested for-equation: at every value of
+its iterator too.
 """
 function _resolveIfsForAll(body::Vector{IR.Equation}, constants::Dict{Symbol, IR.Expression},
                            iterations::Vector{Dict{Symbol, Int}})::Tuple{Vector{IR.Equation}, Bool}
@@ -323,10 +326,31 @@ function _resolveIfsForAll(body::Vector{IR.Equation}, constants::Dict{Symbol, IR
         changed = true
         continue
       end
+    elseif eq isa IR.FOR_EQUATION && any(_hasIfEquation, eq.body)
+      local inner::Vector{Dict{Symbol, Int}} = _innerIterations(eq.iterator, iterations)
+      if !isempty(inner)
+        local (nested::Vector{IR.Equation}, nestedChanged::Bool) = _resolveIfsForAll(eq.body, constants, inner)
+        if nestedChanged
+          push!(out, IR.FOR_EQUATION(eq.iterator, nested, eq.source, eq.attributes))
+          changed = true
+          continue
+        end
+      end
     end
     push!(out, eq)
   end
   return (out, changed)
+end
+
+"`iterations` with each value of `iterator`; empty where a range of it is not known."
+function _innerIterations(iterator::IR.Iterator, iterations::Vector{Dict{Symbol, Int}})::Vector{Dict{Symbol, Int}}
+  local out::Vector{Dict{Symbol, Int}} = Dict{Symbol, Int}[]
+  for it::Dict{Symbol, Int} in iterations
+    local values::Union{Nothing, Vector{Int}} = rangeValues(_withIterators(iterator.range, it))
+    values === nothing && return Dict{Symbol, Int}[]
+    append!(out, merge(it, Dict{Symbol, Int}(iterator.name => v)) for v::Int in values)
+  end
+  return out
 end
 
 """
@@ -346,10 +370,73 @@ folds the products away. The switch `OMBACKEND_VANISHING_DERIVATIVES` (on by def
 """
 function dropVanishingDerivatives!(model::IR.Model)::IR.Model
   envSwitch("OMBACKEND_VANISHING_DERIVATIVES") || return model
+  local functions::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
   for p::IR.Partition in model.continuous
+    _dropDerivativesInCalls!(p, functions)
     dropVanishingDerivatives!(p)
   end
   return model
+end
+
+"""
+    _dropDerivativesInCalls!(partition, functions) -> Nothing
+
+Each scalar equation with a der() in the argument of a model's function that is gone once the calls are inlined and
+folded (`IndexReduction.inlineCalls`) as its inlined form; a for-equation of one with such a value of its iterator as
+its scalar equations, those values' inlined.
+
+Why: MSL FundamentalWave's converters have `-v = real(conj(N) * Complex(der(Phi.re), der(Phi.im)))`, and the first
+phase's N is `Complex(5.0, 0.0)`: its der(Phi.im) has the coefficient 0. omc with its arrays kept leaves the calls in
+the for-equation over the phases, so Phi.im[1], which is 0, stayed a state of a derivative no equation gives, and
+PolyphaseInductance was structurally singular ("no unknown left for ...").
+"""
+function _dropDerivativesInCalls!(partition::IR.Partition, functions::Dict{Symbol, IR.ModelicaFunction})::Nothing
+  local derInCall::Function = (@nospecialize(e::IR.Expression)) ->
+    e isa IR.CALL && !e.attributes.builtin && haskey(functions, e.name) && any((a::IR.Expression) -> IR.anyExp(_isDer, a), e.arguments)
+  any((eq::IR.Equation) -> _isScalarOrLoop(eq) && IR.anyExp(derInCall, eq), partition.equations) || return nothing
+  local out::Vector{IR.Equation} = IR.Equation[]
+  for eq::IR.Equation in partition.equations
+    if !(_isScalarOrLoop(eq) && IR.anyExp(derInCall, eq))
+      push!(out, eq)
+    elseif eq isa IR.SCALAR_EQUATION
+      push!(out, something(_withoutFoldedDerivatives(eq, functions), eq))
+    else
+      local loop::IR.FOR_EQUATION = eq::IR.FOR_EQUATION
+      local values::Union{Nothing, Vector{Int}} = rangeValues(loop.iterator.range)
+      local rows::Vector{IR.SCALAR_EQUATION} = values === nothing ? IR.SCALAR_EQUATION[] :
+        IR.SCALAR_EQUATION[withIterator(loop.body[1], Dict{Symbol, Int}(loop.iterator.name => v)) for v::Int in values]
+      local folded::Vector{Union{Nothing, IR.SCALAR_EQUATION}} =
+        Union{Nothing, IR.SCALAR_EQUATION}[_withoutFoldedDerivatives(r, functions) for r in rows]
+      all(isnothing, folded) ? push!(out, eq) : append!(out, something(f, r) for (f, r) in zip(folded, rows))
+    end
+  end
+  partition.equations = out
+  return nothing
+end
+
+"Whether `eq` is a scalar equation or a for-equation of one."
+_isScalarOrLoop(@nospecialize(eq::IR.Equation))::Bool =
+  eq isa IR.SCALAR_EQUATION || (eq isa IR.FOR_EQUATION && length(eq.body) == 1 && eq.body[1] isa IR.SCALAR_EQUATION)
+
+"`eq` with its calls inlined and folded where that leaves fewer der() of variables than it has; else `nothing`."
+function _withoutFoldedDerivatives(eq::IR.SCALAR_EQUATION,
+                                   functions::Dict{Symbol, IR.ModelicaFunction})::Union{Nothing, IR.SCALAR_EQUATION}
+  local lhs::IR.Expression = IndexReduction.inlineCalls(eq.lhs, functions)
+  local rhs::IR.Expression = IndexReduction.inlineCalls(eq.rhs, functions)
+  local inlined::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION(lhs, rhs, eq.ty, eq.source, eq.attributes)
+  return length(_derivedNames(inlined)) < length(_derivedNames(eq)) ? inlined : nothing
+end
+
+"The names of the variables whose der() `eq` reads."
+function _derivedNames(eq::IR.SCALAR_EQUATION)::Set{Symbol}
+  local names::Set{Symbol} = Set{Symbol}()
+  for side::IR.Expression in (eq.lhs, eq.rhs)
+    IR.foreachExp(side) do @nospecialize(x::IR.Expression)
+      (_isDer(x) && (x::IR.CALL).arguments[1] isa IR.CREF) && push!(names, ((x::IR.CALL).arguments[1]::IR.CREF).cref.name)
+      nothing
+    end
+  end
+  return names
 end
 
 "`dropVanishingDerivatives!` of one partition."

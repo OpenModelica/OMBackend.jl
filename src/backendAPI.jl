@@ -803,7 +803,7 @@ function backendScalarizedModel(lower::Function, name::String)::Union{Nothing, O
     return nothing
   end
   return _arrayReductionStep(name, decline; route = "the backend's scalarization") do
-    Passes.runPasses!(Passes.IndexReduction.scalarizeModel(lower()))
+    Passes.runPasses!(Passes.IndexReduction.scalarizeModel(Passes.elementsOfComponentArrays!(lower())))
   end
 end
 

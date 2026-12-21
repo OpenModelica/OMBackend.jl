@@ -58,6 +58,7 @@ include("derivatives.jl")
 include("causalize.jl")
 include("Evaluation/Evaluation.jl")
 include("constantConditions.jl")
+include("componentArrays.jl")
 include("IndexReduction/IndexReduction.jl")
 include("arrayCodeForm.jl")
 include("structuralModes.jl")
@@ -69,6 +70,7 @@ Causalize passes (the derivative variables in the place of its detection of the 
 """
 const PIPELINE = Pair{String, Base.Function}[
   "removeEmptyEquations" => removeEmptyEquations!,
+  "elementsOfComponentArrays" => elementsOfComponentArrays!,
   "removeSmooth" => removeSmooth!,
   "decomposeRecordEquations" => decomposeRecordEquations!,
   "liftAlgorithms" => liftAlgorithms!,

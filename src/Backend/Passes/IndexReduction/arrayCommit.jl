@@ -473,13 +473,15 @@ function dropKnownZeroTerms!(model::IR.Model, view::Scalarized)::Bool
      derivative out of those iterations: the state of that element is none while its siblings are, so the arrays are
      split and their equations unrolled; the terms then go out of the scalar equations =#
   local sliced::Vector{Symbol} = derivativesZeroedInArrays(model, view, values)
+  #= the same where the passes took a der() of some elements out already (`_dropDerivativesInCalls!`) =#
+  local unread::Vector{Symbol} = unreadDerivativeElements!(sliced, model, view.elements)
   if !isempty(sliced)
     view = splitArrays!(model, view, sliced, Int[])
     variables = view.model.variables
     values = StartValues(variables, view.model.functions; parametersOnly = true)
   end
   local equations::Vector{IR.Equation} = model.continuous[1].equations
-  local dropped::Set{Symbol} = Set{Symbol}()
+  local dropped::Set{Symbol} = Set{Symbol}(unread)
   for (k::Int, eq::IR.Equation) in enumerate(equations)
     eq isa IR.SCALAR_EQUATION || continue
     local folded::IR.SCALAR_EQUATION = withoutKnownZeros(eq, variables, values, view.elements)
@@ -746,6 +748,44 @@ function zeroKey(names::Vector{Symbol}, variables::IR.VariableSet, values::Start
     end
   end
   return key
+end
+
+"""
+    unreadDerivativeElements!(arrays, model, E) -> Vector{Symbol}
+
+The elements of state arrays' derivative arrays that no equation reads while it reads others, each by a literal
+subscript (`der(x[2])`, `der(x[3])` of a Real[3] x: x[1] is no state); their state arrays added to `arrays`, to be
+split. A derivative array read whole or by an iterator has none.
+"""
+function unreadDerivativeElements!(arrays::Vector{Symbol}, model::IR.Model, E::Elements)::Vector{Symbol}
+  local unread::Vector{Symbol} = Symbol[]
+  local stateOf::Dict{Symbol, Symbol} =
+    Dict{Symbol, Symbol}(v.kind.derivative => v.name for v in model.variables
+                         if v.kind isa IR.STATE && v.kind.derivative !== nothing && v.ty isa IR.T_ARRAY &&
+                            haskey(E.elements, v.kind.derivative))
+  isempty(stateOf) && return unread
+  local read::Dict{Symbol, Set{Symbol}} = Dict{Symbol, Set{Symbol}}()
+  local visit::Function = (@nospecialize(e::IR.Expression)) -> begin
+    if e isa IR.CREF
+      local array::Symbol = variableNameOf(e.cref, model.variables)
+      if haskey(stateOf, array)
+        local element::IR.Expression = elementReference(e, E)
+        #= read whole, or in part: the array's own name, no element's =#
+        push!(get!(Set{Symbol}, read, array), element isa IR.CREF ? element.cref.name : array)
+      end
+    end
+    nothing
+  end
+  for equations::Vector{IR.Equation} in (model.continuous[1].equations, model.continuous[1].initialEquations), eq::IR.Equation in equations
+    IR.foreachExp(visit, eq)
+  end
+  for (array::Symbol, names::Set{Symbol}) in sort!(collect(read); by = first)
+    local elements::Vector{Symbol} = E.elements[array]
+    (length(names) < length(elements) && issubset(names, elements)) || continue
+    append!(unread, setdiff(elements, names))
+    stateOf[array] in arrays || push!(arrays, stateOf[array])
+  end
+  return unread
 end
 
 """
