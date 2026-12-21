@@ -98,4 +98,37 @@ import OMFrontend
     local fill = IR.CALL(:fill, IR.Expression[IR.REAL(1.5), IR.INTEGER(2)], arrayType(IR.T_REAL(), 2), IR.BUILTIN_CALL)
     @test IR.toString(R.negatedStart(fill)) in ("fill(-1.5, 2)", "fill((-1.5), 2)")
   end
+
+  @testset "a scalar in an equation of arrays, a derivative of a negated variable, loops of a clocked partition" begin
+    local R = P.IndexReduction
+    #= `time = mean.t0` of a Real[2] mean.t0: time at each element; a variable of an array of components, a Real by its
+       type, is not a scalar =#
+    @test R.isScalarValue(ref(IR.CrefPart(:time, IR.Subscript[], IR.T_REAL())))
+    local component = IR.CrefPart(:c, IR.Subscript[], arrayType(IR.T_REAL(), 2))
+    @test !R.isScalarValue(ref(component, IR.CrefPart(:y, IR.Subscript[], IR.T_REAL())))
+    #= der(-x)[2] is -der(x)[2]; of a dummy state its derivative's variable =#
+    local m = lowered()
+    local x = IR.CREF(IR.ComponentRef(:x, arrayType(IR.T_REAL(), 2)), arrayType(IR.T_REAL(), 2))
+    local der = e -> IR.CALL(:der, IR.Expression[e], arrayType(IR.T_REAL(), 2), IR.BUILTIN_CALL)
+    local cx = P.ElementContext(m.variables, Set{Symbol}())
+    local second = e -> IR.SUBSCRIPTED(e, IR.Subscript[IR.INDEX(IR.INTEGER(2))], IR.T_REAL())
+    local negated = P.elementFormExp(second(der(IR.UNARY(IR.UMINUS, x, arrayType(IR.T_REAL(), 2)))), cx)
+    @test negated isa IR.UNARY && !IR.anyExp(e -> e isa IR.UNARY, negated.exp)
+    #= a for-equation of a clocked partition as its body at each value =#
+    local loop = first(filter(isLoop, m.continuous[1].equations))
+    local unrolled = P.unrolledLoops(IR.Equation[loop])
+    @test length(unrolled) == 2 && all(eq -> eq isa IR.SCALAR_EQUATION, unrolled)
+  end
+
+  @testset "a torn loop does not divide by a round-off literal" begin
+    #= N = Complex(7.5e-17, 1.22) of a phase: `V_m.re = 4.8e-17 * i` is not solved for i (MSL SMEE_DOL: 25.09 A for 26.68) =#
+    local D = OMBackend.SimCode.Domains
+    local solved = first(P.IndexReduction.solvedInArrays(OMBackend.reducedArrayModel(lowered, OMBackend.canonicalName(name))))
+    P.arrayCodeForm!(solved)
+    local g = D.domainSystem(OMBackend.SimCode.lowerArraySystem(solved)).g
+    local divides = value -> D._nonzeroDivisors(g, D.IR[D.Lit(value)], g.classes[1], 1)
+    @test !divides(4.8e-17)
+    @test !divides(0.0)
+    @test divides(1.0e-12)
+  end
 end

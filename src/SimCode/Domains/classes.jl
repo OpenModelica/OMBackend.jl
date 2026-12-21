@@ -2479,6 +2479,8 @@ function _nonzeroDivisors(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::B
     any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && return false
     local value = _staticValue(g, d, c.domain, col, false)
     (value isa Real && !iszero(value) && !_roundoffElement(g, d, value)) || return false
+    #= a literal at round-off beside 1 (`ROUNDOFF_LITERAL`): the unknown an iteration variable instead =#
+    (d isa Lit && abs(value) < ROUNDOFF_LITERAL) && return false
   end
   return true
 end
@@ -2488,6 +2490,14 @@ The size of an element of a parameter array, relative to the array's largest, up
 (`_roundoffElement`).
 """
 const ROUNDOFF_ELEMENT = 1.0e-12
+
+"""
+The size of a literal coefficient a torn loop does not divide by: 0 that the frontend's evaluation left at round-off
+(cos(pi/2) of a phase's orientation, `N[2] = Complex(7.5e-17, 1.22)` of MSL FundamentalWave's rotor cage). The loop of
+SMEE_DOL solved `V_m[2].re = 4.8e-17 * i[2]` for `i[2]`: its residual stayed at 2.7e-3 and the run, a Success, ended at
+25.09 A for 26.68 A. A small coefficient with a meaning loses nothing: its unknown is iterated on, not solved for.
+"""
+const ROUNDOFF_LITERAL = 4 * eps(Float64)
 
 """
 Whether the divisor `d` of an explicit solve, of the value `value`, is an element of a parameter array that is

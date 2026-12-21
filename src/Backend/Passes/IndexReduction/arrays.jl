@@ -3448,11 +3448,13 @@ isContinuousArray(v::IR.Variable)::Bool = v.ty isa IR.T_ARRAY && v.kind isa IR.C
 The element of the array expression `e` at `subscripts` (the iterators of a rolled array equation), distributed over
 element-wise arithmetic (`selectElement`): a whole array variable's element reference (`distributedCref`), an array
 constructor's body at the iterators (`constructorAt`: `{sin(time) * i for i in 1:n}` is `sin(time) * \$i1`),
-another expression subscripted.
+another expression subscripted. A scalar is its own element, as `pickElement`'s (omc's `time = mean.t0` of a
+`Real[3] mean.t0`: MSL PolyphaseTwoLevel_R's "unknown variable time").
 """
 function elementAt(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscript},
                    @nospecialize(element::IR.ModelicaType),
                    variables::IR.VariableSet)::IR.Expression
+  isScalarValue(e) && return e
   return IR.mapExp(selectElement(e, subscripts, element)) do @nospecialize(x::IR.Expression)
     (x isa IR.SUBSCRIPTED && x.subscripts == subscripts) || return x
     if x.exp isa IR.CREF && !IR.hasSubscripts(x.exp.cref)
@@ -3482,6 +3484,18 @@ function elementAt(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscr
     return x
   end
 end
+
+"""
+Whether `e` is a scalar: by its type, and reading no array (a reference to a variable of an array of components has
+the variable's type, `resistor.resistor.p.i` of `resistor.resistor[3]` is a Real by it).
+"""
+isScalarValue(@nospecialize(e::IR.Expression))::Bool =
+  !isArrayValued(e) && IR.typeOf(e) isa IR.ScalarType && !IR.anyExp(x -> x isa IR.CREF && readsWholeDimensions(x.cref), e)
+
+"Whether a part of `cref` is an array by its type with fewer subscripts than dimensions, or with a slice."
+readsWholeDimensions(cref::IR.ComponentRef)::Bool =
+  any(p::IR.CrefPart -> (p.ty isa IR.T_ARRAY && length(p.subscripts) < length(p.ty.dimensions)) ||
+                        any(s::IR.Subscript -> !(s isa IR.INDEX), p.subscripts), cref.parts)
 
 """
     constructorAt(e, subscripts) -> Union{Nothing, Expression}

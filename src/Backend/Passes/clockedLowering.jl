@@ -240,7 +240,7 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
   local assigned = Set{Symbol}()
   #= equations of scalars or of arrays as a whole (`{1.0, 1.0, 1.0} = FIR1.a`, `sample(u, c) = y`) =#
   local pending = Union{IR.SCALAR_EQUATION, IR.ARRAY_EQUATION}[]
-  for eq in partition.equations
+  for eq in unrolledLoops(partition.equations)
     if eq isa IR.WHEN_EQUATION
       local b = eq.branches[1]
       if b.atInitial && isempty(b.triggers)
@@ -309,6 +309,21 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
   local unassigned = sortedKeys((v for v in names if !haskey(count, v)), variables)
   isempty(unassigned) || unsupported("a variable of a clocked partition no equation assigns", unassigned)
   return (statements, initialWhens)
+end
+
+"The equations with each for-equation of a literal range as its body at each value (a tick's assignments, by element)."
+function unrolledLoops(equations::Vector{IR.Equation})::Vector{IR.Equation}
+  any((eq::IR.Equation) -> eq isa IR.FOR_EQUATION, equations) || return equations
+  local out::Vector{IR.Equation} = IR.Equation[]
+  for eq::IR.Equation in equations
+    local values::Union{Nothing, Vector{Int}} = eq isa IR.FOR_EQUATION ? rangeValues(eq.iterator.range) : nothing
+    values === nothing && (push!(out, eq); continue)
+    for v::Int in values
+      append!(out, unrolledLoops(IR.Equation[withIterator(b, Dict{Symbol, Int}((eq::IR.FOR_EQUATION).iterator.name => v))
+                                             for b in (eq::IR.FOR_EQUATION).body]))
+    end
+  end
+  return out
 end
 
 """

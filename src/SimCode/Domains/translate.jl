@@ -1346,6 +1346,13 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     end
     return Op(:arrayval, IR[Lit(Tuple(opDims)); opElements])
   end
+  #= fill(x, n, ...) of a scalar (`if first then fill(u, 2) else ...`, MSL Clocked's FractionalDelay): the array of x =#
+  if e isa SC.CALL && e.kind == SC.CALL_BUILTIN && e.name === :fill && length(e.args) >= 2 && !(_expType(e.args[1]) isa SC.TYPE_ARRAY)
+    local filledDims::Vector{Int} = Int[_structuralInt(g, n, ctx) for n in @view e.args[2:end]]
+    prod(filledDims) <= Passes.MAX_ELEMENT_TERMS || ns("an array argument of $(prod(filledDims)) elements")
+    local value::IR = toIR(g, e.args[1], ctx)
+    return Op(:arrayval, IR[Lit(Tuple(filledDims)); IR[value for _ in 1:prod(filledDims)]])
+  end
   e isa SC.ARRAY_EXP || return toIR(g, e, ctx)
   local dims::Vector{Int} = _knownDims(e.ty, "an array argument of a size not known: $(_str(e))")
   prod(dims) <= Passes.MAX_ELEMENT_TERMS || ns("an array argument of $(prod(dims)) elements")

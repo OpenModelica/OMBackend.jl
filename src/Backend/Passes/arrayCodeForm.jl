@@ -735,6 +735,14 @@ function crefForm(e::IR.CREF, cx::ElementContext)::IR.Expression
   return IR.mapChildren((x::IR.Expression) -> elementFormExp(x, cx), e)
 end
 
+"The derivative variable of the dummy state the whole reference `x` names; `nothing` for another variable."
+function dummyDerivative(x::IR.CREF, cx::ElementContext)::Union{Nothing, IR.CREF}
+  (!IR.hasSubscripts(x.cref) && isModelVariable(cx, x.cref.name)) || return nothing
+  local kind::IR.VariableKind = cx.variables[x.cref.name].kind
+  (kind isa IR.DUMMY_STATE && isModelVariable(cx, kind.dummyDerivative)) || return nothing
+  return IR.CREF(cx.variables[kind.dummyDerivative].cref, x.ty)
+end
+
 """
 An element of an array expression (`{155, 155, 155}[\$i1]`, `(R.T * v)[i]`, `resolve1(R, v)[i]`): of element-wise
 arithmetic, a product, a literal by literal subscripts the element distributed (`Evaluation.selectElement`); of an
@@ -744,6 +752,19 @@ of a record array of one record: MSL Fluid's `heatTransfer.states = {medium.stat
 Subscripts that are not all indices as they are.
 """
 function subscriptedForm(e::IR.SUBSCRIPTED, cx::ElementContext)::IR.Expression
+  if IR.isBuiltinCall(e.exp, :der)
+    local derivative::IR.Expression = (e.exp::IR.CALL).arguments[1]
+    #= of the derivative of a negated variable (an initial equation's `der(ir)`, `ir = -i_` read through i_): the
+       negated derivative's =#
+    if derivative isa IR.UNARY && derivative.exp isa IR.CREF
+      local call::IR.CALL = e.exp::IR.CALL
+      return elementFormExp(IR.UNARY(derivative.op, IR.SUBSCRIPTED(IR.CALL(call.name, IR.Expression[derivative.exp], call.ty, call.attributes),
+                                                                   e.subscripts, e.ty), e.ty), cx)
+    end
+    #= of a dummy state (index reduction made its derivative an unknown): the element of that unknown =#
+    local unknown::Union{Nothing, IR.CREF} = derivative isa IR.CREF ? dummyDerivative(derivative, cx) : nothing
+    unknown === nothing || return elementFormExp(IR.SUBSCRIPTED(unknown, e.subscripts, e.ty), cx)
+  end
   local field::IR.Expression = fieldExpression(e)
   field === e || return elementFormExp(field, cx)
   if e.exp isa IR.SUBSCRIPTED
