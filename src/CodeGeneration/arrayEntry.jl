@@ -774,18 +774,22 @@ The simulation of the model of `e` over `tspan` with `solver` (a translate's `si
 function entrySimulate(e::ArrayEntry, tspan::Tuple{Real, Real}, solver, parameters::AbstractDict,
                        starts::Union{Nothing, AbstractDict{String, Float64}}, abstol; kwargs...)
   solver = jacobianCostSolver(solver, e)
-  abstol = abstol === nothing ? nominalTolerances(e.parameters.stateNominals, get(kwargs, :reltol, nothing)) : abstol
+  #= one per state also for the caller's scalar: the tolerance's type is one of the solver's, which the package image
+     holds compiled for the vector =#
+  local tolerances::Vector{Float64} =
+    abstol === nothing ? nominalTolerances(e.parameters.stateNominals, get(kwargs, :reltol, nothing)) :
+    abstol isa Real ? fill(Float64(abstol), length(e.parameters.stateNominals)) : collect(Float64, abstol)
   local (ode, callbacks) = entryProblem(e, tspan, parameters, starts;
                                         forwardJacobian = newtonJacobian(solver))
   local prob = _problemFor(ode, solver)
-  local initKw = (; _initializeKwargs(prob, kwargs, abstol)...,
+  local initKw = (; _initializeKwargs(prob, kwargs, tolerances)...,
                   _stepKwargs(kwargs, tspan, e.parameters.nRelations, e.minDelayTime, e.continuousDelays)...,
                   solverVerbosity(kwargs)...)
   _resetRHSError!()
   local stopped::Bool = _endsAtStart(e.code, prob.p)
   local sol = stopped ?
-    solveStoppedAtStart(prob, solver, prob.p.state.terminated; callback = callbacks, abstol = abstol, initKw..., kwargs...) :
-    DiffEqBase.solve(prob, solver; callback = callbacks, abstol = abstol, initKw..., kwargs...)
+    solveStoppedAtStart(prob, solver, prob.p.state.terminated; callback = callbacks, abstol = tolerances, initKw..., kwargs...) :
+    DiffEqBase.solve(prob, solver; callback = callbacks, abstol = tolerances, initKw..., kwargs...)
   #= an error that every smaller step met ends the run =#
   _OMBACKEND.CodeGeneration._rethrowRHSError(sol)
   return sol
