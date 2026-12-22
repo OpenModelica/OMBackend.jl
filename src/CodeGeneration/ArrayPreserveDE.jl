@@ -318,13 +318,14 @@ mutable struct ArrayRuntimeState
   rejections::Int
   rootTime::Float64
   pastRoots::Vector{Matrix{Float64}}
+  searchTime::Float64   #= of the event search's last evaluation; Inf before a step's first (`_searchFrom!`) =#
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
                     fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]), Float64[],
-                    nothing, 0, NaN, Matrix{Float64}[])
+                    nothing, 0, NaN, Matrix{Float64}[], Inf)
 
 """
     InitialPass(on, x, r)
@@ -1177,6 +1178,7 @@ accepted step. Nothing for a model without algebraic loops.
 """
 function _logRoots!(p::ArrayModelParameters, t::Real)::Nothing
   p.state.rootTime = Float64(t)
+  p.state.searchTime = Inf
   return _logRoots!(p.state.rootLog, p.loops, p.blocks, t)
 end
 
@@ -1376,20 +1378,57 @@ function _sameRoot(x::AbstractVector{Float64}, root::AbstractVector{Float64})::B
   return all(k::Int -> abs(x[k] - root[k]) <= SAME_ROOT * size, eachindex(x, root))
 end
 
-"The roots a rejected step went over to kept, for the loops that find none just past the end of the run's own."
+"""
+    _keepPastRoots!(p)
+
+The nonlinear loops' present roots, off the run's (the last of `rootLog`), kept for where a loop finds none just past the end of the
+run's branch: each loop's in the place of the one kept before unless that one is farther from the run's root. A root the
+loop moved to on the run's own branch is off it too, and is no help there.
+"""
 function _keepPastRoots!(p::ArrayModelParameters)::Nothing
-  resize!(p.state.pastRoots, length(p.loops))
-  for (k::Int, G::Matrix{Float64}) in enumerate(p.loops)
-    p.state.pastRoots[k] = copy(G)
+  local log::RootLog = p.state.rootLog
+  isempty(log) && return nothing
+  local o::Int = log.starts[end]
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
+    length(p.state.pastRoots) < f && push!(p.state.pastRoots, copyto!(similar(G), 1, log.data, o, length(G)))
+    if p.loopWork[f].nonlinear[]
+      _keepFarther!(p.state.pastRoots[f], G, @view log.data[o:(o + length(G) - 1)])
+    end
+    o += length(G)
   end
   for b in p.blocks
-    copyto!(resize!(b.past, length(b.y)), b.y)
+    if !b.linear
+      isempty(b.past) && append!(b.past, @view log.data[o:(o + length(b.y) - 1)])
+      _keepFarther!(b.past, b.y, @view log.data[o:(o + length(b.y) - 1)])
+    end
+    o += length(b.y)
   end
   return nothing
 end
 
-"The nonlinear loops' guesses back on the roots the run is on (the last of `rootLog`)."
-function _backToRunsRoots!(p::ArrayModelParameters)::Nothing
+"The nonlinear loops' guesses onto the roots `_keepPastRoots!` kept."
+function _ontoPastRoots!(p::ArrayModelParameters)::Nothing
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.state.pastRoots)
+    p.loopWork[f].nonlinear[] && copyto!(p.loops[f], G)
+  end
+  for b in p.blocks
+    (b.linear || isempty(b.past)) || copyto!(b.y, b.past)
+  end
+  return nothing
+end
+
+"`kept` set to `x` where that is at least as far from `root`."
+function _keepFarther!(kept::AbstractArray{Float64}, x::AbstractArray{Float64}, root::AbstractVector{Float64})::Nothing
+  local distance = (v::AbstractArray{Float64}) -> maximum(k::Int -> abs(v[k] - root[k]), eachindex(root); init = 0.0)
+  distance(x) >= distance(kept) && copyto!(kept, x)
+  return nothing
+end
+
+"""
+The nonlinear loops' guesses back on the roots the run is on (the last of `rootLog`). `factors`: the blocks' kept factors are
+used on, as the start of an iteration that measures itself.
+"""
+function _backToRunsRoots!(p::ArrayModelParameters; factors::Bool = false)::Nothing
   local log::RootLog = p.state.rootLog
   isempty(log) && return nothing
   local o::Int = log.starts[end]
@@ -1400,10 +1439,27 @@ function _backToRunsRoots!(p::ArrayModelParameters)::Nothing
   for b in p.blocks
     if !b.linear
       copyto!(b.y, 1, log.data, o, length(b.y))
-      b.factored = false
+      factors || (b.factored = false)
     end
     o += length(b.y)
   end
+  return nothing
+end
+
+"""
+    _searchFrom!(p, t)
+
+Before an evaluation of the event search at `t`: back in time from its last one, the nonlinear loops start from the roots the
+run is on. The search takes the step's end before the points within it. Where a loop had left its solution branch by then, it
+stayed on the other root at every earlier point: the event came up to a step too early, or, the left limit on that root too,
+not at all (a when on the output of a Schmitt trigger that no derivative reads).
+"""
+function _searchFrom!(p::ArrayModelParameters, t::Real)::Nothing
+  if t < p.state.searchTime && !(isempty(p.loops) && isempty(p.blocks))
+    _onRunsRoots(p) || _keepPastRoots!(p)
+    _backToRunsRoots!(p; factors = true)
+  end
+  p.state.searchTime = Float64(t)
   return nothing
 end
 

@@ -315,6 +315,7 @@ input below its grid, Piecewise's assert "Out of range"). An error there stands.
 """
 function conditions!(out::AbstractVector, u::AbstractVector, t::Real,
                      integrator::DiffEqBase.DEIntegrator)::Nothing
+  _searchFrom!(integrator.p, t)
   try
     _conditions!(out, u, t, integrator.p)
   catch err
@@ -455,6 +456,29 @@ function _coincidentCrossings(integrator::DiffEqBase.DEIntegrator, events::Abstr
 end
 
 """
+    _ontoCrossedBranch!(integrator, events)
+
+The nonlinear loops onto the roots past the end of the run's branch (`_keepPastRoots!`) where the crossings `events` say that the
+event is that end: from the left limit's roots a loop takes the end itself for its solution at the event, within its
+tolerance, the relation that crossed is evaluated as before it, and the when on it fired a step late. Only where the
+crossing functions have the sign after the crossing on those roots and not on the left limit's.
+"""
+function _ontoCrossedBranch!(integrator::DiffEqBase.DEIntegrator, events::AbstractVector{Int8})::Nothing
+  local p::ArrayModelParameters = integrator.p
+  (isempty(p.state.pastRoots) && all(b -> isempty(b.past), p.blocks)) && return nothing
+  local z::Vector{Float64} = zeros(length(events))
+  local crossed = () -> begin
+    conditions!(z, integrator.u, integrator.t, integrator)
+    all(k::Int -> events[k] == 0 || (events[k] > 0 ? z[k] >= 0 : z[k] <= 0), eachindex(events))
+  end
+  crossed() && return nothing
+  local left::SolveGuesses = SolveGuesses(p)
+  _ontoPastRoots!(p)
+  crossed() || _restoreGuesses!(p, left)
+  return nothing
+end
+
+"""
     affectCrossing!(integrator, events)
 
 A crossing: relations and when-conditions first take their values at the left limit (the state just before the event),
@@ -494,6 +518,7 @@ function affectCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVe
   local ul::AbstractVector = tl < t ? integrator(tl) : copy(integrator.uprev)
   local (du::AbstractVector, a::AbstractVector) = _eventBuffers(ul, p)
   local before::Vector{Bool} = copy(p.rel)
+  _searchFrom!(p, tl)
   c.equations!(du, a, ul, p, tl, NO_CROSSINGS, true)
   c.whens!(du, a, ul, p, tl, NO_CROSSINGS, true, false)
   p.wcond .= p.wnew
@@ -513,6 +538,7 @@ function affectCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVe
     timed |= fired[k] != 0 && c.timeSlot[k]
     (fired[k] != 0 && events[k] == 0 && c.timeSlot[k]) && (at = t + TIME_ROUNDING * (1 + abs(t)))
   end
+  _ontoCrossedBranch!(integrator, events)
   local hyst::Float64 = p.hyst[1]
   timed && (p.hyst[1] = 0.0)
   try
