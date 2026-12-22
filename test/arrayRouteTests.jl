@@ -145,6 +145,15 @@ const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       der(x) = if time < start + width then 1 else 0;
     end PulseEdge;
 
+    model FailedHomotopy "no solution of the simplified equation: q from its start value, not from where that solve ended"
+      parameter Real q(start = 1, fixed = false);
+      Real x(start = 0, fixed = true);
+    initial equation
+      homotopy(actual = q^2 - 4, simplified = q^2 + 1) = 0;
+    equation
+      der(x) = q;
+    end FailedHomotopy;
+
     model Logistic "two steady states: the one the solve from the start value finds"
       Real x(start = 0.4);
     initial equation
@@ -179,6 +188,7 @@ _endValues(model::String, names::Vector{String}, t::Float64)::Vector{Float64} =
      ("Filter", ["v", "w"], [0.5 => [2e(0.5) - 2e(1), -2e(0.5) + 4e(1)]]),
      ("Redundant", ["x", "y", "m"], [0.5 => [0, 1.8e(0.5), 0.8]]),
      ("CrossingAtTimeEvent", ["n"], [0.99 => [35], 1.01 => [35], 1.2 => [38]]),
+     ("FailedHomotopy", ["x"], [0.5 => [1]]),
      ("Logistic", ["x"], [0.5 => [0]])]
   @testset "$(name)" for (name, variables, values) in cases
     local (model::String, arrays::Bool) = _arrayRoute(name)

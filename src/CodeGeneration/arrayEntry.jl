@@ -478,11 +478,13 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
       if !e.hasInitialAlgorithms
         u0 = initialize(u0, p, t0)
       else
+        local guesses::SolveGuesses = SolveGuesses(p)
         u0 = try
           initialize(u0, p, t0)
         catch err
           err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
           local dpre0::Vector{Float64} = p.dpre[cp]
+          _restoreGuesses!(p, guesses)
           try
             fs.initialAlgorithmsPass!(u0, p, t0, true)
           catch err2
@@ -503,6 +505,8 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
       if length(code.initRows) > 0 && !(isequal(p.d, dAlg0) && isequal(p.values, vAlg0) && isequal(u0, uAlg0))
         local (uFirst::AbstractVector, dFirst::Vector{Float64}, vFirst::Vector{Float64}, preFirst::Vector{Float64}) =
           (copy(u0), copy(p.d), copy(p.values), p.dpre[cp])
+        local (guessesFirst::SolveGuesses, relFirst::Vector{Bool}, evvFirst::Vector{Float64}) =
+          (SolveGuesses(p), copy(p.rel), copy(p.evv))
         try
           p.dpre[cp] = dpreAlg0
           u0 = initialize(u0, p, t0)
@@ -512,6 +516,7 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
         catch err
           (err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || err isa _OMBACKEND.UnsupportedLowering) || rethrow()
           u0 = uFirst; p.d .= dFirst; p.values .= vFirst; p.dpre[cp] = preFirst
+          _restoreGuesses!(p, guessesFirst); p.rel .= relFirst; p.evv .= evvFirst
         end
       end
     end

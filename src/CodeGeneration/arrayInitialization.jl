@@ -52,6 +52,37 @@ function loopGuesses!(p::ArrayModelParameters, x::AbstractVector)::ArrayModelPar
 end
 
 """
+    SolveGuesses(p)
+
+What an initial solve starts from besides the states, and leaves moved where it fails: the parameters with fixed = false it
+determines, the loop families' and the large blocks' guesses, and whether each block was solved (`_restoreGuesses!`).
+"""
+struct SolveGuesses
+  parameters::Vector{Float64}
+  loops::Vector{Matrix{Float64}}
+  blocks::Vector{Vector{Float64}}
+  solved::Vector{Bool}
+end
+
+SolveGuesses(p::ArrayModelParameters)::SolveGuesses =
+  SolveGuesses(p.values[p.code.initParams], map(copy, p.loops), Vector{Float64}[copy(b.y) for b in p.blocks],
+               Bool[b.solved for b in p.blocks])
+
+"The guesses of `p` as they were at `g`; the blocks' kept factorizations, of another point, not used."
+function _restoreGuesses!(p::ArrayModelParameters, g::SolveGuesses)::Nothing
+  p.values[p.code.initParams] .= g.parameters
+  for (G::Matrix{Float64}, before::Matrix{Float64}) in zip(p.loops, g.loops)
+    copyto!(G, before)
+  end
+  for (k::Int, b) in enumerate(p.blocks)
+    copyto!(b.y, g.blocks[k])
+    b.solved = g.solved[k]
+    b.factored = false
+  end
+  return nothing
+end
+
+"""
     initialize(u0, p, t, guesses = loopGuesses(p)) -> Vector
 
 The initial state: the free states (and fixed = false parameters, into p.values) the initial equations determine,
@@ -254,7 +285,7 @@ function homotopyStart!(u0::AbstractVector, p::ArrayModelParameters, t::Real)::A
   local u::AbstractVector = copy(u0)
   local before::Tuple{Vector{Float64}, Vector{Float64}, Vector{Bool}, Vector{Float64}} = _discreteState(p)
   local wcond::Vector{Bool} = copy(p.wcond)
-  local guesses::Vector{Matrix{Float64}} = deepcopy(p.loops)
+  local guesses::SolveGuesses = SolveGuesses(p)
   try
     for λ::Float64 in (0.0, 1 / 3, 2 / 3)
       p.homotopy[1] = λ
@@ -266,9 +297,7 @@ function homotopyStart!(u0::AbstractVector, p::ArrayModelParameters, t::Real)::A
     u = copy(u0)
     p.d .= before[1]; p.dpre .= before[2]; p.rel .= before[3]; p.evv .= before[4]
     p.wcond .= wcond
-    for (g::Matrix{Float64}, g0::Matrix{Float64}) in zip(p.loops, guesses)
-      copyto!(g, g0)
-    end
+    _restoreGuesses!(p, guesses)
   finally
     p.homotopy[1] = 1.0
   end
