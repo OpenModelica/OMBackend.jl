@@ -328,13 +328,14 @@ mutable struct ArrayRuntimeState
   stepEnd::Float64
   eventRoots::Vector{Float64}
   rootSizes::Vector{Float64}
+  tapes::Vector{Any}   #= the registers of the cold functions' tapes, `TapeScratch`, one set per tape running (`runTape!`) =#
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
                     fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]), Float64[],
-                    nothing, 0, NaN, Matrix{Float64}[], Inf, Float64[], NaN, Float64[], Float64[])
+                    nothing, 0, NaN, Matrix{Float64}[], Inf, Float64[], NaN, Float64[], Float64[], Any[])
 
 """
     InitialPass(on, x, r)
@@ -2345,7 +2346,7 @@ function _directAccess(@nospecialize(x::Any))::Any
 end
 
 "The generated functions over the model's buffers (`_directAccess`); a Modelica function's `a` or `y` is its own."
-const _BUFFER_FUNCTIONS = r"^(RHS!|equations!|crossings!|invariants!|assertRows!|whens!|checkAsserts|assertCrossings!|BLOCK_\d+!|LOOPRES_\d+!)(_chunk\d+)?$"
+const _BUFFER_FUNCTIONS = r"^(RHS!|equations!|crossings!|invariants!|assertRows!|whens!|checkAsserts|assertCrossings!|BLOCK_\d+!|LOOPRES_\d+!)(_chunk\d+|_compiled)?$"
 
 """
     moduleToEvaluate(code) -> Expr
@@ -2358,9 +2359,15 @@ function moduleToEvaluate(code::Expr)::Expr
   return _evaluatedForm(code, Base.JLOptions().check_bounds != 1)
 end
 
+"Whether the cold functions of a module evaluated now run by their tapes (`withTapes`); the tests compare both."
+const TAPES = Base.RefValue{Bool}(true)
+
 "`moduleToEvaluate` of a part of the code; `direct`: the buffers by `_at` and `_put!`."
 function _evaluatedForm(@nospecialize(x::Any), direct::Bool)::Any
   x isa Expr || return x
+  if x.head === :module && x.args[2] === :ColdCode && TAPES[]
+    x = withTapes(x)
+  end
   if x.head === :function
     return direct && occursin(_BUFFER_FUNCTIONS, String(_functionName(x))) ? Expr(:function, x.args[1], _directAccess(x.args[2])) : x
   end
@@ -6434,6 +6441,7 @@ include("arrayAsserts.jl")
 include("arrayInitialization.jl")
 include("arrayEntry.jl")
 include("arrayModes.jl")
+include("arrayColdTape.jl")
 include("mainGeneration.jl")
 
 end #= module ArrayPreserveDE =#

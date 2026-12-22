@@ -509,6 +509,8 @@ import .ExampleModels
     include("arrayRouteTests.jl")
     #= ── 20p4. A loop with several solutions follows its branch ── =#
     include("loopBranchTests.jl")
+    #= the cold functions by their tapes, against the compiled ones =#
+    include("coldTapeTests.jl")
 
     #= ── 20q. sample() in a discrete cluster; an initial section after the initialization ── =#
     include("sampleClusterTests.jl")
