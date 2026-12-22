@@ -260,8 +260,42 @@ const LEAST_NORM_STEPS = 50
 const LEAST_NORM_STEP = 1.0e-9
 const LEAST_NORM_RESIDUAL = 1.0e-8
 
-"The last pivot, of the first, below which `leastNormNewton`'s Jacobian is singular: the round-off of its forward differences."
-const SINGULAR_PIVOT = sqrt(eps(Float64))
+"""
+The last pivot, of the first, below which `leastNormNewton`'s Jacobian is singular: some times the round-off of its forward differences
+(sqrt(eps)). A singular one has 1e-8 there; MSL HeatExchangerSimulation's of 300 unknowns, regular, 4e-6. Below it central differences
+decide (`_determined`).
+"""
+const SINGULAR_PIVOT = 10 * sqrt(eps(Float64))
+
+"""
+    _determined(residual!, w, m) -> Bool
+
+Whether the Jacobian of the `m` scaled residuals at `w` is regular, where forward differences cannot tell: central ones, whose
+round-off is some 1e-11, the rows and columns brought to one size, the last pivot of the first at least 1e-9 (MSL
+ThreePhaseTransformerWithRectifier's start: 4e-8; one equation twice: 1e-11 or less).
+"""
+function _determined(residual!::_ScaledResidual, w::Vector{Float64}, m::Int)::Bool
+  local n::Int = length(w)
+  local J::Matrix{Float64} = zeros(m, n)
+  local (above::Vector{Float64}, below::Vector{Float64}, x::Vector{Float64}) = (zeros(m), zeros(m), copy(w))
+  for k::Int in 1:n
+    local h::Float64 = cbrt(eps(Float64)) * max(abs(w[k]), 1.0)
+    x[k] = w[k] + h
+    residual!(above, x, nothing)
+    x[k] = w[k] - h
+    residual!(below, x, nothing)
+    x[k] = w[k]
+    @views J[:, k] .= (above .- below) ./ (2h)
+  end
+  all(isfinite, J) || return false
+  local ofSize = (sizes::Matrix{Float64}) -> map(s::Float64 -> s > 0 ? 1 / sqrt(s) : 1.0, sizes)
+  for _ in 1:5
+    local (rows::Matrix{Float64}, columns::Matrix{Float64}) = (ofSize(maximum(abs, J; dims = 2)), ofSize(maximum(abs, J; dims = 1)))
+    J .*= rows .* columns
+  end
+  local factors = _LINALG.qr!(J, _LINALG.ColumnNorm())
+  return abs(factors.factors[n, n]) >= 1.0e-9 * abs(factors.factors[1, 1])
+end
 
 """
     leastNormNewton(residual!, z0, scale, reads, m = length(z0)) -> (ok, z)
@@ -273,7 +307,8 @@ trust region found no solution. At the start values of a fluid network all press
 `scaledTrustRegionSolve` then hardly moves; the least-norm step leaves that unknown and gives the pressures a
 difference, and the next Jacobian is regular (MSL HeatingSystem: omc's solution in 5 steps). A step to a point that is
 not finite is halved. Where the Jacobian at the solution is singular, on with its columns scaled too (the steps no longer the least-norm
-ones): an unknown read with a small coefficient is determined then. No solution where it is singular so as well: other values solve the block too.
+ones): an unknown read with a small coefficient is determined then. No solution where it is singular so as well (`_determined`):
+other values solve the block too.
 
 `m`: the number of equations, more than the unknowns for an over-determined system; the steps are least-squares ones
 then, and the solution satisfies every equation (`initialize`'s redundant initial equations).
@@ -297,7 +332,7 @@ function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}
     local columns::Vector{Float64} = scaledColumns ? Float64[x > 0 ? 1 / x : 1.0 for x in vec(maximum(abs, A; dims = 1))] : ones(n)
     scaledColumns && (A .*= columns')
     local factors = _LINALG.qr!(A, _LINALG.ColumnNorm())
-    local regular::Bool = abs(factors.factors[n, n]) > n * SINGULAR_PIVOT * abs(factors.factors[1, 1])
+    local regular::Bool = abs(factors.factors[n, n]) > SINGULAR_PIVOT * abs(factors.factors[1, 1])
     local step::Vector{Float64} = factors \ (rows .* r)
     scaledColumns && (step .*= columns)
     all(isfinite, step) || return (false, z0)
@@ -317,7 +352,7 @@ function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}
         scaledColumns = true
         continue
       end
-      return (regular && all(k::Int -> abs(rows[k] * r[k]) <= LEAST_NORM_RESIDUAL, 1:m), w .* scale)
+      return (all(k::Int -> abs(rows[k] * r[k]) <= LEAST_NORM_RESIDUAL, 1:m) && (regular || _determined(scaled, w, m)), w .* scale)
     end
   end
   return (false, z0)

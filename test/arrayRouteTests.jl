@@ -288,6 +288,13 @@ end
   for start in ([0.3, 0.7], [0.31, 5.2], [1.0, 1.0])
     @test !AG.leastNormNewton((r, z) -> (r[1] = z[1] + z[2] - 3; r[2] = 0.1z[1] + 0.1z[2] - 0.3; nothing), start, ones(2))[1]
   end
+  #= a regular one of 300 unknowns whose last pivot is 4e-6 of the first (MSL HeatExchangerSimulation) =#
+  local regular! = (r, z) -> (r .= z .- 1; r[1] = z[1] + z[2] - 3; r[2] = z[1] + (1 + 8e-6) * z[2] - (3 + 8e-6); nothing)
+  local (found::Bool, x::Vector{Float64}) = AG.leastNormNewton(regular!, zeros(300), ones(300))
+  @test found
+  @test x[1:3] ≈ [2, 1, 1] atol = 1e-6
+  #= and one whose last pivot is below the round-off of forward differences (MSL ThreePhaseTransformerWithRectifier) =#
+  @test AG.leastNormNewton((r, z) -> (r[1] = z[1] + z[2] - 3; r[2] = z[1] + (1 + 2e-8) * z[2] - (3 + 2e-8); nothing), [0.3, 0.7], ones(2))[1]
   #= no rows der(x) = 0: not taken =#
   @test !AG.pseudoTransientSolve(steady!, [0.0, 0.0], ones(2), reads, AG.SteadyRow[])[1]
 end
