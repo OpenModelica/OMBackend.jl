@@ -72,13 +72,123 @@ function (r::_ScaledResidual)(res::AbstractVector, w::AbstractVector, ::Any)::No
 end
 
 """
-    scaledTrustRegionSolve(residual!, z0, scale, steps = INITIAL_SOLVE_STEPS) -> (ok, z, retcode)
+    RowReads
+
+Per residual row, the unknowns it reads (`InitialSystem`'s structure); `nothing`: not known, each row may read each
+unknown.
+"""
+const RowReads = Union{Nothing, Vector{Vector{Int}}}
+
+"""
+    ColumnGroups(n, reads)
+
+The columns of the Jacobian of a system of `n` unknowns in groups (`columnGroups`): no row reads two columns of a
+group, so one evaluation with all of a group's unknowns moved gives each of their columns, with the bits one evaluation
+per column gives. `rows`: per column, the rows that read it. Without `reads`: a group and all rows per column.
+"""
+struct ColumnGroups
+  groups::Vector{Vector{Int}}
+  rows::Vector{Vector{Int}}
+end
+
+function ColumnGroups(n::Int, reads::RowReads)::ColumnGroups
+  reads === nothing && return ColumnGroups([[k] for k in 1:n], [collect(1:n) for _ in 1:n])
+  local rows::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:n]
+  for (i::Int, columns::Vector{Int}) in enumerate(reads), k::Int in columns
+    push!(rows[k], i)
+  end
+  local starts::Vector{Int} = cumsum(vcat(1, length.(rows)))
+  local pattern::_SPARSE.SparseMatrixCSC{Float64, Int} =
+    _SPARSE.SparseMatrixCSC(length(reads), n, starts, reduce(vcat, rows; init = Int[]), ones(starts[end] - 1))
+  return ColumnGroups(columnGroups(pattern), rows)
+end
+
+"""
+    _eachColumn!(column!, evaluate!, c, x, h, xp, rp)
+
+`column!(k, rp)` for each column `k` of `c`, `rp` the values of `evaluate!(rp, xp)` with `xp` the point `x`, its unknown
+`k` moved by `h[k]`: a group of columns at a time (`ColumnGroups`). A group whose evaluation throws
+(`_RHS_STEP_ERRORS`) or has a value that is not finite is evaluated column by column: a column's trial point outside a
+function's domain is its own only.
+"""
+function _eachColumn!(@nospecialize(column!::Function), @nospecialize(evaluate!::Function), c::ColumnGroups,
+                      x::AbstractVector{Float64}, h::Vector{Float64}, xp::Vector{Float64}, rp::Vector{Float64})::Nothing
+  copyto!(xp, x)
+  for group::Vector{Int} in c.groups
+    if length(group) > 1
+      for k::Int in group
+        xp[k] = x[k] + h[k]
+      end
+      local together::Bool = try
+        evaluate!(rp, xp)
+        all(isfinite, rp)
+      catch err
+        err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+        false
+      end
+      for k::Int in group
+        together && column!(k, rp)
+        xp[k] = x[k]
+      end
+      together && continue
+    end
+    for k::Int in group
+      xp[k] = x[k] + h[k]
+      evaluate!(rp, xp)
+      column!(k, rp)
+      xp[k] = x[k]
+    end
+  end
+  return nothing
+end
+
+"""
+    _ScaledJacobian(residual, columns)
+
+The Jacobian of `scaledTrustRegionSolve`'s `residual` by forward differences of FiniteDiff's steps, a group of
+`columns` per evaluation (`_eachColumn!`): the bits of `ADTypes.AutoFiniteDiff()`'s, which evaluates the system once per
+unknown. MSL BranchingDynamicPipes' 194 unknowns: 21 groups.
+"""
+struct _ScaledJacobian
+  residual::_ScaledResidual
+  columns::ColumnGroups
+  h::Vector{Float64}
+  r::Vector{Float64}
+  rp::Vector{Float64}
+  xp::Vector{Float64}
+end
+
+_ScaledJacobian(residual::_ScaledResidual, columns::ColumnGroups, n::Int)::_ScaledJacobian =
+  _ScaledJacobian(residual, columns, zeros(n), zeros(n), zeros(n), zeros(n))
+
+function (j::_ScaledJacobian)(J::AbstractMatrix, w::AbstractVector, ::Any)::Nothing
+  j.residual(j.r, w, nothing)
+  local step::Float64 = sqrt(eps(Float64))
+  j.h .= max.(step .* abs.(w), step)
+  fill!(J, 0.0)
+  _eachColumn!((k::Int, rp::Vector{Float64}) -> _differenceColumn!(J, k, j.columns.rows[k], rp, j.r, j.h[k]),
+               (rp::Vector{Float64}, xp::Vector{Float64}) -> j.residual(rp, xp, nothing), j.columns, w, j.h, j.xp, j.rp)
+  return nothing
+end
+
+"Column `k` of `J` on its `rows`: the differences of `rp` and `r` over the step `h`."
+function _differenceColumn!(J::AbstractMatrix, k::Int, rows::Vector{Int}, rp::Vector{Float64}, r::Vector{Float64},
+                            h::Float64)::Nothing
+  for i::Int in rows
+    J[i, k] = (rp[i] - r[i]) / h
+  end
+  return nothing
+end
+
+"""
+    scaledTrustRegionSolve(residual!, z0, scale, steps = INITIAL_SOLVE_STEPS, reads = nothing) -> (ok, z, retcode)
 
 The solution of `residual!(res, z) = 0` from `z0`, as OpenModelica scales its nonlinear systems: each unknown by
 `scale` (its start's magnitude, 1 for a zero start), so the finite differences step relative to it (MSL
 LightningImpulse: T10 ~ 4e-7 and tau ~ 1e-5 beside eta ~ 1), each residual by its largest Jacobian entry at the guess;
 solved in a trust region of at most `steps` steps (OpenModelica's hybrid dogleg): undamped Newton ran to LightningImpulse's degenerate root
-(tau1 = tau2, eta = 0).
+(tau1 = tau2, eta = 0). `reads` (`RowReads`): the differences evaluate the system once per group of unknowns no row
+reads two of (`ColumnGroups`), not once per unknown.
 
 `z0` itself where its residual is zero: the system is solved under any scaling, no unknown moved (SystemDynamics
 World2: `y = y_start` blocks, a step past a state's start put a table's input at 1 + 1e-7, outside its [0, 1], and its
@@ -86,33 +196,35 @@ assert stopped the initialization). Not a residual within the tolerance unscaled
 not solved there (MSL SMEE_LoadDump: its relations at the start then did not settle).
 """
 function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{Float64},
-                                scale::Vector{Float64}, steps::Int = INITIAL_SOLVE_STEPS)::Tuple{Bool, Vector{Float64}, Any}
+                                scale::Vector{Float64}, steps::Int = INITIAL_SOLVE_STEPS,
+                                reads::RowReads = nothing)::Tuple{Bool, Vector{Float64}, Any}
   local r0::Vector{Float64} = similar(z0)
-  local rp::Vector{Float64} = similar(z0)
   local rows::Vector{Float64} = zeros(length(z0))
   residual!(r0, z0)
   all(iszero, r0) && return (true, copy(z0), NonlinearSolve.SciMLBase.ReturnCode.Success)
-  for k::Int in eachindex(z0)
-    local zp::Vector{Float64} = copy(z0)
-    local h::Float64 = 1.0e-7 * max(abs(z0[k]) / scale[k], 1.0)
-    zp[k] += h * scale[k]
-    residual!(rp, zp)
-    rows .= max.(rows, abs.(rp .- r0) ./ h)
+  local columns::ColumnGroups = ColumnGroups(length(z0), reads)
+  #= each unknown's step, of its scale =#
+  local h::Vector{Float64} = 1.0e-7 .* max.(abs.(z0) ./ scale, 1.0)
+  _eachColumn!(residual!, columns, z0, h .* scale, similar(z0), similar(z0)) do k::Int, rp::Vector{Float64}
+    for i::Int in columns.rows[k]
+      rows[i] = max(rows[i], abs(rp[i] - r0[i]) / h[k])
+    end
   end
   rows .= map(r -> (r > 0 && isfinite(r)) ? 1 / r : 1.0, rows)
-  local prob = NonlinearSolve.NonlinearProblem(NonlinearSolve.NonlinearFunction{true}(_ScaledResidual(residual!, scale, rows)),
-                                               z0 ./ scale)
+  local scaled::_ScaledResidual = _ScaledResidual(residual!, scale, rows)
+  local f = NonlinearSolve.NonlinearFunction{true}(scaled; jac = _ScaledJacobian(scaled, columns, length(z0)))
+  local prob = NonlinearSolve.NonlinearProblem(f, z0 ./ scale)
   local sol = NonlinearSolve.solve(prob, NonlinearSolve.TrustRegion(autodiff = ADTypes.AutoFiniteDiff());
                                    abstol = INITIAL_SOLVE_ABSTOL, reltol = 1e-10, maxiters = steps)
   NonlinearSolve.SciMLBase.successful_retcode(sol) && return (true, sol.u .* scale, sol.retcode)
   #= a start gives no magnitude where it is 0: the scales again from a Newton step, the solve once more =#
-  local stepped::Vector{Float64} = _stepScale(residual!, z0, r0, scale)
+  local stepped::Vector{Float64} = _stepScale(residual!, z0, r0, scale, columns)
   stepped == scale && return (false, sol.u .* scale, sol.retcode)
-  return scaledTrustRegionSolve(residual!, z0, stepped, steps)
+  return scaledTrustRegionSolve(residual!, z0, stepped, steps, reads)
 end
 
 """
-    _stepScale(residual!, z0, r0, scale) -> scale
+    _stepScale(residual!, z0, r0, scale, columns) -> scale
 
 The scales of `scaledTrustRegionSolve`'s unknowns raised to the size of a Newton step from `z0` (`r0` its residual),
 for a solve that failed with them. A zero start has scale 1, and the finite differences step about 1e-8 from it: below
@@ -122,23 +234,18 @@ are relative to the residual's size too, so they are above its rounding. `scale`
 solution (a singular Jacobian, a value that is not finite, a trial point that throws).
 """
 function _stepScale(@nospecialize(residual!::Function), z0::Vector{Float64}, r0::Vector{Float64},
-                    scale::Vector{Float64})::Vector{Float64}
+                    scale::Vector{Float64}, columns::ColumnGroups)::Vector{Float64}
   local n::Int = length(z0)
   local largest::Float64 = maximum(abs, r0)
   isfinite(largest) || return scale
   local J::Matrix{Float64} = zeros(n, n)
-  local rp::Vector{Float64} = similar(z0)
-  for k::Int in 1:n
-    local zp::Vector{Float64} = copy(z0)
-    local h::Float64 = 1.0e-7 * max(abs(z0[k]), scale[k], largest)
-    zp[k] += h
-    try
-      residual!(rp, zp)
-    catch err
-      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
-      return scale
-    end
-    J[:, k] .= (rp .- r0) ./ h
+  local h::Vector{Float64} = 1.0e-7 .* max.(abs.(z0), scale, largest)
+  try
+    _eachColumn!((k::Int, rp::Vector{Float64}) -> _differenceColumn!(J, k, columns.rows[k], rp, r0, h[k]), residual!,
+                 columns, z0, h, similar(z0), similar(z0))
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    return scale
   end
   all(isfinite, J) || return scale
   local f = _LINALG.lu(J; check = false)
@@ -215,11 +322,22 @@ function sortedInitialSolve(@nospecialize(residual!::Function), z0::Vector{Float
     local z::Vector{Float64} = copy(z0)
     local solved::Bool = true
     for level::Vector{Int} in _blockLevels(blocks, incidence)
-      _solveLevel!(z, residual!, scale, blocks[level], steps) || (solved = false; break)
+      _solveLevel!(z, residual!, scale, blocks[level], steps, reads) || (solved = false; break)
     end
     solved && return (true, z, NonlinearSolve.SciMLBase.ReturnCode.Success)
   end
-  return scaledTrustRegionSolve(residual!, z0, scale, steps)
+  return scaledTrustRegionSolve(residual!, z0, scale, steps, reads)
+end
+
+"""
+    _blockReads(reads, (rows, cols)) -> RowReads
+
+What the rows of a block read of its own unknowns, as positions in the block (`scaledTrustRegionSolve`).
+"""
+function _blockReads(reads::RowReads, block::Tuple{Vector{Int}, Vector{Int}})::RowReads
+  reads === nothing && return nothing
+  local place::Dict{Int, Int} = Dict{Int, Int}(c => k for (k, c) in enumerate(block[2]))
+  return Vector{Int}[Int[place[c] for c in reads[i] if haskey(place, c)] for i in block[1]]
 end
 
 """
@@ -254,17 +372,18 @@ function _blockLevels(blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, reads::Ve
 end
 
 """
-    _solveLevel!(z, residual!, scale, blocks, steps) -> ok
+    _solveLevel!(z, residual!, scale, blocks, steps, reads) -> ok
 
 The blocks of one level (`_blockLevels`) solved, `z` holding the unknowns of the lower levels and taking each block's
 solution; `false` where a block has none. One block alone (`_solveBlock!`); more in lockstep, `LOCKSTEP_BLOCKS` at a
 time (`_solveLockstep!`).
 """
 function _solveLevel!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
-                      blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, steps::Int = INITIAL_SOLVE_STEPS)::Bool
-  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1], steps)
+                      blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, steps::Int = INITIAL_SOLVE_STEPS,
+                      reads::RowReads = nothing)::Bool
+  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1], steps, reads)
   for part in Iterators.partition(eachindex(blocks), LOCKSTEP_BLOCKS)
-    _solveLockstep!(z, residual!, scale, blocks[part], steps) || return false
+    _solveLockstep!(z, residual!, scale, blocks[part], steps, reads) || return false
   end
   return true
 end
@@ -273,13 +392,14 @@ end
 const LOCKSTEP_BLOCKS = 256
 
 """
-    _solveBlock!(z, residual!, scale, (rows, cols), steps) -> ok
+    _solveBlock!(z, residual!, scale, (rows, cols), steps, reads) -> ok
 
 The block's unknowns `cols` solved from `z` (`scaledTrustRegionSolve`) for its residual rows `rows`, the other unknowns
 as in `z`; into `z` where solved.
 """
 function _solveBlock!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
-                      block::Tuple{Vector{Int}, Vector{Int}}, steps::Int = INITIAL_SOLVE_STEPS)::Bool
+                      block::Tuple{Vector{Int}, Vector{Int}}, steps::Int = INITIAL_SOLVE_STEPS,
+                      reads::RowReads = nothing)::Bool
   local (rows::Vector{Int}, cols::Vector{Int}) = block
   local full::Vector{Float64} = similar(z)
   local blockResidual::Function = function (res, w)
@@ -289,13 +409,14 @@ function _solveBlock!(z::Vector{Float64}, @nospecialize(residual!::Function), sc
     res .= view(full, rows)
     return nothing
   end
-  local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols], steps)
+  local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols], steps,
+                                                                  _blockReads(reads, block))
   ok && (z[cols] .= w)
   return ok
 end
 
 """
-    _solveLockstep!(z, residual!, scale, blocks, steps) -> ok
+    _solveLockstep!(z, residual!, scale, blocks, steps, reads) -> ok
 
 Blocks of one level solved together: each by `scaledTrustRegionSolve` as `_solveBlock!`, in a coroutine of its own
 (a task switched to and from with `yieldto`), and each round of their residuals one evaluation of the system, with
@@ -307,8 +428,9 @@ each (`TW[i] = 300`), 11 evaluations of 24 us each per block, 1.06 s of the simu
 scheduler: a switch through a `Channel` cost about 10 us, as much as the evaluations it saved.
 """
 function _solveLockstep!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
-                         blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, steps::Int = INITIAL_SOLVE_STEPS)::Bool
-  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1], steps)
+                         blocks::Vector{Tuple{Vector{Int}, Vector{Int}}}, steps::Int = INITIAL_SOLVE_STEPS,
+                         reads::RowReads = nothing)::Bool
+  length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1], steps, reads)
   local m::Int = length(blocks)
   local zz::Vector{Float64} = copy(z)
   local values::Vector{Any} = Vector{Any}(undef, m)
@@ -316,7 +438,8 @@ function _solveLockstep!(z::Vector{Float64}, @nospecialize(residual!::Function),
   local errors::Vector{Any} = Any[nothing for _ in 1:m]
   local coordinator::Task = current_task()
   local tasks::Vector{Task} =
-    Task[Task(() -> _lockstepBlock!(k, blocks[k], z, zz, scale, values, coordinator, solutions, errors, steps)) for k in 1:m]
+    Task[Task(() -> _lockstepBlock!(k, blocks[k], z, zz, scale, values, coordinator, solutions, errors, steps, reads))
+         for k in 1:m]
   #= each block runs to its first evaluation (`:wait`) or to its end =#
   local waiting::Vector{Int} = Int[k for k in 1:m if yieldto(tasks[k]) === :wait]
   local full::Vector{Float64} = similar(z)
@@ -343,7 +466,7 @@ coordinator (`:done`) and is not switched to again.
 function _lockstepBlock!(k::Int, block::Tuple{Vector{Int}, Vector{Int}}, z::Vector{Float64}, zz::Vector{Float64},
                          scale::Vector{Float64}, values::Vector{Any}, coordinator::Task,
                          solutions::Vector{Union{Nothing, Vector{Float64}}}, errors::Vector{Any},
-                         steps::Int)::Nothing
+                         steps::Int, reads::RowReads)::Nothing
   local cols::Vector{Int} = block[2]
   local blockResidual::Function = function (res, w)
     zz[cols] .= w
@@ -354,7 +477,8 @@ function _lockstepBlock!(k::Int, block::Tuple{Vector{Int}, Vector{Int}}, z::Vect
     return nothing
   end
   try
-    local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols], steps)
+    local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols], steps,
+                                                                    _blockReads(reads, block))
     ok && (solutions[k] = w)
   catch err
     errors[k] = err

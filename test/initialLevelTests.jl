@@ -47,3 +47,29 @@ import OMBackend
   @test AG.scaledTrustRegionSolve(cubic!, [0.0], [1.0])[1]
   @test !AG.scaledTrustRegionSolve(cubic!, [0.0], [1.0], 1)[1]
 end
+
+@testset "An initial system's differences by groups of unknowns" begin
+  local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+  local calls::Base.RefValue{Int} = Ref(0)
+  #= a chain, one block: each row reads its unknown and the two beside it; the square root is of one row's unknown, whose
+     trial points below 0 throw =#
+  local n::Int = 30
+  local chain! = function (r::Vector{Float64}, z::Vector{Float64})
+    calls[] += 1
+    for i in 1:n
+      r[i] = z[i]^3 + 3 * z[i] - (i > 1 ? z[i - 1] : 0.0) - (i < n ? z[i + 1] : 0.0) - sin(i)
+    end
+    r[7] += sqrt(z[7])
+    return nothing
+  end
+  local reads::Vector{Vector{Int}} = [collect(max(1, i - 1):min(n, i + 1)) for i in 1:n]
+  @test length(AG.ColumnGroups(n, reads).groups) == 3
+  @test length(AG.ColumnGroups(n, nothing).groups) == n
+  local (ok, z, _) = AG.scaledTrustRegionSolve(chain!, fill(0.1, n), ones(n), 1000, reads)
+  local grouped::Int = calls[]
+  calls[] = 0
+  local (okEach, zEach, _) = AG.scaledTrustRegionSolve(chain!, fill(0.1, n), ones(n))
+  @test ok && okEach
+  @test z == zEach
+  @test grouped < calls[] / 3
+end
