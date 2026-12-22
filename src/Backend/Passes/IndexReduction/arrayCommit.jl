@@ -1604,6 +1604,7 @@ the derivative unknowns solved for; whether it reduced the index (differentiated
 """
 function commitPlan!(model::IR.Model, view::Scalarized, p::Plan, c::ArrayCommit)::Bool
   local reduced::Bool = !isempty(p.differentiated)
+  reduced && markFoldedParameters!(model.variables, p, r::Int -> view.sources[view.origins[r].equation], model.functions)
   commitArrays!(model, model.continuous[1], c)
   applyCarried!(model.variables, p.carried)
   applyCarriedArrays!(model.variables, view.elements, p.carried)

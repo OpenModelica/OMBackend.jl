@@ -434,6 +434,64 @@ function continuousNames(variables::IR.VariableSet, partition::IR.Partition)::Se
 end
 
 """
+    markFoldedParameters!(variables, plan, sourceOf, functions) -> Nothing
+
+The parameters whose translated values the plan's differentiated equations hold as literals (`plan` works on the
+partition with the known values in place, `withKnownValues`) as structural (`IR.PARAMETER`): an override of one is
+refused, as of any parameter the code holds the value of. It reached the equation as written and not its derivative:
+`y = w * x; z = der(y)` with w overridden kept the translated w in z. `sourceOf(r)`: the equation as written that the
+plan's row r is. One a derivative does not read (`y = x + p`) stays.
+"""
+function markFoldedParameters!(variables::IR.VariableSet, plan::Plan, sourceOf::Function,
+                               functions::Vector{IR.ModelicaFunction})::Nothing
+  local byName::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in functions)
+  local seeds::Seeds = derivativeSeeds(plan.structure, functions; constants = plan.constants)
+  local values::StartValues = StartValues(variables, functions; parametersOnly = true)
+  for (r::Int, chain::Vector{IR.Equation}) in plan.differentiated
+    local source::IR.Equation = sourceOf(r)
+    local folded::Set{Symbol} = setdiff(parametersRead(variables, source), (parametersRead(variables, d) for d in chain)...)
+    isempty(folded) && continue
+    if source isa IR.FOR_EQUATION
+      #= differentiated as written (`forDerivatives`), but for the zeros =#
+      filter!(n::Symbol -> values(n) === 0.0, folded)
+    else
+      intersect!(folded, derivativeParameters(variables, source, length(chain), seeds, byName))
+    end
+    foreach(n::Symbol -> (variables[n].kind = IR.PARAMETER(true)), folded)
+  end
+  return nothing
+end
+
+"The parameters `eq` as written reads in its first `order` derivatives; all it reads where it does not differentiate as written."
+function derivativeParameters(variables::IR.VariableSet, eq::IR.Equation, order::Int, seeds::Seeds,
+                              functions::Dict{Symbol, IR.ModelicaFunction})::Set{Symbol}
+  local out::Set{Symbol} = Set{Symbol}()
+  try
+    local current::IR.Equation = inlineEquation(eq, functions)
+    for _ in 1:order
+      current = differentiateEquation(current, seeds)
+      union!(out, parametersRead(variables, current))
+    end
+  catch err
+    err isa NotHandled || rethrow()
+    return parametersRead(variables, eq)
+  end
+  return out
+end
+
+"The parameters (not structural ones) the equation reads, an array's elements as the array."
+function parametersRead(variables::IR.VariableSet, eq::IR.Equation)::Set{Symbol}
+  local out::Set{Symbol} = Set{Symbol}()
+  IR.foreachExp(eq) do e
+    e isa IR.CREF || return
+    local v::Union{Nothing, IR.Variable} = get(variables, e.cref.name, nothing)
+    v === nothing && (v = get(variables, unsubscriptedName(e.cref), nothing))
+    (v !== nothing && v.kind isa IR.PARAMETER && !v.kind.structural) && push!(out, v.name)
+  end
+  return out
+end
+
+"""
     commit!(model, partition, plan)
 
 The plan applied: der() of an expression expanded in the partition's equations as the plan read
@@ -463,6 +521,7 @@ function commit!(model::IR.Model, partition::IR.Partition, plan::Plan)::Nothing
     kind === nothing || (model.variables[s.variables[v]].kind = kind)
   end
   applyCarried!(model.variables, plan.carried)
+  markFoldedParameters!(model.variables, plan, r::Int -> partition.equations[r], model.functions)
   for (eq, chain) in sort(collect(plan.differentiated); by = first)
     local previous = partition.equations[eq]
     for derivative in chain

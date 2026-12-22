@@ -503,6 +503,8 @@ import .ExampleModels
 
     #= ── 20p. Clocked discretized continuous-time partitions (solver clocks) ── =#
     include("solverClockTests.jl")
+    #= ── 20p2. An override of a parameter a differentiated equation holds the value of ── =#
+    include("foldedParameterTests.jl")
 
     #= ── 20q. sample() in a discrete cluster; an initial section after the initialization ── =#
     include("sampleClusterTests.jl")

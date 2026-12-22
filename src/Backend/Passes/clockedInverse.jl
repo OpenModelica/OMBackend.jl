@@ -112,6 +112,8 @@ function explicitPartition!(model::IR.Model, p::IR.Partition)::IR.Partition
     solvedInOrder(system.continuous[1].equations, unknowns, derivativeOf, system)
   local made::Vector{Symbol} = Symbol[]
   for v in system.variables
+    #= a parameter whose value the reduced equations hold (`markFoldedParameters!`) =#
+    (v.kind isa IR.PARAMETER && v.kind.structural) && (model.variables[v.name].kind = v.kind)
     (haskey(model.variables, v.name) || haskey(derivativeOf, v.name)) && continue
     v.kind = IR.ALGEBRAIC()
     push!(model.variables, v)
