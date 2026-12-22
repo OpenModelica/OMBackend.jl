@@ -424,6 +424,11 @@ end
 
 "The directory of the serialized models of the workload (`_precompileWarmupModels`)."
 const PRECOMPILE_MODEL_DIR = joinpath(@__DIR__, "precompileModels")
+#= the image is made again where a file changes (written again by utilities/harvestPrecompileModels.jl) or one is added =#
+if isdir(PRECOMPILE_MODEL_DIR)
+  include_dependency(PRECOMPILE_MODEL_DIR; track_content = true)
+  foreach(path::String -> include_dependency(path; track_content = true), readdir(PRECOMPILE_MODEL_DIR; join = true))
+end
 
 "The files of the serialized models, in their order."
 precompileModelFiles()::Vector{String} =
@@ -439,7 +444,8 @@ function _precompileModel(path::String)::Nothing
   local name::String = (lower()::OMJLIR.Model).name
   translate(lower, name; scalarize = false) === nothing && error("$(name): not translated")
   canonicalName(name) in ARRAY_PRESERVE_DE_MODELS || error("$(name): not by the array code")
-  simulate(name; tspan = (0.0, 0.01))
+  #= with a tolerance, as a model's experiment gives one: the keywords' types are those of the solver's methods =#
+  simulate(name; tspan = (0.0, 0.01), reltol = 1.0e-6)
   return nothing
 end
 
