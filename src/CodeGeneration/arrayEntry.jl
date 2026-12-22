@@ -217,6 +217,7 @@ Base.@kwdef struct ArrayParameterData
   blockLinear::Vector{Bool}
   blockNominals::Vector{Vector{Float64}}
   loopGuesses::Vector{Matrix{Float64}}
+  stateNominals::Vector{Float64}
 end
 
 """
@@ -749,14 +750,31 @@ newtonJacobian(solver)::Bool =
   solver isa Union{_OMBACKEND.OrdinaryDiffEqBDF.FBDF, _OMBACKEND.OrdinaryDiffEqBDF.QNDF, _OMBACKEND.OrdinaryDiffEqBDF.DFBDF}
 
 """
+    nominalTolerances(nominals, reltol) -> Vector{Float64}
+
+The absolute tolerances of the states of `nominals` where the caller gives none: the relative tolerance times the
+nominal value, as omc's DASSL; at most 1e-6 (omc's default tolerance) times it, also for a coarser `reltol` or none.
+
+They were 1e-10 for each state (2026-11-14: IMC_DOL's voltages before its switch closes 3.1 V off, the trace substance
+of RoomCO2WithControls 1 to 5 %; now 4 mV and 0.14 % with these). MSL 4.1.0, 510 models at their tolerances: the time
+of the simulations 176.6 -> 122.9 s, as many models off omc as before (169, 168); AmplifierWithOpAmpDetailed stopped at a
+million steps, now 912. A small state without a nominal value is not resolved below
+1e-6: as in omc, it needs one, or the caller's `abstol`.
+"""
+nominalTolerances(nominals::Vector{Float64}, reltol::Union{Nothing, Real, AbstractVector{<:Real}})::Vector{Float64} =
+  min(1.0e-6, reltol === nothing ? 1.0e-6 : Float64(minimum(reltol))) .* nominals
+
+"""
     entrySimulate(e, tspan, solver, parameters, starts, abstol; kwargs...) -> solution
 
 The simulation of the model of `e` over `tspan` with `solver` (a translate's `simulate`; the default solver as
-`jacobianCostSolver` chooses).
+`jacobianCostSolver` chooses). `abstol`: the caller's, or `nothing`: each state's by its nominal value
+(`nominalTolerances`).
 """
 function entrySimulate(e::ArrayEntry, tspan::Tuple{Real, Real}, solver, parameters::AbstractDict,
                        starts::Union{Nothing, AbstractDict{String, Float64}}, abstol; kwargs...)
   solver = jacobianCostSolver(solver, e)
+  abstol = abstol === nothing ? nominalTolerances(e.parameters.stateNominals, get(kwargs, :reltol, nothing)) : abstol
   local (ode, callbacks) = entryProblem(e, tspan, parameters, starts;
                                         forwardJacobian = newtonJacobian(solver))
   local prob = _problemFor(ode, solver)

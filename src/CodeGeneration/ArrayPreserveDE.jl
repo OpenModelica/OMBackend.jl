@@ -1344,10 +1344,8 @@ form keeps the truncation error of the smaller step's forward difference away.
 const JACOBIAN_STEP = sqrt(eps(Float64))
 
 """
-The absolute tolerance of an array model's solve when the caller gives none. The array code controls the error of its
-states only; a state far below the solvers' default of 1e-6 was free to be off by its own size. MSL Fluid's
-RoomCO2WithControls: the ducts' trace substance 1 to 5% off omc at 1e-6 (Rodas5P, 400 steps for the day), equal
-with 1e-10 (724 steps); IMC_DOL's currents before its switch closes. omc's DASSL at 1e-6 keeps them.
+The absolute tolerance of an exported executable (`OMBackend.Executable`) when none is given: one for all states. A
+simulation takes each state's by its nominal value (`nominalTolerances`).
 """
 const DEFAULT_ABSTOL = 1.0e-10
 
@@ -5382,7 +5380,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         fixedStrings = FIXED_STRINGS, startComputed = !isempty(START_COMPUTED), nRelations = N_RELATIONS, nWhens = N_WHENS,
         nSamples = N_SAMPLES, nDelays = N_DELAYS, nAlg = $(nAlg), nInitLoops = N_INIT_LOOPS, d0 = D0, u0 = U0,
         blockPatterns = BLOCK_PATTERNS, blockColors = BLOCK_COLORS, blockGuesses = BLOCK_GUESSES,
-        blockLinear = BLOCK_LINEAR, blockNominals = BLOCK_NOMINALS, loopGuesses = LOOP_GUESSES),
+        blockLinear = BLOCK_LINEAR, blockNominals = BLOCK_NOMINALS, loopGuesses = LOOP_GUESSES,
+        stateNominals = STATE_NOMINALS),
       startsAtEachStart = $(startsAtEachStart), usesHomotopy = USES_HOMOTOPY, usesInitial = USES_INITIAL,
       usesTerminal = $(usesTerminal), hasParameterAlgorithms = $(!isempty(paramAlgBody)),
       hasInitialAlgorithms = $(!isempty(initAlgBody)), hasFreeStarts = $(!isempty(freeStartStmts)),
@@ -5405,7 +5404,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
 
     function simulate(tspan = (0.0, 1.0), solver = OMBackend.defaultSolver(); parameters::AbstractDict = Dict{String, Any}(),
-                      starts::Union{Nothing, AbstractDict{String, Float64}} = nothing, abstol = $(DEFAULT_ABSTOL),
+                      starts::Union{Nothing, AbstractDict{String, Float64}} = nothing, abstol = nothing,
                       kwargs...)
       return $(entrySimulate)(ENTRY, tspan, solver, parameters, starts, abstol; kwargs...)
     end
