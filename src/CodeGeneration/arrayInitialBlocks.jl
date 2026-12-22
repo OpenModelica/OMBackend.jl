@@ -84,15 +84,15 @@ const RowReads = Union{Nothing, Vector{Vector{Int}}}
 
 The columns of the Jacobian of a system of `n` unknowns in groups (`columnGroups`): no row reads two columns of a
 group, so one evaluation with all of a group's unknowns moved gives each of their columns, with the bits one evaluation
-per column gives. `rows`: per column, the rows that read it. Without `reads`: a group and all rows per column.
+per column gives. `rows`: per column, the rows that read it. Without `reads`: a group and all `m` rows per column.
 """
 struct ColumnGroups
   groups::Vector{Vector{Int}}
   rows::Vector{Vector{Int}}
 end
 
-function ColumnGroups(n::Int, reads::RowReads)::ColumnGroups
-  reads === nothing && return ColumnGroups([[k] for k in 1:n], [collect(1:n) for _ in 1:n])
+function ColumnGroups(n::Int, reads::RowReads, m::Int = n)::ColumnGroups
+  reads === nothing && return ColumnGroups([[k] for k in 1:n], fill(collect(1:m), n))
   local rows::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:n]
   for (i::Int, columns::Vector{Int}) in enumerate(reads), k::Int in columns
     push!(rows[k], i)
@@ -158,8 +158,8 @@ struct _ScaledJacobian
   xp::Vector{Float64}
 end
 
-_ScaledJacobian(residual::_ScaledResidual, columns::ColumnGroups, n::Int)::_ScaledJacobian =
-  _ScaledJacobian(residual, columns, zeros(n), zeros(n), zeros(n), zeros(n))
+_ScaledJacobian(residual::_ScaledResidual, columns::ColumnGroups, n::Int, m::Int = n)::_ScaledJacobian =
+  _ScaledJacobian(residual, columns, zeros(n), zeros(m), zeros(m), zeros(n))
 
 function (j::_ScaledJacobian)(J::AbstractMatrix, w::AbstractVector, ::Any)::Nothing
   j.residual(j.r, w, nothing)
@@ -261,7 +261,7 @@ const LEAST_NORM_STEP = 1.0e-9
 const LEAST_NORM_RESIDUAL = 1.0e-8
 
 """
-    leastNormNewton(residual!, z0, scale, reads) -> (ok, z)
+    leastNormNewton(residual!, z0, scale, reads, m = length(z0)) -> (ok, z)
 
 The solution of `residual!(res, z) = 0` from `z0` by Newton's method with the least-norm step where the Jacobian is
 singular (QR with column pivoting), its rows scaled again at each step: a block of the initial system in which the
@@ -270,20 +270,23 @@ trust region found no solution. At the start values of a fluid network all press
 `scaledTrustRegionSolve` then hardly moves; the least-norm step leaves that unknown and gives the pressures a
 difference, and the next Jacobian is regular (MSL HeatingSystem: omc's solution in 5 steps). A step to a point that is
 not finite is halved. No solution where the last Jacobian is singular: other values solve the block too.
+
+`m`: the number of equations, more than the unknowns for an over-determined system; the steps are least-squares ones
+then, and the solution satisfies every equation (`initialize`'s redundant initial equations).
 """
 function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}, scale::Vector{Float64},
-                         reads::RowReads = nothing)::Tuple{Bool, Vector{Float64}}
+                         reads::RowReads = nothing, m::Int = length(z0))::Tuple{Bool, Vector{Float64}}
   local n::Int = length(z0)
-  local scaled::_ScaledResidual = _ScaledResidual(residual!, scale, ones(n))
-  local jacobian!::_ScaledJacobian = _ScaledJacobian(scaled, ColumnGroups(n, reads), n)
-  local (r::Vector{Float64}, J::Matrix{Float64}) = (zeros(n), zeros(n, n))
+  local scaled::_ScaledResidual = _ScaledResidual(residual!, scale, ones(m))
+  local jacobian!::_ScaledJacobian = _ScaledJacobian(scaled, ColumnGroups(n, reads, m), n, m)
+  local (r::Vector{Float64}, J::Matrix{Float64}) = (zeros(m), zeros(m, n))
   local (w::Vector{Float64}, trial::Vector{Float64}) = (z0 ./ scale, zeros(n))
   scaled(r, w, nothing)
   all(isfinite, r) || return (false, z0)
   for _ in 1:LEAST_NORM_STEPS
     jacobian!(J, w, nothing)
     all(isfinite, J) || return (false, z0)
-    local rows::Vector{Float64} = Float64[m > 0 ? 1 / m : 1.0 for m in vec(maximum(abs, J; dims = 2))]
+    local rows::Vector{Float64} = Float64[x > 0 ? 1 / x : 1.0 for x in vec(maximum(abs, J; dims = 2))]
     local factors = _LINALG.qr!(rows .* J, _LINALG.ColumnNorm())
     local regular::Bool = abs(factors.factors[n, n]) > n * eps(Float64) * abs(factors.factors[1, 1])
     local step::Vector{Float64} = factors \ (rows .* r)
@@ -298,7 +301,7 @@ function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}
     end
     copyto!(w, trial)
     if part == 1.0 && all(k::Int -> abs(step[k]) <= LEAST_NORM_STEP * max(abs(w[k]), 1.0), 1:n)
-      return (regular && all(k::Int -> abs(rows[k] * r[k]) <= LEAST_NORM_RESIDUAL, 1:n), w .* scale)
+      return (regular && all(k::Int -> abs(rows[k] * r[k]) <= LEAST_NORM_RESIDUAL, 1:m), w .* scale)
     end
   end
   return (false, z0)
@@ -362,6 +365,108 @@ function newtonInitialSolve(@nospecialize(residual!::Function), z0::Vector{Float
   local prob = NonlinearSolve.NonlinearProblem(NonlinearSolve.NonlinearFunction{true}(_ErasedResidual(residual!)), z0)
   return NonlinearSolve.solve(prob, NonlinearSolve.NewtonRaphson(autodiff = ADTypes.AutoFiniteDiff());
                               abstol = 1e-10, reltol = 1e-10)
+end
+
+"""
+    SteadyRow(row, unknown, sign)
+
+A row of the initial system that is `sign * der(x)`, the initial equation `der(x) = 0`, with the unknown `x` is
+(`_steadyRows`).
+"""
+struct SteadyRow
+  row::Int
+  unknown::Int
+  sign::Float64
+end
+
+"The first step of `pseudoTransientSolve` in s, the factors a step grows and shrinks by, the last one, and the most solves."
+const PSEUDO_FIRST_STEP = 1.0e-3
+const PSEUDO_GROWTH = 3.0
+const PSEUDO_SHRINK = 0.1
+const PSEUDO_LAST_STEP = 1.0e12
+const PSEUDO_SOLVES = 100
+
+"""
+    pseudoTransientSolve(residual!, z0, scale, reads, steady) -> (ok, z)
+
+A steady-state start (`der(x) = 0` for the states of `steady`) from `z0` as the end of a transient: implicit Euler steps
+of growing length, the row of `der(x) = 0` holding `der(x) = (x - x of the step before) / step`, then the initial system
+itself from where they arrive. Each step is a start near its solution, which the steady state is not. MSL
+HeatExchangerSimulation, two pipes of 20 cells in counterflow with inlet flows of 0.2 kg/s: at the start values no
+pressure differs, so nothing flows, and Newton's method went to -13500 K; 14 steps here (omc does not start it). The
+result solves `residual!`, whatever the steps were. The step shrinks where one has no solution.
+"""
+function pseudoTransientSolve(@nospecialize(residual!::Function), z0::Vector{Float64}, scale::Vector{Float64},
+                              reads::RowReads, steady::Vector{SteadyRow})::Tuple{Bool, Vector{Float64}}
+  isempty(steady) && return (false, z0)
+  local (z::Vector{Float64}, before::Vector{Float64}) = (copy(z0), copy(z0))
+  local step::Base.RefValue{Float64} = Base.RefValue{Float64}(PSEUDO_FIRST_STEP)
+  local stepResidual!::Function = function (res, w)
+    residual!(res, w)
+    for s::SteadyRow in steady
+      res[s.row] -= s.sign * (w[s.unknown] - before[s.unknown]) / step[]
+    end
+    return nothing
+  end
+  #= the rows der(x) = 0 read x too =#
+  local stepReads::RowReads = reads === nothing ? nothing : copy.(reads)
+  stepReads === nothing || foreach(s::SteadyRow -> s.unknown in stepReads[s.row] || push!(stepReads[s.row], s.unknown), steady)
+  local stepBlocks::Vector{SystemBlock} = _blocksOf(stepResidual!, z0, scale, stepReads)
+  local blocks::Vector{SystemBlock} = _blocksOf(residual!, z0, scale, reads)
+  local (failed::Int, arrivals::Int) = (0, 0)
+  for _ in 1:PSEUDO_SOLVES
+    local (ok::Bool, w::Vector{Float64}) = _sortedLeastNorm(stepResidual!, z, scale, stepReads, stepBlocks)
+    if !ok
+      #= as many in a row: no transient to follow =#
+      (failed += 1) > 8 && return (false, z0)
+      step[] *= PSEUDO_SHRINK
+      continue
+    end
+    failed = 0
+    local change::Float64 = maximum(s::SteadyRow -> abs(w[s.unknown] - before[s.unknown]) / scale[s.unknown], steady)
+    z = w
+    copyto!(before, z)
+    if step[] >= 1.0 && change < 1.0e-2
+      local (arrived::Bool, end_::Vector{Float64}) = _sortedLeastNorm(residual!, z, scale, reads, blocks)
+      arrived && return (true, end_)
+      #= a steady state that is not determined (a conserved mass) has no regular Jacobian however late =#
+      (arrivals += 1) >= 3 && return (false, z0)
+    end
+    step[] *= PSEUDO_GROWTH
+    step[] > PSEUDO_LAST_STEP && return (false, z0)
+  end
+  return (false, z0)
+end
+
+"The rows and the unknowns of a block of a system (`initialBlocks`)."
+const SystemBlock = Tuple{Vector{Int}, Vector{Int}}
+
+"The blocks of the system `residual!` by its structure `reads`; none where it is not known, or the system is one block."
+function _blocksOf(@nospecialize(residual!::Function), z0::Vector{Float64}, scale::Vector{Float64}, reads::RowReads)::Vector{SystemBlock}
+  reads === nothing && return SystemBlock[]
+  local found::Union{Nothing, Tuple{Vector{SystemBlock}, Vector{Vector{Int}}}} = initialBlocks(residual!, z0, scale, reads)
+  return found === nothing ? SystemBlock[] : found[1]
+end
+
+"The system `residual!` from `z0` in its `blocks` (`_blocksOf`), each by `leastNormNewton`; whole without them."
+function _sortedLeastNorm(@nospecialize(residual!::Function), z0::Vector{Float64}, scale::Vector{Float64},
+                          reads::RowReads, blocks::Vector{SystemBlock})::Tuple{Bool, Vector{Float64}}
+  isempty(blocks) && return leastNormNewton(residual!, z0, scale, reads)
+  local z::Vector{Float64} = copy(z0)
+  local full::Vector{Float64} = similar(z0)
+  for (rows::Vector{Int}, cols::Vector{Int}) in blocks
+    local blockResidual!::Function = function (res, w)
+      local zz::Vector{Float64} = copy(z)
+      zz[cols] .= w
+      residual!(full, zz)
+      res .= view(full, rows)
+      return nothing
+    end
+    local (ok::Bool, w::Vector{Float64}) = leastNormNewton(blockResidual!, z[cols], scale[cols], _blockReads(reads, (rows, cols)))
+    ok || return (false, z0)
+    z[cols] .= w
+  end
+  return (true, z)
 end
 
 """

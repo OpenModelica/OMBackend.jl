@@ -60,7 +60,7 @@ residuals rows of the solve), as OpenModelica's initial system; the loops solved
 from it. MLS 8.6, as the MTK path: the relations at the guess, a solve with them, then at the solution again, until they
 settle (a branch the solved state selects); relations that cycle (no consistent branch) keep the first solution. The
 solve sorted into blocks as OpenModelica's initial system (arrayInitialBlocks.jl), each solved scaled in a trust region;
-Newton where that fails. No solution: refused as the MTK path refuses it (OpenModelica fails there too).
+Newton where that fails, then a steady-state start as the end of a transient (`pseudoTransientSolve`). No solution: refused as the MTK path refuses it (OpenModelica fails there too).
 """
 function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
                     guesses::Vector{Float64} = loopGuesses(p))::AbstractVector
@@ -76,8 +76,10 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     loopGuesses!(p, view(z, (nR + 1):length(z)))
     return uu
   end
-  #= the relations keep their values during a solve =#
-  local residual::Function = function (res::AbstractVector, z::AbstractVector, _)
+  #= the state derivatives at the last evaluation (`_steadyRows`) =#
+  local derivatives::Base.RefValue{Union{Nothing, AbstractVector}} = Base.RefValue{Union{Nothing, AbstractVector}}(nothing)
+  #= the initial equations' instances and the loops' residuals; the relations keep their values during a solve =#
+  local everyResidual::Function = function (res::AbstractVector, z::AbstractVector)
     local uz::AbstractVector = similar(z, length(u0))
     uz .= u0
     setUnknowns!(uz, z)
@@ -89,14 +91,18 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     finally
       p.pass.on = false
     end
-    if isempty(c.initRedundant)
-      c.initialResiduals!(view(res, 1:nR), duz, az, uz, p, t)
-    else
-      local every::AbstractVector = similar(res, c.nInit)
-      c.initialResiduals!(every, duz, az, uz, p, t)
-      view(res, 1:nR) .= view(every, c.initRows)
-    end
-    view(res, (nR + 1):length(res)) .= p.pass.r
+    c.initialResiduals!(view(res, 1:c.nInit), duz, az, uz, p, t)
+    view(res, (c.nInit + 1):length(res)) .= p.pass.r
+    derivatives[] = duz
+    return nothing
+  end
+  #= those of the square system: without the redundant ones =#
+  local residual::Function = function (res::AbstractVector, z::AbstractVector, _)
+    isempty(c.initRedundant) && return everyResidual(res, z)
+    local every::AbstractVector = similar(res, length(res) + length(c.initRedundant))
+    everyResidual(every, z)
+    view(res, 1:nR) .= view(every, c.initRows)
+    view(res, (nR + 1):length(res)) .= view(every, (c.nInit + 1):length(every))
     return nothing
   end
   local z::Vector{Float64} = vcat(u0[c.initUnknowns], p.values[c.initParams], guesses)
@@ -114,25 +120,88 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     end
     push!(seen, (rel0, e0))
     local (ok::Bool, zs::Vector{Float64}, _) = sortedInitialSolve(whole, z, scale, c.initReads, steps)
+    local from::Vector{Float64} = z
     if ok
       z = zs
-      first === nothing && (first = copy(z))
-      c.equations!(du, a, setUnknowns!(u, z), p, t, NO_CROSSINGS, true)
-      (p.rel == rel0 && p.evv == e0) && return u
-      continue
+    else
+      local sol = newtonInitialSolve(residual, z)
+      if DiffEqBase.SciMLBase.successful_retcode(sol)
+        z = copy(sol.u)
+      else
+        #= a steady state no solve finds from the start values (not in homotopy()'s continuation, whose steps are given
+           up instead) =#
+        local steady::Vector{SteadyRow} = p.homotopy[1] < 1 ? SteadyRow[] :
+          _steadyRows(whole, derivatives, z, scale, c.initUnknowns, nR)
+        local (arrived::Bool, end_::Vector{Float64}) = pseudoTransientSolve(whole, z, scale, c.initReads, steady)
+        arrived || _OMBACKEND.unsupported("fixed start values or initial equations that the initialization cannot hold",
+                                          string("the initial system (", sol.retcode, ")"))
+        z = end_
+      end
     end
-    local sol = newtonInitialSolve(residual, z)
-    DiffEqBase.SciMLBase.successful_retcode(sol) ||
-      _OMBACKEND.unsupported("fixed start values or initial equations that the initialization cannot hold",
-                             string("the initial system (", sol.retcode, ")"))
-    z = copy(sol.u)
     first === nothing && (first = copy(z))
     c.equations!(du, a, setUnknowns!(u, z), p, t, NO_CROSSINGS, true)
-    (p.rel == rel0 && p.evv == e0) && return u
+    (p.rel == rel0 && p.evv == e0) || continue
+    #= the redundant equations at the settled relations, and at the end of homotopy()'s continuation =#
+    (isempty(c.initRedundant) || p.homotopy[1] < 1) && return u
+    local held::Vector{Float64} = _withRedundant(everyResidual, from, z, scale, c)
+    #= evaluated again in either case: the check's points are in p.values and the loops' guesses =#
+    c.equations!(du, a, setUnknowns!(u, held), p, t, NO_CROSSINGS, true)
+    (held === z || (p.rel == rel0 && p.evv == e0)) && return u
+    z = held
+    first = copy(z)
   end
   c.equations!(du, a, setUnknowns!(u, first), p, t, NO_CROSSINGS, true)
   return u
 end
+
+"""
+    _steadyRows(residual!, derivatives, z, scale, unknowns, nRows) -> Vector{SteadyRow}
+
+The rows `der(x) = 0` of a steady-state start among the first `nRows` of the initial system `residual!`, by their values
+at a generic point near `z`: a row that is, to the bit, the derivative of a state among the `unknowns` (`derivatives`:
+the state derivatives at `residual!`'s last evaluation). Which of two states with the same derivative a row is taken for
+changes the steps of `pseudoTransientSolve`, not what it solves in the end.
+"""
+function _steadyRows(@nospecialize(residual!::Function), derivatives::Base.RefValue{Union{Nothing, AbstractVector}},
+                     z::Vector{Float64}, scale::Vector{Float64}, unknowns::Vector{Int}, nRows::Int)::Vector{SteadyRow}
+  local rows::Vector{SteadyRow} = SteadyRow[]
+  isempty(unknowns) && return rows
+  local at::Vector{Float64} = Float64[z[k] + 1.0e-3 * scale[k] * (1.1 + sin(k)) for k in eachindex(z)]
+  local r::Vector{Float64} = similar(z)
+  try
+    residual!(r, at)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    return rows
+  end
+  local dx::Vector{Float64} = derivatives[][unknowns]
+  for i::Int in 1:nRows
+    local k::Union{Nothing, Int} = r[i] == 0 ? nothing : findfirst(d::Float64 -> abs(d) == abs(r[i]), dx)
+    k === nothing || push!(rows, SteadyRow(i, k, sign(r[i] * dx[k])))
+  end
+  return rows
+end
+
+"""
+    _withRedundant(everyResidual, z0, z, scale, c) -> z
+
+The solution `z` of the square initial system, or, where a redundant initial equation does not hold at it, the solution
+of all the equations from `z0` (`leastNormNewton`); `z` where they have none (`checkRedundantInitial` refuses it). The
+square system's rows are chosen by what they read: with the currents of MSL ThreePhaseTransformerWithRectifier 0, the
+fixed field strengths of its three cores are one condition, and their flux densities' equations were left out.
+"""
+function _withRedundant(@nospecialize(everyResidual::Function), z0::Vector{Float64}, z::Vector{Float64},
+                        scale::Vector{Float64}, c::ArrayModelCode)::Vector{Float64}
+  isempty(c.initRedundant) && return z
+  local every::Vector{Float64} = zeros(length(z) + length(c.initRedundant))
+  everyResidual(every, z)
+  all(r::Int -> abs(every[r]) <= REDUNDANT_RESIDUAL, c.initRedundant) && return z
+  local (ok::Bool, zs::Vector{Float64}) = leastNormNewton(everyResidual, z0, scale, nothing, length(every))
+  return ok ? zs : z
+end
+
+"The largest residual of a redundant initial equation that holds."
+const REDUNDANT_RESIDUAL = 1.0e-6
 
 """
     checkRedundantInitial(u, p, t)
@@ -147,7 +216,7 @@ function checkRedundantInitial(u::AbstractVector, p::ArrayModelParameters, t::Re
   local res::Vector{Float64} = zeros(c.nInit)
   c.initialResiduals!(res, du, a, u, p, t)
   for (k::Int, r::Int) in enumerate(c.initRedundant)
-    abs(res[r]) <= 1.0e-6 ||
+    abs(res[r]) <= REDUNDANT_RESIDUAL ||
       _OMBACKEND.unsupported("fixed start values or initial equations that the initialization cannot hold",
                              string("the initialization is over-determined: ", c.initRedundantTexts[k],
                                     " (residual ", res[r], ")"))
