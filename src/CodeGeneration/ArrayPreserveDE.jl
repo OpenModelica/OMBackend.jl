@@ -193,8 +193,9 @@ struct RootLog
   times::Vector{Float64}
   starts::Vector{Int}
   data::Vector{Float64}
+  events::Vector{Bool}   #= whether an entry is of after an event at its time =#
 end
-RootLog() = RootLog(Float64[], Int[], Float64[])
+RootLog() = RootLog(Float64[], Int[], Float64[], Bool[])
 Base.length(log::RootLog) = length(log.times)
 Base.isempty(log::RootLog) = isempty(log.times)
 
@@ -204,6 +205,7 @@ function _truncateRootLog!(log::RootLog, n::Int)::Nothing
   resize!(log.data, log.starts[n + 1] - 1)
   resize!(log.times, n)
   resize!(log.starts, n)
+  resize!(log.events, n)
   return nothing
 end
 
@@ -313,19 +315,26 @@ mutable struct ArrayRuntimeState
   invariantValues::Vector{Float64}
   #= the rejected steps the loops' guesses are put back after (`_rootsAfterRejection!`): the solver's statistics
      (`nothing`: no loop, or another integrator), the rejections seen, the time of the run's present roots
-     (`_logRoots!`), and the families' roots a rejected step went over to (a block's: `BlockSolver.past`) =#
+     (`_logRoots!`), and the families' roots on another branch, from a rejected step or the event search (`_keepPastRoots!`; a
+     block's: `BlockSolver.past`) =#
   stats::Union{Nothing, DiffEqBase.SciMLBase.DEStats}
   rejections::Int
   rootTime::Float64
   pastRoots::Vector{Matrix{Float64}}
   searchTime::Float64   #= of the event search's last evaluation; Inf before a step's first (`_searchFrom!`) =#
+  #= the loops' guesses (as `_takeGuesses!`) at the end `stepEnd` of the solver's step, where the search put some back, and those an
+     event iteration left (`_ownRoots!`); else empty. The largest size of each in the run (`_eachOff`) =#
+  stepRoots::Vector{Float64}
+  stepEnd::Float64
+  eventRoots::Vector{Float64}
+  rootSizes::Vector{Float64}
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
                     fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]), Float64[],
-                    nothing, 0, NaN, Matrix{Float64}[], Inf)
+                    nothing, 0, NaN, Matrix{Float64}[], Inf, Float64[], NaN, Float64[], Float64[])
 
 """
     InitialPass(on, x, r)
@@ -373,7 +382,7 @@ With the kept factors of a linear family's members (`keep`; `loopFamilySolve!`):
 matrix and their pivots (`keptF`, `keptPivots`), whether it has them (`kept`: 1, or 2 after one solve in which they
 did not give the solution; 0 none; -1 after that solve until its Jacobian is kept; -2 after a second one: a matrix
 that moves with the states, not tried again at this discrete state), the discrete state they are for (`held`, as a block's: `_holdDiscretes!`), and the Jacobians computed (`jacobians`).
-`nonlinear`: the family was solved as one that is not linear, so it can have several roots (`_onRunsRoots`).
+`nonlinear`: the family was solved as one that is not linear, so it can have several roots (`_eachOff`).
 """
 struct LoopWork{T}
   x::Vector{T}
@@ -721,7 +730,7 @@ families, `LOOPRES!`, a branch per family: this solve is compiled once per model
 algebraic variable in a after), the Jacobian by forward differences; the last solution kept as the next guess in
 `p.loops[f]` (in Float64 solves); residuals or a Jacobian not finite, or a singular Jacobian, make the unknowns NaN
 (the solver rejects the step); a solve that does not converge is made again with damped steps, from the last solution,
-from the start values `start`, from those varied by 0.1 of their size and from the root a rejected step went over to; where none converges, the unknowns NaN too,
+from the start values `start`, from those varied by 0.1 of their size and from the root on another branch kept for it (`pastRoots`); where none converges, the unknowns NaN too,
 or a stalled attempt's last iterate (steps within 1e-5, as `_blockNewton!`). The unknowns' sizes are at least their
 nominal values `nominal` (`SimCode._nominalValue`, per unknown and member), in the differences' steps, the varied
 starts and the convergence test, as omc's max(|x|, nominal) (omc's testsuite DAEModeNominal: x^2 + y^2 = 2 VBase^2
@@ -866,12 +875,12 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
        Start values at which the residuals are stationary in an unknown leave no step (omc's testsuite Tearing9,
        x1*x1 - x3 + 2 = 0 from x1 = 0: the Jacobian [0], the least-norm step zero); varied as OpenModelica varies
        them (nonlinearSolverHybrd.c: x += 0.1 nominal; `blockSolve!` for a block), the positive root. Then from
-       the root a rejected step found past the end of the run's solution branch (`_rootsAfterRejection!`): just past it only
+       the root found past the end of the run's solution branch (`_keepPastRoots!`): just past it only
        that one is left (MSL OpAmps.Multivibrator, its output at 15 V, past 7.499 V: -15 V), and Newton's method from this
        side cycles between two pieces =#
     local stalled::Bool = false
     for attempt::Int in 1:5
-      (converged || (attempt == 5 && isempty(p.state.pastRoots))) && break
+      (converged || (attempt == 5 && (linear || isempty(p.state.pastRoots) || isnan(p.state.pastRoots[f][1, m])))) && break
       for j::Int in 1:k
         x[j] = attempt <= 2 ? G[j, m] : attempt == 3 ? start[j, m] :
                attempt == 4 ? start[j, m] + 0.1 * max(nominal[j, m], abs(start[j, m])) : p.state.pastRoots[f][j, m]
@@ -1113,9 +1122,10 @@ function _restartStep!(integrator)::Nothing
   local before::Float64 = abs(integrator.dtpropose)
   local span::Float64 = abs(integrator.sol.prob.tspan[2] - integrator.sol.prob.tspan[1])
   local cap::Float64 = 1.0e-6 * (isfinite(span) ? span : 1.0)
-  _slowAfterEvent(integrator, before, min(cap, before)) && return nothing
-  _autoDtReset!(integrator)
-  integrator.dtpropose = integrator.tdir * min(abs(integrator.dtpropose), cap, before)
+  if !_slowAfterEvent(integrator, before, min(cap, before))
+    _autoDtReset!(integrator)
+    integrator.dtpropose = integrator.tdir * min(abs(integrator.dtpropose), cap, before)
+  end
   return nothing
 end
 
@@ -1174,16 +1184,28 @@ end
     _logRoots!(p, t)
 
 The loops' roots of the run at time `t` logged (`ArrayRuntimeState.rootLog`): after the initialization and at each
-accepted step. Nothing for a model without algebraic loops.
+accepted step. Nothing for a model without algebraic loops. The largest sizes of the roots (`rootSizes`) go with them, and a root kept
+of another branch (`_keepPastRoots!`) is dropped once the run is on it.
 """
-function _logRoots!(p::ArrayModelParameters, t::Real)::Nothing
-  p.state.rootTime = Float64(t)
-  p.state.searchTime = Inf
-  return _logRoots!(p.state.rootLog, p.loops, p.blocks, t)
+function _logRoots!(p::ArrayModelParameters, t::Real, event::Bool = false)::Nothing
+  local s::ArrayRuntimeState = p.state
+  s.rootTime = Float64(t)
+  s.searchTime = Inf
+  _logRoots!(s.rootLog, p.loops, p.blocks, t, event)
+  isempty(s.rootLog) && return nothing
+  local o::Int = s.rootLog.starts[end] - 1
+  local n::Int = length(s.rootLog.data) - o
+  length(s.rootSizes) == n || fill!(resize!(s.rootSizes, n), 0.0)
+  @inbounds for k::Int in 1:n
+    local size::Float64 = abs(s.rootLog.data[o + k])
+    size > s.rootSizes[k] && (s.rootSizes[k] = size)
+  end
+  _hasPastRoots(p) && _dropPastRoots!(p)
+  return nothing
 end
 
 "`_logRoots!` onto `log` from the loop families' guesses `loops` and the blocks' (each `b.y` of `blocks`)."
-function _logRoots!(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real)::Nothing
+function _logRoots!(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real, event::Bool = false)::Nothing
   (isempty(loops) && isempty(blocks)) && return nothing
   local start::Int = length(log.data) + 1
   for G in loops
@@ -1202,6 +1224,7 @@ function _logRoots!(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::Abstra
   end
   push!(log.times, Float64(t))
   push!(log.starts, start)
+  push!(log.events, event)
   return nothing
 end
 
@@ -1213,15 +1236,58 @@ The loop families' guesses for a read of the solution at time `t`: the roots log
 there), with `right` those at the last step at or before `t` (the second of a saved pair); the large blocks'
 guesses set to that entry's too; the current ones where nothing is logged. A read after the run started every loop
 from the run's last roots: at t = 0, after a run that ended on the other side of a quaternion's `Q * Q = 1`, on the
-other root.
+other root. Where a loop's solution branch ends in the step to `t`, from the root the step ended on, and at a time within the step from
+that one last (`_acrossBranchEnd!`): such reads gave the branch before, or NaN.
 """
-_rootsAt(p::ArrayModelParameters, t::Real, right::Bool)::Vector{Matrix{Float64}} = _rootsAt(p.state.rootLog, p.loops, p.blocks, t, right)
+function _rootsAt(p::ArrayModelParameters, t::Real, right::Bool)::Vector{Matrix{Float64}}
+  local log::RootLog = p.state.rootLog
+  local out::Vector{Matrix{Float64}} = _rootsAt(log, p.loops, p.blocks, t, right)
+  isempty(log) || _acrossBranchEnd!(p, out, _rootEntry(log, t, right) + 1, t)
+  return out
+end
+
+"The entry of `log` a read at `t` starts from (`_rootsAt`)."
+_rootEntry(log::RootLog, t::Real, right::Bool)::Int =
+  clamp(right ? searchsortedlast(log.times, Float64(t)) : searchsortedfirst(log.times, Float64(t)) - 1, 1, length(log))
+
+"""
+The guesses `loops` and the blocks' of a read at `t`, where the log's entry `next`, the one after theirs, has a nonlinear loop on
+another branch: that root where the entry is of a step's end at `t`, else kept as the loop's last guess (`pastRoots`, a block's
+`past`). An event's entry is of after it. Nothing where the log has no such entry, during the run.
+"""
+function _acrossBranchEnd!(p::ArrayModelParameters, loops::Vector{Matrix{Float64}}, next::Int, t::Real)::Nothing
+  local s::ArrayRuntimeState = p.state
+  next <= length(s.rootLog) || return nothing
+  empty!(s.pastRoots)
+  local o::Int = s.rootLog.starts[next]
+  local own::Bool = s.rootLog.times[next] == t && !s.rootLog.events[next]
+  for (f::Int, G::Matrix{Float64}) in enumerate(loops)
+    local k::Int = size(G, 1)
+    if p.loopWork[f].nonlinear[]
+      for m::Int in axes(G, 2)
+        local root = @view s.rootLog.data[(o + (m - 1) * k):(o + m * k - 1)]
+        _sameRoot(@view(G[:, m]), root, NO_SIZES, OTHER_ROOT) && continue
+        own && (copyto!(@view(G[:, m]), root); continue)
+        isempty(s.pastRoots) && append!(s.pastRoots, Matrix{Float64}[fill(NaN, size(H)) for H in loops])
+        copyto!(@view(s.pastRoots[f][:, m]), root)
+      end
+    end
+    o += length(G)
+  end
+  for b in p.blocks
+    local n::Int = length(b.y)
+    local rootOfBlock = @view s.rootLog.data[o:(o + n - 1)]
+    empty!(b.past)
+    b.linear || _sameRoot(b.y, rootOfBlock, NO_SIZES, OTHER_ROOT) || copyto!(own ? b.y : resize!(b.past, n), rootOfBlock)
+    o += n
+  end
+  return nothing
+end
 
 "`_rootsAt` from `log`, of the loop families' guesses `loops` (their shapes), the blocks' (`b.y` of `blocks`) set."
 function _rootsAt(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real, right::Bool)::Vector{Matrix{Float64}}
   isempty(log) && return map(copy, loops)
-  local at::Int = right ? searchsortedlast(log.times, Float64(t)) : searchsortedfirst(log.times, Float64(t)) - 1
-  local o::Int = log.starts[clamp(at, 1, length(log))]
+  local o::Int = log.starts[_rootEntry(log, t, right)]
   local out::Vector{Matrix{Float64}} = Vector{Matrix{Float64}}(undef, length(loops))
   for (k, G) in enumerate(loops)
     out[k] = copyto!(similar(G), 1, log.data, o, length(G))
@@ -1248,7 +1314,8 @@ function _solveStart!(integrator::DiffEqBase.DEIntegrator)::Nothing
   p.state.stats = (isempty(p.loops) && isempty(p.blocks)) ? nothing : _solverStats(integrator)
   p.state.rejections = _rejections(p)
   p.state.rootTime = Float64(integrator.t)
-  empty!(p.state.pastRoots)
+  empty!(p.state.pastRoots); empty!(p.state.stepRoots); empty!(p.state.eventRoots); fill!(p.state.rootSizes, 0.0)
+  p.state.searchTime = Inf
   foreach(b -> empty!(b.past), p.blocks)
   first(p.state.structural) == 0 || _endRun!(integrator, DiffEqBase.SciMLBase.ReturnCode.Success)
   return nothing
@@ -1348,7 +1415,7 @@ _afterRejection(::Any)::Bool = false
 
 """
 The part of its size a loop unknown moves by between the evaluation the run's roots are from and the one at the same
-time after a rejected step, on one root (`_onRunsRoots`).
+time after a rejected step, on one root (`_eachOff`).
 """
 const SAME_ROOT = 1.0e-3
 
@@ -1358,143 +1425,188 @@ the run's own, moved within the step: a pressure of MSL Fluid's tanks by 1 %.
 """
 const OTHER_ROOT = 0.5
 
-"""
-    _onRunsRoots(p) -> Bool
+"No sizes of before for `_sameRoot`: the two roots' own."
+const NO_SIZES = Float64[]
 
-Whether the loops' guesses are on the roots the run is on (the last of `rootLog`): each within `within` of the largest
-unknown of its loop. A linear loop has one root.
-"""
-function _onRunsRoots(p::ArrayModelParameters, within::Float64 = SAME_ROOT)::Bool
-  local log::RootLog = p.state.rootLog
-  isempty(log) && return true
-  local o::Int = log.starts[end]
-  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops), column in eachcol(G)
-    (!p.loopWork[f].nonlinear[] || _sameRoot(column, @view(log.data[o:(o + length(column) - 1)]), within)) || return false
-    o += length(column)
-  end
-  for b in p.blocks
-    (b.linear || _sameRoot(b.y, @view(log.data[o:(o + length(b.y) - 1)]), within)) || return false
-    o += length(b.y)
-  end
-  return true
-end
-
-function _sameRoot(x::AbstractVector{Float64}, root::AbstractVector{Float64}, within::Float64 = SAME_ROOT)::Bool
-  local size::Float64 = max(maximum(abs, x; init = 0.0), maximum(abs, root; init = 0.0))
+"Whether each of a loop's unknowns `x` is within `within` of the size of the largest from `root`: theirs, or in the run so far (`sizes`)."
+function _sameRoot(x::AbstractVector{Float64}, root::AbstractVector{Float64}, sizes::AbstractVector{Float64}, within::Float64)::Bool
+  local size::Float64 = max(maximum(abs, x; init = 0.0), maximum(abs, root; init = 0.0), maximum(sizes; init = 0.0))
   return all(k::Int -> abs(x[k] - root[k]) <= within * size, eachindex(x, root))
 end
 
 """
+    _eachOff(visit!, p, within, roots = the run's, o = their first) -> Bool
+
+`visit!(guess, root, f, m)` for each nonlinear loop whose guess is off its root among `roots` (from `o` on, as `_takeGuesses!`; the
+last of `rootLog`, which the run is on) by more than `within` (`_sameRoot`): the member `m` of the family `f`, or the large block `-f`
+(m = 0). Whether there was one. A linear loop has one root.
+"""
+function _eachOff(@nospecialize(visit!::Function), p::ArrayModelParameters, within::Float64,
+                  roots::Vector{Float64} = p.state.rootLog.data,
+                  o::Int = isempty(p.state.rootLog) ? 1 : p.state.rootLog.starts[end])::Bool
+  isempty(roots) && return false
+  local sizes::Vector{Float64} = p.state.rootSizes
+  local (found::Bool, at::Int) = (false, 0)
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
+    local k::Int = size(G, 1)
+    if p.loopWork[f].nonlinear[]
+      for m::Int in axes(G, 2)
+        local of::UnitRange{Int} = (at + (m - 1) * k + 1):(at + m * k)
+        local root = @view roots[of .+ (o - 1)]
+        local guess = @view G[:, m]
+        _sameRoot(guess, root, @view(sizes[of]), within) && continue
+        found = true
+        visit!(guess, root, f, m)
+      end
+    end
+    at += length(G)
+  end
+  for (j::Int, b) in enumerate(p.blocks)
+    local ofBlock::UnitRange{Int} = (at + 1):(at + length(b.y))
+    local rootOfBlock = @view roots[ofBlock .+ (o - 1)]
+    if !b.linear && !_sameRoot(b.y, rootOfBlock, @view(sizes[ofBlock]), within)
+      found = true
+      visit!(b.y, rootOfBlock, -j, 0)
+    end
+    at += length(b.y)
+  end
+  return found
+end
+
+"Whether the nonlinear loops' guesses are on the roots the run is on, within `within` (`_eachOff`)."
+_onRunsRoots(p::ArrayModelParameters, within::Float64 = SAME_ROOT)::Bool = !_eachOff((_, _, _, _) -> nothing, p, within)
+
+"""
     _keepPastRoots!(p)
 
-The nonlinear loops' present roots, off the run's (the last of `rootLog`), kept for where a loop finds none just past the end of the
-run's branch: each loop's in the place of the one kept before unless that one is farther from the run's root. None where all are
-near it (`OTHER_ROOT`): on the run's own branch, moved within the step, and no help there.
+The present roots of the nonlinear loops that are on another branch than the run (`OTHER_ROOT`), kept for where such a loop finds
+none just past the end of the run's branch (`pastRoots`: NaN for a member without one; `BlockSolver.past`: empty).
 """
 function _keepPastRoots!(p::ArrayModelParameters)::Nothing
-  local log::RootLog = p.state.rootLog
-  (isempty(log) || _onRunsRoots(p, OTHER_ROOT)) && return nothing
-  local o::Int = log.starts[end]
-  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
-    length(p.state.pastRoots) < f && push!(p.state.pastRoots, copyto!(similar(G), 1, log.data, o, length(G)))
-    if p.loopWork[f].nonlinear[]
-      _keepFarther!(p.state.pastRoots[f], G, @view log.data[o:(o + length(G) - 1)])
+  _eachOff(p, OTHER_ROOT) do guess, _, f::Int, m::Int
+    if f < 0
+      copyto!(resize!(p.blocks[-f].past, length(guess)), guess)
+      return nothing
     end
+    local past::Vector{Matrix{Float64}} = p.state.pastRoots
+    isempty(past) && append!(past, Matrix{Float64}[fill(NaN, size(G)) for G in p.loops])
+    copyto!(@view(past[f][:, m]), guess)
+    return nothing
+  end
+  return nothing
+end
+
+"Whether a loop has a root of another branch kept."
+_hasPastRoots(p::ArrayModelParameters)::Bool = !isempty(p.state.pastRoots) || any(b -> !isempty(b.past), p.blocks)
+
+"The loops that have a root of another branch kept: a family and its member, or a large block's number, negative, and 0."
+function _pastRootsOf(p::ArrayModelParameters)::Vector{Tuple{Int, Int}}
+  local out::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[]
+  for (f::Int, past::Matrix{Float64}) in enumerate(p.state.pastRoots), m::Int in axes(past, 2)
+    all(isfinite, @view past[:, m]) && push!(out, (f, m))
+  end
+  for (j::Int, b) in enumerate(p.blocks)
+    isempty(b.past) || push!(out, (-j, 0))
+  end
+  return out
+end
+
+"The guess of the loop `of` (`_pastRootsOf`) onto the root of another branch kept for it."
+_ontoPastRoot!(p::ArrayModelParameters, of::Tuple{Int, Int})::Nothing =
+  (of[1] < 0 ? copyto!(p.blocks[-of[1]].y, p.blocks[-of[1]].past) :
+               copyto!(@view(p.loops[of[1]][:, of[2]]), @view(p.state.pastRoots[of[1]][:, of[2]])); nothing)
+
+"""
+The roots kept of other branches (`_keepPastRoots!`) without those the run is on now. Left, each crossing after a step in which a loop's
+unknowns doubled, a loop with one root, cost evaluations (`_ontoCrossedBranch!`).
+"""
+function _dropPastRoots!(p::ArrayModelParameters)::Nothing
+  local sizes::Vector{Float64} = p.state.rootSizes
+  local (at::Int, left::Bool) = (0, false)
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
+    isempty(p.state.pastRoots) && break
+    local k::Int = size(G, 1)
+    for m::Int in axes(G, 2)
+      local past = @view p.state.pastRoots[f][:, m]
+      if all(isfinite, past)
+        _sameRoot(@view(G[:, m]), past, @view(sizes[(at + (m - 1) * k + 1):(at + m * k)]), OTHER_ROOT) ? fill!(past, NaN) : (left = true)
+      end
+    end
+    at += length(G)
+  end
+  left || empty!(p.state.pastRoots)
+  for b in p.blocks
+    isempty(b.past) || (_sameRoot(b.y, b.past, NO_SIZES, OTHER_ROOT) && empty!(b.past))
+  end
+  return nothing
+end
+
+"The guesses of the nonlinear loops that are off the run's roots by more than `within` back on them."
+_backToRunsRoots!(p::ArrayModelParameters, within::Float64)::Nothing =
+  (_eachOff((guess, root, _, _) -> (copyto!(guess, root); nothing), p, within); nothing)
+
+"""
+    _searchFrom!(p, t, stepEnd)
+
+Before an evaluation of the event search at `t`, in a step to `stepEnd`: back in time from its last one, a nonlinear loop on another
+branch than the run goes back to the run's root. The search takes the step's end before the points within it. Where a loop had left its
+solution branch by then, it stayed on the other root at every earlier point: the event came up to a step too early, or, the left limit
+on that root too, not at all (a when on the output of a Schmitt trigger that no derivative reads).
+
+The guesses the step ended with are kept at the search's first evaluation (`stepRoots`), for what follows it (`_ownRoots!`).
+"""
+function _searchFrom!(p::ArrayModelParameters, t::Real, stepEnd::Real)::Nothing
+  local s::ArrayRuntimeState = p.state
+  if t < s.searchTime && !(isempty(p.loops) && isempty(p.blocks))
+    if !_onRunsRoots(p, OTHER_ROOT)
+      _keepPastRoots!(p)
+      s.searchTime == Inf && (_takeGuesses!(s.stepRoots, p); s.stepEnd = Float64(stepEnd))
+      _backToRunsRoots!(p, OTHER_ROOT)
+    end
+  end
+  s.searchTime = Float64(t)
+  return nothing
+end
+
+"The loops' guesses, families and then blocks, into `out`."
+function _takeGuesses!(out::Vector{Float64}, p::ArrayModelParameters)::Nothing
+  empty!(out)
+  foreach(G::Matrix{Float64} -> append!(out, G), p.loops)
+  foreach(b -> append!(out, b.y), p.blocks)
+  return nothing
+end
+
+"The nonlinear loops' guesses as `_takeGuesses!` took them."
+function _putGuesses!(p::ArrayModelParameters, taken::Vector{Float64})::Nothing
+  local o::Int = 1
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
+    p.loopWork[f].nonlinear[] && copyto!(G, 1, taken, o, length(G))
     o += length(G)
   end
   for b in p.blocks
-    if !b.linear
-      isempty(b.past) && append!(b.past, @view log.data[o:(o + length(b.y) - 1)])
-      _keepFarther!(b.past, b.y, @view log.data[o:(o + length(b.y) - 1)])
-    end
+    b.linear || copyto!(b.y, 1, taken, o, length(b.y))
     o += length(b.y)
   end
   return nothing
 end
 
-"The nonlinear loops' guesses onto the roots `_keepPastRoots!` kept."
-function _ontoPastRoots!(p::ArrayModelParameters)::Nothing
-  for (f::Int, G::Matrix{Float64}) in enumerate(p.state.pastRoots)
-    p.loopWork[f].nonlinear[] && copyto!(p.loops[f], G)
-  end
-  for b in p.blocks
-    (b.linear || isempty(b.past)) || copyto!(b.y, b.past)
-  end
-  return nothing
-end
-
-"`kept` set to `x` where that is at least as far from `root`."
-function _keepFarther!(kept::AbstractArray{Float64}, x::AbstractArray{Float64}, root::AbstractVector{Float64})::Nothing
-  local distance = (v::AbstractArray{Float64}) -> maximum(k::Int -> abs(v[k] - root[k]), eachindex(root); init = 0.0)
-  distance(x) >= distance(kept) && copyto!(kept, x)
-  return nothing
-end
-
 """
-The nonlinear loops' guesses back on the roots the run is on (the last of `rootLog`). `factors`: the blocks' kept factors are
-used on, as the start of an iteration that measures itself.
-"""
-function _backToRunsRoots!(p::ArrayModelParameters; factors::Bool = false)::Nothing
-  local log::RootLog = p.state.rootLog
-  isempty(log) && return nothing
-  local o::Int = log.starts[end]
-  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
-    p.loopWork[f].nonlinear[] && copyto!(G, 1, log.data, o, length(G))
-    o += length(G)
-  end
-  for b in p.blocks
-    if !b.linear
-      copyto!(b.y, 1, log.data, o, length(b.y))
-      factors || (b.factored = false)
-    end
-    o += length(b.y)
-  end
-  return nothing
-end
+    _ownRoots!(p, t)
 
+The nonlinear loops onto the roots they have at `t`, before the first evaluation after the event search or an event there: those the
+step to `t` ended with, where the search put some back on the run's (`stepRoots`), or those the event iteration left where what came
+after it, the solver's stages again and the trial of a first step, moved a loop (`eventRoots`). From the run's root a trigger that had
+changed within the step went back at the next one, and stayed at the end of its branch.
 """
-    _searchFrom!(p, t)
-
-Before an evaluation of the event search at `t`: back in time from its last one, the nonlinear loops start from the roots the
-run is on. The search takes the step's end before the points within it. Where a loop had left its solution branch by then, it
-stayed on the other root at every earlier point: the event came up to a step too early, or, the left limit on that root too,
-not at all (a when on the output of a Schmitt trigger that no derivative reads).
-"""
-function _searchFrom!(p::ArrayModelParameters, t::Real)::Nothing
-  if t < p.state.searchTime && !(isempty(p.loops) && isempty(p.blocks))
-    _keepPastRoots!(p)
-    _backToRunsRoots!(p; factors = true)
+function _ownRoots!(p::ArrayModelParameters, t::Real)::Nothing
+  local s::ArrayRuntimeState = p.state
+  if !isempty(s.stepRoots)
+    t == s.stepEnd && _putGuesses!(p, s.stepRoots)
+    empty!(s.stepRoots)
   end
-  p.state.searchTime = Float64(t)
-  return nothing
-end
-
-"""
-    _rootsAfterRejection!(f, du, u, p, t)
-
-The right-hand side `f` at its first evaluation after a rejected step, from the roots the run is on. A stage of the rejected
-step can have gone past the end of a loop's solution branch, to another root, and the guess stayed there: where both roots
-exist at the step's start, the shorter step went on from the other one. MSL OpAmps.Multivibrator flipped at 6.3 to 7.3 V,
-not at 7.5 V. A Rosenbrock method starts again at the step's start (`rootTime`): evaluated there from the present guesses
-first, and only where that is another root from the run's, so a loop with one root keeps its last digits. Just past the end
-of the branch Newton's method from it finds no solution, and every step was rejected: the other root is kept as a guess for
-that (`_keepPastRoots!`).
-"""
-function _rootsAfterRejection!(f::F, du, u, p::ArrayModelParameters, t)::Nothing where {F}
-  p.state.rejections = _rejections(p)
-  if t == p.state.rootTime
-    local solved::Bool = try
-      f(du, u, p, t)
-      true
-    catch err
-      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
-      false
-    end
-    solved && _onRunsRoots(p) && return nothing
+  if !isempty(s.eventRoots) && t == s.leftLimit[1]
+    _eachOff((guess, root, _, _) -> (copyto!(guess, root); nothing), p, SAME_ROOT, s.eventRoots, 1)
   end
-  _keepPastRoots!(p)
-  _backToRunsRoots!(p)
-  f(du, u, p, t)
   return nothing
 end
 
@@ -1513,9 +1625,38 @@ struct StepRejectingRHS{F <: Function} <: Function
   f::F
 end
 
+"""
+    _rootsAfterRejection!(r, du, u, p, t)
+
+The right-hand side of the wrapper `r` (`StepRejectingRHS`) at its first evaluation after a rejected step, from the roots the run is
+on. A stage of the rejected step can have gone past the end of a loop's solution branch, to another root, and the guess stayed
+there: where both roots exist at the step's start, the shorter step went on from the other one. MSL OpAmps.Multivibrator
+flipped at 6.3 to 7.3 V, not at 7.5 V. A Rosenbrock method starts again at the step's start (`rootTime`): evaluated there from the
+present guesses first, and only where that is another root from the run's, so a loop with one root keeps its last digits.
+Just past the end of the branch Newton's method from it finds no solution, and every step was rejected: the other root is kept as
+a guess for that (`_keepPastRoots!`).
+"""
+function _rootsAfterRejection!(r::StepRejectingRHS, du, u, p::ArrayModelParameters, t)::Nothing
+  p.state.rejections = _rejections(p)
+  if t == p.state.rootTime
+    local solved::Bool = try
+      r.f(du, u, p, t)
+      true
+    catch err
+      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      false
+    end
+    solved && _onRunsRoots(p) && return nothing
+  end
+  _keepPastRoots!(p)
+  _backToRunsRoots!(p, SAME_ROOT)
+  r.f(du, u, p, t)
+  return nothing
+end
+
 function (r::StepRejectingRHS)(du, u, p, t)
   try
-    _afterRejection(p) ? _rootsAfterRejection!(r.f, du, u, p, t) : r.f(du, u, p, t)
+    _afterRejection(p) ? _rootsAfterRejection!(r, du, u, p, t) : r.f(du, u, p, t)
   catch err
     err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
     _OMBACKEND.CodeGeneration.LAST_RHS_ERROR[] = err

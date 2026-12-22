@@ -68,12 +68,6 @@ SolveGuesses(p::ArrayModelParameters)::SolveGuesses =
   SolveGuesses(p.values[p.code.initParams], map(copy, p.loops), Vector{Float64}[copy(b.y) for b in p.blocks],
                Bool[b.solved for b in p.blocks])
 
-"Whether the nonlinear loops of `p` are on the roots of `g` (`_sameRoot`)."
-_sameRoots(p::ArrayModelParameters, g::SolveGuesses)::Bool =
-  all(f::Int -> !p.loopWork[f].nonlinear[] ||
-                all(m::Int -> _sameRoot(@view(p.loops[f][:, m]), @view(g.loops[f][:, m])), axes(p.loops[f], 2)), eachindex(p.loops)) &&
-  all(k::Int -> p.blocks[k].linear || _sameRoot(p.blocks[k].y, g.blocks[k]), eachindex(p.blocks))
-
 "The guesses of `p` as they were at `g`; the blocks' kept factorizations, of another point, not used."
 function _restoreGuesses!(p::ArrayModelParameters, g::SolveGuesses)::Nothing
   p.values[p.code.initParams] .= g.parameters

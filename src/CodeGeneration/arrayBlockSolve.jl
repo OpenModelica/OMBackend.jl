@@ -110,7 +110,7 @@ converges.
 `floor`: of a linear loop, each unknown's round-off step, of its value (`_measureFloor!`): the steps of its exact
 matrix that stopped contracting, times `FLOOR_MARGIN`; a step within it is converged (`_relativeStep`). Zero until
 measured and after `floorLife` solves with kept factors (`FLOOR_LIFE`), when it is measured again.
-`past`: the solution a rejected step went over to past the end of the run's (`_rootsAfterRejection!`); empty before one did.
+`past`: the last solution on another branch than the run's (`_keepPastRoots!`); empty before there was one.
 """
 mutable struct BlockSolver
   const groups::Vector{Vector{Int}}
@@ -203,7 +203,8 @@ unknowns from them and evaluates its residuals. Newton from the last solution wi
 a Jacobian in every step (also from the start values), then with differences over sqrt(eps) of each unknown's own
 size, over a step of the unknowns' size, with shortened steps, and for a loop never solved from its start values
 varied; the relations keep their values during the solve, then the residuals are evaluated once more at the solution
-with the caller's `z` and `mode` (crossing functions, relation values). Where no solve converges, the unknowns are
+with the caller's `z` and `mode` (crossing functions, relation values). Last, the solution kept on another branch
+(`past`). Where no solve converges, the unknowns are
 NaN (the solver rejects the step; an initialization fails). An iterate whose last Jacobian was singular is no
 solution (`rankDeficient`: its steps were least-norm steps, small where the residuals are not), but where all else
 fails one whose residuals are zero to round-off (`_consistentIterate`: a loop singular in its mode and consistent).
@@ -279,7 +280,7 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     ok = _blockAttempt!(s, residual!, args, :damped)
   end
   if !(ok && !s.rankDeficient) && !isempty(s.past)
-    #= just past the end of a solution branch: the solution a rejected step found further on (`_rootsAfterRejection!`) =#
+    #= just past the end of a solution branch: the solution found further on (`_keepPastRoots!`) =#
     s.x .= s.past
     ok = _blockAttempt!(s, residual!, args, :full)
   end

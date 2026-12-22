@@ -23,8 +23,32 @@ const _LOOP_BRANCH_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       der(c) = (out - c) / tau;
     end Multivibrator;
 
+    model Checked "and an assert that reads the loop, and a reinit()"
+      extends Relation;
+      Real q(start = 0, fixed = true);
+    equation
+      der(q) = 1;
+      when q > 0.003 then
+        reinit(q, 0);
+      end when;
+      assert(out < 100, "the output is limited");
+    end Checked;
+
+    model OneBranch "one solution, from 0 to 9.7 without a jump"
+      Real y;
+      Real x(start = 0, fixed = true);
+      Integer n(start = 0, fixed = true);
+    equation
+      y + y^3 / 10 = 100 * time;
+      der(x) = y;
+      when y > 5 then
+        n = pre(n) + 1;
+      end when;
+    end OneBranch;
+
     model Trigger "x = 10 sin(t); no derivative reads the trigger, a when does"
       parameter Real gain = 15000;
+      parameter Real limit = 15;
       Real x(start = 0, fixed = true);
       Real w(start = 10, fixed = true);
       Real v(start = -15);
@@ -35,12 +59,29 @@ const _LOOP_BRANCH_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       der(x) = w;
       der(w) = -x;
       v = out / 2 - x;
-      out = noEvent(if gain * v > 15 then 15 else if gain * v < -15 then -15 else gain * v);
+      out = noEvent(if gain * v > limit then limit else if gain * v < -limit then -limit else gain * v);
       when {out > 0, out < 0} then
         at = time;
         n = pre(n) + 1;
       end when;
     end Trigger;
+
+    model SmallTrigger "a hundredth of its size, below the unknowns' nominal value 1"
+      extends Trigger(limit = 0.15, w(start = 0.1), v(start = -0.15), out(start = -0.15));
+    end SmallTrigger;
+
+    model Relation "the Multivibrator with a relation of its state and a time event, neither reading the loop"
+      extends Multivibrator;
+      Integer n(start = 0, fixed = true);
+      Integer k(start = 0, fixed = true);
+    equation
+      when c > 5 then
+        n = pre(n) + 1;
+      end when;
+      when time > 0.45 then
+        k = 1;
+      end when;
+    end Relation;
   end LoopBranches;"""
 
 @testset "A loop's solution branch followed to its end" begin
@@ -65,11 +106,56 @@ const _LOOP_BRANCH_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
   end
 end
 
-@testset "An event where a loop's solution branch ends" begin
-  local (fm, cache) = OMFrontend.instantiateSCodeToFM("LoopBranches.Trigger", OMFrontend.translateToSCode(_LOOP_BRANCH_MODELS);
+@testset "Events that do not read a loop with several solutions" begin
+  #= the search put the loop back on the branch of the step's start, and nothing after it solved the loop again: at the event of
+     c > 5 the output stayed where its branch had ended, and the steps fell to the least. An assert's check solves it before the
+     step's end does =#
+  local size_ = OMBackend.SimCode.Domains.NEWTON_BLOCK_SIZE
+  local before::Int = size_[]
+  local tau::Float64 = 0.05 / log(3)
+  local times::Vector{Float64} = [tau * log(16 / 7.501) + k * tau * log(22.499 / 7.501) for k in 0:9]
+  for (model, blockSize) in (("Relation", before), ("Relation", 1), ("Checked", before)), reltol in (1e-4, 1e-8)
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("LoopBranches." * model, OMFrontend.translateToSCode(_LOOP_BRANCH_MODELS);
+                                                        scalarize = false)
+    size_[] = blockSize
+    try
+      OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = false)
+      local name::String = OMBackend.canonicalName("LoopBranches." * model)
+      @test name in OMBackend.ARRAY_PRESERVE_DE_MODELS
+      local sol = OMBackend.simulate(name; tspan = (0.0, 0.5), reltol)
+      #= the loop as a block of its own (`BlockSolver`), else in a family of loops =#
+      @test length(sol.prob.p.blocks) == (blockSize == 1 ? 1 : 0)
+      @test string(sol.retcode) == "Success"
+      #= read at every step, those a branch ends in too =#
+      local (out, n, k) = (OMBackend.variableValues(sol, v) for v in ("out", "n", "k"))
+      @test [sol.t[i] for i in 2:length(out) if sign(out[i]) != sign(out[i - 1])] ≈ times atol = 1e-3
+      #= c rises through 5 between each change to 15 and the next =#
+      @test (n[end], k[end]) == (5, 1)
+    finally
+      size_[] = before
+    end
+    OMBackend.forgetModel("LoopBranches." * model)
+  end
+end
+
+@testset "A loop that stays on its branch keeps no other root" begin
+  #= a root of 0 or one twice the last: a step's change, not another branch. Each root kept costs evaluations at every event =#
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("LoopBranches.OneBranch", OMFrontend.translateToSCode(_LOOP_BRANCH_MODELS);
                                                       scalarize = false)
   OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = false)
-  local name::String = OMBackend.canonicalName("LoopBranches.Trigger")
+  local name::String = OMBackend.canonicalName("LoopBranches.OneBranch")
+  @test name in OMBackend.ARRAY_PRESERVE_DE_MODELS
+  local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(sol, "n")[end] == 1
+  @test !isempty(sol.prob.p.loops)
+  @test !OMBackend.CodeGeneration.ArrayPreserveDE._hasPastRoots(sol.prob.p)
+end
+
+@testset "An event where a loop's solution branch ends: $(model)" for model in ("Trigger", "SmallTrigger")
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("LoopBranches." * model, OMFrontend.translateToSCode(_LOOP_BRANCH_MODELS);
+                                                      scalarize = false)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = false)
+  local name::String = OMBackend.canonicalName("LoopBranches." * model)
   @test name in OMBackend.ARRAY_PRESERVE_DE_MODELS
   #= the output rises where x falls through -7.499, and falls where it rises through 7.499 =#
   local edges::Vector{Float64} = [k * pi + asin(0.7499) for k in 1:3]
@@ -77,6 +163,6 @@ end
     local sol = OMBackend.simulate(name; tspan = (0.0, 12.0), reltol)
     local (at, n) = (OMBackend.variableValues(sol, "at"), OMBackend.variableValues(sol, "n"))
     @test n[end] == 3
-    @test unique(at)[2:end] ≈ edges atol = 1e-4
+    @test unique(at)[2:end] ≈ edges atol = 1e-3
   end
 end

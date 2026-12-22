@@ -274,6 +274,7 @@ function _eventAt!(integrator::DiffEqBase.DEIntegrator, sampleInstant::Bool = fa
   p.state.leftLimit = (Float64(integrator.t), copy(integrator.u))
   local relBefore::Vector{Bool} = copy(p.rel); local dBefore::Vector{Float64} = copy(p.d)
   if eventIteration!(integrator.u, p, t, true, sampleInstant; left)
+    _takeGuesses!(p.state.eventRoots, p)
     (!sampleInstant || relBefore != p.rel || dBefore != p.d || p.state.leftLimit[2] != integrator.u) &&
       _restartStep!(integrator)
     return (p.code.hasTerminate || p.code.hasStructural) ? _terminateReached!(integrator) : true
@@ -311,11 +312,12 @@ The relations' and when-conditions' crossing functions at (u, t) into `out` (the
 Where they throw at a trial point of the event location (an assert, a domain error: `_RHS_STEP_ERRORS`), once more
 with `u` held in the box of the step's end points: the dense output's dip past them is the interpolation's, not the
 solution's (SystemDynamics World3: a smoothing state 0 and 6.2e-10 at the step's ends, -1.0e-12 between, a table's
-input below its grid, Piecewise's assert "Out of range"). An error there stands.
+input below its grid, Piecewise's assert "Out of range"). An error there stands. The loops with several solutions are first put
+back on the step's branches where the search went back in time (`_searchFrom!`).
 """
 function conditions!(out::AbstractVector, u::AbstractVector, t::Real,
                      integrator::DiffEqBase.DEIntegrator)::Nothing
-  _searchFrom!(integrator.p, t)
+  _searchFrom!(integrator.p, t, integrator.t)
   try
     _conditions!(out, u, t, integrator.p)
   catch err
@@ -366,6 +368,8 @@ function logStepRoots!(integrator::DiffEqBase.DEIntegrator)::Nothing
   local p::ArrayModelParameters = integrator.p
   local t::Float64 = integrator.t
   local afterEvent::Bool = p.state.leftLimit[1] == t
+  _ownRoots!(p, t)
+  empty!(p.state.eventRoots)
   if afterEvent || p.code.loopsOutsideRhs
     local u::AbstractVector = integrator.u
     local (du::AbstractVector, a::AbstractVector) = _eventBuffers(u, p)
@@ -379,7 +383,7 @@ function logStepRoots!(integrator::DiffEqBase.DEIntegrator)::Nothing
       end
     end
   end
-  _logRoots!(p, t)
+  _logRoots!(p, t, afterEvent)
   return nothing
 end
 
@@ -462,21 +466,72 @@ The nonlinear loops onto the roots past the end of the run's branch (`_keepPastR
 event is that end: from the left limit's roots a loop takes the end itself for its solution at the event, within its
 tolerance, the relation that crossed is evaluated as before it, and the when on it fired a step late. Only where the
 crossing functions have the sign after the crossing on those roots and not on the left limit's. Nothing is evaluated for a model
-whose loops stayed on their branches: another evaluation gives the loops other last digits, and with them MSL Fluid's OneTank, a
-level on a port's height, had an event in every step.
+that has no such roots, and otherwise the guesses, the discrete values and the relations' bands are as before: an evaluation gives
+the loops other last digits, with which MSL Fluid's OneTank, a level on a port's height, had an event in every step, and it writes the
+discrete unknowns the equations compute, whose pre() the event iteration takes next.
 """
 function _ontoCrossedBranch!(integrator::DiffEqBase.DEIntegrator, events::AbstractVector{Int8})::Nothing
   local p::ArrayModelParameters = integrator.p
-  (isempty(p.state.pastRoots) && all(b -> isempty(b.past), p.blocks)) && return nothing
+  _hasPastRoots(p) || return nothing
   local z::Vector{Float64} = zeros(length(events))
   local crossed::Function = function ()
-    conditions!(z, integrator.u, integrator.t, integrator)
+    try
+      _conditions!(z, integrator.u, integrator.t, p)
+    catch err
+      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      return false
+    end
     return all(k::Int -> events[k] == 0 || (events[k] > 0 ? z[k] >= 0 : z[k] <= 0), eachindex(events))
   end
-  crossed() && return nothing
-  local left::SolveGuesses = SolveGuesses(p)
-  _ontoPastRoots!(p)
-  (crossed() && !_sameRoots(p, left)) || _restoreGuesses!(p, left)
+  local (d::Vector{Float64}, hyst::Vector{Float64}, searchTime::Float64) = (copy(p.d), copy(p.hyst), p.state.searchTime)
+  local left::Vector{Float64} = Float64[]
+  _takeGuesses!(left, p)
+  if !crossed()
+    #= one loop at a time, another one's branch need not end here; then all of them =#
+    local loops::Vector{Tuple{Int, Int}} = _pastRootsOf(p)
+    local onto::Bool = false
+    for of::Tuple{Int, Int} in loops
+      _putGuesses!(p, left); _ontoPastRoot!(p, of)
+      (onto = crossed()) && break
+    end
+    if !onto && length(loops) > 1
+      _putGuesses!(p, left); foreach(of::Tuple{Int, Int} -> _ontoPastRoot!(p, of), loops)
+      onto = crossed()
+    end
+    onto || _putGuesses!(p, left)
+  else
+    _putGuesses!(p, left)
+  end
+  copyto!(p.d, d); copyto!(p.hyst, hyst)
+  p.state.searchTime = searchTime
+  return nothing
+end
+
+"""
+    _branchAtEvent!(integrator, tl)
+
+At a crossing within a step that ended with a loop on another branch than the run (`stepRoots`): whether the loop changed before the
+crossing. The search has put it back on the run's root; where the right-hand side at the event is nearer the step's own derivative on
+the step's last roots, these are the run's from the left limit `tl` on (`_logRoots!`). Nothing in any other step.
+"""
+function _branchAtEvent!(integrator::DiffEqBase.DEIntegrator, tl::Float64)::Nothing
+  local p::ArrayModelParameters = integrator.p
+  isempty(p.state.stepRoots) && return nothing
+  local ended::Vector{Float64} = copy(p.state.stepRoots)
+  local present::Vector{Float64} = Float64[]
+  _takeGuesses!(present, p)
+  empty!(p.state.stepRoots)
+  local t::Float64 = integrator.t
+  local slope::AbstractVector = integrator(t, Val{1})
+  local du::AbstractVector = similar(integrator.u)
+  local off::Function = function (roots::Vector{Float64})
+    _putGuesses!(p, roots)
+    integrator.f(du, integrator.u, p, t)
+    local e::Float64 = integrator.opts.internalnorm((du .- slope) ./ (integrator.opts.abstol .+ abs.(slope) .* integrator.opts.reltol), t)
+    return isnan(e) ? Inf : e
+  end
+  local (offPresent::Float64, offEnded::Float64) = (off(present), off(ended))
+  offEnded < offPresent ? _logRoots!(p, tl) : _putGuesses!(p, present)
   return nothing
 end
 
@@ -496,7 +551,9 @@ normal force ramped to 0 at the time event: f <= 0 holds). The left limit lies b
 relation of time is located at its band's edge, zc = -eps with eps = H*(1 + |t|), and at H = 1e-10 (reltol 1e-6) a left
 limit 1e-10*(1 + |t|) back put it exactly on its threshold, where the exact-zero rule made it true already: the when on
 it took its rising edge before the event and never fired (MSL 4.1 Trapezoid's `time >= (pre(count) + 1)*period +
-startTime`: OpAmps.Differentiator's source stayed in its first period).
+startTime`: OpAmps.Differentiator's source stayed in its first period). The event iteration is evaluated past the time events due
+at the crossing's time but for rounding (`TIME_ROUNDING`), and a loop whose solution branch ends at the event is on the
+branch after it (`_ontoCrossedBranch!`).
 """
 function affectCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVector{Int8})::Nothing
   local t::Float64 = integrator.t
@@ -514,13 +571,14 @@ function affectCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVe
     local (du0::AbstractVector, a0::AbstractVector) = _eventBuffers(integrator.u, p)
     c.equations!(du0, a0, integrator.u, p, t, NO_CROSSINGS, false)
   end
+  local tl::Float64 = max(integrator.tprev, t - max(1e-10, 2 * p.hyst[1]) * (1 + abs(t)))
+  _branchAtEvent!(integrator, tl)
   #= the delay() arguments' left limits, before the relations take their new values =#
   c.nDelays == 0 || _delayLeft!(integrator)
-  local tl::Float64 = max(integrator.tprev, t - max(1e-10, 2 * p.hyst[1]) * (1 + abs(t)))
   local ul::AbstractVector = tl < t ? integrator(tl) : copy(integrator.uprev)
   local (du::AbstractVector, a::AbstractVector) = _eventBuffers(ul, p)
   local before::Vector{Bool} = copy(p.rel)
-  _searchFrom!(p, tl)
+  _searchFrom!(p, tl, t)
   c.equations!(du, a, ul, p, tl, NO_CROSSINGS, true)
   c.whens!(du, a, ul, p, tl, NO_CROSSINGS, true, false)
   p.wcond .= p.wnew
@@ -545,6 +603,7 @@ function affectCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVe
   timed && (p.hyst[1] = 0.0)
   try
     _eventAt!(integrator; left = false, t = at)
+  empty!(p.state.stepRoots)   #= the step's end before the event =#
   finally
     p.hyst[1] = hyst
   end
@@ -678,6 +737,8 @@ function _sampleStart!(::DiffEqBase.SciMLBase.DECallback, ::AbstractVector, t::R
     DiffEqBase.add_tstop!(integrator, stops[2])
   end
   return nothing
+    #= the run's roots are those after the tick =#
+    logStepRoots!(integrator)
 end
 
 "Whether a sample stop is due at t (the samples' callback's condition)."
@@ -726,6 +787,7 @@ function relationsChanged(u::AbstractVector, t::Real, integrator::DiffEqBase.DEI
     c.crossings!(du, p.abuf, u, p, t, NO_CROSSINGS, true)
   else
     c.equations!(du, a, u, p, t, NO_CROSSINGS, true)
+  _ownRoots!(p, t)
     c.whens!(du, a, u, p, t, NO_CROSSINGS, true, false)
   end
   local changed::Bool = rel0 != p.rel || e0 != p.evv
@@ -741,6 +803,7 @@ function _delayLeft!(integrator::DiffEqBase.DEIntegrator)::Bool
   s.evaluations += 1
   recordDelayStepEnd!(s, Float64(integrator.t))
   #= where they were taken, for the recorder after the step's events (`_delayJumps!`) =#
+  _ownRoots!(p, integrator.t)
   local u = integrator.u
   if u isa Vector{Float64}
     s.at = Float64(integrator.t)

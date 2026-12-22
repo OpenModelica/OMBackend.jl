@@ -192,6 +192,7 @@ end
 
 "A crossing of the asserts' relations: pending (`_assertPending!`), decided at the next check."
 function affectAssertCrossing!(integrator::DiffEqBase.DEIntegrator, ::AbstractVector{Int8})::Nothing
+  _ownRoots!(integrator.p, integrator.t)
   _assertPending!(integrator)
   isnan(integrator.p.state.pending[1]) && (integrator.p.state.pending = (Float64(integrator.t), copy(integrator.u)))
   DiffEqBase.derivative_discontinuity!(integrator, false)
