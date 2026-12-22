@@ -1353,41 +1353,47 @@ time after a rejected step, on one root (`_onRunsRoots`).
 const SAME_ROOT = 1.0e-3
 
 """
+The part of its size a loop unknown is from the run's root by on another solution branch (`_keepPastRoots!`). Closer ones are taken for
+the run's own, moved within the step: a pressure of MSL Fluid's tanks by 1 %.
+"""
+const OTHER_ROOT = 0.5
+
+"""
     _onRunsRoots(p) -> Bool
 
-Whether the loops' guesses are on the roots the run is on (the last of `rootLog`): each within `SAME_ROOT` of the largest
+Whether the loops' guesses are on the roots the run is on (the last of `rootLog`): each within `within` of the largest
 unknown of its loop. A linear loop has one root.
 """
-function _onRunsRoots(p::ArrayModelParameters)::Bool
+function _onRunsRoots(p::ArrayModelParameters, within::Float64 = SAME_ROOT)::Bool
   local log::RootLog = p.state.rootLog
   isempty(log) && return true
   local o::Int = log.starts[end]
   for (f::Int, G::Matrix{Float64}) in enumerate(p.loops), column in eachcol(G)
-    (!p.loopWork[f].nonlinear[] || _sameRoot(column, @view log.data[o:(o + length(column) - 1)])) || return false
+    (!p.loopWork[f].nonlinear[] || _sameRoot(column, @view(log.data[o:(o + length(column) - 1)]), within)) || return false
     o += length(column)
   end
   for b in p.blocks
-    (b.linear || _sameRoot(b.y, @view log.data[o:(o + length(b.y) - 1)])) || return false
+    (b.linear || _sameRoot(b.y, @view(log.data[o:(o + length(b.y) - 1)]), within)) || return false
     o += length(b.y)
   end
   return true
 end
 
-function _sameRoot(x::AbstractVector{Float64}, root::AbstractVector{Float64})::Bool
+function _sameRoot(x::AbstractVector{Float64}, root::AbstractVector{Float64}, within::Float64 = SAME_ROOT)::Bool
   local size::Float64 = max(maximum(abs, x; init = 0.0), maximum(abs, root; init = 0.0))
-  return all(k::Int -> abs(x[k] - root[k]) <= SAME_ROOT * size, eachindex(x, root))
+  return all(k::Int -> abs(x[k] - root[k]) <= within * size, eachindex(x, root))
 end
 
 """
     _keepPastRoots!(p)
 
 The nonlinear loops' present roots, off the run's (the last of `rootLog`), kept for where a loop finds none just past the end of the
-run's branch: each loop's in the place of the one kept before unless that one is farther from the run's root. A root the
-loop moved to on the run's own branch is off it too, and is no help there.
+run's branch: each loop's in the place of the one kept before unless that one is farther from the run's root. None where all are
+near it (`OTHER_ROOT`): on the run's own branch, moved within the step, and no help there.
 """
 function _keepPastRoots!(p::ArrayModelParameters)::Nothing
   local log::RootLog = p.state.rootLog
-  isempty(log) && return nothing
+  (isempty(log) || _onRunsRoots(p, OTHER_ROOT)) && return nothing
   local o::Int = log.starts[end]
   for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
     length(p.state.pastRoots) < f && push!(p.state.pastRoots, copyto!(similar(G), 1, log.data, o, length(G)))
@@ -1456,7 +1462,7 @@ not at all (a when on the output of a Schmitt trigger that no derivative reads).
 """
 function _searchFrom!(p::ArrayModelParameters, t::Real)::Nothing
   if t < p.state.searchTime && !(isempty(p.loops) && isempty(p.blocks))
-    _onRunsRoots(p) || _keepPastRoots!(p)
+    _keepPastRoots!(p)
     _backToRunsRoots!(p; factors = true)
   end
   p.state.searchTime = Float64(t)
@@ -1486,7 +1492,7 @@ function _rootsAfterRejection!(f::F, du, u, p::ArrayModelParameters, t)::Nothing
     end
     solved && _onRunsRoots(p) && return nothing
   end
-  _onRunsRoots(p) || _keepPastRoots!(p)
+  _keepPastRoots!(p)
   _backToRunsRoots!(p)
   f(du, u, p, t)
   return nothing

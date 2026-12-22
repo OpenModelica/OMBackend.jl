@@ -461,20 +461,22 @@ end
 The nonlinear loops onto the roots past the end of the run's branch (`_keepPastRoots!`) where the crossings `events` say that the
 event is that end: from the left limit's roots a loop takes the end itself for its solution at the event, within its
 tolerance, the relation that crossed is evaluated as before it, and the when on it fired a step late. Only where the
-crossing functions have the sign after the crossing on those roots and not on the left limit's.
+crossing functions have the sign after the crossing on those roots and not on the left limit's. Nothing is evaluated for a model
+whose loops stayed on their branches: another evaluation gives the loops other last digits, and with them MSL Fluid's OneTank, a
+level on a port's height, had an event in every step.
 """
 function _ontoCrossedBranch!(integrator::DiffEqBase.DEIntegrator, events::AbstractVector{Int8})::Nothing
   local p::ArrayModelParameters = integrator.p
   (isempty(p.state.pastRoots) && all(b -> isempty(b.past), p.blocks)) && return nothing
   local z::Vector{Float64} = zeros(length(events))
-  local crossed = () -> begin
+  local crossed::Function = function ()
     conditions!(z, integrator.u, integrator.t, integrator)
-    all(k::Int -> events[k] == 0 || (events[k] > 0 ? z[k] >= 0 : z[k] <= 0), eachindex(events))
+    return all(k::Int -> events[k] == 0 || (events[k] > 0 ? z[k] >= 0 : z[k] <= 0), eachindex(events))
   end
   crossed() && return nothing
   local left::SolveGuesses = SolveGuesses(p)
   _ontoPastRoots!(p)
-  crossed() || _restoreGuesses!(p, left)
+  (crossed() && !_sameRoots(p, left)) || _restoreGuesses!(p, left)
   return nothing
 end
 
