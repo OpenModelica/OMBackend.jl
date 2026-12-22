@@ -70,6 +70,21 @@ const _LOOP_BRANCH_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       extends Trigger(limit = 0.15, w(start = 0.1), v(start = -0.15), out(start = -0.15));
     end SmallTrigger;
 
+    model NearBranches "its branches 3e-4 of the output's size apart"
+      parameter Real tau = 0.05 / log(3);
+      parameter Real gain = 15000;
+      parameter Real level = 1e5;
+      Real c(start = 1, fixed = true);
+      Real v(start = -15);
+      Real raised(start = 1e5 - 15);
+      Real out;
+    equation
+      out = raised - level;
+      v = out / 2 - c;
+      raised = level + noEvent(if gain * v > 15 then 15 else if gain * v < -15 then -15 else gain * v);
+      der(c) = (out - c) / tau;
+    end NearBranches;
+
     model Relation "the Multivibrator with a relation of its state and a time event, neither reading the loop"
       extends Multivibrator;
       Integer n(start = 0, fixed = true);
@@ -84,17 +99,21 @@ const _LOOP_BRANCH_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
     end Relation;
   end LoopBranches;"""
 
-@testset "A loop's solution branch followed to its end" begin
-  local (fm, cache) = OMFrontend.instantiateSCodeToFM("LoopBranches.Multivibrator", OMFrontend.translateToSCode(_LOOP_BRANCH_MODELS);
+@testset "A loop's solution branch followed to its end: $(model)" for model in ("Multivibrator", "NearBranches")
+  #= NearBranches: the other branch taken for the run's own, moved a little (`SAME_ROOT`), its output changed up to 0.02 s early =#
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("LoopBranches." * model, OMFrontend.translateToSCode(_LOOP_BRANCH_MODELS);
                                                       scalarize = false)
   OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = false)
-  local name::String = OMBackend.canonicalName("LoopBranches.Multivibrator")
+  local name::String = OMBackend.canonicalName("LoopBranches." * model)
   @test name in OMBackend.ARRAY_PRESERVE_DE_MODELS
   local tau::Float64 = 0.05 / log(3)
   #= the output's sign changes: from c = 1 to -7.499 towards -15, then between 7.499 and -7.499 =#
   local first_::Float64 = tau * log(16 / 7.501)
   local period::Float64 = tau * log(22.499 / 7.501)
-  for (solver, reltol) in ((nothing, 1e-6), (nothing, 1e-8), (OMBackend.CodeGeneration.ArrayPreserveDE.manyGroupsSolver(), 1e-6))
+  local runs::Vector{Tuple{Any, Float64}} = Tuple{Any, Float64}[(nothing, 1e-6), (nothing, 1e-8)]
+  #= a BDF method goes on at another time than the run's roots, where a near branch is not told from the own one moved (`OTHER_ROOT`) =#
+  model == "NearBranches" || push!(runs, (OMBackend.CodeGeneration.ArrayPreserveDE.manyGroupsSolver(), 1e-6))
+  for (solver, reltol) in runs
     local kw = solver === nothing ? (;) : (; solver)
     local sol = OMBackend.simulate(name; tspan = (0.0, 0.5), reltol, kw...)
     @test string(sol.retcode) == "Success"

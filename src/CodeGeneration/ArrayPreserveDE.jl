@@ -1191,6 +1191,7 @@ function _logRoots!(p::ArrayModelParameters, t::Real, event::Bool = false)::Noth
   local s::ArrayRuntimeState = p.state
   s.rootTime = Float64(t)
   s.searchTime = Inf
+  local entries::Int = length(s.rootLog)
   _logRoots!(s.rootLog, p.loops, p.blocks, t, event)
   isempty(s.rootLog) && return nothing
   local o::Int = s.rootLog.starts[end] - 1
@@ -1200,7 +1201,7 @@ function _logRoots!(p::ArrayModelParameters, t::Real, event::Bool = false)::Noth
     local size::Float64 = abs(s.rootLog.data[o + k])
     size > s.rootSizes[k] && (s.rootSizes[k] = size)
   end
-  _hasPastRoots(p) && _dropPastRoots!(p)
+  (entries > 0 && length(s.rootLog) > entries && _hasPastRoots(p)) && _dropPastRoots!(p, s.rootLog.starts[entries])
   return nothing
 end
 
@@ -1415,9 +1416,11 @@ _afterRejection(::Any)::Bool = false
 
 """
 The part of its size a loop unknown moves by between the evaluation the run's roots are from and the one at the same
-time after a rejected step, on one root (`_eachOff`).
+time after a rejected step, on one root (`_eachOff`): the loop's solve again, at the same state. Not 1e-3: where two branches cross, the
+other one is near (ModelicaTest RevolutePlanarLoopConstraint, a planar linkage through its stretched position: 5e-4 off, the run went on
+there with steps of 1e-9 s).
 """
-const SAME_ROOT = 1.0e-3
+const SAME_ROOT = 1.0e-6
 
 """
 The part of its size a loop unknown is from the run's root by on another solution branch (`_keepPastRoots!`). Closer ones are taken for
@@ -1477,13 +1480,13 @@ end
 _onRunsRoots(p::ArrayModelParameters, within::Float64 = SAME_ROOT)::Bool = !_eachOff((_, _, _, _) -> nothing, p, within)
 
 """
-    _keepPastRoots!(p)
+    _keepPastRoots!(p, within = OTHER_ROOT)
 
-The present roots of the nonlinear loops that are on another branch than the run (`OTHER_ROOT`), kept for where such a loop finds
+The present roots of the nonlinear loops that are on another branch than the run (off its roots by more than `within`), kept for where such a loop finds
 none just past the end of the run's branch (`pastRoots`: NaN for a member without one; `BlockSolver.past`: empty).
 """
-function _keepPastRoots!(p::ArrayModelParameters)::Nothing
-  _eachOff(p, OTHER_ROOT) do guess, _, f::Int, m::Int
+function _keepPastRoots!(p::ArrayModelParameters, within::Float64 = OTHER_ROOT)::Nothing
+  _eachOff(p, within) do guess, _, f::Int, m::Int
     if f < 0
       copyto!(resize!(p.blocks[-f].past, length(guess)), guess)
       return nothing
@@ -1516,27 +1519,37 @@ _ontoPastRoot!(p::ArrayModelParameters, of::Tuple{Int, Int})::Nothing =
   (of[1] < 0 ? copyto!(p.blocks[-of[1]].y, p.blocks[-of[1]].past) :
                copyto!(@view(p.loops[of[1]][:, of[2]]), @view(p.state.pastRoots[of[1]][:, of[2]])); nothing)
 
+"The largest distance of the elements of `x` and `y`."
+_distance(x::AbstractVector{Float64}, y::AbstractVector{Float64})::Float64 =
+  maximum(k::Int -> abs(x[k] - y[k]), eachindex(x, y); init = 0.0)
+
 """
-The roots kept of other branches (`_keepPastRoots!`) without those the run is on now. Left, each crossing after a step in which a loop's
-unknowns doubled, a loop with one root, cost evaluations (`_ontoCrossedBranch!`).
+    _dropPastRoots!(p, o)
+
+The roots kept of other branches (`_keepPastRoots!`) without those the run is on now: nearer to its present root than half of what they
+were to the one before (from `o` on in the log's data). Left, each crossing after a step in which a loop's unknowns doubled, a loop with
+one root, cost evaluations (`_ontoCrossedBranch!`).
 """
-function _dropPastRoots!(p::ArrayModelParameters)::Nothing
-  local sizes::Vector{Float64} = p.state.rootSizes
-  local (at::Int, left::Bool) = (0, false)
+function _dropPastRoots!(p::ArrayModelParameters, o::Int)::Nothing
+  local before::Vector{Float64} = p.state.rootLog.data
+  local reached::Function = (now, past, first::Int) ->
+    _distance(now, past) <= 0.5 * _distance(@view(before[first:(first + length(now) - 1)]), past)
+  local left::Bool = false
   for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
-    isempty(p.state.pastRoots) && break
     local k::Int = size(G, 1)
-    for m::Int in axes(G, 2)
-      local past = @view p.state.pastRoots[f][:, m]
-      if all(isfinite, past)
-        _sameRoot(@view(G[:, m]), past, @view(sizes[(at + (m - 1) * k + 1):(at + m * k)]), OTHER_ROOT) ? fill!(past, NaN) : (left = true)
+    if !isempty(p.state.pastRoots)
+      for m::Int in axes(G, 2)
+        local past = @view p.state.pastRoots[f][:, m]
+        all(isfinite, past) || continue
+        reached(@view(G[:, m]), past, o + (m - 1) * k) ? fill!(past, NaN) : (left = true)
       end
     end
-    at += length(G)
+    o += length(G)
   end
   left || empty!(p.state.pastRoots)
   for b in p.blocks
-    isempty(b.past) || (_sameRoot(b.y, b.past, NO_SIZES, OTHER_ROOT) && empty!(b.past))
+    (!isempty(b.past) && reached(b.y, b.past, o)) && empty!(b.past)
+    o += length(b.y)
   end
   return nothing
 end
@@ -1638,8 +1651,9 @@ a guess for that (`_keepPastRoots!`).
 """
 function _rootsAfterRejection!(r::StepRejectingRHS, du, u, p::ArrayModelParameters, t)::Nothing
   p.state.rejections = _rejections(p)
+  local solved::Bool = false
   if t == p.state.rootTime
-    local solved::Bool = try
+    solved = try
       r.f(du, u, p, t)
       true
     catch err
@@ -1648,7 +1662,8 @@ function _rootsAfterRejection!(r::StepRejectingRHS, du, u, p::ArrayModelParamete
     end
     solved && _onRunsRoots(p) && return nothing
   end
-  _keepPastRoots!(p)
+  #= at the time of the run's roots another root is another branch, however near =#
+  _keepPastRoots!(p, solved ? SAME_ROOT : OTHER_ROOT)
   _backToRunsRoots!(p, SAME_ROOT)
   r.f(du, u, p, t)
   return nothing
