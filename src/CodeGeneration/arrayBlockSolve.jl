@@ -110,6 +110,7 @@ converges.
 `floor`: of a linear loop, each unknown's round-off step, of its value (`_measureFloor!`): the steps of its exact
 matrix that stopped contracting, times `FLOOR_MARGIN`; a step within it is converged (`_relativeStep`). Zero until
 measured and after `floorLife` solves with kept factors (`FLOOR_LIFE`), when it is measured again.
+`past`: the solution a rejected step went over to past the end of the run's (`_rootsAfterRejection!`); empty before one did.
 """
 mutable struct BlockSolver
   const groups::Vector{Vector{Int}}
@@ -138,6 +139,7 @@ mutable struct BlockSolver
   residuals::Int
   jacobians::Int
   failures::Int
+  past::Vector{Float64}
 end
 
 """
@@ -152,7 +154,7 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
                                      copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), copy(s.start), copy(s.floor), s.floorLife,
                                      s.solved, copy(s.rsolved),
                                      s.residuals, s.jacobians,
-                                     s.failures)
+                                     s.failures, copy(s.past))
   dict[s] = c
   return c
 end
@@ -166,7 +168,7 @@ function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vec
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),
-                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, fill(-1.0, n), 0, 0, 0)
+                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, fill(-1.0, n), 0, 0, 0, Float64[])
 end
 
 "A solve without parameters (the solver's own tests): its residuals read no discrete state (`_holdDiscretes!`)."
@@ -275,6 +277,11 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
        initial values" (nonlinearSolverHybrd.c: x += 0.1 nominal), with shortened steps =#
     s.x .= s.y .+ 0.1 .* max.(s.nominal, abs.(s.y))
     ok = _blockAttempt!(s, residual!, args, :damped)
+  end
+  if !(ok && !s.rankDeficient) && !isempty(s.past)
+    #= just past the end of a solution branch: the solution a rejected step found further on (`_rootsAfterRejection!`) =#
+    s.x .= s.past
+    ok = _blockAttempt!(s, residual!, args, :full)
   end
   if !(ok && !s.rankDeficient)
     #= a loop singular in its present mode but consistent (MSL OpenTank's ports above the level, both closed:

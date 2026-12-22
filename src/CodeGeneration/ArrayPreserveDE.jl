@@ -311,12 +311,20 @@ mutable struct ArrayRuntimeState
   #= the algebraic variables with the time-invariant ones' values, once the initialization is over and the parameters
      are final (`keepInvariants!`); empty before =#
   invariantValues::Vector{Float64}
+  #= the rejected steps the loops' guesses are put back after (`_rootsAfterRejection!`): the solver's statistics
+     (`nothing`: no loop, or another integrator), the rejections seen, the time of the run's present roots
+     (`_logRoots!`), and the families' roots a rejected step went over to (a block's: `BlockSolver.past`) =#
+  stats::Union{Nothing, DiffEqBase.SciMLBase.DEStats}
+  rejections::Int
+  rootTime::Float64
+  pastRoots::Vector{Matrix{Float64}}
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
-                    fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]), Float64[])
+                    fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]), Float64[],
+                    nothing, 0, NaN, Matrix{Float64}[])
 
 """
     InitialPass(on, x, r)
@@ -364,6 +372,7 @@ With the kept factors of a linear family's members (`keep`; `loopFamilySolve!`):
 matrix and their pivots (`keptF`, `keptPivots`), whether it has them (`kept`: 1, or 2 after one solve in which they
 did not give the solution; 0 none; -1 after that solve until its Jacobian is kept; -2 after a second one: a matrix
 that moves with the states, not tried again at this discrete state), the discrete state they are for (`held`, as a block's: `_holdDiscretes!`), and the Jacobians computed (`jacobians`).
+`nonlinear`: the family was solved as one that is not linear, so it can have several roots (`_onRunsRoots`).
 """
 struct LoopWork{T}
   x::Vector{T}
@@ -380,6 +389,7 @@ struct LoopWork{T}
   kept::Vector{Int8}
   held::Vector{Float64}
   jacobians::Base.RefValue{Int}
+  nonlinear::Base.RefValue{Bool}
 end
 
 LoopWork{T}(k::Int) where {T} = LoopWork{T}(k, 0, false)
@@ -392,7 +402,7 @@ function LoopWork{T}(k::Int, members::Int, keep::Bool) where {T}
   return LoopWork{T}(zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k, k), zeros(T, k, k),
                      zeros(Int, k), keep, Matrix{T}[zeros(T, k, k) for _ in 1:(keep ? members : 0)],
                      Vector{Int}[zeros(Int, k) for _ in 1:(keep ? members : 0)], zeros(Int8, keep ? members : 0),
-                     Float64[], Base.RefValue{Int}(0))
+                     Float64[], Base.RefValue{Int}(0), Base.RefValue{Bool}(false))
 end
 
 """
@@ -710,7 +720,7 @@ families, `LOOPRES!`, a branch per family: this solve is compiled once per model
 algebraic variable in a after), the Jacobian by forward differences; the last solution kept as the next guess in
 `p.loops[f]` (in Float64 solves); residuals or a Jacobian not finite, or a singular Jacobian, make the unknowns NaN
 (the solver rejects the step); a solve that does not converge is made again with damped steps, from the last solution,
-from the start values `start` and from those varied by 0.1 of their size; where none converges, the unknowns NaN too,
+from the start values `start`, from those varied by 0.1 of their size and from the root a rejected step went over to; where none converges, the unknowns NaN too,
 or a stalled attempt's last iterate (steps within 1e-5, as `_blockNewton!`). The unknowns' sizes are at least their
 nominal values `nominal` (`SimCode._nominalValue`, per unknown and member), in the differences' steps, the varied
 starts and the convergence test, as omc's max(|x|, nominal) (omc's testsuite DAEModeNominal: x^2 + y^2 = 2 VBase^2
@@ -741,6 +751,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
   local dx::Vector{T} = w.dx; local xs::Vector{T} = w.xs
   local J::Matrix{T} = w.J; local F::Matrix{T} = w.F
   local G::Matrix{Float64} = p.loops[f]
+  linear || (w.nonlinear[] = true)
   #= in Newton's iterations the relations hold their values: no crossing written, none changed =#
   local zHeld::CrossingOut = relations ? NO_CROSSINGS : z
   local modeHeld::Bool = relations ? false : mode
@@ -853,12 +864,16 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
        the last iterate went into the equations as the solution), an exponential's can overflow (a Zener diode's).
        Start values at which the residuals are stationary in an unknown leave no step (omc's testsuite Tearing9,
        x1*x1 - x3 + 2 = 0 from x1 = 0: the Jacobian [0], the least-norm step zero); varied as OpenModelica varies
-       them (nonlinearSolverHybrd.c: x += 0.1 nominal; `blockSolve!` for a block), the positive root =#
+       them (nonlinearSolverHybrd.c: x += 0.1 nominal; `blockSolve!` for a block), the positive root. Then from
+       the root a rejected step found past the end of the run's solution branch (`_rootsAfterRejection!`): just past it only
+       that one is left (MSL OpAmps.Multivibrator, its output at 15 V, past 7.499 V: -15 V), and Newton's method from this
+       side cycles between two pieces =#
     local stalled::Bool = false
-    for attempt::Int in 1:4
-      converged && break
+    for attempt::Int in 1:5
+      (converged || (attempt == 5 && isempty(p.state.pastRoots))) && break
       for j::Int in 1:k
-        x[j] = attempt <= 2 ? G[j, m] : attempt == 3 ? start[j, m] : start[j, m] + 0.1 * max(nominal[j, m], abs(start[j, m]))
+        x[j] = attempt <= 2 ? G[j, m] : attempt == 3 ? start[j, m] :
+               attempt == 4 ? start[j, m] + 0.1 * max(nominal[j, m], abs(start[j, m])) : p.state.pastRoots[f][j, m]
       end
       #= the steps in a row within 1e-5 of the unknowns' sizes, none a least-squares one =#
       local small::Int = 0
@@ -1160,7 +1175,10 @@ end
 The loops' roots of the run at time `t` logged (`ArrayRuntimeState.rootLog`): after the initialization and at each
 accepted step. Nothing for a model without algebraic loops.
 """
-_logRoots!(p::ArrayModelParameters, t::Real)::Nothing = _logRoots!(p.state.rootLog, p.loops, p.blocks, t)
+function _logRoots!(p::ArrayModelParameters, t::Real)::Nothing
+  p.state.rootTime = Float64(t)
+  return _logRoots!(p.state.rootLog, p.loops, p.blocks, t)
+end
 
 "`_logRoots!` onto `log` from the loop families' guesses `loops` and the blocks' (each `b.y` of `blocks`)."
 function _logRoots!(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real)::Nothing
@@ -1225,6 +1243,11 @@ left.
 function _solveStart!(integrator::DiffEqBase.DEIntegrator)::Nothing
   local p::ArrayModelParameters = integrator.p
   _restoreStart!(p)
+  p.state.stats = (isempty(p.loops) && isempty(p.blocks)) ? nothing : _solverStats(integrator)
+  p.state.rejections = _rejections(p)
+  p.state.rootTime = Float64(integrator.t)
+  empty!(p.state.pastRoots)
+  foreach(b -> empty!(b.past), p.blocks)
   first(p.state.structural) == 0 || _endRun!(integrator, DiffEqBase.SciMLBase.ReturnCode.Success)
   return nothing
 end
@@ -1307,6 +1330,112 @@ end
 
 const _OMBACKEND = parentmodule(parentmodule(@__MODULE__))
 
+"The statistics the integrator counts its rejected steps in; `nothing` for one that has none."
+_solverStats(::DiffEqBase.DEIntegrator)::Nothing = nothing
+_solverStats(integrator::OrdinaryDiffEq.OrdinaryDiffEqCore.ODEIntegrator)::DiffEqBase.SciMLBase.DEStats = integrator.stats
+
+"The steps rejected so far: by the error estimate, and by a BDF method's Newton iteration that failed."
+function _rejections(p::ArrayModelParameters)::Int
+  local s::Union{Nothing, DiffEqBase.SciMLBase.DEStats} = p.state.stats
+  return s === nothing ? 0 : s.nreject + s.nnonlinconvfail
+end
+
+"Whether a step was rejected since the last evaluation of the right-hand side."
+_afterRejection(p::ArrayModelParameters)::Bool = _rejections(p) != p.state.rejections
+_afterRejection(::Any)::Bool = false
+
+"""
+The part of its size a loop unknown moves by between the evaluation the run's roots are from and the one at the same
+time after a rejected step, on one root (`_onRunsRoots`).
+"""
+const SAME_ROOT = 1.0e-3
+
+"""
+    _onRunsRoots(p) -> Bool
+
+Whether the loops' guesses are on the roots the run is on (the last of `rootLog`): each within `SAME_ROOT` of the largest
+unknown of its loop. A linear loop has one root.
+"""
+function _onRunsRoots(p::ArrayModelParameters)::Bool
+  local log::RootLog = p.state.rootLog
+  isempty(log) && return true
+  local o::Int = log.starts[end]
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops), column in eachcol(G)
+    (!p.loopWork[f].nonlinear[] || _sameRoot(column, @view log.data[o:(o + length(column) - 1)])) || return false
+    o += length(column)
+  end
+  for b in p.blocks
+    (b.linear || _sameRoot(b.y, @view log.data[o:(o + length(b.y) - 1)])) || return false
+    o += length(b.y)
+  end
+  return true
+end
+
+function _sameRoot(x::AbstractVector{Float64}, root::AbstractVector{Float64})::Bool
+  local size::Float64 = max(maximum(abs, x; init = 0.0), maximum(abs, root; init = 0.0))
+  return all(k::Int -> abs(x[k] - root[k]) <= SAME_ROOT * size, eachindex(x, root))
+end
+
+"The roots a rejected step went over to kept, for the loops that find none just past the end of the run's own."
+function _keepPastRoots!(p::ArrayModelParameters)::Nothing
+  resize!(p.state.pastRoots, length(p.loops))
+  for (k::Int, G::Matrix{Float64}) in enumerate(p.loops)
+    p.state.pastRoots[k] = copy(G)
+  end
+  for b in p.blocks
+    copyto!(resize!(b.past, length(b.y)), b.y)
+  end
+  return nothing
+end
+
+"The nonlinear loops' guesses back on the roots the run is on (the last of `rootLog`)."
+function _backToRunsRoots!(p::ArrayModelParameters)::Nothing
+  local log::RootLog = p.state.rootLog
+  isempty(log) && return nothing
+  local o::Int = log.starts[end]
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
+    p.loopWork[f].nonlinear[] && copyto!(G, 1, log.data, o, length(G))
+    o += length(G)
+  end
+  for b in p.blocks
+    if !b.linear
+      copyto!(b.y, 1, log.data, o, length(b.y))
+      b.factored = false
+    end
+    o += length(b.y)
+  end
+  return nothing
+end
+
+"""
+    _rootsAfterRejection!(f, du, u, p, t)
+
+The right-hand side `f` at its first evaluation after a rejected step, from the roots the run is on. A stage of the rejected
+step can have gone past the end of a loop's solution branch, to another root, and the guess stayed there: where both roots
+exist at the step's start, the shorter step went on from the other one. MSL OpAmps.Multivibrator flipped at 6.3 to 7.3 V,
+not at 7.5 V. A Rosenbrock method starts again at the step's start (`rootTime`): evaluated there from the present guesses
+first, and only where that is another root from the run's, so a loop with one root keeps its last digits. Just past the end
+of the branch Newton's method from it finds no solution, and every step was rejected: the other root is kept as a guess for
+that (`_keepPastRoots!`).
+"""
+function _rootsAfterRejection!(f::F, du, u, p::ArrayModelParameters, t)::Nothing where {F}
+  p.state.rejections = _rejections(p)
+  if t == p.state.rootTime
+    local solved::Bool = try
+      f(du, u, p, t)
+      true
+    catch err
+      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      false
+    end
+    solved && _onRunsRoots(p) && return nothing
+  end
+  _onRunsRoots(p) || _keepPastRoots!(p)
+  _backToRunsRoots!(p)
+  f(du, u, p, t)
+  return nothing
+end
+
 """
     StepRejectingRHS(f)
 
@@ -1324,7 +1453,7 @@ end
 
 function (r::StepRejectingRHS)(du, u, p, t)
   try
-    r.f(du, u, p, t)
+    _afterRejection(p) ? _rootsAfterRejection!(r.f, du, u, p, t) : r.f(du, u, p, t)
   catch err
     err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
     _OMBACKEND.CodeGeneration.LAST_RHS_ERROR[] = err

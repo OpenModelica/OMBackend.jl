@@ -507,6 +507,8 @@ import .ExampleModels
     include("foldedParameterTests.jl")
     #= ── 20p3. Constructs that fell back to the ModelingToolkit route ── =#
     include("arrayRouteTests.jl")
+    #= ── 20p4. A loop with several solutions follows its branch ── =#
+    include("loopBranchTests.jl")
 
     #= ── 20q. sample() in a discrete cluster; an initial section after the initialization ── =#
     include("sampleClusterTests.jl")
