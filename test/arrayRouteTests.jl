@@ -184,6 +184,27 @@ const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       der(z) = y[2];
     end ShadowedIterator;
 
+    model ParameterElements "elements of a matrix, an Integer and a Boolean parameter, in and out of loops"
+      parameter Real A[2, 3] = {{1, 2, 3}, {4, 5, 6}};
+      parameter Real B[3, 2] = {{1, 2}, {3, 4}, {5, 6}};
+      parameter Integer k[3] = {3, 1, 2};
+      parameter Boolean on[2] = {true, false};
+      Real x[3](each start = 0, each fixed = true);
+      Real y[2];
+      Real c;
+      Integer j(start = 1, fixed = true);
+    equation
+      for i in 1:3 loop
+        der(x[i]) = A[1, i] + 10 * A[2, 4 - i] + 100 * B[i, 2] + 1000 * k[i];
+      end for;
+      y[1] = A[2, 3] * time + (if on[1] then B[3, 1] else 0);
+      y[2] = A[1, 2] * time + (if on[2] then B[2, 1] else 0);
+      c = A[2, j];
+      when time > 0.5 then
+        j = 3;
+      end when;
+    end ParameterElements;
+
     model FailedHomotopy "no solution of the simplified equation: q from its start value, not from where that solve ended"
       parameter Real q(start = 1, fixed = false);
       Real x(start = 0, fixed = true);
@@ -230,6 +251,9 @@ _endValues(model::String, names::Vector{String}, t::Float64)::Vector{Float64} =
      ("TwoTimers", ["n", "k"], [2.995 => [0, 299], 3.005 => [1, 300]]),
      ("SmallTimes", ["n", "k"], [0.5 => [1, 1]]),
      ("ShadowedIterator", ["y[1]", "y[2]", "z"], [1.0 => [12, 24, 18]]),
+     #= der(x) = {1, 2, 3} + 10 {6, 5, 4} + 100 {2, 4, 6} + 1000 {3, 1, 2} =#
+     ("ParameterElements", ["x[1]", "x[2]", "x[3]", "y[1]", "y[2]", "c"],
+      [0.25 => [815.25, 363, 660.75, 6.5, 0.5, 4], 1.0 => [3261, 1452, 2643, 11, 2, 6]]),
      ("FailedHomotopy", ["x"], [0.5 => [1]]),
      ("Logistic", ["x"], [0.5 => [0]])]
   @testset "$(name)" for (name, variables, values) in cases
@@ -239,6 +263,34 @@ _endValues(model::String, names::Vector{String}, t::Float64)::Vector{Float64} =
     for (t, expected) in values
       @test _endValues(model, variables, t) ≈ expected atol = 1e-5
     end
+  end
+end
+
+@testset "Array parameters in the flat vector; the module as evaluated" begin
+  local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+  local places = AG.ParameterPlaces(:P_A => (10, [2, 3]))
+  local values::Vector{Float64} = collect(1.0:20.0)
+  local A = reshape(view(values, 11:16), 2, 3)
+  for i in 1:2, j in 1:3
+    @test values[AG._flatParameters(:(P_A[$i, $j]), places).args[2]] == A[i, j]
+  end
+  @test string(AG._flatParameters(:(P_A[2, 1 + _k]), places)) == "p.values[12 + 2_k]"
+  #= a subscript computed from values, or a whole array, through the local =#
+  @test AG._flatParameters(:(P_A[1, round(Int, p.d[2])]), places) == :(P_A[1, round(Int, p.d[2])])
+  @test AG._flatParameters(:(f(P_A)), places) == :(f(P_A))
+
+  local (model::String, _) = _arrayRoute("ParameterElements")
+  local kept::String = string(OMBackend.getCompiledModelArrayPreserveDE(model))
+  @test occursin("p.values[", kept) && !occursin("_put!", kept)
+  local evaluated::String = string(AG.moduleToEvaluate(OMBackend.getCompiledModelArrayPreserveDE(model)))
+  @test occursin("_put!", evaluated) == (Base.JLOptions().check_bounds != 1)
+  @test occursin("_coldTimeRel", evaluated) && !occursin("_coldTimeRel", kept)
+  #= an element's value as `v[i]`, a slice, a tuple's targets and an update as they are =#
+  local v::Vector{Float64} = [1.0, 2.0]
+  @test AG._at(v, 2) == 2.0 && AG._put!(v, 3, 1) === 3 && v == [3.0, 2.0]
+  @test AG._at(view(v, 1:2), 1) == 3.0
+  for code in (:(a[2:3]), :((a[1], a[2]) = f(u)), :(a[1] += 1.0))
+    @test AG._directAccess(code) == code
   end
 end
 

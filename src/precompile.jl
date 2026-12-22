@@ -408,6 +408,9 @@ function _precompileWarmupArrayHelpers()::Nothing
   AG.newtonInitialSolve(_precompileResidual!, [0.0, 0.0])
   local P::DataType = AG.ArrayModelParameters{AG.ErasedArrayModelCode}
   local V::DataType = Vector{Float64}
+  for op::Function in (<, <=, >, >=), relation::Function in (AG._coldRel, AG._coldTimeRel)
+    precompile(relation, (AG.CrossingOut, P, Bool, Int, Float64, Float64, typeof(op)))
+  end
   precompile(AG._searchRelations!, (V, V, V, P, Float64, Bool, Vector{Bool}, V, BitVector, Vector{Int},
                                     BitVector))
   #= the variants of functions for their calls' constant arguments (SimCode constantArguments): the pass runs for

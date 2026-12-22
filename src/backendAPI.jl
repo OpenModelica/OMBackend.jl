@@ -1264,10 +1264,10 @@ end
 modelWasCompiledAgainArrayPreserveDE(modelName::String)::Bool = COMPILED_MODELS_ARRAY_PRESERVE_DE[modelName][2]
 
 """
-The arrayPreserveDE module of `modelName` evaluated: later calls reuse it until it changes.
+The arrayPreserveDE module of `modelName` evaluated (`moduleToEvaluate`): later calls reuse it until it changes.
 """
 function _evalModelArrayPreserveDE(modelName::String, modelCode::Expr)::Nothing
-  @BACKEND_PERFLOG "[backendAPI] evaluate the arrayPreserveDE module" (@eval $modelCode)
+  @BACKEND_PERFLOG "[backendAPI] evaluate the arrayPreserveDE module" (@eval $(CodeGeneration.ArrayPreserveDE.moduleToEvaluate(modelCode)))
   local (code::Expr, _, h::UInt64) = COMPILED_MODELS_ARRAY_PRESERVE_DE[modelName]
   COMPILED_MODELS_ARRAY_PRESERVE_DE[modelName] = (code, false, h)
   ARRAY_MODULES[modelName] = (_modelModule(Symbol(modelName)), h)

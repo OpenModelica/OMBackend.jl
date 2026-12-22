@@ -2271,6 +2271,89 @@ _finiteAbs(x) = (local v = abs(float(x)); v < 1.0e300 ? v : 0.0)   #= as Float64
 end
 
 """
+    _coldRel(z, p, mode, k, x, y, op)
+
+`_rel` as a call, for the functions of `ColdCode`: compiled once, in the package image. Inlined, each relation cost 1.2 ms of a
+model's compilation (MSL CoupledClutches, 141 in its whens!: 182 ms, as calls 30 ms).
+"""
+@noinline _coldRel(z::CrossingOut, p, mode::Bool, k::Int, x, y, op::F) where {F} = _rel(z, p, mode, k, x, y, op)
+
+"`_timeRel` as a call (`_coldRel`)."
+@noinline _coldTimeRel(z::CrossingOut, p, mode::Bool, k::Int, x, y, op::F) where {F} = _timeRel(z, p, mode, k, x, y, op)
+
+"The code `x` with its relations as calls (`_coldRel`)."
+function _coldRelations(@nospecialize(x::Any))::Any
+  x === _rel && return _coldRel
+  x === _timeRel && return _coldTimeRel
+  x isa Expr || return x
+  return Expr(x.head, Any[_coldRelations(y) for y in x.args]...)
+end
+
+"""
+    _at(v, i), _put!(v, x, i)
+
+`v[i]` and `v[i] = x` without a bounds check, in Julia's memory builtins: `@inbounds v[i]` keeps the check and its branches in Julia's code
+until LLVM, 18 statements for 3.
+"""
+@inline _at(v::Vector{T}, i::Int) where {T} = Core.memoryrefget(Core.memoryrefnew(getfield(v, :ref), i, false), :not_atomic, false)
+@inline _at(v::AbstractVector, i::Int) = @inbounds v[i]
+@inline function _put!(v::Vector{T}, x, i::Int) where {T}
+  Core.memoryrefset!(Core.memoryrefnew(getfield(v, :ref), i, false), convert(T, x)::T, :not_atomic, false)
+  return x
+end
+@inline _put!(v::AbstractVector, x, i::Int) = (@inbounds v[i] = x; x)
+
+"Whether `x` is a buffer of the generated functions: `a`, `u`, `du`, a loop's `res` and `y`, `p.values`, `p.d`, `p.dpre`, `p.aleft`."
+_isBuffer(@nospecialize(x::Any))::Bool = x isa Symbol ? x in (:a, :u, :du, :res, :y) :
+  x isa Expr && x.head === :. && x.args[1] === :p && x.args[2] isa QuoteNode && (x.args[2]::QuoteNode).value in (:values, :d, :dpre, :aleft)
+
+"Whether `x` is the code of one element of a buffer; a slice `a[4:6]` is not."
+function _isBufferElement(@nospecialize(x::Any))::Bool
+  (x isa Expr && x.head === :ref && length(x.args) == 2 && _isBuffer(x.args[1])) || return false
+  local subscript::Any = x.args[2]
+  return !(subscript === :(:) || (subscript isa Expr && subscript.head === :call && subscript.args[1] === :(:)))
+end
+
+"The code `x` with the reads and assignments of the buffers' elements by `_at` and `_put!`."
+function _directAccess(@nospecialize(x::Any))::Any
+  (x isa Expr && !isempty(x.args)) || return x
+  if _isBufferElement(x.args[1]) && x.head === :(=)
+    local target::Expr = x.args[1]
+    return Expr(:call, _put!, target.args[1], _directAccess(x.args[2]), _directAccess(target.args[2]))
+  elseif x.head in (:(=), :+=, :-=, :*=, :/=, :.=)
+    #= another target (a tuple of elements, an element updated in place) as it is =#
+    return Expr(x.head, x.args[1], _directAccess(x.args[2]))
+  elseif _isBufferElement(x)
+    return Expr(:call, _at, x.args[1], _directAccess(x.args[2]))
+  end
+  return Expr(x.head, Any[_directAccess(y) for y in x.args]...)
+end
+
+"The generated functions over the model's buffers (`_directAccess`); a Modelica function's `a` or `y` is its own."
+const _BUFFER_FUNCTIONS = r"^(RHS!|equations!|crossings!|invariants!|assertRows!|whens!|checkAsserts|assertCrossings!|BLOCK_\d+!|LOOPRES_\d+!)(_chunk\d+)?$"
+
+"""
+    moduleToEvaluate(code) -> Expr
+
+The module code of an array model as it is evaluated: what makes its functions cheaper to compile and says the same. The relations in the
+modules at level 0 (`ColdCode`, `StartCode`) are calls (`_coldRel`), the elements of the buffers read and assigned by `_at` and `_put!`
+(not with `--check-bounds=yes`, which those would not heed). The model's code as kept, dumped and exported has neither.
+"""
+function moduleToEvaluate(code::Expr)::Expr
+  return _evaluatedForm(code, Base.JLOptions().check_bounds != 1)
+end
+
+"`moduleToEvaluate` of a part of the code; `direct`: the buffers by `_at` and `_put!`."
+function _evaluatedForm(@nospecialize(x::Any), direct::Bool)::Any
+  x isa Expr || return x
+  if x.head === :function
+    return direct && occursin(_BUFFER_FUNCTIONS, String(_functionName(x))) ? Expr(:function, x.args[1], _directAccess(x.args[2])) : x
+  end
+  local form::Expr = Expr(x.head, Any[_evaluatedForm(y, direct) for y in x.args]...)
+  return x.head === :module && x.args[2] in (:ColdCode, :StartCode) ? _coldRelations(form) : form
+end
+
+"""
 The band of a relation's hysteresis, relative to H, where it hovers on its boundary: an event iteration in which it
 switched back and forth and no combination of the relations gave itself back (`_hover!`).
 """
@@ -2756,8 +2839,8 @@ one).
 The subscripts are folded first and in each loop (`_foldIndices`). The runs are taken in the statements' order and in
 one with the statements of a shape next to each other where their dependencies allow (`_groupedOrder`), and the smaller
 code kept: grouping can part a run of a longer period into runs too short to roll. `equations!`, `invariants!` and
-`assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps (`RHS!`, `crossings!`, the torn
-blocks' `BLOCK_k!`) take `tables = false`: only runs whose literals are all affine, as there a table's reads cost more
+`assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps (`RHS!`, the torn
+blocks' `BLOCK_k!`) and the event search's `crossings!` take `tables = false`: only runs whose literals are all affine, as there a table's reads cost more
 than the code saves; affine loops cost nothing there. `regroup = false`: in the statements' order only (a when-branch's
 body, `_rollWhenBody`).
 """
@@ -3120,6 +3203,42 @@ function _splitStatements(name::Symbol, args::Vector{Symbol}, passed::Vector{Sym
   end
   return (defs, calls)
 end
+
+"""
+    ParameterPlaces
+
+The array parameters' places in the flat parameter vector `p.values`, by symbol: the offset and the dimensions (column-major).
+"""
+const ParameterPlaces = Dict{Symbol, Tuple{Int, Vector{Int}}}
+
+"""
+    _flatParameters(x, places) -> x
+
+The code `x` with the elements of array parameters at subscripts known in the generated code (`P_R[1, 2 + _k]`) read, or
+assigned, in the flat vector (`p.values[1545 + 6 * _k]`). Through the parameter's local, `reshape(view(p.values, ...), 6, 3)`,
+Julia inferred and inlined five methods per read, a quarter of a function's compilation (MSL EngineV6: RHS!_chunk1 267 ms
+to 198 ms, as fast); and statements that differ in the parameter alone roll into one loop (`_rollRuns`). A parameter's
+subscript that is no affine form of the counters stays a read of the local.
+"""
+function _flatParameters(@nospecialize(x::Any), places::ParameterPlaces)::Any
+  x isa Expr || return x
+  local args::Vector{Any} = Any[_flatParameters(y, places) for y in x.args]
+  (x.head === :ref && args[1] isa Symbol && haskey(places, args[1])) || return Expr(x.head, args...)
+  local (offset::Int, dims::Vector{Int}) = places[args[1]]
+  length(args) == length(dims) + 1 || return Expr(:ref, args...)
+  local place::AffineForm = AffineForm(offset + 1, Pair{Symbol, Int}[])
+  local stride::Int = 1
+  for (k::Int, n::Int) in enumerate(dims)
+    local (affine::Bool, subscript::AffineForm) = _affineForm(args[k + 1])
+    affine || return Expr(:ref, args...)
+    place = _addForm(AffineForm(place.constant - stride, place.terms), subscript, stride)
+    stride *= n
+  end
+  return Expr(:ref, :(p.values), _formCode(place))
+end
+
+"`_flatParameters` of each of `stmts`, in place."
+_flatParameters!(stmts::Vector{Any}, places::ParameterPlaces)::Vector{Any} = map!(x -> _flatParameters(x, places), stmts, stmts)
 
 """
 Whether `s` declares one of the parameter locals `names` (`local P_x = view(p.values, ...)`); not a declaration of
@@ -5049,18 +5168,25 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     push!(initAlgCode, body)
   end
   local paramLocals = Any[]
+  local places::ParameterPlaces = ParameterPlaces()
   for nm in usedParams
     local info = g.vars[nm]
     local (off, len) = layoutOf[nm]
     local sym = g.paramSyms[nm]
     if g.params[nm] isa AbstractArray
       local dims = size(g.params[nm])
+      places[sym] = (off, collect(Int, dims))
       push!(paramLocals, length(dims) == 1 ? :(local $sym = view(p.values, $(off + 1):$(off + len))) :
                                              :(local $sym = reshape(view(p.values, $(off + 1):$(off + len)), $(dims...))))
     else
       push!(paramLocals, :(local $sym = $(_discreteRead(info, :(p.values[$(off + 1)])))))
     end
   end
+  for stmts::Vector{Any} in (body, rhsBody, condBody, invariantBody, assertRowBody, whenBody, whenConds, assertBody, crossBody)
+    _flatParameters!(stmts, places)
+  end
+  map!(code::Expr -> _flatParameters(code, places)::Expr, blockBodies, blockBodies)
+  map!(code::Expr -> _flatParameters(code, places)::Expr, values(loopResiduals))
   #= the translated values by symbol: a Dict, not a NamedTuple (one type per model: EngineV6's 202 fields, the code's
      `hash` and the overrides' path compiled for it) =#
   local paramValues::Dict{Symbol, Any} = Dict{Symbol, Any}(g.paramSyms[k] => g.params[k] for k in paramOrder)
@@ -5138,11 +5264,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local (rhsDefs::Vector{Expr}, rhsStmts::Vector{Any}) =
     _splitStatements(:RHS!, Symbol[:du, :u, :p, :t], Symbol[:a, :z, :mode, :fire], paramLocals,
                      _shareSubexpressions(_rollRuns(rhsBody; tables = false)); fired = true, pure)
-  #= with the when-conditions (`whenCrossings`) a cold function: in parts of the cold functions' size =#
+  #= the event callback's condition: a cold function, in parts of the cold functions' size =#
   local (condDefs::Vector{Expr}, condStmts::Vector{Any}) =
     _splitStatements(:crossings!, Symbol[:du, :a, :u, :p, :t, :z, :mode], Symbol[:fire], paramLocals,
                      _shareSubexpressions(_rollRuns(condBody; tables = false)); fired = true, pure,
-                     limit = whenCrossings ? COLD_CHUNK_NODES[] : CHUNK_NODES[])
+                     limit = COLD_CHUNK_NODES[])
   local (invDefs::Vector{Expr}, invStmts::Vector{Any}) =
     _splitStatements(:invariants!, Symbol[:a, :p], Symbol[], paramLocals, _shareSubexpressions(_rollRuns(invariantBody));
                      fired = false, pure, limit = COLD_CHUNK_NODES[])
@@ -5156,7 +5282,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                                       _shareSubexpressions(_rollRuns(code.args; tables = false));
                                                       fired = false, pure)
                                      for (k, code) in enumerate(blockBodies)]
-  local splitDefs::Vector{Expr} = vcat(rhsDefs, whenCrossings ? Expr[] : condDefs,
+  local splitDefs::Vector{Expr} = vcat(rhsDefs,
                                        Expr[d for (defs, _) in blockSplits for d in defs])
   #= The relations' crossing functions into z (and their values, in mode): only what the relations need, on p.abuf
      (the invariant values from invariants!). A model with when-equations (`whenCrossings`): what its when-conditions
@@ -5174,9 +5300,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                  return nothing
                                end)
   #= equations! and invariants! with their parts: the model module's submodule ColdCode =#
-  local coldDefs::Vector{Expr} = vcat(eqDefs, invDefs, assertRowDefs, whenCrossings ? condDefs : Expr[])
-  local coldNames::Vector{Symbol} = vcat(Symbol[:equations!, :invariants!, :assertRows!, :whens!],
-                                         whenCrossings ? Symbol[:crossings!] : Symbol[],
+  local coldDefs::Vector{Expr} = vcat(eqDefs, invDefs, assertRowDefs, condDefs)
+  local coldNames::Vector{Symbol} = vcat(Symbol[:equations!, :invariants!, :assertRows!, :whens!, :crossings!, :checkAsserts, :assertCrossings!],
                                          Symbol[_definedName(d) for d in coldDefs])
   local code = quote
     using DifferentialEquations
@@ -5333,39 +5458,6 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         _terminate!(p, message) = (p.state.terminated === nothing && (p.state.terminated = string(message)); nothing)
       end : nothing)
 
-    #= The asserts at (u, t) during a solve: the rows they need first (assertRows!, on p.abuf with its time-invariant
-       values; the algorithms' asserts checked there). =#
-    function checkAsserts(u, p, t)
-      local du = $(_assertDerivatives)(u, p); local a = p.abuf
-      p.checking[1] = true
-      try
-        assertRows!(du, a, u, p, t)
-      finally
-        p.checking[1] = false
-      end
-      $(paramLocals...)
-      @inbounds begin
-        $(assertBody...)
-      end
-      return false
-    end
-
-    $(nCross == 0 ? nothing : quote
-        #= The asserts' relations as crossings (the rows they need at (u, t) first, assertRows!), checked at the step
-           ends: a violation that starts and ends within a step is found where it starts. =#
-        function assertCrossings!(out, u, t, integrator)
-          local p = integrator.p
-          local du = $(_assertDerivatives)(u, p); local a = p.abuf
-          assertRows!(du, a, u, p, t)
-          $(paramLocals...)
-          @inbounds begin
-            $(crossBody...)
-          end
-          return nothing
-        end
-
-      end)
-
     #= The present values of the delay() calls' arguments and delay times at (u, t), into the run's delay state. =#
     function delayNow!(u, p, t)
       #= the event code's buffers (`_eventBuffers`): two vectors per call were 84 KB at 10500 algebraic values =#
@@ -5389,10 +5481,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
 
 
-    #= the relations' crossing functions (`crossingsDef`); a model with when-equations has its in ColdCode.
-       CROSSINGS_ONLY: no when-equations, crossings! is all an evaluation in mode needs too (`relationsChanged`) =#
+
+    #= no when-equations: crossings! is all an evaluation in mode needs too (`relationsChanged`) =#
     const CROSSINGS_ONLY = $(isempty(g.whens))
-    $(whenCrossings ? nothing : crossingsDef)
 
     #= The right-hand side: only what the state derivatives need (relations keep their values; the invariant values
        in p.abuf from invariants!). =#
@@ -5447,10 +5538,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= equations!, invariants! with their parts and whens! at LLVM level 0: called at the saved points, the events, the
        initialization, once per accepted step (the relations' check, `relationsChanged`; the asserts' rows) and, with
        the kill switch OMBACKEND_WHEN_CONDITION_ROWS off, in the event callback's condition; not in the solver's stages
-       (RHS!, the blocks and a model without when-equations' crossings! are; MSL FullRobot's
-       whens! 0.8 s to compile at the default level). A model with when-equations has its crossings! here too
-       (`whenCrossings`: the event callback's condition; as fast at level 0, compiled in a third of the time). They are
-       most of a large model's code. The module's
+       (RHS! and the blocks are; MSL FullRobot's whens! 0.8 s to compile at the default level), nor the asserts' checks. crossings! too, the event callback's
+       condition: compiled in half the time, and evaluated some ten times a step (MSL EngineV6: 2.8 us instead of 2.3, 0.02 s in its
+       run, 0.2 s less to compile). They are most of a large model's code. The module's
        names so far are imported first (`importParentNames!`). Defined here: after what they call, before CODE. =#
     module ColdCode
       Base.Experimental.@optlevel 0
@@ -5506,10 +5596,44 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         return _fired
       end
 
-      $(whenCrossings ? crossingsDef : nothing)
+      $(crossingsDef)
+
+      #= The asserts at (u, t) during a solve: the rows they need first (assertRows!, on p.abuf with its time-invariant
+         values; the algorithms' asserts checked there). =#
+      function checkAsserts(u, p, t)
+        local du = $(_assertDerivatives)(u, p); local a = p.abuf
+        p.checking[1] = true
+        try
+          assertRows!(du, a, u, p, t)
+        finally
+          p.checking[1] = false
+        end
+        $(paramLocals...)
+        @inbounds begin
+          $(assertBody...)
+        end
+        return false
+      end
+
+      $(nCross == 0 ? nothing : quote
+          #= The asserts' relations as crossings (the rows they need at (u, t) first, assertRows!), checked at the step
+             ends: a violation that starts and ends within a step is found where it starts. =#
+          function assertCrossings!(out, u, t, integrator)
+            local p = integrator.p
+            local du = $(_assertDerivatives)(u, p); local a = p.abuf
+            assertRows!(du, a, u, p, t)
+            $(paramLocals...)
+            @inbounds begin
+              $(crossBody...)
+            end
+            return nothing
+          end
+
+        end)
     end
     using .ColdCode: equations!, invariants!, assertRows!, whens!
-    $(whenCrossings ? :(using .ColdCode: crossings!) : nothing)
+    using .ColdCode: crossings!, checkAsserts
+    $(nCross == 0 ? nothing : :(using .ColdCode: assertCrossings!))
 
     #= Code run once per simulation at LLVM level 0, after the names it reads: not split in parts, and on long
        straight-line code LLVM's SLP vectorizer (default level) takes minutes (a parameterAlgorithms! of 40000
@@ -6208,9 +6332,13 @@ function _objectDefinitions(g::Gen, modelName::String, owner::String, ruleOrder:
   push!(defs, :(const START_OBJECTS = $(starts)))
   #= the parameters their constructors read (`startObjects!`) =#
   push!(defs, :(const START_OBJECT_INPUTS = $(inputSyms)))
-  push!(defs, :(function startObject!(k::Int, vals::Dict{Symbol, Any})::Bool $(cases...); return false end))
+  push!(defs, isempty(cases) ? :(const startObject! = $(_noStartObject)) :
+                               :(function startObject!(k::Int, vals::Dict{Symbol, Any})::Bool $(cases...); return false end))
   return defs
 end
+
+"In the place of `startObject!` of a model without external objects made at each start: none made again."
+_noStartObject(::Int, ::Dict{Symbol, Any})::Bool = false
 
 """
 The external object made at each start `object` (`_objectDefinitions`) made again by its constructor's `rule` from
