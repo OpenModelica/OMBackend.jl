@@ -1270,12 +1270,31 @@ function differentiatedArrayEquations(partition::IR.Partition, view::Scalarized,
       end
     elseif !hasSplits(pending)
       for r::Int in rowsOf[i], derivative::IR.Equation in get(p.differentiated, r, IR.Equation[])
-        push!(out, arrayEquation(derivative, E, variables))
+        push!(out, arrayEquation(asScalarEquation(derivative), E, variables))
       end
     end
   end
   hasSplits(pending) && throw(NotHandled(pending.reason, unique(pending.arrays), unique(pending.equations)))
   return out
+end
+
+"""
+    asScalarEquation(eq) -> Equation
+
+The derivative `eq` of an if-equation with one equation per branch, all of the same variable (`if c then der(x) = a else
+der(x) = b`), as the scalar equation `der(x) = if c then a else b`, or its value where all give one: what the derivative
+unknowns are solved from (`templateBody`). MSL MovingCoilActuator's leakage permeance, both branches 0. Another equation
+as it is.
+"""
+function asScalarEquation(@nospecialize(eq::IR.Equation))::IR.Equation
+  eq isa IR.IF_EQUATION || return eq
+  local parts::Vector{Vector{IR.Equation}} = Vector{IR.Equation}[[b.equations for b in eq.branches]; [eq.elseEquations]]
+  all(p::Vector{IR.Equation} -> length(p) == 1 && p[1] isa IR.SCALAR_EQUATION && p[1].lhs isa IR.CREF &&
+                                p[1].lhs.cref.name === parts[1][1].lhs.cref.name, parts) || return eq
+  local last::IR.SCALAR_EQUATION = parts[end][1]
+  local value::IR.Expression = foldr((k::Int, rest::IR.Expression) -> ifThenElse(eq.branches[k].condition, parts[k][1].rhs, rest, last.ty),
+                                     eachindex(eq.branches); init = last.rhs)
+  return IR.SCALAR_EQUATION(last.lhs, value, last.ty, eq.source, eq.attributes)
 end
 
 """

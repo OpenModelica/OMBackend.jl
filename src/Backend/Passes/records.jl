@@ -61,7 +61,10 @@ function decomposeRecordEquations(equations::Vector{IR.Equation})::Vector{IR.Equ
     (eq isa IR.RECORD_EQUATION && eq.ty isa IR.T_ARRAY && IR.elementType(eq.ty) isa IR.T_RECORD) &&
       (eq = IR.ARRAY_EQUATION(eq.lhs, eq.rhs, eq.ty, eq.source, eq.attributes))
     if eq isa IR.RECORD_EQUATION
-      local (lhs, rhs) = (constantRecord(eq.lhs), constantRecord(eq.rhs))
+      local (lhs, rhs) = (constantRecord(recordElement(eq.lhs)), constantRecord(recordElement(eq.rhs)))
+      if lhs !== eq.lhs || rhs !== eq.rhs
+        eq = IR.RECORD_EQUATION(lhs, rhs, eq.ty, eq.size, eq.source, eq.attributes)
+      end
       if !(rhs isa IR.CALL)
         append!(out, recordEquations(lhs, rhs, eq.source))
         continue
@@ -89,6 +92,21 @@ function decomposeRecordEquations(equations::Vector{IR.Equation})::Vector{IR.Equ
     push!(out, eq)
   end
   return out
+end
+
+"""
+`x[i]` of an array of records `x` as the reference to its element, whose fields are variables' elements (`x.p[i]`), where
+the frontend writes it as a subscripted expression; another expression itself. MSL RoomCO2's `states[1] =
+setState_phX(...)`: `expandEquations` took the record for an array of its three fields, and left the mass fractions out.
+"""
+function recordElement(e::IR.Expression)::IR.Expression
+  (e isa IR.SUBSCRIPTED && e.exp isa IR.CREF && e.exp.ty isa IR.T_ARRAY) || return e
+  local record::IR.ModelicaType = IR.elementType(e.exp.ty)
+  local part::IR.CrefPart = e.exp.cref.parts[end]
+  #= the dimensions are the last part's own, not a component array's before it =#
+  (record isa IR.T_RECORD && isempty(IR.partSubscripts(part)) && part.ty isa IR.T_ARRAY &&
+   length(e.subscripts) == length(part.ty.dimensions) == length(e.exp.ty.dimensions)) || return e
+  return IR.CREF(IR.withLastSubscripts(e.exp.cref, e.subscripts), record)
 end
 
 "Whether `eq` is an array equation of records (arrays kept: `c.Phi = c.port_p.Phi` of a component array)."

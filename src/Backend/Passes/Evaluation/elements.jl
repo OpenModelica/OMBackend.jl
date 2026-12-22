@@ -362,6 +362,9 @@ end
 "The field `name` of a record expression: of a reference, the reference to it; of a record or a constructor call, its element; of a call, the call's field."
 function fieldOf(@nospecialize(e::IR.Expression), name::Symbol,
                  @nospecialize(ty::IR.ModelicaType))::Union{Nothing, IR.Expression}
+  #= an element of an array of records written out (`{DataRecord(...), DataRecord(...)}[1].R_s`: a function called for
+     each of a mixture's gases, MSL MixtureGases) =#
+  (e isa IR.SUBSCRIPTED && e.exp isa IR.ARRAY) && (e = selectElement(e.exp, e.subscripts, e.ty))
   if e isa IR.CREF
     local parts = copy(e.cref.parts)
     push!(parts, IR.CrefPart(name, IR.Subscript[], ty))
