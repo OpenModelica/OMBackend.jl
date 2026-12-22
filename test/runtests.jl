@@ -505,6 +505,8 @@ import .ExampleModels
     include("solverClockTests.jl")
     #= ── 20p2. An override of a parameter a differentiated equation holds the value of ── =#
     include("foldedParameterTests.jl")
+    #= ── 20p3. Constructs that fell back to the ModelingToolkit route ── =#
+    include("arrayRouteTests.jl")
 
     #= ── 20q. sample() in a discrete cluster; an initial section after the initialization ── =#
     include("sampleClusterTests.jl")

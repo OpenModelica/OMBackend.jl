@@ -1,0 +1,214 @@
+#= Author: John Tinnerholm
+
+   Constructs of the MSL models the array route left to the ModelingToolkit route (2026-12-22), each in a small model:
+   on the array route now, with OpenModelica's or analytic values. =#
+using Test
+import OMBackend
+import OMFrontend
+
+const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
+  package ArrayRoute
+    model EventClocks "a clock whose condition is true at the start ticks there"
+      Real x(start = 1, fixed = true);
+      Clock early = Clock(x > 0.5 and x < 2 or x > 3);
+      Clock late = Clock(x > 1.5);
+      Real a, b;
+      Integer na(start = 0), nb(start = 0);
+    equation
+      der(x) = 1;
+      when early then
+        a = sample(x);
+        na = previous(na) + 1;
+      end when;
+      when late then
+        b = sample(x);
+        nb = previous(nb) + 1;
+      end when;
+    end EventClocks;
+
+    block FlipFlop "a memory: q set by S, until R; pre(u) fixed by a parameter, under an alias of the definition's v"
+      parameter Boolean u0 = true;
+      Boolean S, R, q, u, v, y;
+    initial equation
+      pre(u) = u0;
+    equation
+      y = pre(u);
+      q = not (y or R);
+      v = not (S or q);
+      v = u;
+    end FlipFlop;
+
+    block Ticked "true at the ticks of c"
+      input Clock c;
+      output Boolean y;
+      Boolean s, h, i;
+    initial equation
+      pre(h) = false;
+    equation
+      when c then
+        i = sample(h);
+        s = not i;
+      end when;
+      h = hold(s);
+      y = change(h);
+    end Ticked;
+
+    model BothTicked "a clock that ticks when two others have, one of them at the start"
+      FlipFlop f[2];
+      Ticked reset, t[2];
+      Integer count(start = 0);
+      Clock both;
+    equation
+      t[1].c = Clock(time > 0.3);
+      t[2].c = Clock(time > -0.1);
+      f.S = t.y;
+      for i in 1:2 loop
+        f[i].R = reset.y;
+      end for;
+      both = Clock(f[1].q and f[2].q);
+      reset.c = both;
+      when both then
+        count = previous(count) + 1;
+      end when;
+    end BothTicked;
+
+    function roots
+      input Integer n;
+      output Real r[1];
+      output Real k;
+    algorithm
+      r[1] := -n;
+      k := 2 * n;
+    end roots;
+
+    model Filter "elements of an array of which one is differentiated; free parameters from a tuple"
+      parameter Real r[1](each fixed = false);
+      parameter Real k(fixed = false);
+      Real x[2](each start = 0, each fixed = true);
+      Real uu[3];
+      Real v, w;
+    initial equation
+      (r, k) = roots(1);
+    equation
+      uu[1] = 1;
+      for i in 1:1 loop
+        der(x[i]) = r[i] * (x[i] - uu[i]);
+      end for;
+      der(x[2]) = k * (uu[2] - x[2]);
+      for i in 1:2 loop
+        uu[i + 1] = x[i];
+      end for;
+      v = der(uu[3]);
+      w = der(v);
+    end Filter;
+
+    model Redundant "four conditions for three states: the ones chosen do not determine y"
+      Real x(start = 0);
+      Real y(start = 0);
+      Real m(start = 0.8, fixed = true);
+      Real h1(start = 0, fixed = true);
+      Real h2(start = 0, fixed = true);
+    initial equation
+      y = m + 1;
+    equation
+      der(x) = -x;
+      der(y) = -y;
+      der(m) = 0;
+      h1 = x;
+      h2 = x * (1 + y);
+    end Redundant;
+
+    model Logistic "two steady states: the one the solve from the start value finds"
+      Real x(start = 0.4);
+    initial equation
+      der(x) = 0;
+    equation
+      der(x) = x * (1 - x);
+    end Logistic;
+  end ArrayRoute;"""
+
+"`ArrayRoute.name` translated with its arrays kept: its canonical name, whether it took the array route."
+function _arrayRoute(name::String)::Tuple{String, Bool}
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ArrayRoute." * name, OMFrontend.translateToSCode(_ARRAY_ROUTE_MODELS);
+                                                      scalarize = false)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = false)
+  local canonical::String = OMBackend.canonicalName("ArrayRoute." * name)
+  return (canonical, canonical in OMBackend.ARRAY_PRESERVE_DE_MODELS)
+end
+
+"The values of `names` at the end of a run of `model` to `t`."
+_endValues(model::String, names::Vector{String}, t::Float64)::Vector{Float64} =
+  let sol = OMBackend.simulate(model; tspan = (0.0, t), reltol = 1e-8)
+    Float64[OMBackend.variableValues(sol, n)[end] for n in names]
+  end
+
+@testset "Constructs on the array route" begin
+  local e::Function = t -> exp(-t)
+  #= model => the variables, their values at the times =#
+  local cases::Vector{Tuple{String, Vector{String}, Vector{Pair{Float64, Vector{Float64}}}}} =
+    [("EventClocks", ["na", "a", "nb", "b"], [0.2 => [1, 1, 0, 0], 1.5 => [1, 1, 1, 1.5], 2.5 => [2, 3, 1, 1.5]]),
+     ("BothTicked", ["count"], [0.2 => [0], 0.5 => [1]]),
+     #= x1 = 1 - e^-t, x2 = (1 - e^-t)^2 =#
+     ("Filter", ["v", "w"], [0.5 => [2e(0.5) - 2e(1), -2e(0.5) + 4e(1)]]),
+     ("Redundant", ["x", "y", "m"], [0.5 => [0, 1.8e(0.5), 0.8]]),
+     ("Logistic", ["x"], [0.5 => [0]])]
+  @testset "$(name)" for (name, variables, values) in cases
+    local (model::String, arrays::Bool) = _arrayRoute(name)
+    @test arrays
+    arrays || continue
+    for (t, expected) in values
+      @test _endValues(model, variables, t) ≈ expected atol = 1e-5
+    end
+  end
+end
+
+@testset "A steady start as the end of a transient" begin
+  local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+  #= der(x) = atan(20 - x), y = x^2: Newton's method from 0 goes away from 20 =#
+  local steady! = (r, z) -> (r[1] = atan(20 - z[1]); r[2] = z[2] - z[1]^2; nothing)
+  local reads::Vector{Vector{Int}} = [[1], [1, 2]]
+  @test !AG.leastNormNewton(steady!, [0.0, 0.0], ones(2), reads)[1]
+  for r in (reads, nothing)
+    local (ok::Bool, z::Vector{Float64}) = AG.pseudoTransientSolve(steady!, [0.0, 0.0], ones(2), r, [AG.SteadyRow(1, 1, 1.0)])
+    @test ok
+    @test z ≈ [20, 400]
+  end
+  #= no rows der(x) = 0: not taken =#
+  @test !AG.pseudoTransientSolve(steady!, [0.0, 0.0], ones(2), reads, AG.SteadyRow[])[1]
+end
+
+@testset "Forms the frontend or the inlining makes of MSL models" begin
+  local IR::Module = OMBackend.OMJLIR
+  local P::Module = OMBackend.Passes
+  local real::IR.T_REAL = IR.T_REAL()
+  local arrayOf = (ty, n) -> IR.T_ARRAY(ty, IR.Dimension[IR.DIM_SIZE(n)])
+  local ref = (name, ty) -> IR.CREF(IR.ComponentRef(name, ty), ty)
+  local first_ = IR.Subscript[IR.INDEX(IR.INTEGER(1))]
+
+  #= `states[1] = f(x)` with the element as a subscripted expression (Fluid RoomCO2): the record's reference =#
+  local state::IR.T_RECORD = IR.T_RECORD(:State, [IR.Field(:p, real), IR.Field(:X, arrayOf(real, 2))])
+  local call::IR.CALL = IR.CALL(:stateOf, IR.Expression[ref(:x, real)], state, IR.CallAttributes(false, false, false))
+  local element::IR.SUBSCRIPTED = IR.SUBSCRIPTED(ref(:states, arrayOf(state, 2)), first_, state)
+  local eq::IR.RECORD_EQUATION = IR.RECORD_EQUATION(element, call, state, 3, IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES)
+  local made::IR.Equation = only(P.decomposeRecordEquations(IR.Equation[eq]))
+  @test made.lhs isa IR.CREF
+  @test IR.toString(made.lhs) == "states[1]"
+  @test made.rhs === call
+
+  #= the field of an element of an array of records written out (Media MixtureGases) =#
+  local gas::IR.T_RECORD = IR.T_RECORD(:Gas, [IR.Field(:a, real), IR.Field(:b, real)])
+  local gases::IR.ARRAY = IR.ARRAY(IR.Expression[IR.RECORD(IR.Expression[IR.REAL(a), IR.REAL(b)], gas) for (a, b) in ((1.0, 2.0), (3.0, 4.0))],
+                                   arrayOf(gas, 2))
+  local field = P.Evaluation.fieldOf(IR.SUBSCRIPTED(gases, IR.Subscript[IR.INDEX(IR.INTEGER(2))], gas), :a, real)
+  @test field isa IR.REAL && field.value == 3.0
+
+  #= the derivative of an if-equation (FluxTubes MovingCoilActuator): solved for as a scalar equation =#
+  local branch = (name, value) -> IR.Equation[IR.SCALAR_EQUATION(ref(name, real), IR.REAL(value), real, IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES)]
+  local ifOf = (names...) -> IR.IF_EQUATION([IR.EquationBranch(ref(:c, IR.T_BOOLEAN()), branch(names[1], 1.0)),
+                                             IR.EquationBranch(ref(:d, IR.T_BOOLEAN()), branch(names[2], 2.0))],
+                                            branch(names[3], 3.0), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES)
+  local scalar::IR.Equation = P.IndexReduction.asScalarEquation(ifOf(:y, :y, :y))
+  @test scalar isa IR.SCALAR_EQUATION
+  @test IR.toString(scalar) == "y = (if c then 1.0 else (if d then 2.0 else 3.0))"
+  @test P.IndexReduction.asScalarEquation(ifOf(:y, :z, :y)) isa IR.IF_EQUATION
+end

@@ -2480,6 +2480,9 @@ _readsSlot(x::IR)::Bool =
 "What `_iteratorIf` finds: the if-expression and its condition."
 const IteratorIf = Tuple{SC.IFEXP, IR}
 
+"A target of a tuple: the reference, its position in the tuple, and its place in that output (`_elementTargets`)."
+const ElementTarget = Tuple{SC.Exp, Int, Vector{Int}}
+
 """
     _iteratorIf(g, e, iters) -> Union{Nothing, IteratorIf}
 
@@ -2553,7 +2556,7 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
     #= of an initial equation whose targets are parameters with fixed = false (MSL Filter's coefficients,
        `(cr, c0, c1) = coefficients.lowPass(...)`): an initial algorithm, its relations no events =#
     local initialTuple::Bool = initial &&
-      all((e::SC.Exp) -> e isa SC.WILD || _isFreeParameter(g, e) || _isEmptyArray(g, e), eq.lhs.elements)
+      all((t::ElementTarget) -> t[1] isa SC.WILD || _isFreeParameter(g, t[1]) || _isEmptyArray(g, t[1]), _elementTargets(eq.lhs))
     local tupleCtx::Ctx = initialTuple ? Ctx(iters, Int[], Base.RefValue(0), true) : Ctx(iters, Int[])
     local tupleCall::IR = toIR(g, eq.rhs, tupleCtx)
     tupleCtx.nsam[] == 0 || ns("sample() in an equation")
@@ -3061,6 +3064,35 @@ function _isEmptyArray(g::Gen, e::SC.Exp)::Bool
   return info !== nothing && any(==(0), info.dims)
 end
 
+"""
+The targets of a tuple with one written as an array of references (`({r[1], r[2]}, y) = f(...)`: a whole array target
+once the arrays are their elements) as those references, each with its place in its output (`Int[]`: the output itself).
+"""
+function _elementTargets(lhs::SC.TUPLE)::Vector{ElementTarget}
+  local out::Vector{ElementTarget} = ElementTarget[]
+  for (i::Int, e::SC.Exp) in enumerate(lhs.elements)
+    _elementTargets!(out, e, i, Int[])
+  end
+  return out
+end
+
+function _elementTargets!(out::Vector{ElementTarget}, @nospecialize(e::SC.Exp), i::Int, at::Vector{Int})::Nothing
+  if !(e isa SC.ARRAY_EXP)
+    push!(out, (e, i, at))
+    return nothing
+  end
+  for (k::Int, x::SC.Exp) in enumerate(e.elements)
+    _elementTargets!(out, x, i, Int[at; k])
+  end
+  return nothing
+end
+
+"The element `subs` of the `i`-th output of a tuple call's result `res`; the output itself for none."
+function _outputElement(res::IR, callType::SC.SType, i::Int, subs::Vector{IR})::IR
+  local output::IR = Op(:index, IR[res, Lit(SC.outputPosition(callType, i))])
+  return isempty(subs) ? output : Op(:index, IR[output; subs])
+end
+
 "A tuple target that is an array (`_arrayTarget`): the variable, its leading subscripts, the dimensions left."
 const ArrayTarget = Tuple{String, Vector{IR}, Vector{Int}}
 
@@ -3116,11 +3148,12 @@ function _tupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.SType, 
   local out::Vector{Stmt} = Stmt[]
   local kinds::Tuple{Vararg{Symbol}} = free ? (:param,) : (:alg, :discrete)
   local res::Slot = Slot(g.tmpSlot -= 1)
-  for (i, e) in enumerate(lhs.elements)
+  for (e::SC.Exp, i::Int, at::Vector{Int}) in _elementTargets(lhs)
     (e isa SC.WILD || _isEmptyArray(g, e)) && continue
     _isReference(e) || ns("tuple target $(_str(e))")
     local fields::Union{Nothing, Vector{String}} = _recordTargetFields(g, e)
     if fields !== nothing
+      isempty(at) || ns("tuple target $(_str(e)): a record of an output array")
       for (k::Int, f::String) in enumerate(fields)
         g.vars[f].kind in kinds || ns("tuple target $(f)")
         push!(out, SAssign(Ref(f, IR[], false), Op(:index, IR[res, Lit(SC.outputPosition(callType, i) + k - 1)])))
@@ -3131,16 +3164,15 @@ function _tupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.SType, 
     if rows !== nothing
       local (name::String, leading::Vector{IR}, rest::Vector{Int}) = rows
       g.vars[name].kind in kinds || ns("tuple target $(_str(e))")
-      local result::IR = Op(:index, IR[res, Lit(SC.outputPosition(callType, i))])
       for t in Iterators.product((1:d for d in rest)...)
         local subs::Vector{IR} = IR[Lit(k) for k in t]
-        push!(out, SAssign(Ref(name, IR[leading; subs], false), Op(:index, IR[result; subs])))
+        push!(out, SAssign(Ref(name, IR[leading; subs], false), _outputElement(res, callType, i, IR[IR[Lit(k) for k in at]; subs])))
       end
       continue
     end
     local target::IR = toIR(g, e, ctx)
     (target isa Ref && g.vars[target.name].kind in kinds) || ns("tuple target $(_str(e))")
-    push!(out, SAssign(target, Op(:index, IR[res, Lit(SC.outputPosition(callType, i))])))
+    push!(out, SAssign(target, _outputElement(res, callType, i, IR[Lit(k) for k in at])))
   end
   isempty(out) || pushfirst!(out, SCall(Op(:setlocal, IR[res, call])))
   return out
@@ -3154,12 +3186,12 @@ then an assignment of each target that is not a wildcard from its output (at its
 function _whenTupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.SType, ctx::Ctx)::Vector{Tuple{Symbol, Ref, IR}}
   local out::Vector{Tuple{Symbol, Ref, IR}} = Tuple{Symbol, Ref, IR}[]
   local res::Slot = Slot(g.tmpSlot -= 1)
-  for (i, e) in enumerate(lhs.elements)
+  for (e::SC.Exp, i::Int, at::Vector{Int}) in _elementTargets(lhs)
     e isa SC.WILD && continue
     _isReference(e) || ns("tuple target $(_str(e))")
-    local output::IR = Op(:index, IR[res, Lit(SC.outputPosition(callType, i))])
     local fields::Union{Nothing, Vector{String}} = _recordTargetFields(g, e)
     if fields !== nothing
+      isempty(at) || ns("tuple target $(_str(e)): a record of an output array")
       for (k::Int, f::String) in enumerate(fields)
         g.vars[f].kind === :discrete || ns("when assigns a non-discrete variable: $(f)")
         push!(out, (:assign, Ref(f, IR[], false), Op(:index, IR[res, Lit(SC.outputPosition(callType, i) + k - 1)])))
@@ -3172,13 +3204,14 @@ function _whenTupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.STy
       g.vars[name].kind === :discrete || ns("when assigns a non-discrete variable: $(_str(e))")
       for t in Iterators.product((1:d for d in rest)...)
         local subs::Vector{IR} = IR[Lit(k) for k in t]
-        push!(out, (:assign, Ref(name, IR[leading; subs], false), Op(:index, IR[output; subs])))
+        push!(out, (:assign, Ref(name, IR[leading; subs], false),
+                    _outputElement(res, callType, i, IR[IR[Lit(k) for k in at]; subs])))
       end
       continue
     end
     local target::IR = toIR(g, e, ctx)
     (target isa Ref && g.vars[target.name].kind === :discrete) || ns("when assigns a non-discrete variable: $(_str(e))")
-    push!(out, (:assign, target, output))
+    push!(out, (:assign, target, _outputElement(res, callType, i, IR[Lit(k) for k in at])))
   end
   isempty(out) || pushfirst!(out, (:call, Ref("", IR[], false), Op(:setlocal, IR[res, call])))
   return out
