@@ -45,7 +45,7 @@
    A solver clock's partition is discretized first (ExplicitEuler, ImplicitEuler: discretizedPartition).
    Not lowered (unsupported): other solver methods, Boolean when-clauses in a partition (MLS 16.8.1),
    interval() of a sub-clock of an event clock, equations that are not assignments of one of
-   the partition's variables (an algebraic loop at a tick). A periodic clock's first tick is at
+   the partition's variables (an algebraic loop at a tick; a solver clock's: solved first, clockedInverse.jl). A periodic clock's first tick is at
    time 0, and `sample(u)` reads u at the tick, not its left limit. =#
 
 "Whether `e` is a clock: a clock constructor, a clock-typed reference, a sub-clock operator of one."
@@ -609,6 +609,11 @@ backend had them); `hold(y)` in the continuous system `y`. The model itself with
 """
 function lowerClockedPartitions!(model::IR.Model)::IR.Model
   isempty(model.clocked) && return model
+  if any(p::IR.Partition -> needsExplicitForm(p, model.variables), model.clocked)
+    #= an inverse model on a solver clock: its index reduced, its arrays as their elements =#
+    model = IndexReduction.scalarizeModel(model)
+    map!(p::IR.Partition -> needsExplicitForm(p, model.variables) ? explicitPartition!(model, p) : p, model.clocked, model.clocked)
+  end
   local system = model.continuous[1]
   foreach(eq -> IR.mapEquation!(withoutHold, eq), system.equations)
   foreach(eq -> IR.mapEquation!(withoutHold, eq), system.initialEquations)
