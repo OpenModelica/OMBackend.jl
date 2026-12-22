@@ -4030,7 +4030,7 @@ initialization and the code. `keepsArrays`: whether the model keeps arrays an al
 or rolled components of a reduced model).
 """
 function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::Vector{Float64}, d0::Vector{Float64},
-                     a0::Vector{Float64}, aNominal::Vector{Float64}, fixedMask::Vector{Bool}, stateNamesOrdered::Vector{String},
+                     a0::Vector{Float64}, uNominal::Vector{Float64}, aNominal::Vector{Float64}, fixedMask::Vector{Bool}, stateNamesOrdered::Vector{String},
                      algNamesOrdered::Vector{String}, discreteNamesOrdered::Vector{String}; keepsArrays::Bool = true,
                      startRules::Vector{Tuple{Symbol, Int, IR}} = Tuple{Symbol, Int, IR}[],
                      startFixed::Vector{String} = String[], placeholderStarts::Bool = false,
@@ -4870,6 +4870,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= the time-invariant algebraic variables' places (`keptInvariants!`) =#
     const INVARIANT_SLOTS = $(_slotRanges(sort!(Int[slotOf[matchRow[r] - g.nStates] for r in findall(invariant)])))
     const STATE_NAMES = $(stateNamesOrdered)
+    #= the states' nominal values, 1 where none is given: the scales of their absolute tolerances =#
+    const STATE_NOMINALS = $(Float64[x == 0 ? 1.0 : abs(x) for x in uNominal])
     const ALGEBRAIC_NAMES = $(algNamesCode)
     const DISCRETE_NAMES = $(discreteNamesOrdered)
     const STATE_INDEX = $(_nameIndex(stateNamesOrdered))
@@ -5885,7 +5887,7 @@ function generateArrayPreserveDECode(sc::SimCode.SIM_CODE, modelName::String; ow
   try
     local (functionDefs::Vector{Any}, _) = _functionDefinitions(sc.functions)
     local ds::DomainSystem = domainSystem(sc)
-    return (modelName, _emitModule(ds.g, modelName, functionDefs, ds.u0, ds.d0, ds.a0, ds.aNominal, ds.fixedMask, ds.stateNames,
+    return (modelName, _emitModule(ds.g, modelName, functionDefs, ds.u0, ds.d0, ds.a0, ds.uNominal, ds.aNominal, ds.fixedMask, ds.stateNames,
                                    ds.algebraicNames, ds.discreteNames; keepsArrays = ds.keepsArrays,
                                    startRules = ds.startRules, startFixed = ds.startFixed, placeholderStarts = ds.placeholderStarts,
                                    owner))

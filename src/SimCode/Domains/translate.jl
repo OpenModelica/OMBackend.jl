@@ -3530,7 +3530,7 @@ function _attributeValues(a::Union{Nothing, SC.Exp}, n::Int, default::Any, what:
 end
 
 """
-    DomainSystem(g, u0, d0, a0, aNominal, fixedMask, stateNames, algebraicNames, discreteNames, keepsArrays, startRules,
+    DomainSystem(g, u0, d0, a0, uNominal, aNominal, fixedMask, stateNames, algebraicNames, discreteNames, keepsArrays, startRules,
                  startFixed, placeholderStarts)
 
 The domain level of the simulation code of a model with its arrays kept (`domainSystem`): its variables and classes
@@ -3548,6 +3548,7 @@ struct DomainSystem
   u0::Vector{Float64}
   d0::Vector{Float64}
   a0::Vector{Float64}
+  uNominal::Vector{Float64}
   aNominal::Vector{Float64}
   fixedMask::Vector{Bool}
   stateNames::Vector{String}
@@ -3689,7 +3690,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
   local stateNamesOrdered::Vector{String} = String[]; local algNamesOrdered::Vector{String} = String[]
   local discreteNamesOrdered::Vector{String} = String[]
   local u0::Vector{Float64} = Float64[]; local d0::Vector{Float64} = Float64[]; local a0::Vector{Float64} = Float64[]
-  local aNominal::Vector{Float64} = Float64[]
+  local uNominal::Vector{Float64} = Float64[]; local aNominal::Vector{Float64} = Float64[]
   local fixedMask::Vector{Bool} = Bool[]
   local fixedNonStates::Vector{Tuple{String, Vector{Any}, Vector{Any}}} = Tuple{String, Vector{Any}, Vector{Any}}[]
   #= the variables whose starts read a parameter (their buffer, offset), translated once all variables are known =#
@@ -3784,6 +3785,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
       sv.attributes.startExps === nothing || push!(startOwners, (:u, g.nStates, sv))
       g.nStates += n
       append!(u0, startOrRule())
+      append!(uNominal, Float64[Float64(x) for x in _attributeValues(sv.attributes.nominal, n, 1.0, "nominal", elementNames[1])])
       append!(fixedMask, fixedOf(false))
       append!(stateNamesOrdered, elementNames)
     elseif category === :discrete || (category === :algebraic && vtype in (:int, :bool))
@@ -3823,7 +3825,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
     local dummy::SC.SIMVAR = SC.SIMVAR("\$dummy", nothing, SC.STATE(), SC.NO_ATTRIBUTES, SC.TYPE_REAL())
     g.vars["\$dummy"] = VarInfo(:state, Int[], [0], 0, :real, SimVariable(dummy, String["\$dummy"], nothing))
     g.nStates = 1
-    push!(u0, 0.0); push!(fixedMask, true); push!(stateNamesOrdered, "\$dummy")
+    push!(u0, 0.0); push!(uNominal, 1.0); push!(fixedMask, true); push!(stateNamesOrdered, "\$dummy")
     push!(g.classes, EqClass(Ref("\$dummy", IR[], true), Lit(0.0), 0, Matrix{Int}(undef, 0, 1), 0, "der(\$dummy) = 0"))
   end
   _freeBindings!(g)
@@ -3881,6 +3883,6 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
      (!(nm in g.startComputed) || haskey(g.startBindings, nm))) && _paramValue!(g, nm)
   end
   domainPasses!(g)
-  return DomainSystem(g, u0, d0, a0, aNominal, fixedMask, stateNamesOrdered, algNamesOrdered, discreteNamesOrdered,
+  return DomainSystem(g, u0, d0, a0, uNominal, aNominal, fixedMask, stateNamesOrdered, algNamesOrdered, discreteNamesOrdered,
                       keepsArrays, startRules, sort!(collect(startFixed)), !isempty(placeholders))
 end
