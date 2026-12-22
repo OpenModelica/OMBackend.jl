@@ -297,6 +297,154 @@ function ArrayEntry(code::C, functions::F; parameters::ArrayParameterData, start
                           nDiscreteUnknowns, nAssertCrossings, minDelayTime, continuousDelays, constantJacobian)
 end
 
+"""
+    ParameterTable(values, names, elements, layout, fixed, rules, startComputed, startOpaque, startGiven, startObjects,
+                   startObjectInputs, startObject!)
+
+The parameters of an array model for its values with overrides (`(table)(numeric, time)`: the flat vector `ArrayModelParameters` takes)
+and at a start: the translated `values` by symbol, the parameters and their elements by `names` (Modelica's and canonical), their
+places in the flat vector (`layout`), the structural ones (`fixed`), the bindings (`ParameterRule`, in dependency order), those a
+start computes (`startComputed`; of these `startOpaque` the ones the translation knew nothing of, `startGiven` the ones the start
+time gives), and the external objects made at each start, by the last parameter their constructors read (`startObjects`).
+The methods were in each model's module and compiled again with it (70 ms where a parameter is computed at the start or overridden).
+"""
+struct ParameterTable <: Function
+  values::Dict{Symbol, Any}
+  names::Dict{String, Symbol}
+  elements::Dict{String, Tuple{Symbol, Tuple}}
+  layout::Vector{Tuple{Symbol, Int, Int, Vector{Int}}}
+  fixed::Vector{Symbol}
+  rules::Vector{ParameterRule}
+  startComputed::Set{Symbol}
+  startOpaque::Set{Symbol}
+  startGiven::Set{Symbol}
+  startObjects::Dict{Symbol, Vector{Int}}
+  startObjectInputs::Set{Symbol}
+  startObject!::Function
+end
+
+(table::ParameterTable)(numeric::Dict{String, Any}, time::Float64 = 0.0)::Vector{Float64} =
+  flatParameters(table, parameterValues(table, numeric, time))
+
+"""
+    parameterValues(table, overrides, time) -> Dict{Symbol, Any}
+
+The parameter values of `table` with `overrides` (Modelica names of parameters or of their elements => values), at the start time
+`time`, in the rules' dependency order:
+- one overridden whole takes the given value; an element override is set after its parameter's rule, when that runs, else into its
+  value;
+- one computed at the start (`startComputed`) from its rule, changed for its readers when a dependency changed or an element of it
+  was overridden;
+- one with a value computed again when a dependency changed, changed when its value differs from the translated one; one whose
+  changed dependencies are all `startOpaque` keeps its value without a rule (the translation computed it without them);
+- a structural one (`fixed`) the overrides change is an error: the code holds its translated value.
+"""
+function parameterValues(table::ParameterTable, overrides::Dict{String, Any}, time::Float64)::Dict{Symbol, Any}
+  local vals::Dict{Symbol, Any} = Dict{Symbol, Any}(k => copy(v) for (k::Symbol, v) in table.values)
+  vals[START_TIME_KEY] = time
+  local whole::Set{Symbol} = Set{Symbol}()
+  local later::Dict{Symbol, Vector{Tuple{Tuple, Any}}} = Dict{Symbol, Vector{Tuple{Tuple, Any}}}()
+  for (name::String, v) in overrides
+    if haskey(table.names, name)
+      local named::Symbol = table.names[name]
+      vals[named] = _overrideValue(name, vals[named], v)
+      push!(whole, named)
+    elseif haskey(table.elements, name)
+      local (array::Symbol, at::Tuple) = table.elements[name]
+      push!(get!(Vector{Tuple{Tuple, Any}}, later, array), (at, _overrideValue(name, vals[array][at...], v)))
+    else
+      error(string("array model: no parameter named ", name, " (or it is not used by the equations)"))
+    end
+  end
+  for sym::Symbol in union(whole, keys(later))
+    sym in table.fixed && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions, ",
+                                       "values in differentiated equations) or read by a start the code does not compute; translate again"))
+  end
+  local changed::Set{Symbol} = copy(whole)
+  for (sym::Symbol, deps::Vector{Symbol}, rule::Union{Nothing, Function}) in table.rules
+    if !(sym in whole)
+      local atStart::Bool = sym in table.startComputed
+      local depChanged::Bool = any(in(changed), deps)
+      local opaqueOnly::Bool = all(d::Symbol -> !(d in changed) || d in table.startOpaque, deps)
+      if atStart || (depChanged && !(rule === nothing && opaqueOnly))
+        rule === nothing && error(string("array model: parameter ", sym, " depends on a changed parameter, but its binding cannot be computed here"))
+        #= of the translated value's type (a Real array bound to Integers: {m, n}) =#
+        vals[sym] = convert(typeof(table.values[sym]), rule(vals))
+      end
+      (atStart ? depChanged || (sym in table.startGiven && vals[sym] != table.values[sym]) : vals[sym] != table.values[sym]) &&
+        push!(changed, sym)
+    end
+    if haskey(later, sym)
+      for (at::Tuple, v) in later[sym]
+        vals[sym][at...] = v
+      end
+      push!(changed, sym)
+    end
+    #= the external objects made at each start whose constructors read it last (`startObject!`) =#
+    haskey(table.startObjects, sym) && foreach(k::Int -> table.startObject!(k, vals), table.startObjects[sym])
+  end
+  for sym::Symbol in table.fixed
+    sym in changed && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions, ",
+                                   "values in differentiated equations) and changes with the overrides; translate again"))
+  end
+  return vals
+end
+
+"The parameter values `vals` (`parameterValues`) as the flat vector of the table's layout."
+function flatParameters(table::ParameterTable, vals::Dict{Symbol, Any})::Vector{Float64}
+  local n::Int = isempty(table.layout) ? 0 : maximum(((_, off, len, _),) -> off + len, table.layout)
+  local out::Vector{Float64} = Vector{Float64}(undef, n)
+  for (sym::Symbol, off::Int, len::Int, _) in table.layout
+    local v::Any = vals[sym]
+    if v isa AbstractArray
+      out[(off + 1):(off + len)] .= Float64.(vec(v))
+    else
+      out[off + 1] = Float64(v)
+    end
+  end
+  return out
+end
+
+"""
+    startObjectsAgain!(table, values) -> Bool
+
+The external objects made at each start (`ParameterTable.startObjects`) made again from the parameter values `values` of a problem where
+they differ from those the objects were made of; whether one was.
+"""
+function startObjectsAgain!(table::ParameterTable, values::Vector{Float64})::Bool
+  isempty(table.startObjects) && return false
+  local vals::Dict{Symbol, Any} = Dict{Symbol, Any}()
+  for (sym::Symbol, off::Int, len::Int, dims::Vector{Int}) in table.layout
+    sym in table.startObjectInputs || continue
+    local v::Any = table.values[sym]
+    vals[sym] = v isa AbstractArray ? convert(typeof(v), reshape(values[(off + 1):(off + len)], dims...)) :
+                                      convert(typeof(v), values[off + 1])
+  end
+  local made::Bool = false
+  for slots::Vector{Int} in Base.values(table.startObjects), k::Int in slots
+    made |= table.startObject!(k, vals)
+  end
+  return made
+end
+
+"The Jacobian's sparsity pattern a model's `jacobianPattern` gives (`nothing`: dense)."
+const JacobianPattern = Union{Nothing, _SPARSE.SparseMatrixCSC{Float64, Int}}
+
+"""
+    SharedJacobianPattern(rows, columns, n)
+
+A model's `jacobianPattern`: its Jacobian's sparsity pattern of `n` states, a new one per call; without arguments dense (`nothing`).
+One type for every model.
+"""
+struct SharedJacobianPattern <: Function
+  rows::Vector{Int}
+  columns::Vector{Int}
+  n::Int
+end
+SharedJacobianPattern()::SharedJacobianPattern = SharedJacobianPattern(Int[], Int[], -1)
+(j::SharedJacobianPattern)()::JacobianPattern =
+  j.n < 0 ? nothing : _SPARSE.sparse(j.rows, j.columns, ones(length(j.rows)), j.n, j.n, _keepFirst)
+
 "The entry of a translate's module: one type for every model."
 const ErasedEntry = ArrayEntry{ErasedArrayModelCode, ErasedEntryFunctions}
 
@@ -371,9 +519,6 @@ function entryParameters(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real},
                               InitialPass(false, zeros(d.nInitLoops), zeros(d.nInitLoops)),
                               ArrayRuntimeState(d.nSamples, strings, d.nDelays, d.nWhens), d.model, e.code)
 end
-
-"The Jacobian's sparsity pattern a model's `jacobianPattern` gives (`nothing`: dense)."
-const JacobianPattern = Union{Nothing, _SPARSE.SparseMatrixCSC{Float64, Int}}
 
 "In the place of a function a model does not have (`ArrayEntryFunctions`)."
 _noEntryFunction(args...) = error("array model: a function the model does not have was called")
@@ -768,6 +913,11 @@ million steps, now 912. A small state without a nominal value is not resolved be
 """
 nominalTolerances(nominals::Vector{Float64}, reltol::Union{Nothing, Real, AbstractVector{<:Real}})::Vector{Float64} =
   min(1.0e-6, reltol === nothing ? 1.0e-6 : Float64(minimum(reltol))) .* nominals
+
+"The simulation of the model of `e` (`entrySimulate`), its keywords as a user gives them (`simulate` of a translate's module)."
+simulateEntry(e::ArrayEntry, tspan::Tuple{Real, Real}, solver; parameters::AbstractDict = Dict{String, Any}(),
+              starts::Union{Nothing, AbstractDict{String, Float64}} = nothing, abstol = nothing, kwargs...) =
+  entrySimulate(e, tspan, solver, parameters, starts, abstol; kwargs...)
 
 """
     entrySimulate(e, tspan, solver, parameters, starts, abstol; kwargs...) -> solution

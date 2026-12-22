@@ -1648,7 +1648,8 @@ function _partialApplicationIRx(g::Gen, e::SC.PARTEVALFUNCTION, ctx::Ctx)::IR
     at === nothing || (push!(values, _valueIRx(g, e.args[at], ctx)); bound += 1)
   end
   bound == length(e.args) || ns("a partial application of $(name): bound arguments that are no inputs")
-  return Op(:partial, IR[Lit(Symbol(name)), Lit(free), values...])
+  #= not `IR[head, values...]`: compiled for each combination of the arguments' types =#
+  return Op(:partial, append!(IR[Lit(Symbol(name)), Lit(free)], values))
 end
 
 """
@@ -1670,7 +1671,7 @@ function _allOutputsCallIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
   for a in e.args
     _argumentsIRx!(callArgs, g, a, ctx)
   end
-  return Op(:fcall, IR[Lit(Symbol(String(e.name))), callArgs...])
+  return Op(:fcall, append!(IR[Lit(Symbol(String(e.name)))], callArgs))
 end
 
 """

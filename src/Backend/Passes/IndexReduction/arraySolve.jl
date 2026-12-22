@@ -116,7 +116,7 @@ The value `values` (over the iterators of the template `t`) of the solved deriva
 iterators by `x`'s subscripts (`\$DER.x[\$i1]`'s value at `\$DER.x[j + 1]` with `\$i1` as `j + 1`); a scalar's as
 it is; at a reference to the whole array, `wholeArray`. NotHandled for a reference by a slice.
 """
-function instantiated(t::SolvedTemplate, x::IR.CREF, values::IR.Expression)::IR.Expression
+function instantiated(t::SolvedTemplate, x::IR.CREF, @nospecialize(values::IR.Expression))::IR.Expression
   isempty(t.iterators) && return values
   local subscripts::Vector{IR.Subscript} = allSubscripts(x.cref)
   local own::Vector{IR.Subscript} = allSubscripts(t.cref.cref)

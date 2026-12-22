@@ -522,7 +522,7 @@ function parametersBehind!(out::Set{Symbol}, start::Set{Symbol}, written::Vector
 end
 
 "`given(name, whole)` for each variable that is a side of `eq`, or an element of one or of a tuple there, in the equation `whole`."
-function eachGiven(given::Function, eq::Union{IR.SCALAR_EQUATION, IR.ARRAY_EQUATION}, whole::IR.Equation)::Nothing
+function eachGiven(given::Function, eq::Union{IR.SCALAR_EQUATION, IR.ARRAY_EQUATION}, @nospecialize(whole::IR.Equation))::Nothing
   for side::IR.Expression in (eq.lhs, eq.rhs), e::IR.Expression in (side isa IR.TUPLE ? side.elements : (side,))
     local of::IR.Expression = e isa IR.SUBSCRIPTED ? e.exp : e
     of isa IR.CREF || continue
@@ -531,13 +531,13 @@ function eachGiven(given::Function, eq::Union{IR.SCALAR_EQUATION, IR.ARRAY_EQUAT
   end
   return nothing
 end
-eachGiven(given::Function, eq::IR.FOR_EQUATION, whole::IR.Equation)::Nothing =
+eachGiven(given::Function, eq::IR.FOR_EQUATION, @nospecialize(whole::IR.Equation))::Nothing =
   foreach(e::IR.Equation -> eachGiven(given, e, whole), eq.body)
-function eachGiven(given::Function, eq::IR.IF_EQUATION, whole::IR.Equation)::Nothing
+function eachGiven(given::Function, eq::IR.IF_EQUATION, @nospecialize(whole::IR.Equation))::Nothing
   foreach(b::IR.EquationBranch -> foreach(e::IR.Equation -> eachGiven(given, e, whole), b.equations), eq.branches)
   return foreach(e::IR.Equation -> eachGiven(given, e, whole), eq.elseEquations)
 end
-eachGiven(::Function, ::IR.Equation, ::IR.Equation)::Nothing = nothing
+eachGiven(::Function, @nospecialize(eq::IR.Equation), @nospecialize(whole::IR.Equation))::Nothing = nothing
 
 "The names `namesOf` gives of the first `order` derivatives of `eq` as written; of `eq` itself where it does not differentiate as written."
 function derivativeNames(eq::IR.Equation, order::Int, seeds::Seeds, functions::Dict{Symbol, IR.ModelicaFunction},

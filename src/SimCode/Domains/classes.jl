@@ -2393,7 +2393,7 @@ more than once through its affine form (`_affineDivisors`, once per name): an ac
 and compared every access's key (a ladder's ground node of 400 rungs, a sum of 403 accesses: 0.89 s, O(n^3)). The
 accesses under one product share their vector: not to be changed.
 """
-function _accessDivisors(g::Gen, lhs::IR, rhs::IR, keys::Vector{String})::Vector{Union{Nothing, Vector{IR}}}
+function _accessDivisors(g::Gen, @nospecialize(lhs::IR), @nospecialize(rhs::IR), keys::Vector{String})::Vector{Union{Nothing, Vector{IR}}}
   local out::Vector{Union{Nothing, Vector{IR}}} = Union{Nothing, Vector{IR}}[]
   sizehint!(out, length(keys))
   local none::Vector{IR} = IR[]
@@ -3318,7 +3318,7 @@ the laminar region, and omc and Dymola take the annotated one). An access read t
 λ = 1 (omc solves the simulation's equations with homotopy() as its actual argument; Buildings' flow resistances,
 `dp = homotopy(basicFlowFunction_m_flow(m_flow, ...), dp_nominal * m_flow / m_flow_nominal)`).
 """
-function _solveFor(lhs::IR, rhs::IR, pos::Int, text::String, inverses::Dict{String, Vector{SC.FunctionInverse}})
+function _solveFor(@nospecialize(lhs::IR), @nospecialize(rhs::IR), pos::Int, text::String, inverses::Dict{String, Vector{SC.FunctionInverse}})
   local acc::Vector{Ref} = accesses!(accesses!(Ref[], lhs), rhs)
   local key::String = irKey(acc[pos])
   #= an access in a reduction kept as one: solved through it written out (its accesses in the same order) =#

@@ -125,9 +125,17 @@ function constructedFills!(model::IR.Model)::IR.Model
   for v::IR.Variable in model.variables
     v.binding === nothing || (v.binding = _constructedFill(v.binding))
     local a::IR.VariableAttributes = v.attributes
-    local of::Function = (e::Union{Nothing, IR.Expression}) -> e === nothing ? nothing : _constructedFill(e)
-    any((e::Union{Nothing, IR.Expression}) -> of(e) !== e, (a.start, a.nominal, a.min, a.max)) || continue
-    v.attributes = IR.VariableAttributes(of(a.start), a.fixed, of(a.nominal), of(a.min), of(a.max), a.unit,
+    #= a vector, not a tuple, whose type is one per combination of the values' types =#
+    local values::Vector{Union{Nothing, IR.Expression}} = Union{Nothing, IR.Expression}[a.start, a.nominal, a.min, a.max]
+    local changed::Bool = false
+    for k::Int in eachindex(values)
+      local e::Union{Nothing, IR.Expression} = values[k]
+      e === nothing && continue
+      values[k] = _constructedFill(e)
+      changed |= values[k] !== e
+    end
+    changed || continue
+    v.attributes = IR.VariableAttributes(values[1], a.fixed, values[2], values[3], values[4], a.unit,
                                          a.displayUnit, a.quantity, a.stateSelect)
   end
   return model

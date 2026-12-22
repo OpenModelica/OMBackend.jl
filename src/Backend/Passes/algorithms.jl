@@ -555,8 +555,8 @@ record's fields, `recordFieldValues`), each the value `rhs` gives it, under the 
 `v := if active then e else v`. A Real target is left out unless `allowContinuous`. `false` if `lhs` is not a
 reference or names a slice.
 """
-function emitAssignment!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, lhs::IR.Expression, rhs::IR.Expression,
-                         source::IR.Source, active::Union{Nothing, IR.Expression}, iterValues::Dict{Symbol, Int},
+function emitAssignment!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, @nospecialize(lhs::IR.Expression),
+                         @nospecialize(rhs::IR.Expression), source::IR.Source, @nospecialize(active::Union{Nothing, IR.Expression}), iterValues::Dict{Symbol, Int},
                          lowering::BodyLowering)::Bool
   (lowering.allowContinuous || isDiscreteType(IR.typeOf(lhs))) || return true
   lhs = prepare(lhs, iterValues, lowering)

@@ -984,7 +984,7 @@ sum, product, min or max (`fname`) of the array `arg` written out: its elements 
 row-major, `MAX_REDUCTION_TERMS` at most, combined (`balancedFold`); sum and product of an empty array 0 and 1.
 `nothing` for an argument of a size not known, too many elements, or min and max of an empty array.
 """
-function reductionForm(fname::Symbol, arg::IR.Expression, cx::ElementContext)::Union{Nothing, IR.Expression}
+function reductionForm(fname::Symbol, @nospecialize(arg::IR.Expression), cx::ElementContext)::Union{Nothing, IR.Expression}
   local ty::IR.ModelicaType = IR.typeOf(arg)
   ty isa IR.T_ARRAY || return nothing
   #= the dimensions from the operands where the type does not give them (an inlined function's `i .^ 2 / m` is typed

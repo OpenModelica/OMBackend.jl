@@ -5116,8 +5116,6 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       push!(ruleFunctions, ruleName)
     end
   end
-  local jacProto::Union{Nothing, Expr} = pattern === nothing ? nothing :
-    :(Symbolics.SparseArrays.sparse($(pattern[1]), $(pattern[2]), ones($(length(pattern[1]))), $nStates, $nStates, $(_keepFirst)))
   #= the Jacobian constant between events: kept by `ColoredJacobian` while the values it is fixed by stay =#
   local constantJacobian::Bool = pattern !== nothing && _constantJacobian(g, el, matchRow, needed)
   (constantJacobian && _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE")) && println("[arraycode] Jacobian constant between events")
@@ -5129,7 +5127,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     :freeParameterStarts! => (isempty(freeStartStmts) ? _noEntryFunction : :freeParameterStarts!),
     :sampleSchedule! => :sampleSchedule!, :checkInitialAsserts => :checkInitialAsserts, :invariants! => :invariants!,
     :assertCrossings! => (nCross == 0 ? _noEntryFunction : :assertCrossings!), :rhs! => :RHS!,
-    :jacobianPattern => :jacobianPattern, :overriddenParameters => :overriddenParameters)
+    :jacobianPattern => :jacobianPattern, :overriddenParameters => :PARAMETERS)
   #= the large functions' statements in functions of bounded size (_splitStatements), the calls of the functions not
      called as impure shared in each (`_shareCalls`) =#
   local pure::Set{Symbol} = union(Set{Symbol}(Symbol(nm) for nm::String in keys(g.functions) if !(nm in g.impure)),
@@ -5300,102 +5298,12 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= discrete variables equations compute (unknowns kept in the discrete buffer, set by the event iteration) =#
     const N_DISCRETE_UNKNOWNS = $(length(g.discUnknown))
 
-    #= The parameter values (PARAMETER_VALUES) with `overrides` (Modelica names of parameters or of their elements => values),
-       in the rules' dependency order:
-       - one overridden whole takes the given value; an element override is set after its parameter's rule, when that
-         runs, else into its value;
-       - one computed at the start (START_COMPUTED) from its rule, changed for its readers when a dependency changed
-         or an element of it was overridden;
-       - one with a value computed again when a dependency changed, changed when its value differs from the
-         translated one; one whose changed dependencies are all START_OPAQUE keeps its value without a rule (the
-         translation computed it without them);
-       - a structural one (FIXED_PARAMETERS) the overrides change is an error: the code holds its translated value. =#
-    function parameterValues(overrides::AbstractDict = Dict{String, Any}(), time::Float64 = 0.0)
-      local vals = Dict{Symbol, Any}(k => copy(v) for (k, v) in PARAMETER_VALUES)
-      vals[$(QuoteNode(START_TIME_KEY))] = time
-      local whole = Set{Symbol}()
-      local later = Dict{Symbol, Vector{Any}}()
-      for (name, v) in overrides
-        local name_s = string(name)
-        if haskey(PARAMETER_NAMES, name_s)
-          local sym = PARAMETER_NAMES[name_s]
-          vals[sym] = $(_overrideValue)(name_s, vals[sym], v)
-          push!(whole, sym)
-        elseif haskey(PARAMETER_ELEMENTS, name_s)
-          local (sym, t) = PARAMETER_ELEMENTS[name_s]
-          push!(get!(Vector{Any}, later, sym), (t, $(_overrideValue)(name_s, vals[sym][t...], v)))
-        else
-          error(string("array model: no parameter named ", name_s, " (or it is not used by the equations)"))
-        end
-      end
-      for sym in union(whole, keys(later))
-        sym in FIXED_PARAMETERS && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions, values in differentiated equations) or read by a start the code does not compute; translate again"))
-      end
-      local changed = copy(whole)
-      for (sym, deps, rule) in PARAMETER_RULES
-        if !(sym in whole)
-          local atStart = sym in START_COMPUTED
-          local depChanged = any(d -> d in changed, deps)
-          local opaqueOnly = all(d -> !(d in changed) || d in START_OPAQUE, deps)
-          if atStart || (depChanged && !(rule === nothing && opaqueOnly))
-            rule === nothing && error(string("array model: parameter ", sym, " depends on a changed parameter, but its binding cannot be computed here"))
-            #= of the translated value's type (a Real array bound to Integers: {m, n}) =#
-            vals[sym] = convert(typeof(PARAMETER_VALUES[sym]), rule(vals))
-          end
-          (atStart ? depChanged || (sym in START_GIVEN && vals[sym] != PARAMETER_VALUES[sym]) :
-                     vals[sym] != PARAMETER_VALUES[sym]) && push!(changed, sym)
-        end
-        local elems = get(later, sym, nothing)
-        if elems !== nothing
-          for (t, v) in elems
-            vals[sym][t...] = v
-          end
-          push!(changed, sym)
-        end
-        #= the external objects made at each start whose constructors read it last (`startObject!`) =#
-        foreach(k -> startObject!(k, vals), get(START_OBJECTS, sym, ()))
-      end
-      for sym in FIXED_PARAMETERS
-        sym in changed && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions, values in differentiated equations) and changes with the overrides; translate again"))
-      end
-      return vals
-    end
-
-    #= Parameter values (as parameterValues returns them) as the flat vector of PARAMETER_LAYOUT. =#
-    function flatParameters(vals::Dict{Symbol, Any})
-      local pv = Vector{Float64}(undef, $(poff))
-      for (sym, off, len, _) in PARAMETER_LAYOUT
-        local v = vals[sym]
-        if v isa AbstractArray
-          pv[(off + 1):(off + len)] .= Float64.(vec(v))
-        else
-          pv[off + 1] = Float64(v)
-        end
-      end
-      return pv
-    end
-
-    #= The flat parameter vector with the overrides `numeric` (and the parameters computed at the start). =#
-    overriddenParameters(numeric::Dict{String, Any}, time::Float64 = 0.0)::Vector{Float64} =
-      flatParameters(parameterValues(numeric, time))
-
-    #= The external objects made at each start (START_OBJECTS) made again from the parameter values of the problem `p`
-       where they differ from those the objects were made of; whether one was =#
-    const START_OBJECT_LAYOUT = filter(e -> e[1] in START_OBJECT_INPUTS, PARAMETER_LAYOUT)
-    function startObjects!(p)
-      isempty(START_OBJECTS) && return false
-      local vals = Dict{Symbol, Any}()
-      for (sym, off, len, dims) in START_OBJECT_LAYOUT
-        local v = PARAMETER_VALUES[sym]
-        vals[sym] = v isa AbstractArray ? convert(typeof(v), reshape(p.values[(off + 1):(off + len)], dims...)) :
-                                          convert(typeof(v), p.values[off + 1])
-      end
-      local made = false
-      for slots in values(START_OBJECTS), k in slots
-        made |= startObject!(k, vals)
-      end
-      return made
-    end
+    #= The parameters' names, values, layout and rules for the methods common to every model (`ParameterTable`: the values
+       with overrides and at a start, the external objects made at each start) =#
+    const PARAMETERS = $(ParameterTable)(PARAMETER_VALUES, PARAMETER_NAMES, PARAMETER_ELEMENTS, PARAMETER_LAYOUT, FIXED_PARAMETERS,
+                                         PARAMETER_RULES, START_COMPUTED, START_OPAQUE, START_GIVEN, START_OBJECTS, START_OBJECT_INPUTS,
+                                         startObject!)
+    startObjects!(p) = $(startObjectsAgain!)(PARAMETERS, p.values)
 
     #= The when-bodies' calls that read an external object, made again for a read of the solution (`algebraics`) and
        for a second solve (`_restoreStart!`): an MSL table keeps the event interval of its last `getNextTimeEvent`
@@ -5715,7 +5623,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                          ASSERTS)
 
     #= The Jacobian's sparsity pattern (`nothing`: dense), a new one per problem. =#
-    jacobianPattern() = $jacProto
+    const jacobianPattern = $(pattern === nothing ? :($(SharedJacobianPattern)()) :
+                                                    :($(SharedJacobianPattern)($(pattern[1]), $(pattern[2]), $nStates)))
 
     #= What the entry functions common to every model read of this one (arrayEntry.jl: the problem's parts, the problem,
        the solve; compiled once, in the package image, not in each model's module): its code, the constants its
@@ -5750,11 +5659,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       return $(entrySpecializedProblem)($(specialized)(ENTRY), (tspan[1], tspan[2]), parameters)
     end
 
-    function simulate(tspan = (0.0, 1.0), solver = OMBackend.defaultSolver(); parameters::AbstractDict = Dict{String, Any}(),
-                      starts::Union{Nothing, AbstractDict{String, Float64}} = nothing, abstol = nothing,
-                      kwargs...)
-      return $(entrySimulate)(ENTRY, tspan, solver, parameters, starts, abstol; kwargs...)
-    end
+    simulate(tspan = (0.0, 1.0), solver = OMBackend.defaultSolver(); kwargs...) = $(simulateEntry)(ENTRY, tspan, solver; kwargs...)
   end
   #= the element copies out of the solver's functions (`_withoutAliasCopies`); the model's functions not scanned =#
   local modelFunctions::Vector{Expr} = Expr[]

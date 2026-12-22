@@ -1344,7 +1344,8 @@ function _simulateArrayPreserveDE(modelName::String, tspan, solver, overwriteCac
     #= the first simulate of a module compiles its functions =#
     return @BACKEND_PERFLOG "[backendAPI] arrayPreserveDE simulate" Base.invokelatest() do
       local mod::Module = getfield(OMBackend, Symbol(modelName))
-      mod.simulate(tspan, solver; kwargs...)
+      #= the method common to every model; a model with modes has its own =#
+      isdefined(mod, :ENTRY) ? CodeGeneration.ArrayPreserveDE.simulateEntry(mod.ENTRY, tspan, solver; kwargs...) : mod.simulate(tspan, solver; kwargs...)
     end
   catch err
     err isa CodeGeneration.ModelicaAssertionError ||
