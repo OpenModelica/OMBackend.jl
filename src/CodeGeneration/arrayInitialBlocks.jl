@@ -255,6 +255,66 @@ function _stepScale(@nospecialize(residual!::Function), z0::Vector{Float64}, r0:
   return max.(scale, abs.(step))
 end
 
+"The most steps of `leastNormNewton`, and its relative step and scaled residual at a solution."
+const LEAST_NORM_STEPS = 50
+const LEAST_NORM_STEP = 1.0e-9
+const LEAST_NORM_RESIDUAL = 1.0e-8
+
+"""
+    leastNormNewton(residual!, z0, scale, reads) -> (ok, z)
+
+The solution of `residual!(res, z) = 0` from `z0` by Newton's method with the least-norm step where the Jacobian is
+singular (QR with column pivoting), its rows scaled again at each step: a block of the initial system in which the
+trust region found no solution. At the start values of a fluid network all pressures of a pipe are equal and its flows
+0, so no row reads the temperature a flow would carry, and its column is 0. The trust region of
+`scaledTrustRegionSolve` then hardly moves; the least-norm step leaves that unknown and gives the pressures a
+difference, and the next Jacobian is regular (MSL HeatingSystem: omc's solution in 5 steps). A step to a point that is
+not finite is halved. No solution where the last Jacobian is singular: other values solve the block too.
+"""
+function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}, scale::Vector{Float64},
+                         reads::RowReads = nothing)::Tuple{Bool, Vector{Float64}}
+  local n::Int = length(z0)
+  local scaled::_ScaledResidual = _ScaledResidual(residual!, scale, ones(n))
+  local jacobian!::_ScaledJacobian = _ScaledJacobian(scaled, ColumnGroups(n, reads), n)
+  local (r::Vector{Float64}, J::Matrix{Float64}) = (zeros(n), zeros(n, n))
+  local (w::Vector{Float64}, trial::Vector{Float64}) = (z0 ./ scale, zeros(n))
+  scaled(r, w, nothing)
+  all(isfinite, r) || return (false, z0)
+  for _ in 1:LEAST_NORM_STEPS
+    jacobian!(J, w, nothing)
+    all(isfinite, J) || return (false, z0)
+    local rows::Vector{Float64} = Float64[m > 0 ? 1 / m : 1.0 for m in vec(maximum(abs, J; dims = 2))]
+    local factors = _LINALG.qr!(rows .* J, _LINALG.ColumnNorm())
+    local regular::Bool = abs(factors.factors[n, n]) > n * eps(Float64) * abs(factors.factors[1, 1])
+    local step::Vector{Float64} = factors \ (rows .* r)
+    all(isfinite, step) || return (false, z0)
+    local part::Float64 = 1.0
+    while true
+      trial .= w .- part .* step
+      scaled(r, trial, nothing)
+      all(isfinite, r) && break
+      part /= 2
+      part < 1.0e-3 && return (false, z0)
+    end
+    copyto!(w, trial)
+    if part == 1.0 && all(k::Int -> abs(step[k]) <= LEAST_NORM_STEP * max(abs(w[k]), 1.0), 1:n)
+      return (regular && all(k::Int -> abs(rows[k] * r[k]) <= LEAST_NORM_RESIDUAL, 1:n), w .* scale)
+    end
+  end
+  return (false, z0)
+end
+
+"""
+    _solveInitial(residual!, z0, scale, steps, reads) -> (ok, z)
+
+A block of the initial system from `z0`: in the trust region (`scaledTrustRegionSolve`), else by `leastNormNewton`.
+"""
+function _solveInitial(@nospecialize(residual!::Function), z0::Vector{Float64}, scale::Vector{Float64}, steps::Int,
+                       reads::RowReads)::Tuple{Bool, Vector{Float64}}
+  local (ok::Bool, z::Vector{Float64}, _) = scaledTrustRegionSolve(residual!, z0, scale, steps, reads)
+  return ok ? (true, z) : leastNormNewton(residual!, z0, scale, reads)
+end
+
 "The absolute tolerance of `scaledTrustRegionSolve`'s scaled residual."
 const INITIAL_SOLVE_ABSTOL = 1e-10
 
@@ -308,7 +368,7 @@ end
     sortedInitialSolve(residual!, z0, scale, reads, steps = INITIAL_SOLVE_STEPS) -> (ok, z, retcode)
 
 The initial system `residual!(res, z) = 0` solved in its blocks (`initialBlocks`; `reads`: each row's unknowns from the
-structure, `nothing`: from finite differences), each by `scaledTrustRegionSolve` with the unknowns of the blocks
+structure, `nothing`: from finite differences), each by `_solveInitial` with the unknowns of the blocks
 before it known, a level of blocks at a time (`_blockLevels`, `_solveLevel!`); solved whole from `z0` where it has one
 block, is not structurally regular, or a block has no solution.
 """
@@ -394,7 +454,7 @@ const LOCKSTEP_BLOCKS = 256
 """
     _solveBlock!(z, residual!, scale, (rows, cols), steps, reads) -> ok
 
-The block's unknowns `cols` solved from `z` (`scaledTrustRegionSolve`) for its residual rows `rows`, the other unknowns
+The block's unknowns `cols` solved from `z` (`_solveInitial`) for its residual rows `rows`, the other unknowns
 as in `z`; into `z` where solved.
 """
 function _solveBlock!(z::Vector{Float64}, @nospecialize(residual!::Function), scale::Vector{Float64},
@@ -409,8 +469,7 @@ function _solveBlock!(z::Vector{Float64}, @nospecialize(residual!::Function), sc
     res .= view(full, rows)
     return nothing
   end
-  local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols], steps,
-                                                                  _blockReads(reads, block))
+  local (ok::Bool, w::Vector{Float64}) = _solveInitial(blockResidual, z[cols], scale[cols], steps, _blockReads(reads, block))
   ok && (z[cols] .= w)
   return ok
 end
@@ -418,7 +477,7 @@ end
 """
     _solveLockstep!(z, residual!, scale, blocks, steps, reads) -> ok
 
-Blocks of one level solved together: each by `scaledTrustRegionSolve` as `_solveBlock!`, in a coroutine of its own
+Blocks of one level solved together: each by `_solveInitial` as `_solveBlock!`, in a coroutine of its own
 (a task switched to and from with `yieldto`), and each round of their residuals one evaluation of the system, with
 every waiting block's trial unknowns in it (`_evaluateRound!`). A block's rows read none of the others' unknowns
 (`_blockLevels`), so each sees the residuals it sees solved alone, and takes the same solution; the system is evaluated
@@ -477,8 +536,7 @@ function _lockstepBlock!(k::Int, block::Tuple{Vector{Int}, Vector{Int}}, z::Vect
     return nothing
   end
   try
-    local (ok::Bool, w::Vector{Float64}, _) = scaledTrustRegionSolve(blockResidual, z[cols], scale[cols], steps,
-                                                                    _blockReads(reads, block))
+    local (ok::Bool, w::Vector{Float64}) = _solveInitial(blockResidual, z[cols], scale[cols], steps, _blockReads(reads, block))
     ok && (solutions[k] = w)
   catch err
     errors[k] = err
