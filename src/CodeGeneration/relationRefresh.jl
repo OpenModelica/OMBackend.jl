@@ -73,10 +73,19 @@ the span over 500 intervals (its default): an absolute 1e-4 * reltol is
 1e-7 at the default tolerance, the whole span of the MSL Spice3 examples,
 and no relation on time switched before their stop time (a pulse source
 stayed at 0 V). The if-equation relations read it from their parameter
-(setZCHysteresis! sets it per solve), the whens from the integrator.
+(setZCHysteresis! sets it per solve), the whens and the array route from the
+integrator.
+
+A tolerance below `HYSTERESIS_MIN_RELTOL` counts as that: H is at least 1e-13
+of the operands' scale, unless the span is that short. At reltol 1e-12 it was
+1e-16, below the rounding of the operands: MSL SimpleTriacCircuit's gate
+current rests on `iGK < 0.95*IGT`, 6e-16 off it, and each step located a flip
+one rounding of t later (MaxIters at 2.1e-5 of 1e-3 s).
 """
 _hysteresis(reltol, span::Real = Inf) =
-  1.0e-4 * max(min(Float64(first(reltol)), abs(Float64(span)) / 500), 1.0e-12)
+  1.0e-4 * max(min(max(Float64(first(reltol)), HYSTERESIS_MIN_RELTOL), abs(Float64(span)) / 500), 1.0e-12)
+"The smallest relative tolerance the relations' hysteresis follows (`_hysteresis`)."
+const HYSTERESIS_MIN_RELTOL = 1.0e-9
 _timeSpan(tspan) = Float64(last(tspan)) - Float64(first(tspan))
 _hysteresisFromTolerance(integrator) = _hysteresis(integrator.opts.reltol, _timeSpan(integrator.sol.prob.tspan))
 

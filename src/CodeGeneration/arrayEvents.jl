@@ -305,7 +305,7 @@ end
 function _startHysteresis!(::DiffEqBase.SciMLBase.DECallback, ::AbstractVector, ::Real,
                           integrator::DiffEqBase.DEIntegrator)::Nothing
   local hyst::Vector{Float64} = integrator.p.hyst
-  hyst[1] = _hysteresis(integrator)
+  hyst[1] = _OMBACKEND.CodeGeneration._hysteresisFromTolerance(integrator)
   resize!(hyst, 1 + length(integrator.p.rel))
   fill!(view(hyst, 2:length(hyst)), 1.0)
   return nothing

@@ -2048,13 +2048,6 @@ _evInterval(kind::Symbol, v) = kind === :floor ? (v, v + 1) : kind === :ceil ? (
   return v
 end
 
-"""
-The hysteresis H for a solve, as the MTK path (relationRefresh.jl _hysteresis): OpenModelica's
-tolZC = 1e-4 * min(reltol, span / 500).
-"""
-_hysteresis(integrator) = 1.0e-4 * max(min(Float64(first(integrator.opts.reltol)),
-                                           abs(Float64(integrator.sol.prob.tspan[2] - integrator.sol.prob.tspan[1])) / 500), 1.0e-12)
-
 #= true (the default): the array path takes events (relations with OpenModelica's hysteresis,
    when, sample, initial(), event iteration in sweeps), asserts and initialization too. false:
    continuous models only (no events, asserts, initial equations or fixed starts on non-states);
