@@ -1270,7 +1270,7 @@ function differentiatedArrayEquations(partition::IR.Partition, view::Scalarized,
       end
     elseif !hasSplits(pending)
       for r::Int in rowsOf[i], derivative::IR.Equation in get(p.differentiated, r, IR.Equation[])
-        push!(out, arrayEquation(asScalarEquation(derivative), E, variables))
+        push!(out, arrayEquation(derivative, E, variables))
       end
     end
   end
