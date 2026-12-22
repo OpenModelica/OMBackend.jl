@@ -391,26 +391,47 @@ array of `E` at literal subscripts (`cylinder.e[1]`, the array's reference subsc
 """
 function withoutKnownZeros(eq::IR.SCALAR_EQUATION, variables::IR.VariableSet, values::StartValues,
                            E::Elements)::IR.SCALAR_EQUATION
-  local zeroed = (@nospecialize(e::IR.Expression)) -> begin
-    if e isa IR.CREF
-      return isKnownZero(e.cref.name, variables, values) ? ZERO : e
-    elseif e isa IR.SUBSCRIPTED && e.exp isa IR.CREF && !IR.hasSubscripts(e.exp.cref)
-      local array::Symbol = e.exp.cref.name
-      local sizes::Union{Nothing, Vector{Int}} = get(E.sizes, array, nothing)
-      (sizes === nothing || length(sizes) != length(e.subscripts) || !haskey(E.elements, array)) && return e
-      local index::Vector{Int} = Int[]
-      for sub::IR.Subscript in e.subscripts
-        local k::Union{Nothing, Int} = IR.literalIndex(sub)
-        (k === nothing || !(1 <= k <= sizes[length(index) + 1])) && return e
-        push!(index, k)
-      end
-      return isKnownZero(elementName(array, index, E), variables, values) ? ZERO : e
-    end
-    return e
-  end
+  local zeroed = (@nospecialize(e::IR.Expression)) -> readsKnownZero(e, variables, values, E) ? ZERO : e
   return IR.SCALAR_EQUATION(foldTree(IR.mapExp(zeroed, eq.lhs)), foldTree(IR.mapExp(zeroed, eq.rhs)), eq.ty, eq.source,
                             eq.attributes)
 end
+
+"Whether `e` is a reference to a Real parameter whose value is known as zero, or to such an element of one (`withoutKnownZeros`)."
+function readsKnownZero(@nospecialize(e::IR.Expression), variables::IR.VariableSet, values::StartValues, E::Elements)::Bool
+  e isa IR.CREF && return isKnownZero(e.cref.name, variables, values)
+  (e isa IR.SUBSCRIPTED && e.exp isa IR.CREF && !IR.hasSubscripts(e.exp.cref)) || return false
+  local array::Symbol = e.exp.cref.name
+  local sizes::Union{Nothing, Vector{Int}} = get(E.sizes, array, nothing)
+  (sizes === nothing || length(sizes) != length(e.subscripts) || !haskey(E.elements, array)) && return false
+  local index::Vector{Int} = Int[]
+  for sub::IR.Subscript in e.subscripts
+    local k::Union{Nothing, Int} = IR.literalIndex(sub)
+    (k === nothing || !(1 <= k <= sizes[length(index) + 1])) && return false
+    push!(index, k)
+  end
+  return isKnownZero(elementName(array, index, E), variables, values)
+end
+
+"""
+    markZeroParameters!(variables, eq, elementVariables, values, E) -> Nothing
+
+The parameters of `variables` that `eq` reads as known zeros (`readsKnownZero`) as structural: the equation is used without those terms,
+so an override of one is refused (`markFoldedParameters!`). An element of an array marks the array: with `e = {0, 1, 0}` an override
+of `e[1]` was taken and changed nothing.
+"""
+function markZeroParameters!(variables::IR.VariableSet, eq::IR.Equation, elementVariables::IR.VariableSet, values::StartValues,
+                             E::Elements)::Nothing
+  IR.foreachExp(eq) do e
+    readsKnownZero(e, elementVariables, values, E) || return nothing
+    local cref::IR.ComponentRef = e isa IR.CREF ? e.cref : (e.exp::IR.CREF).cref
+    local v::Union{Nothing, IR.Variable} = get(variables, cref.name, nothing)
+    v === nothing && (v = get(variables, unsubscriptedName(cref), nothing))
+    (v !== nothing && v.kind isa IR.PARAMETER) && (v.kind = IR.PARAMETER(true))
+    return nothing
+  end
+  return nothing
+end
+
 "Two if-equations: the same conditions (folded) in order and their branches' equations the same, one by one."
 function sameEquation(a::IR.IF_EQUATION, b::IR.IF_EQUATION)::Bool
   (length(a.branches) == length(b.branches) && length(a.elseEquations) == length(b.elseEquations)) || return false
@@ -488,6 +509,7 @@ function dropKnownZeroTerms!(model::IR.Model, view::Scalarized)::Bool
     local before::Set{Symbol} = variableReads(eq, model.variables)
     local after::Set{Symbol} = variableReads(folded, model.variables)
     (length(after) < length(before) && issubset(after, before)) || continue
+    markZeroParameters!(model.variables, eq, variables, values, view.elements)
     equations[k] = folded
     union!(dropped, setdiff(before, after))
   end
@@ -830,13 +852,29 @@ constraint differentiates). NotHandled for another body.
 function preparedBody(body::IR.SCALAR_EQUATION, E::Elements, variables::IR.VariableSet,
                       elementVariables::IR.VariableSet, functions::Dict{Symbol, IR.ModelicaFunction},
                       known::StartValues)::IR.Equation
+  return withoutKnownZeros(inlinedBody(body, E, variables, functions), elementVariables, known, E)
+end
+
+"The scalar body `body` of a for-equation, its references canonical and its calls inlined, the known zeros in it (`preparedBody`)."
+function inlinedBody(body::IR.SCALAR_EQUATION, E::Elements, variables::IR.VariableSet,
+                     functions::Dict{Symbol, IR.ModelicaFunction})::IR.SCALAR_EQUATION
   local canonical = (@nospecialize(e::IR.Expression)) -> canonicalReferences(e, E, variables)
   local inlined::IR.Equation =
     inlineEquation(IR.SCALAR_EQUATION(canonical(body.lhs), canonical(body.rhs), body.ty, body.source, body.attributes),
                    functions)
-  local again::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION(canonical(inlined.lhs), canonical(inlined.rhs), inlined.ty,
-                                                       inlined.source, inlined.attributes)
-  return withoutKnownZeros(again, elementVariables, known, E)
+  return IR.SCALAR_EQUATION(canonical(inlined.lhs), canonical(inlined.rhs), inlined.ty, inlined.source, inlined.attributes)
+end
+
+"The scalar equations `preparedBody` prepares of a for-equation's body: itself, or those of an if-equation's branches."
+scalarBodies(body::IR.SCALAR_EQUATION)::Vector{IR.SCALAR_EQUATION} = IR.SCALAR_EQUATION[body]
+scalarBodies(::IR.Equation)::Vector{IR.SCALAR_EQUATION} = IR.SCALAR_EQUATION[]
+function scalarBodies(body::IR.IF_EQUATION)::Vector{IR.SCALAR_EQUATION}
+  local out::Vector{IR.SCALAR_EQUATION} = IR.SCALAR_EQUATION[]
+  for b::IR.EquationBranch in body.branches, e::IR.Equation in b.equations
+    append!(out, scalarBodies(e))
+  end
+  foreach(e::IR.Equation -> append!(out, scalarBodies(e)), body.elseEquations)
+  return out
 end
 
 function preparedBody(body::IR.IF_EQUATION, E::Elements, variables::IR.VariableSet, elementVariables::IR.VariableSet,
@@ -1623,7 +1661,22 @@ the derivative unknowns solved for; whether it reduced the index (differentiated
 """
 function commitPlan!(model::IR.Model, view::Scalarized, p::Plan, c::ArrayCommit)::Bool
   local reduced::Bool = !isempty(p.differentiated)
-  reduced && markFoldedParameters!(model.variables, p, r::Int -> view.sources[view.origins[r].equation], model.functions)
+  if reduced
+    #= a for-equation's derivatives are made of its bodies without the known zeros (`forDerivatives`), which can come from
+       an inlined call (`resolveBack(R, e * s)`: `R.T[1, i] * e[1] * s`) =#
+    local values::StartValues = StartValues(view.model.variables, view.model.functions; parametersOnly = true)
+    local functions::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions)
+    for (i::Int, path::Vector{Int}) in unique(Tuple{Int, Vector{Int}}[(view.origins[r].equation, view.origins[r].path) for r in keys(p.differentiated)])
+      local source::IR.Equation = model.continuous[1].equations[i]
+      source isa IR.FOR_EQUATION || continue
+      for body::IR.SCALAR_EQUATION in scalarBodies(first(bodyAt(source, path)))
+        markZeroParameters!(model.variables, inlinedBody(body, view.elements, model.variables, functions),
+                            view.model.variables, values, view.elements)
+      end
+    end
+  end
+  reduced && markFoldedParameters!(model.variables, p, r::Int -> view.sources[view.origins[r].equation], r::Int -> elementEquation!(view, r),
+                                   n::Symbol -> first(get(view.elements.array, n, (n, 0))), model.continuous[1].equations, model.functions)
   commitArrays!(model, model.continuous[1], c)
   applyCarried!(model.variables, p.carried)
   applyCarriedArrays!(model.variables, view.elements, p.carried)

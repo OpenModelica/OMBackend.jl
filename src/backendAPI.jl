@@ -549,7 +549,8 @@ end
 
 The routes of `translate` with the arrays kept, in order, of the model `name` (canonical) that `lower()` lowers to
 OMJLIR (`translate(lower, name; scalarize = false)`, and OMFrontend's flat model through its extension): array index
-reduction (`reducedArrayModel`) and the array code (`generateReducedArrayPreserveDETargetCode`); else
+reduction (`reducedArrayModel`) and the array code (`generateReducedArrayPreserveDETargetCode`); else the array code of the
+model's elements (`elementsArrayTargetCode`), the refusal of its arrays left in ARRAY_PATH_REASONS; else
 (OMBACKEND_SCALARIZED_REDUCED_MODEL on) the reduced model scalarized (`scalarizedReducedModel`); else the model
 scalarized by the backend before the scalar passes (`backendScalarizedModel`, recorded in BACKEND_SCALARIZED_MODELS),
 so that the frontend does not flatten again. `nothing` where none takes the model, the reasons recorded
@@ -1455,7 +1456,7 @@ withFixedParameters(f::Function) = Base.ScopedValues.with(f, FIXED_PARAMETERS =>
 
 Whether `simulate(...; parameters)` of the translated `modelName` can set all `names` without a new translation.
 - A model the arrays-kept path translated: every parameter it has, by name or element (`k`, `k[2]`; Modelica's or
-  canonical names), except structural ones (array sizes, subscripts, if-equation conditions) and the parameters their
+  canonical names), except structural ones (array sizes, subscripts, if-equation conditions, values in differentiated equations) and the parameters their
   bindings read.
 - Another: its cached build ([`MTK_MODE`](@ref)) was compiled with all `names` tunable
   ([`withTunableParameters`](@ref); an array as a whole) and has them as parameters. False without a cached build, or

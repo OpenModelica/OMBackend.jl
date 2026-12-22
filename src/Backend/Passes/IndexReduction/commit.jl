@@ -434,47 +434,124 @@ function continuousNames(variables::IR.VariableSet, partition::IR.Partition)::Se
 end
 
 """
-    markFoldedParameters!(variables, plan, sourceOf, functions) -> Nothing
+    markFoldedParameters!(variables, plan, sourceOf, rowOf, arrayOf, written, functions) -> Nothing
 
 The parameters whose translated values the plan's differentiated equations hold as literals (`plan` works on the
 partition with the known values in place, `withKnownValues`) as structural (`IR.PARAMETER`): an override of one is
 refused, as of any parameter the code holds the value of. It reached the equation as written and not its derivative:
 `y = w * x; z = der(y)` with w overridden kept the translated w in z. `sourceOf(r)`: the equation as written that the
 plan's row r is. One a derivative does not read (`y = x + p`) stays.
+
+So too the parameters behind a variable that was read as a constant (`Plan.constants`: `a = 2 * w; y = a * x`), by its equations
+among those as `written` (`parametersBehind!`). With arrays kept the constants are elements: `rowOf(r)`, the element equation of the
+row r, reads them, and `arrayOf(name)` is the variable of `written` an element belongs to.
 """
-function markFoldedParameters!(variables::IR.VariableSet, plan::Plan, sourceOf::Function,
-                               functions::Vector{IR.ModelicaFunction})::Nothing
+function markFoldedParameters!(variables::IR.VariableSet, plan::Plan, sourceOf::Function, rowOf::Function, arrayOf::Function,
+                               written::Vector{IR.Equation}, functions::Vector{IR.ModelicaFunction})::Nothing
   local byName::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in functions)
   local seeds::Seeds = derivativeSeeds(plan.structure, functions; constants = plan.constants)
   local values::StartValues = StartValues(variables, functions; parametersOnly = true)
+  local behind::Set{Symbol} = Set{Symbol}()
   for (r::Int, chain::Vector{IR.Equation}) in plan.differentiated
     local source::IR.Equation = sourceOf(r)
+    if !isempty(plan.constants) && !(source isa IR.FOR_EQUATION)
+      local row::IR.Equation = rowOf(r)
+      local constantsRead = eq::IR.Equation -> namesReadOf(eq, plan.constants)
+      local lost::Set{Symbol} = setdiff(constantsRead(row), (constantsRead(d) for d in chain)...)
+      isempty(lost) || union!(behind, intersect!(lost, derivativeNames(row, length(chain), seeds, byName, constantsRead)))
+    end
     local folded::Set{Symbol} = setdiff(parametersRead(variables, source), (parametersRead(variables, d) for d in chain)...)
     isempty(folded) && continue
     if source isa IR.FOR_EQUATION
       #= differentiated as written (`forDerivatives`), but for the zeros =#
       filter!(n::Symbol -> values(n) === 0.0, folded)
     else
-      intersect!(folded, derivativeParameters(variables, source, length(chain), seeds, byName))
+      intersect!(folded, derivativeNames(source, length(chain), seeds, byName, eq::IR.Equation -> parametersRead(variables, eq)))
     end
     foreach(n::Symbol -> (variables[n].kind = IR.PARAMETER(true)), folded)
+  end
+  isempty(behind) && return nothing
+  local out::Set{Symbol} = Set{Symbol}()
+  parametersBehind!(out, Set{Symbol}(arrayOf(n) for n in behind), written, Set{Symbol}(arrayOf(n) for n in plan.constants), variables)
+  foreach(n::Symbol -> (variables[n].kind = IR.PARAMETER(true)), out)
+  return nothing
+end
+
+"The names among `names` that `eq` reads, an array's for a read of an element of it."
+function namesReadOf(eq::IR.Equation, names::Set{Symbol})::Set{Symbol}
+  local out::Set{Symbol} = Set{Symbol}()
+  IR.foreachExp(eq) do e
+    if e isa IR.CREF
+      e.cref.name in names ? push!(out, e.cref.name) :
+        (IR.hasSubscripts(e.cref) && unsubscriptedName(e.cref) in names && push!(out, unsubscriptedName(e.cref)))
+    end
+    return nothing
+  end
+  return out
+end
+
+"""
+    parametersBehind!(out, start, written, constants, variables)
+
+The parameters that give the variables `start`, all of them `constants`, into `out`: those read by the equations that have one of them
+on a side (or among a tuple's targets; in a loop or a branch too), and by the equations of the other constants these read. Where no
+equation has it so, by all that read it.
+"""
+function parametersBehind!(out::Set{Symbol}, start::Set{Symbol}, written::Vector{IR.Equation}, constants::Set{Symbol},
+                           variables::IR.VariableSet)::Nothing
+  local definitions::Dict{Symbol, Vector{IR.Equation}} = Dict{Symbol, Vector{IR.Equation}}()
+  local given = (name::Symbol, whole::IR.Equation) -> begin
+    (name in constants) && push!(get!(Vector{IR.Equation}, definitions, name), whole)
+    return nothing
+  end
+  foreach(eq::IR.Equation -> eachGiven(given, eq, eq), written)
+  local seen::Set{Symbol} = copy(start)
+  local left::Vector{Symbol} = collect(start)
+  while !isempty(left)
+    local name::Symbol = pop!(left)
+    local by::Vector{IR.Equation} = get(definitions, name, IR.Equation[])
+    isempty(by) && (by = IR.Equation[eq for eq in written if !isempty(namesReadOf(eq, Set{Symbol}((name,))))])
+    for eq::IR.Equation in by
+      union!(out, parametersRead(variables, eq))
+      for n::Symbol in namesReadOf(eq, constants)
+        n in seen || (push!(seen, n); push!(left, n))
+      end
+    end
   end
   return nothing
 end
 
-"The parameters `eq` as written reads in its first `order` derivatives; all it reads where it does not differentiate as written."
-function derivativeParameters(variables::IR.VariableSet, eq::IR.Equation, order::Int, seeds::Seeds,
-                              functions::Dict{Symbol, IR.ModelicaFunction})::Set{Symbol}
+"`given(name, whole)` for each variable that is a side of `eq`, or an element of one or of a tuple there, in the equation `whole`."
+function eachGiven(given::Function, eq::Union{IR.SCALAR_EQUATION, IR.ARRAY_EQUATION}, whole::IR.Equation)::Nothing
+  for side::IR.Expression in (eq.lhs, eq.rhs), e::IR.Expression in (side isa IR.TUPLE ? side.elements : (side,))
+    local of::IR.Expression = e isa IR.SUBSCRIPTED ? e.exp : e
+    of isa IR.CREF || continue
+    given(of.cref.name, whole)
+    IR.hasSubscripts(of.cref) && given(unsubscriptedName(of.cref), whole)
+  end
+  return nothing
+end
+eachGiven(given::Function, eq::IR.FOR_EQUATION, whole::IR.Equation)::Nothing =
+  foreach(e::IR.Equation -> eachGiven(given, e, whole), eq.body)
+function eachGiven(given::Function, eq::IR.IF_EQUATION, whole::IR.Equation)::Nothing
+  foreach(b::IR.EquationBranch -> foreach(e::IR.Equation -> eachGiven(given, e, whole), b.equations), eq.branches)
+  return foreach(e::IR.Equation -> eachGiven(given, e, whole), eq.elseEquations)
+end
+eachGiven(::Function, ::IR.Equation, ::IR.Equation)::Nothing = nothing
+
+"The names `namesOf` gives of the first `order` derivatives of `eq` as written; of `eq` itself where it does not differentiate as written."
+function derivativeNames(eq::IR.Equation, order::Int, seeds::Seeds, functions::Dict{Symbol, IR.ModelicaFunction},
+                         @nospecialize(namesOf::Function))::Set{Symbol}
   local out::Set{Symbol} = Set{Symbol}()
   try
     local current::IR.Equation = inlineEquation(eq, functions)
     for _ in 1:order
       current = differentiateEquation(current, seeds)
-      union!(out, parametersRead(variables, current))
+      union!(out, namesOf(current)::Set{Symbol})
     end
   catch err
     err isa NotHandled || rethrow()
-    return parametersRead(variables, eq)
+    return namesOf(eq)::Set{Symbol}
   end
   return out
 end
@@ -521,7 +598,8 @@ function commit!(model::IR.Model, partition::IR.Partition, plan::Plan)::Nothing
     kind === nothing || (model.variables[s.variables[v]].kind = kind)
   end
   applyCarried!(model.variables, plan.carried)
-  markFoldedParameters!(model.variables, plan, r::Int -> partition.equations[r], model.functions)
+  local asWritten = r::Int -> partition.equations[r]
+  markFoldedParameters!(model.variables, plan, asWritten, asWritten, identity, partition.equations, model.functions)
   for (eq, chain) in sort(collect(plan.differentiated); by = first)
     local previous = partition.equations[eq]
     for derivative in chain

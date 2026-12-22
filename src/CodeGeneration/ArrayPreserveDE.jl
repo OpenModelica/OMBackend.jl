@@ -5329,7 +5329,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         end
       end
       for sym in union(whole, keys(later))
-        sym in FIXED_PARAMETERS && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions) or read by a start the code does not compute; translate again"))
+        sym in FIXED_PARAMETERS && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions, values in differentiated equations) or read by a start the code does not compute; translate again"))
       end
       local changed = copy(whole)
       for (sym, deps, rule) in PARAMETER_RULES
@@ -5356,7 +5356,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         foreach(k -> startObject!(k, vals), get(START_OBJECTS, sym, ()))
       end
       for sym in FIXED_PARAMETERS
-        sym in changed && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions) and changes with the overrides; translate again"))
+        sym in changed && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions, values in differentiated equations) and changes with the overrides; translate again"))
       end
       return vals
     end
