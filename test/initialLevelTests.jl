@@ -96,4 +96,9 @@ end
   @test AG._solveInitial(cells!, start, start, 100, reads)[2] == z
   #= singular at every point: no solution, although all points of a line are =#
   @test !AG.leastNormNewton((r, z) -> (r .= z[1] + z[2] - 3; nothing), [1.0, 1.0], [1.0, 1.0])[1]
+  #= not singular: the second unknown is determined, by a coefficient far below the first one's =#
+  local small! = (r, z) -> (r[1] = z[1]; r[2] = z[1] + 1e-16 * z[2]; nothing)
+  local (okSmall, zSmall) = AG.leastNormNewton(small!, [0.0, 1.0], [1.0, 1.0])
+  @test okSmall
+  @test abs(zSmall[2]) < 1e-6
 end

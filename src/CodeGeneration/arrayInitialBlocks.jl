@@ -283,13 +283,19 @@ function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}
   local (w::Vector{Float64}, trial::Vector{Float64}) = (z0 ./ scale, zeros(n))
   scaled(r, w, nothing)
   all(isfinite, r) || return (false, z0)
+  local scaledColumns::Bool = false
   for _ in 1:LEAST_NORM_STEPS
     jacobian!(J, w, nothing)
     all(isfinite, J) || return (false, z0)
     local rows::Vector{Float64} = Float64[x > 0 ? 1 / x : 1.0 for x in vec(maximum(abs, J; dims = 2))]
-    local factors = _LINALG.qr!(rows .* J, _LINALG.ColumnNorm())
+    local A::Matrix{Float64} = rows .* J
+    #= the unknowns' own scales, all 1 for the least-norm step =#
+    local columns::Vector{Float64} = scaledColumns ? Float64[x > 0 ? 1 / x : 1.0 for x in vec(maximum(abs, A; dims = 1))] : ones(n)
+    scaledColumns && (A .*= columns')
+    local factors = _LINALG.qr!(A, _LINALG.ColumnNorm())
     local regular::Bool = abs(factors.factors[n, n]) > n * eps(Float64) * abs(factors.factors[1, 1])
     local step::Vector{Float64} = factors \ (rows .* r)
+    scaledColumns && (step .*= columns)
     all(isfinite, step) || return (false, z0)
     local part::Float64 = 1.0
     while true
@@ -301,6 +307,12 @@ function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}
     end
     copyto!(w, trial)
     if part == 1.0 && all(k::Int -> abs(step[k]) <= LEAST_NORM_STEP * max(abs(w[k]), 1.0), 1:n)
+      #= singular: once more with the columns scaled, an unknown its rows read with a small coefficient only is determined
+         all the same (MSL ThreePhaseTransformerWithRectifier: three voltages with 1e-14 beside the currents') =#
+      if !(regular || scaledColumns)
+        scaledColumns = true
+        continue
+      end
       return (regular && all(k::Int -> abs(rows[k] * r[k]) <= LEAST_NORM_RESIDUAL, 1:m), w .* scale)
     end
   end
