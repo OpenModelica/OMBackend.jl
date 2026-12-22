@@ -143,11 +143,18 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     (p.rel == rel0 && p.evv == e0) || continue
     #= the redundant equations at the settled relations, and at the end of homotopy()'s continuation =#
     (isempty(c.initRedundant) || p.homotopy[1] < 1) && return u
-    local held::Vector{Float64} = _withRedundant(everyResidual, from, z, scale, c)
-    #= evaluated again in either case: the check's points are in p.values and the loops' guesses =#
-    c.equations!(du, a, setUnknowns!(u, held), p, t, NO_CROSSINGS, true)
-    (held === z || (p.rel == rel0 && p.evv == e0)) && return u
-    z = held
+    local rows::Vector{Float64} = zeros(c.nInit)
+    c.initialResiduals!(rows, du, a, u, p, t)
+    all(r::Int -> abs(rows[r]) <= REDUNDANT_RESIDUAL, c.initRedundant) && return u
+    #= the square system's rows are chosen by what they read; where a redundant equation does not hold at its solution, all
+       the equations: with the currents of MSL ThreePhaseTransformerWithRectifier 0, the fixed field strengths of its three
+       cores are one condition, and their flux densities' equations were left out =#
+    local (held::Bool, zAll::Vector{Float64}) =
+      leastNormNewton(everyResidual, from, scale, nothing, length(z) + length(c.initRedundant))
+    #= none: the first solution, which `checkRedundantInitial` refuses =#
+    c.equations!(du, a, setUnknowns!(u, held ? zAll : z), p, t, NO_CROSSINGS, true)
+    (!held || (p.rel == rel0 && p.evv == e0)) && return u
+    z = zAll
     first = copy(z)
   end
   c.equations!(du, a, setUnknowns!(u, first), p, t, NO_CROSSINGS, true)
@@ -180,24 +187,6 @@ function _steadyRows(@nospecialize(residual!::Function), derivatives::Base.RefVa
     k === nothing || push!(rows, SteadyRow(i, k, sign(r[i] * dx[k])))
   end
   return rows
-end
-
-"""
-    _withRedundant(everyResidual, z0, z, scale, c) -> z
-
-The solution `z` of the square initial system, or, where a redundant initial equation does not hold at it, the solution
-of all the equations from `z0` (`leastNormNewton`); `z` where they have none (`checkRedundantInitial` refuses it). The
-square system's rows are chosen by what they read: with the currents of MSL ThreePhaseTransformerWithRectifier 0, the
-fixed field strengths of its three cores are one condition, and their flux densities' equations were left out.
-"""
-function _withRedundant(@nospecialize(everyResidual::Function), z0::Vector{Float64}, z::Vector{Float64},
-                        scale::Vector{Float64}, c::ArrayModelCode)::Vector{Float64}
-  isempty(c.initRedundant) && return z
-  local every::Vector{Float64} = zeros(length(z) + length(c.initRedundant))
-  everyResidual(every, z)
-  all(r::Int -> abs(every[r]) <= REDUNDANT_RESIDUAL, c.initRedundant) && return z
-  local (ok::Bool, zs::Vector{Float64}) = leastNormNewton(everyResidual, z0, scale, nothing, length(every))
-  return ok ? zs : z
 end
 
 "The largest residual of a redundant initial equation that holds."

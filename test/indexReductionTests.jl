@@ -1674,7 +1674,8 @@ end
       local withArray::Vector{Float64} = _irArraySimulate("BoundaryWithArray", ["x[1]", "x[3]", "y[2]", "y[4]"], 1.0; kept = true)
       @test OMBackend.canonicalName("IndexReduction.BoundaryWithArray") in OMBackend.ARRAY_PRESERVE_DE_MODELS
       @test withArray ≈ [exp(-1), 0.5 * exp(-1), exp(-2), exp(-4)] rtol = 1e-6
-      @test !(OMBackend.canonicalName("IndexReduction.BoundaryArray") in OMBackend.ARRAY_REDUCED_MODELS)
+      #= its arrays split: the array code of its elements (elementsArrayTargetCode) =#
+      @test OMBackend.canonicalName("IndexReduction.BoundaryArray") in OMBackend.ARRAY_REDUCED_MODELS
       @test kept ≈ [exp(-1), 0.5 * exp(-1)] rtol = 1e-4
       #= records and arrays through functions, a record result, a fixed = false parameter, an if-equation on time, a
          literal indexed by the iterator, a record variable's array field: array code, as the scalarized path and
