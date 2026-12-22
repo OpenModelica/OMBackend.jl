@@ -421,6 +421,24 @@ function initialPreValues(starts::Dict{Symbol, IR.Expression}, names::Vector{Sym
   return (lookup, fixed)
 end
 
+"""
+The variables `fixed` whose pre() the initial equations fix (`initialPreValues`) with that value as their start: what
+pre() of a discrete variable is before the first event (MLS 8.6). The equation names an alias where the definition's
+pre() is read: MSL's RSFlipFlop, `pre(pre.u) = pre_u_start` with `pre.u = nor.y`; pre(nor.y) was false at the start,
+and the flip-flop started set and stayed so (Clocked LogicalSample's conjunctive clock never ticked). A start with
+fixed = true stays.
+"""
+function initialPreAsStart!(variables::IR.VariableSet, fixed::Vector{Symbol}, values::Dict{Symbol, IR.Expression})::Nothing
+  for n in fixed
+    local v::Union{Nothing, IR.Variable} = get(variables, n, nothing)
+    v === nothing && continue
+    local a::IR.VariableAttributes = v.attributes
+    (a.fixed isa IR.BOOLEAN && a.fixed.value) && continue
+    v.attributes = IR.VariableAttributes(values[n], a.fixed, a.nominal, a.min, a.max, a.unit, a.displayUnit, a.quantity, a.stateSelect)
+  end
+  return nothing
+end
+
 "The names of `restrict` referenced anywhere in `e` (`pre()` included), in order."
 function namesReferenced(@nospecialize(e::IR.Expression), restrict::Set{Symbol})::Vector{Symbol}
   return namesReferenced!(Symbol[], e, restrict)
@@ -742,6 +760,7 @@ function liftDiscreteEquations(equations::Vector{IR.Equation}, known::Set{Symbol
   local definitionOf = aliasDefinitions(byName, sets)
   readThroughAliases!(byName, definitionOf)
   local (initialLookup, initialPre) = initialPreValues(starts, names, byName, sets, definitionOf, constants)
+  initialPreAsStart!(variables, initialPre, initialLookup)
   local nameSet = Set{Symbol}(names)
   local adjacent = Dict{Symbol, Vector{Symbol}}(n => Symbol[] for n in names)
   for n in names, r in namesReferenced(byName[n].rhs, nameSet)

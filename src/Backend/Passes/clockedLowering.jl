@@ -378,6 +378,24 @@ tickCounter(b::Int)::Tuple{IR.Variable, IR.CREF} = clockVariable(Symbol("omjl_cl
 "The time of base clock `b`'s latest tick, for the interval of an event clock."
 previousTickTime(b::Int)::Tuple{IR.Variable, IR.CREF} = clockVariable(Symbol("omjl_clock", b, "_tickTime"), 0.0)
 
+"""
+The variable of the event clock `b` whose pre() is false at the initialization's solution and true from the event
+iteration after it, with its reference and its equation (`true`). An event clock's when-condition has it as a factor: a
+clock whose condition is true from the start ticks at the start, as in OpenModelica and MSL's reference result of
+LogicalSample (a rotational clock past its interval at t = 0). A when-equation of the same condition does not fire
+there (MLS 8.3.5).
+"""
+function startedVariable(b::Int)::Tuple{IR.Variable, IR.CREF, IR.Equation}
+  local name = Symbol("omjl_clock", b, "_started")
+  local attributes = IR.VariableAttributes(IR.BOOLEAN(false), IR.NO_ATTRIBUTES.fixed, IR.NO_ATTRIBUTES.nominal, IR.NO_ATTRIBUTES.min,
+                                           IR.NO_ATTRIBUTES.max, IR.NO_ATTRIBUTES.unit, IR.NO_ATTRIBUTES.displayUnit,
+                                           IR.NO_ATTRIBUTES.quantity, IR.NO_ATTRIBUTES.stateSelect)
+  local v = IR.Variable(name, IR.T_BOOLEAN(), IR.DISCRETE(), nothing, attributes, IR.NO_DIRECTION, false,
+                        IR.NOT_CONNECTOR, IR.NO_SOURCE, :lowerClockedPartitions)
+  local ref = IR.CREF(IR.ComponentRef(name, IR.T_BOOLEAN()), IR.T_BOOLEAN())
+  return (v, ref, IR.SCALAR_EQUATION(ref, IR.BOOLEAN(true), IR.T_BOOLEAN(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
+end
+
 "A condition combining relations with and, or, not, without `sample()` or `terminal()`."
 isCompoundExpression(c::IR.Expression)::Bool = !callsAnyOf(c, (:sample, :terminal)) && (c isa IR.LBINARY || c isa IR.LUNARY)
 
@@ -464,13 +482,13 @@ function usesOperator(eq::IR.Equation, name::Symbol)::Bool
 end
 
 """
-    lowerBaseClock(b, base, parts, known)
+    lowerBaseClock(b, base, parts, known, variables, startTicks)
 
 The when-equation of base clock `b` and its sub-partitions, its new variables and its other new
 equations (the partitions' initial when-equations, an event clock's condition's).
 """
 function lowerBaseClock(b::Int, base::IR.ClockKind, parts::Vector{IR.Partition}, known::Set{Symbol},
-                        variables::IR.VariableSet)::Tuple{IR.Equation, Vector{IR.Variable}, Vector{IR.Equation}}
+                        variables::IR.VariableSet, startTicks::Bool)::Tuple{IR.Equation, Vector{IR.Variable}, Vector{IR.Equation}}
   local subClocks = IR.SubClock[p.association.subClock for p in parts]
   any(c -> c.shift < 0, subClocks) && unsupported("a sub-clock that starts before its base clock (MLS 16.5.2)", IR.toString(base))
   local interval = baseInterval(base)
@@ -492,6 +510,12 @@ function lowerBaseClock(b::Int, base::IR.ClockKind, parts::Vector{IR.Partition},
     local (c, cVars, cEqs) = eventClockCondition(b, withoutHold(base.condition), known)
     append!(newVars, cVars)
     append!(extraEqs, cEqs)
+    if startTicks
+      local (sv::IR.Variable, se::IR.CREF, sDefinition::IR.Equation) = startedVariable(b)
+      push!(newVars, sv)
+      push!(extraEqs, sDefinition)
+      c = IR.LBINARY(c, IR.AND, preCall(se))
+    end
     c
   else
     builtinCall(:sample, IR.Expression[IR.REAL(0.0), scaled(interval, grid)], IR.T_BOOLEAN())
@@ -601,13 +625,15 @@ function sortStatements(statements::Vector{IR.Statement}, variables::IR.Variable
 end
 
 """
-    lowerClockedPartitions!(model)
+    lowerClockedPartitions!(model; startTicks = false)
 
 The clocked partitions as when-equations of the continuous system (one per base clock), their
 variables discrete and, with the lowering's new variables, after the others (as the previous
-backend had them); `hold(y)` in the continuous system `y`. The model itself without them.
+backend had them); `hold(y)` in the continuous system `y`. The model itself without them. `startTicks`: an event clock
+whose condition is true from the start ticks there (`startedVariable`), for the array code; the scalar code's
+callbacks do not fire at the start, and take a condition of one relation as it is.
 """
-function lowerClockedPartitions!(model::IR.Model)::IR.Model
+function lowerClockedPartitions!(model::IR.Model; startTicks::Bool = false)::IR.Model
   isempty(model.clocked) && return model
   if any(p::IR.Partition -> needsExplicitForm(p, model.variables), model.clocked)
     #= an inverse model on a solver clock: its index reduced, its arrays as their elements =#
@@ -623,7 +649,7 @@ function lowerClockedPartitions!(model::IR.Model)::IR.Model
   for (b, base) in enumerate(model.baseClocks)
     local parts = IR.Partition[p for p in model.clocked if p.association.baseClock == b]
     isempty(parts) && continue
-    local (whenEq, newVars, extraEqs) = lowerBaseClock(b, base, parts, known, model.variables)
+    local (whenEq, newVars, extraEqs) = lowerBaseClock(b, base, parts, known, model.variables, startTicks)
     for p in parts
       for n in p.unknowns
         local v = model.variables[n]

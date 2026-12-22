@@ -137,7 +137,7 @@ function runPassesKeepingArrays!(model::IR.Model)::IR.Model
     #= actualStream of a flow whose min or max gives its direction: that branch; of another flow without events, as
        OpenModelica: the array code's flows are computed from the states =#
     name == "removeSmooth" && (model = streamsWithoutEvents!(streamsOfKnownDirection!(model)))
-    model = pass(model)
+    model = pass === lowerClockedPartitions! ? lowerClockedPartitions!(model; startTicks = true) : pass(model)
   end
   #= the array form has Real values only: what is left of Complex ones is their projections =#
   model = lowerComplexProjections!(model)
