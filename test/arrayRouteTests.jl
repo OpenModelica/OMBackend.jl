@@ -118,6 +118,33 @@ const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       h2 = x * (1 + y);
     end Redundant;
 
+    model CrossingAtTimeEvent "a crossing and a time event at t = 1: the interval is 3 there, so no tick"
+      Real a = 10 * sin(6.283185307179586 * time);
+      Real interval = if time < 1 then 1 else 3;
+      discrete Real offset(start = 0, fixed = true);
+      Integer n(start = 0, fixed = true);
+    equation
+      when abs(a - pre(offset)) >= interval then
+        offset = a;
+        n = pre(n) + 1;
+      end when;
+    end CrossingAtTimeEvent;
+
+    model PulseEdge "the pulse of MSL's Blocks.Sources: its width a variable of parameters"
+      parameter Real period = 1;
+      Real width;
+      discrete Real start(start = 0, fixed = true);
+      Integer count(start = 0, fixed = true);
+      Real x(start = 0, fixed = true);
+    equation
+      width = period / 2;
+      when time >= (pre(count) + 1) * period then
+        count = pre(count) + 1;
+        start = time;
+      end when;
+      der(x) = if time < start + width then 1 else 0;
+    end PulseEdge;
+
     model Logistic "two steady states: the one the solve from the start value finds"
       Real x(start = 0.4);
     initial equation
@@ -151,6 +178,7 @@ _endValues(model::String, names::Vector{String}, t::Float64)::Vector{Float64} =
      #= x1 = 1 - e^-t, x2 = (1 - e^-t)^2 =#
      ("Filter", ["v", "w"], [0.5 => [2e(0.5) - 2e(1), -2e(0.5) + 4e(1)]]),
      ("Redundant", ["x", "y", "m"], [0.5 => [0, 1.8e(0.5), 0.8]]),
+     ("CrossingAtTimeEvent", ["n"], [0.99 => [35], 1.01 => [35], 1.2 => [38]]),
      ("Logistic", ["x"], [0.5 => [0]])]
   @testset "$(name)" for (name, variables, values) in cases
     local (model::String, arrays::Bool) = _arrayRoute(name)
@@ -159,6 +187,16 @@ _endValues(model::String, names::Vector{String}, t::Float64)::Vector{Float64} =
     for (t, expected) in values
       @test _endValues(model, variables, t) ≈ expected atol = 1e-5
     end
+  end
+end
+
+@testset "A time event against a time-invariant variable" begin
+  #= located with the hysteresis of a state event, the falling edges came reltol * 1e-4 * (1 + t) late: 1.5e-7 s here =#
+  local (model::String, arrays::Bool) = _arrayRoute("PulseEdge")
+  @test arrays
+  local sol = OMBackend.simulate(model; tspan = (0.0, 1.8), reltol = 1e-3)
+  for edge in (0.5, 1.0, 1.5)
+    @test minimum(t -> abs(t - edge), sol.t) < 1e-13
   end
 end
 

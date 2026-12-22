@@ -256,23 +256,24 @@ function _endRun!(integrator::DiffEqBase.DEIntegrator, retcode::DiffEqBase.SciML
 end
 
 """
-    _eventAt!(integrator, sampleInstant = false; left = true) -> Bool
+    _eventAt!(integrator, sampleInstant = false; left = true, t = integrator.t) -> Bool
 
 The event iteration at an event during the solve: a model that does not settle (relations switching back and forth)
 stops the simulation, as OpenModelica. After an event that changed the equations the next step starts small
 (`_restartStep!`): a relation's crossing changed them; a sample instant did where a relation, a discrete variable or the
 state changed. Whether the run goes on: not after a terminate() or a structural change (`_terminateReached!`), nor where
-the event iteration did not settle.
+the event iteration did not settle. `t`: the time the event iteration is evaluated at, past the integrator's by rounding
+where a time event is due at it (`affectCrossing!`).
 """
 function _eventAt!(integrator::DiffEqBase.DEIntegrator, sampleInstant::Bool = false;
-                  left::Bool = true)::Bool
+                  left::Bool = true, t::Float64 = Float64(integrator.t))::Bool
   local p::ArrayModelParameters = integrator.p
   #= the delay() arguments just before the event: their left limits (a jump is recorded after it, `_delayJumps!`) =#
   p.code.nDelays == 0 || _delayLeft!(integrator)
   #= the state just before the event (a reinit moves it): the asserts' left limit =#
   p.state.leftLimit = (Float64(integrator.t), copy(integrator.u))
   local relBefore::Vector{Bool} = copy(p.rel); local dBefore::Vector{Float64} = copy(p.d)
-  if eventIteration!(integrator.u, p, integrator.t, true, sampleInstant; left)
+  if eventIteration!(integrator.u, p, t, true, sampleInstant; left)
     (!sampleInstant || relBefore != p.rel || dBefore != p.d || p.state.leftLimit[2] != integrator.u) &&
       _restartStep!(integrator)
     return (p.code.hasTerminate || p.code.hasStructural) ? _terminateReached!(integrator) : true
@@ -410,6 +411,9 @@ function _atSampleInstant(p::ArrayModelParameters, t::Real, tspan::Tuple{Real, R
   return length(stops) >= 2 && abs(stops[2] - t) <= w
 end
 
+"The part of 1 + |t| two times differ by that are one but for rounding: some ulps (`_coincidentCrossings`)."
+const TIME_ROUNDING = 1.0e-14
+
 """
     _coincidentCrossings(integrator, events, tl, ul) -> Vector{Int8}
 
@@ -418,7 +422,9 @@ event's instant after t (`_instantLength`: 1e-10 * (1 + |t|), the MTK path's coi
 functions, continued in a straight line from the left limit (tl, ul) through t, change sign by t + that length. The root
 finder reports only the crossings at its earliest root; coincident ones, found 7e-13 s apart at reltol 1e-6, were an
 event each, with a restart each (MSL EngineV6's cylinders 1 and 6 at dead center: 651 events). Relations of time keep
-their exact times.
+their exact times, up to rounding (`TIME_ROUNDING`): one due at t = 1 is located at 1.000000000000002, and a crossing
+at 1.0000000000000002 came first, with the values of before the time event (MSL Clocked RotationalSample: a clock whose
+interval changes from 1 to 3 at t = 1, its angle 1 from the last tick there, ticked once more than in the reference).
 """
 function _coincidentCrossings(integrator::DiffEqBase.DEIntegrator, events::AbstractVector{Int8}, tl::Float64,
                               ul::AbstractVector)::Vector{Int8}
@@ -428,16 +434,17 @@ function _coincidentCrossings(integrator::DiffEqBase.DEIntegrator, events::Abstr
   local n::Int = length(events)
   local open::Bool = false
   for k::Int in 1:n
-    open |= events[k] == 0 && c.relationSlot[k] && !c.timeSlot[k]
+    open |= events[k] == 0 && c.relationSlot[k]
   end
   (open && tl < t) || return fired
   local zl::Vector{Float64} = zeros(n); local z0::Vector{Float64} = zeros(n)
   conditions!(zl, ul, tl, integrator)
   conditions!(z0, integrator.u, t, integrator)
   local r::Float64 = _instantLength(t) / (t - tl)
+  local rTime::Float64 = TIME_ROUNDING * (1 + abs(t)) / (t - tl)
   for k::Int in 1:n
-    (events[k] == 0 && c.relationSlot[k] && !c.timeSlot[k]) || continue
-    local z1::Float64 = z0[k] + r * (z0[k] - zl[k])
+    (events[k] == 0 && c.relationSlot[k]) || continue
+    local z1::Float64 = z0[k] + (c.timeSlot[k] ? rTime : r) * (z0[k] - zl[k])
     if z0[k] < 0 && z1 >= 0
       fired[k] = Int8(1)
     elseif z0[k] > 0 && z1 <= 0
@@ -498,15 +505,18 @@ function affectCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVe
   end
   local fired::Vector{Int8} = _coincidentCrossings(integrator, events, tl, ul)
   local timed::Bool = false
+  #= past the time events due at t but for rounding, which are false at t itself =#
+  local at::Float64 = t
   for k::Int in eachindex(fired)
     (fired[k] != 0 && c.relationSlot[k] && p.rel[k] == before[k] && p.rel[k] == (fired[k] > 0)) &&
       (p.rel[k] = !p.rel[k])
     timed |= fired[k] != 0 && c.timeSlot[k]
+    (fired[k] != 0 && events[k] == 0 && c.timeSlot[k]) && (at = t + TIME_ROUNDING * (1 + abs(t)))
   end
   local hyst::Float64 = p.hyst[1]
   timed && (p.hyst[1] = 0.0)
   try
-    _eventAt!(integrator; left = false)
+    _eventAt!(integrator; left = false, t = at)
   finally
     p.hyst[1] = hyst
   end

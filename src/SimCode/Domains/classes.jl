@@ -461,6 +461,9 @@ mutable struct Gen
   objectOfParam::Dict{String, Int}
   stringAt::Dict{String, Int}
   takenParamSyms::Set{Symbol}
+  #= the algebraic variables whose elements are all time-invariant (`_algebraicCodeLayout!`): constant between events, as a
+     parameter =#
+  invariants::Set{String}
 end
 
 "Appends the external object `slot` to `g.objects`, with its indices (`Gen.objectAt`, `Gen.objectOfParam`)."
@@ -1065,12 +1068,14 @@ _isTimeRelation(g::Gen, x::Rel)::Bool =
 _timeEventOperand(g::Gen, x::IR)::Bool = _parametersOnly(g, x) || _eventConstant(g, x)
 
 """
-Whether `x` changes only at events: literals, iterators, parameters, discrete variables, pre() of a variable, and
-their sums, differences, products, quotients and powers (OpenModelica's `isEventConstantExp`).
+Whether `x` changes only at events: literals, iterators, parameters, discrete variables, pre() of a variable,
+time-invariant algebraic variables once they are known (`Gen.invariants`: MSL Pulse's `time < T_start + T_width` with
+`T_width = period * width / 100`, whose falling edge came 1e-10 (1 + |time|) late), and their sums, differences, products, quotients and powers (OpenModelica's `isEventConstantExp`).
 """
 function _eventConstant(g::Gen, x::IR)::Bool
   (x isa Lit || x isa Slot || x isa Pre) && return true
-  x isa Ref && return g.vars[x.name].kind in (:param, :discrete) && !x.der && all(s::IR -> _eventConstant(g, s), x.subs)
+  x isa Ref && return (g.vars[x.name].kind in (:param, :discrete) || x.name in g.invariants) && !x.der &&
+    all(s::IR -> _eventConstant(g, s), x.subs)
   x isa Op && return x.op in (:+, :-, :*, :/, :^) && all(a::IR -> _eventConstant(g, a), x.args)
   return false
 end

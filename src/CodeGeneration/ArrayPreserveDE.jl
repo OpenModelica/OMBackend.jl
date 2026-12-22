@@ -3172,7 +3172,7 @@ statements that give them (`batches`), grouped by the form of those statements (
 out): the statements `_rollRuns` rolls into one loop then assign, and mostly read, consecutive places, an affine
 subscript instead of a table of places (MSL 4.1.0: 5099 such tables in 282 models; numbered in variable order none was
 affine). Variables whose elements are all time-invariant (`invariant`, by row) come first, so that their values are
-one range to copy (`keptInvariants!`). An array variable keeps its elements together. Only the code reads
+one range to copy (`keptInvariants!`); their names into `g.invariants`. An array variable keeps its elements together. Only the code reads
 `codeOffset`; the causal structures keep the numbering of `offset` (the unknowns `nStates + k`), so matching and tearing are as before, and the code's
 structures made from them map an unknown through `slotOf` (`_codeUnknown`).
 """
@@ -3212,17 +3212,20 @@ function _algebraicCodeLayout!(g::Gen, batches::Vector{Tuple{Tuple{Int, Int}, Ve
     push!(names, name)
   end
   #= the variables with time-invariant elements only first: their values are copied as one range (`keptInvariants!`) =#
-  local dynamic::Set{String} = Set{String}(name for name in owner if !isempty(name))
   local fixed::BitVector = falses(length(owner))
   for r::Int in findall(invariant)
     fixed[matchRow[r] - nS] = true
   end
+  #= the variables no statement gives (a loop's, a start's) after the others, in their own order =#
+  local keys::Vector{Tuple{Bool, Int, Int}} = Tuple{Bool, Int, Int}[]
+  sizehint!(keys, length(names))
   for name::String in names
     local info::VarInfo = g.vars[name]
-    all(@view fixed[(info.offset + 1):(info.offset + prod(info.dims; init = 1))]) && delete!(dynamic, name)
+    local invariantName::Bool = all(@view fixed[(info.offset + 1):(info.offset + prod(info.dims; init = 1))])
+    invariantName && push!(g.invariants, name)
+    push!(keys, (!invariantName, get(rank, name, (typemax(Int), info.offset))...))
   end
-  #= the variables no statement gives (a loop's, a start's) after the others, in their own order =#
-  sort!(names; by = nm::String -> (nm in dynamic, get(rank, nm, (typemax(Int), g.vars[nm].offset))...))
+  names = names[sortperm(keys)]
   local slotOf::Vector{Int} = zeros(Int, g.nAlg)
   local next::Int = 0
   for nm::String in names
