@@ -3060,15 +3060,13 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
   for j in _familyAlgorithmOrder(template, blocks[1], el)
     local ai::Int = -template[j][1]
     local alg::AlgClass = g.algs[ai]
-    local algSets::Vector{Any} = Any[:(_col = $C[$j, _m]); Any[:($(Symbol("s", q)) = $(alg.domain)[$q, _col]) for q in 1:alg.nslots]]
-    push!(parts, Expr(:let, Expr(:block, algSets...), _algorithmCode(g, ai, algTables, a0Code)))
+    push!(parts, _familyStatement(_algorithmCode(g, ai, algTables, a0Code), alg.nslots, alg.domain, view(cols, j, :), :($C[$j, _m])))
   end
   for (i, j) in enumerate(unknownPositions)
     local ci::Int = template[j][1]
     local c::EqClass = g.classes[ci]
     g.relBase = relBases[ci]; g.relCount = c.nrel
-    local sets::Vector{Any} = Any[:(_col = $C[$j, _m]); Any[:($(Symbol("s", q)) = $(c.domain)[$q, _col]) for q in 1:c.nslots]]
-    push!(parts, Expr(:let, Expr(:block, sets...), :(_rv[$i] = $(jl(g, c.lhs)) - $(jl(g, c.rhs)))))
+    push!(parts, _familyStatement(:(_rv[$i] = $(jl(g, c.lhs)) - $(jl(g, c.rhs))), c.nslots, c.domain, view(cols, j, :), :($C[$j, _m])))
   end
   local residualBody::Expr = Expr(:block, parts...)
   #= affine in its unknowns (`_affineIn`, by the unknowns' variables): solved by one Jacobian; not with an algorithm
@@ -3091,6 +3089,27 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
                                            u, p, t, z, mode, fire))
   return (Any[:(const $C = $cols), :(const $I = $ids), :(const $G = $guess), :(const $N = $nominal), :(const $B = $bases)],
           call, residualBody)
+end
+
+"""
+    _familyStatement(code, nslots, domain, cols, column) -> Expr
+
+The statement `code` of a loop family's residuals, over the slots of its class (`domain`) at its column in the member
+`_m` (`cols`: each member's; `column`: its read from the family's table): a slot with one value in all the members, and
+a column, as that value (`_foldSlots`), the others read from their tables. A family of one member has literal
+subscripts only, whose calls `_loopResidualFunction` shares: MSL BranchingDynamicPipes' 21 families of one cell each.
+"""
+function _familyStatement(code::Expr, nslots::Int, domain::Matrix{Int}, cols::AbstractVector{Int}, column::Expr)::Expr
+  local fixed::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  allequal(cols) && (fixed[:_col] = first(cols))
+  local sets::Vector{Any} = Any[]
+  for q::Int in 1:nslots
+    local slot::Symbol = Symbol("s", q)
+    local values::Vector{Int} = domain[q, cols]
+    allequal(values) ? (fixed[slot] = first(values)) : push!(sets, :($slot = $domain[$q, _col]))
+  end
+  haskey(fixed, :_col) || pushfirst!(sets, :(_col = $column))
+  return Expr(:let, Expr(:block, sets...), _foldSlots(code, fixed))
 end
 
 """

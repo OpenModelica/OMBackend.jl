@@ -474,6 +474,7 @@ import .ExampleModels
     #= ── 20h2. The array code's calls of pure functions shared: one call per function and arguments ── =#
     include("sharedCallsTests.jl")
     include("aliasCopiesTests.jl")
+    include("familySlotsTests.jl")
     include("whenConditionRowsTests.jl")
     include("erasedResidualsTests.jl")
     include("shapePartialsTests.jl")
