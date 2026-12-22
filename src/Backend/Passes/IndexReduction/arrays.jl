@@ -3516,8 +3516,6 @@ function constructorAt(e::IR.ARRAY_CONSTRUCTOR, subscripts::Vector{IR.Subscript}
       IR.BINARY(IR.INTEGER(first(range) - step(range)), IR.ADD,
                 IR.BINARY(IR.INTEGER(step(range)), IR.MUL, s.exp, IR.T_INTEGER()), IR.T_INTEGER())
   end
-  return IR.mapExp((@nospecialize(x::IR.Expression)) ->
-                     (x isa IR.CREF && length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref)) ?
-                       get(values, x.cref.name, x) : x,
-                   e.body)
+  #= not where a constructor or reduction in it binds the name again: `{i * sum(x[i] for i in 1:3) for i in 1:2}` =#
+  return withIteratorExpressions(e.body, values)
 end

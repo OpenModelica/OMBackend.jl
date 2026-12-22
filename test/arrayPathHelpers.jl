@@ -26,5 +26,6 @@ function _translateProgram(program, model::String; scalarized::Bool)::String
   return OMBackend.canonicalName(model)
 end
 
-_arrayPathTaken(name) = name in OMBackend.ARRAY_PRESERVE_DE_MODELS
+"Whether the model `name` took the array code with its arrays kept: not that of its elements, for which the refusal of its arrays stays recorded."
+_arrayPathTaken(name) = name in OMBackend.ARRAY_PRESERVE_DE_MODELS && !haskey(OMBackend.ARRAY_PATH_REASONS, name)
 _values(sol, names) = [OMBackend.variableValues(sol, n)[end] for n in names]

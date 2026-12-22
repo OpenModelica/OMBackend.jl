@@ -145,6 +145,45 @@ const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       der(x) = if time < start + width then 1 else 0;
     end PulseEdge;
 
+    model TwoTimers "a time event a rounding of a million steps away from another"
+      discrete Real next(start = 0.01, fixed = true);
+      Integer n(start = 0, fixed = true);
+      Integer k(start = 0, fixed = true);
+      Real x(start = 0, fixed = true);
+    equation
+      der(x) = 1;
+      when time >= pre(next) then
+        next = pre(next) + 0.01;
+        k = pre(k) + 1;
+      end when;
+      when time >= 3 then
+        n = pre(n) + 1;
+      end when;
+    end TwoTimers;
+
+    model SmallTimes "two time events 5e-15 s apart"
+      Integer n(start = 0, fixed = true);
+      Integer k(start = 0, fixed = true);
+      Real x(start = 0, fixed = true);
+    equation
+      der(x) = 1;
+      when time >= 1e-12 then
+        k = pre(k) + 1;
+      end when;
+      when time >= 1.005e-12 then
+        n = pre(n) + 1;
+      end when;
+    end SmallTimes;
+
+    model ShadowedIterator "the sum's iterator has the name of the array's"
+      Real x[3] = {1, 2, 3} * (1 + time);
+      Real y[2];
+      Real z(start = 0, fixed = true);
+    equation
+      y = {i * sum(x[i] for i in 1:3) for i in 1:2};
+      der(z) = y[2];
+    end ShadowedIterator;
+
     model FailedHomotopy "no solution of the simplified equation: q from its start value, not from where that solve ended"
       parameter Real q(start = 1, fixed = false);
       Real x(start = 0, fixed = true);
@@ -188,6 +227,9 @@ _endValues(model::String, names::Vector{String}, t::Float64)::Vector{Float64} =
      ("Filter", ["v", "w"], [0.5 => [2e(0.5) - 2e(1), -2e(0.5) + 4e(1)]]),
      ("Redundant", ["x", "y", "m"], [0.5 => [0, 1.8e(0.5), 0.8]]),
      ("CrossingAtTimeEvent", ["n"], [0.99 => [35], 1.01 => [35], 1.2 => [38]]),
+     ("TwoTimers", ["n", "k"], [2.995 => [0, 299], 3.005 => [1, 300]]),
+     ("SmallTimes", ["n", "k"], [0.5 => [1, 1]]),
+     ("ShadowedIterator", ["y[1]", "y[2]", "z"], [1.0 => [12, 24, 18]]),
      ("FailedHomotopy", ["x"], [0.5 => [1]]),
      ("Logistic", ["x"], [0.5 => [0]])]
   @testset "$(name)" for (name, variables, values) in cases
@@ -198,6 +240,20 @@ _endValues(model::String, names::Vector{String}, t::Float64)::Vector{Float64} =
       @test _endValues(model, variables, t) ≈ expected atol = 1e-5
     end
   end
+end
+
+@testset "A crossing and a time event at one instant, at each tolerance" begin
+  local (model::String, _) = _arrayRoute("CrossingAtTimeEvent")
+  for reltol in (1e-3, 1e-4, 1e-6, 1e-8, 1e-10)
+    @test OMBackend.variableValues(OMBackend.simulate(model; tspan = (0.0, 1.01), reltol), "n")[end] == 35
+  end
+end
+
+@testset "A scalar abstol: the solver of the default, compiled once" begin
+  local (model::String, _) = _arrayRoute("Logistic")
+  local (default, scalar) = (OMBackend.simulate(model; tspan = (0.0, 0.1), kw...) for kw in ((;), (; abstol = 1e-7)))
+  @test typeof(scalar) === typeof(default)
+  @test typeof(scalar.prob.kwargs) === typeof(default.prob.kwargs)
 end
 
 @testset "A time event against a time-invariant variable" begin
@@ -220,6 +276,17 @@ end
     local (ok::Bool, z::Vector{Float64}) = AG.pseudoTransientSolve(steady!, [0.0, 0.0], ones(2), r, [AG.SteadyRow(1, 1, 1.0)])
     @test ok
     @test z ≈ [20, 400]
+  end
+  #= as slow as it may be: its first steps change it little and are no arrival =#
+  for T in (1e3, 1e5)
+    local slow! = (r, z) -> (r[1] = atan(20 - z[1]) / T; nothing)
+    local (ok::Bool, z::Vector{Float64}) = AG.pseudoTransientSolve(slow!, [0.0], ones(1), nothing, [AG.SteadyRow(1, 1, 1.0)])
+    @test ok
+    @test z ≈ [20]
+  end
+  #= one equation twice, but for round-off: one of its many solutions is no solution =#
+  for start in ([0.3, 0.7], [0.31, 5.2], [1.0, 1.0])
+    @test !AG.leastNormNewton((r, z) -> (r[1] = z[1] + z[2] - 3; r[2] = 0.1z[1] + 0.1z[2] - 0.3; nothing), start, ones(2))[1]
   end
   #= no rows der(x) = 0: not taken =#
   @test !AG.pseudoTransientSolve(steady!, [0.0, 0.0], ones(2), reads, AG.SteadyRow[])[1]

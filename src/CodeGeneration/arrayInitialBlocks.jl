@@ -260,6 +260,9 @@ const LEAST_NORM_STEPS = 50
 const LEAST_NORM_STEP = 1.0e-9
 const LEAST_NORM_RESIDUAL = 1.0e-8
 
+"The last pivot, of the first, below which `leastNormNewton`'s Jacobian is singular: the round-off of its forward differences."
+const SINGULAR_PIVOT = sqrt(eps(Float64))
+
 """
     leastNormNewton(residual!, z0, scale, reads, m = length(z0)) -> (ok, z)
 
@@ -269,7 +272,8 @@ trust region found no solution. At the start values of a fluid network all press
 0, so no row reads the temperature a flow would carry, and its column is 0. The trust region of
 `scaledTrustRegionSolve` then hardly moves; the least-norm step leaves that unknown and gives the pressures a
 difference, and the next Jacobian is regular (MSL HeatingSystem: omc's solution in 5 steps). A step to a point that is
-not finite is halved. No solution where the last Jacobian is singular: other values solve the block too.
+not finite is halved. Where the Jacobian at the solution is singular, on with its columns scaled too (the steps no longer the least-norm
+ones): an unknown read with a small coefficient is determined then. No solution where it is singular so as well: other values solve the block too.
 
 `m`: the number of equations, more than the unknowns for an over-determined system; the steps are least-squares ones
 then, and the solution satisfies every equation (`initialize`'s redundant initial equations).
@@ -293,7 +297,7 @@ function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}
     local columns::Vector{Float64} = scaledColumns ? Float64[x > 0 ? 1 / x : 1.0 for x in vec(maximum(abs, A; dims = 1))] : ones(n)
     scaledColumns && (A .*= columns')
     local factors = _LINALG.qr!(A, _LINALG.ColumnNorm())
-    local regular::Bool = abs(factors.factors[n, n]) > n * eps(Float64) * abs(factors.factors[1, 1])
+    local regular::Bool = abs(factors.factors[n, n]) > n * SINGULAR_PIVOT * abs(factors.factors[1, 1])
     local step::Vector{Float64} = factors \ (rows .* r)
     scaledColumns && (step .*= columns)
     all(isfinite, step) || return (false, z0)
@@ -441,8 +445,9 @@ function pseudoTransientSolve(@nospecialize(residual!::Function), z0::Vector{Flo
     if step[] >= 1.0 && change < 1.0e-2
       local (arrived::Bool, end_::Vector{Float64}) = _sortedLeastNorm(residual!, z, scale, reads, blocks)
       arrived && return (true, end_)
-      #= a steady state that is not determined (a conserved mass) has no regular Jacobian however late =#
-      (arrivals += 1) >= 3 && return (false, z0)
+      #= a steady state that is not determined (a conserved mass) has no regular Jacobian however late; a slow system only moves
+         little in a step yet =#
+      change < 1.0e-9 && (arrivals += 1) >= 3 && return (false, z0)
     end
     step[] *= PSEUDO_GROWTH
     step[] > PSEUDO_LAST_STEP && return (false, z0)
