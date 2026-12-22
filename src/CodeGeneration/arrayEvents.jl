@@ -138,6 +138,40 @@ function latchInitialized!(u::AbstractVector, p::ArrayModelParameters, t::Real, 
   return nothing
 end
 
+"The most passes `_settleThroughPre!` takes to collect the values an event's sweep goes through."
+const PRE_PASSES = 8
+
+"""
+    _settleThroughPre!(du, a, u, p, t, fire, start) -> Bool
+
+An event whose sweep has no fixed point with pre() held (`_settle!`), from its relations, discrete values and
+hysteresis bands before the sweep (`start`): pre() takes the values the sweep's passes go through, one after the
+other, until a sweep from one gives those values back, the end of an event iteration (MLS 8.6: v = pre(v)).
+OpenModelica gets there by updating pre() after every pass. MSL's OneWayClutch: `startForward = pre(stuck) and
+(sa > tau0_max or pre(startForward) and sa > tau0)` with tau0_max = 1.0001*tau0; where sa reaches tau0_max the clutch
+slides, its sa is then between the two, and with pre(startForward) = false it is locked again (Rotational.HeatLosses
+stopped at t = 0.53). Whether one was found.
+"""
+function _settleThroughPre!(du::AbstractVector, a::AbstractVector, u::AbstractVector, p::ArrayModelParameters, t::Real,
+                            fire::Bool, start::Tuple{Vector{Bool}, Vector{Float64}, Vector{Float64}})::Bool
+  local c::ArrayModelCode = p.code
+  local (rel0::Vector{Bool}, d0::Vector{Float64}, hyst0::Vector{Float64}) = start
+  local dpre0::Vector{Float64} = copy(p.dpre)
+  p.rel .= rel0; p.d .= d0; p.hyst .= hyst0
+  local passed::Vector{Tuple{Vector{Float64}, Vector{Bool}}} = Tuple{Vector{Float64}, Vector{Bool}}[]
+  for _ in 1:PRE_PASSES
+    c.equations!(du, a, u, p, t, NO_CROSSINGS, true, fire)
+    c.whens!(du, a, u, p, t, NO_CROSSINGS, true, fire)
+    (p.d == dpre0 || any(v -> first(v) == p.d, passed)) || push!(passed, (copy(p.d), copy(p.rel)))
+  end
+  for (d::Vector{Float64}, rel::Vector{Bool}) in passed
+    p.hyst .= hyst0; p.dpre .= d; p.d .= d; p.rel .= rel
+    _settle!(du, a, u, p, t, fire) && p.d == p.dpre && return true
+  end
+  p.dpre .= dpre0
+  return false
+end
+
 """
     eventIteration!(u, p, t, fire, sampleInstant = false; left = true) -> Bool
 
@@ -146,7 +180,8 @@ within a sweep pre() keeps the values from before it, and the relations, equatio
 again until they settle (an equation reading a variable a when body just set: ch = change(k)); a sweep that changed a
 discrete value starts the next one from the new values, until one changes nothing. At a sample instant the samples are
 true for the first pass only (OpenModelica's updateDiscreteSystem: functionDAE once, the samples off, then iterated).
-reinit() takes effect after the sweep (at the initialization, as OpenModelica, it has none).
+reinit() takes effect after the sweep (at the initialization, as OpenModelica, it has none). A sweep that does not
+settle: `_settleThroughPre!`.
 """
 function eventIteration!(u::AbstractVector, p::ArrayModelParameters, t::Real, fire::Bool, sampleInstant::Bool = false;
                          left::Bool = true)::Bool
@@ -160,7 +195,8 @@ function eventIteration!(u::AbstractVector, p::ArrayModelParameters, t::Real, fi
   end
   for _ in 1:50
     p.dpre .= p.d
-    _settle!(du, a, u, p, t, fire) || return false
+    local start::Tuple{Vector{Bool}, Vector{Float64}, Vector{Float64}} = (copy(p.rel), copy(p.d), copy(p.hyst))
+    _settle!(du, a, u, p, t, fire) || _settleThroughPre!(du, a, u, p, t, fire, start) || return false
     sampleInstant && fill!(p.sampleActive, false)
     local moved::Bool = !p.initPhase[1] && p.ureinit != u
     moved && (u .= p.ureinit)

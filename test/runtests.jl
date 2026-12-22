@@ -580,6 +580,8 @@ import .ExampleModels
     include("wideReductionTests.jl")
     #= ── 20w10. The initial system's blocks of one level solved in lockstep ── =#
     include("initialLevelTests.jl")
+    #= ── 20w10b. An event that settles once pre() is updated; a state past a range by rounding ── =#
+    include("eventEdgeTests.jl")
     #= ── 20w11. A binding that reads a parameter with fixed = false: an initial equation ── =#
     include("freeBindingTests.jl")
     #= ── 20w12. A component array's field subscripted on its own dimensions ── =#
