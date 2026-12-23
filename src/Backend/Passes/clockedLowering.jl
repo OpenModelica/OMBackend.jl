@@ -418,7 +418,7 @@ function eventClockCondition(b::Int, c::IR.Expression, known::Set{Symbol})::Tupl
   local lhs = IR.CREF(IR.ComponentRef(name, IR.T_BOOLEAN()), IR.T_BOOLEAN())
   local definition = IR.SCALAR_EQUATION(lhs, c, IR.T_BOOLEAN(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES)
   local constants = (values = Dict{Symbol, IR.Expression}(), valueOrder = Symbol[], pre = Dict{Symbol, IR.Expression}(),
-                     preOrder = Symbol[])
+                     preOrder = Symbol[], preExpressions = Dict{Symbol, IR.Expression}())
   local (lifted, names) = liftDiscreteEquations(IR.Equation[definition], known, Dict{Symbol, IR.Expression}(), constants,
                                                 IR.VariableSet())
   #= without relations (`b1 or b2` of discrete Booleans) the condition stays, as a when's =#

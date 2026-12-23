@@ -56,6 +56,136 @@ const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       der(y) = delay(u, 0.5);
     end DelayedSmall;
 
+    model CountedInOrder "s is halved after each comparison: n = 1 from s = 1 on (t = 0.46365), 2 from s = 2 on (0.68472)"
+      Real s, x(start = 0, fixed = true);
+      Integer n;
+    algorithm
+      s := 5 * sin(time)^2;
+      n := 0;
+      if s > 1 then s := s / 2; n := n + 1; end if;
+      if s > 1 then s := s / 2; n := n + 1; end if;
+    equation
+      der(x) = n;
+    end CountedInOrder;
+
+    model ReadInOrder "a when statement, an if-statement, integer() and an assignment before the section's last value of s"
+      Real s(start = 3), x(start = 0, fixed = true);
+      discrete Real at(start = 0, fixed = true);
+      Integer first, once(start = 0, fixed = true), k;
+    algorithm
+      first := if s > 2 then 7 else 1;
+      s := 5 * sin(time)^2;
+      when s > 1 then at := time; end when;
+      if s > 1 then once := 1; end if;
+      k := integer(s);
+      s := s / 10;
+    equation
+      der(x) = once + 10 * k;
+    end ReadInOrder;
+
+    record Pair
+      Real a;
+      Integer k;
+    end Pair;
+
+    function pair
+      input Real u;
+      output Pair r;
+    algorithm
+      r.a := u;
+      r.k := 2;
+    end pair;
+
+    model TicksShared "two ifs on one sample(), the second reads s before it is halved: a = 9, n = 1 x 4 + 10 x 5 at 0.95"
+      Real s;
+      Integer a(start = 0, fixed = true), n(start = 0, fixed = true);
+    algorithm
+      s := time;
+      if sample(0.1, 0.1) then a := pre(a) + 1; end if;
+      if sample(0.1, 0.1) then n := if s > 0.45 then pre(n) + 10 else pre(n) + 1; end if;
+      s := s / 2;
+    end TicksShared;
+
+    model TickRead "m reads the variable of an if on a sample(): m = 18 at 0.95"
+      Integer a(start = 0, fixed = true), m(start = 0, fixed = true);
+    algorithm
+      if sample(0.1, 0.1) then a := pre(a) + 1; end if;
+      m := 2 * a;
+    end TickRead;
+
+    record Outer
+      Coordinates q;
+      Real c;
+    end Outer;
+
+    record Coordinates
+      Real a;
+      Real b;
+    end Coordinates;
+
+    model RecordAgain "a record assigned whole twice, then a part of it; y = 5 + 6"
+      Outer w;
+      Real y;
+    algorithm
+      w := Outer(Coordinates(1, 2), 3);
+      w := Outer(Coordinates(2, 4), 6);
+      w.q := Coordinates(5, 1);
+      y := w.q.a + w.c;
+    end RecordAgain;
+
+    model MixedInOrder "a record with a discrete field, elements exchanged, a while loop, start values of elements; m := n before n := 0"
+      Pair r;
+      Real s(start = 3), v[2], w[2](start = {3, 4});
+      Integer n, k, i, first, m(start = 0, fixed = true), late;
+    algorithm
+      first := if w[2] > 3.5 then 7 else 1;
+      w[2] := time;
+      w[1] := 0;
+      s := 3 * time;
+      r := pair(s);
+      n := if s > 1 then 1 else 0;
+      s := s / 10;
+      v := {time, 2};
+      v := {v[2], v[1]};
+      k := if v[1] > 1 then 1 else 0;
+      i := 0;
+      while i < 3 loop
+        i := i + 1;
+        s := s + 1;
+      end while;
+      late := if time > 0.2 then 5 else 1;
+      when time > 0.5 then m := late; end when;
+      late := 0;
+    end MixedInOrder;
+
+    model SumOfDiscrete "a sum of more terms than are written out, of Integers and of products"
+      parameter Integer N = 50;
+      Integer n[N];
+      Real v[N], x(start = 0, fixed = true), y(start = 0, fixed = true);
+    equation
+      for i in 1:N loop
+        n[i] = if i * time > 25 then 1 else 0;
+        v[i] = i * time;
+      end for;
+      der(x) = sum(n);
+      der(y) = sum(v[i] * v[i] for i in 1:N);
+    end SumOfDiscrete;
+
+    model PreOfState "pre() at the start by a state, and by another discrete variable"
+      Real x(start = 1, fixed = true);
+      Boolean b, c, high;
+      Integer n(start = 0, fixed = true);
+    initial equation
+      pre(b) = x > 0.5;
+      pre(c) = high;
+    equation
+      der(x) = -1;
+      high = x > 0.5;
+      b = if pre(b) then x > 0.2 else x > 0.9 and time > 100;
+      c = pre(c) and x > 0.2;
+      when not b then n = pre(n) + 1; end when;
+    end PreOfState;
+
     model ArrayByElement "taken by its elements: a derivative of k[i] * x[i]"
       parameter Real k[3] = {0, 2, 3};
       parameter Real c[3] = {1, 1, 1};
@@ -455,6 +585,47 @@ end
   name = _arrayRouteModel("DelayedSmall")
   sol = OMBackend.simulate(name; tspan = (0.0, 20.0), reltol = 1e-6)
   @test OMBackend.variableValues(sol, "y")[end] ≈ 18.5 * 5e-7 rtol = 1e-6
+end
+
+@testset "An algorithm's discrete assignments read a Real variable's value where they stand" begin
+  local name::String = _arrayRouteModel("CountedInOrder")
+  local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-6)
+  local (t1, t2) = (asin(sqrt(1 / 5)), asin(sqrt(2 / 5)))
+  #= read as the section's last value, n stayed 0 =#
+  @test OMBackend.variableValues(sol, "n")[end] == 2
+  @test OMBackend.variableValues(sol, "x")[end] ≈ (1 - t1) + (1 - t2) atol = 1e-6
+  name = _arrayRouteModel("ReadInOrder")
+  sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1e-6)
+  local last = v -> OMBackend.variableValues(sol, v)[end]
+  @test last("first") == 7 && last("once") == 1 && last("k") == 3
+  @test last("at") ≈ t1 atol = 1e-6
+  @test last("x") ≈ (1 - t1) + 10 * sum(1 - asin(sqrt(k / 5)) for k in 1:3) atol = 1e-5
+  #= every tick of a sample() that an if of its own and one left in the section read =#
+  sol = OMBackend.simulate(_arrayRouteModel("TicksShared"); tspan = (0.0, 0.95), reltol = 1e-6)
+  @test last("a") == 9 && last("n") == 54
+  sol = OMBackend.simulate(_arrayRouteModel("TickRead"); tspan = (0.0, 0.95), reltol = 1e-6)
+  @test last("a") == 9 && last("m") == 18
+  sol = OMBackend.simulate(_arrayRouteModel("RecordAgain"); tspan = (0.0, 1.0), reltol = 1e-6)
+  @test last("y") == 11
+  #= on the array route: no temporary of the run is left a variable without an equation (`_arrayRouteModel`) =#
+  sol = OMBackend.simulate(_arrayRouteModel("MixedInOrder"); tspan = (0.0, 1.0), reltol = 1e-6)
+  @test (last("n"), last("k"), last("i"), last("first"), last("m"), last("late"), last("r.k")) == (1, 1, 3, 7, 5, 0, 2)
+  @test last("s") ≈ 3.3 && last("v[2]") ≈ 1.0
+end
+
+@testset "A sum kept as a loop: its terms are not shared before it" begin
+  local sol = OMBackend.simulate(_arrayRouteModel("SumOfDiscrete"); tspan = (0.0, 1.0), reltol = 1e-6)
+  @test OMBackend.variableValues(sol, "x")[end] ≈ sum(1 - 25 / i for i in 26:50) atol = 1e-6
+  @test OMBackend.variableValues(sol, "y")[end] ≈ sum(i^2 for i in 1:50) / 3 rtol = 1e-6
+end
+
+@testset "pre() of a discrete variable at the start, by an initial equation of a state" begin
+  local sol = OMBackend.simulate(_arrayRouteModel("PreOfState"); tspan = (0.0, 1.0), reltol = 1e-6)
+  for v in ("b", "c")   #= true until x = 0.2; both started false =#
+    local values = OMBackend.variableValues(sol, v)
+    @test values[1] == 1 && values[findlast(<(0.79), sol.t)] == 1 && values[end] == 0
+  end
+  @test OMBackend.variableValues(sol, "n")[end] == 1
 end
 
 @testset "The array parameters of a model on the code of its elements: by element" begin

@@ -108,17 +108,21 @@ end
 "Whether `x` calls one of `_ORDER_FUNCTIONS` (arithmetic, Base's math)."
 _isOrderCall(x::Expr)::Bool = x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in _ORDER_FUNCTIONS
 
+"The code whose parts an assignment's value may not evaluate, or not once, or with names of their own: a branch, a reduction's loop (`_reductionLoop`)."
+const _NOT_ONCE = (:if, :elseif, :&&, :||, :let, :for)
+
 """
     _countSubexpressions!(counts, t, x)
 
 The value calls of at least 4 nodes that `x` evaluates whenever it runs, by their ids in `t` (`_SubexpressionTable`),
 counted onto `counts`: calls of `_ORDER_FUNCTIONS` that read a value (so no subscript's integer arithmetic,
 `_affineForm`, which reads none); not under `if`, `&&` or `||` (a branch's call may not run), not in the arguments of
-other calls (a model function's call is shared by `_shareCalls` on its plain arguments).
+other calls (a model function's call is shared by `_shareCalls` on its plain arguments), not in a reduction's loop, whose
+terms read its iterator (`sum(n)` of 50 Integers: `round(Int, p.d[t])` shared before the loop, `t` undefined).
 """
 function _countSubexpressions!(counts::AbstractDict{Int, Int}, t::_SubexpressionTable, @nospecialize(x::Any))::Nothing
   x isa Expr || return nothing
-  x.head in (:if, :elseif, :&&, :||) && return nothing
+  x.head in _NOT_ONCE && return nothing
   if x.head === :call
     _isOrderCall(x) || return nothing
     local id::Int = t.idOf[x]
@@ -137,7 +141,7 @@ end
 "`x` with the occurrences that `_countSubexpressions!` counts of the ids of `names` (in `t`) replaced by their names."
 function _replaceSubexpressions(@nospecialize(x::Any), names::Dict{Int, Symbol}, t::_SubexpressionTable)::Any
   x isa Expr || return x
-  x.head in (:if, :elseif, :&&, :||) && return x
+  x.head in _NOT_ONCE && return x
   if x.head === :call
     _isOrderCall(x) || return x
     local name::Union{Nothing, Symbol} = get(names, t.idOf[x], nothing)
