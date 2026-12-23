@@ -8,6 +8,20 @@ import OMFrontend
 
 const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
   package ArrayRoute
+    model DelayedLevel "delay() of an algebraic variable that events alone change"
+      Integer x(start = 1, fixed = true);
+      Real xr;
+      Integer y;
+      Real z(start = 0, fixed = true);
+    equation
+      when sample(0.1, 0.25) then
+        x = pre(x) + 1;
+      end when;
+      xr = 2 * pre(x);
+      y = integer(delay(xr, 0.01));
+      der(z) = y;
+    end DelayedLevel;
+
     model EventClocks "a clock whose condition is true at the start ticks there"
       Real x(start = 1, fixed = true);
       Clock early = Clock(x > 0.5 and x < 2 or x > 3);
@@ -349,6 +363,17 @@ end
   @test AG.leastNormNewton((r, z) -> (r[1] = z[1] + z[2] - 3; r[2] = z[1] + (1 + 2e-8) * z[2] - (3 + 2e-8); nothing), [0.3, 0.7], ones(2))[1]
   #= no rows der(x) = 0: not taken =#
   @test !AG.pseudoTransientSolve(steady!, [0.0, 0.0], ones(2), reads, AG.SteadyRow[])[1]
+end
+
+@testset "delay() of a value constant between events takes no steps of its own" begin
+  #= MSL Digital's TransportDelay: a step per delay time, 250000 in the FlipFlop example =#
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ArrayRoute.DelayedLevel", OMFrontend.translateToSCode(_ARRAY_ROUTE_MODELS); scalarize = false)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = false)
+  local sol = OMBackend.simulate("ArrayRoute_DelayedLevel"; tspan = (0.0, 1.0), reltol = 1e-6)
+  @test string(sol.retcode) == "Success"
+  #= y = 2, 4, ..., 10 from 0.01 after each sample on =#
+  @test sol.u[end][1] ≈ 2 * 0.11 + (4 + 6 + 8) * 0.25 + 10 * 0.14 atol = 1e-9
+  @test length(sol.t) < 200
 end
 
 @testset "Forms the frontend or the inlining makes of MSL models" begin

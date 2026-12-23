@@ -5139,8 +5139,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
      of parameters the initialization or the start computes): the solver's largest step (`_stepKwargs`) =#
   local minDelay::Float64 = Inf
   local continuousDelays::Bool = false
+  #= constant between events through algebraic variables too: MSL Digital's TransportDelay, `xr = Integer(pre(x))` and
+     `delay(xr, delayTime)`; its FlipFlop took a step per delay time, 250000 of 0.001 s =#
+  local held::Set{String} = any(site::DelaySite -> _continuous(g, site.value), g.delays) ? _heldAlgebraics(g, el, matchRow) : Set{String}()
   for site::DelaySite in g.delays
-    _continuous(g, site.value) || continue
+    (_continuous(g, site.value) && _jcKind(g, site.value, held) != _JC_CONST) || continue
     continuousDelays = true
     any((r::Ref) -> r.name in g.freeParams || r.name in g.startComputed, SimCode.Domains.accesses!(Ref[], site.time)) &&
       continue
