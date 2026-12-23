@@ -158,6 +158,55 @@ const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       late := 0;
     end MixedInOrder;
 
+    model LongInOrder "each value read before the next: s = i (i + 1) / 2 time at n[i]; h halved while above 1"
+      parameter Integer N = 60;
+      Real s, h, x(start = 0, fixed = true), y(start = 0, fixed = true);
+      Integer n[N], k;
+    algorithm
+      s := 0;
+      for i in 1:N loop
+        s := s + i * time;
+        n[i] := if s > 30 then 1 else 0;
+      end for;
+      h := 10000 * time;
+      k := 0;
+      for i in 1:20 loop
+        if h > 1 then h := h / 2; k := k + 1; end if;
+      end for;
+    equation
+      der(x) = sum(n);
+      der(y) = k;
+    end LongInOrder;
+
+    model LongAtEvents "earlier values that change at events: by the when's own d (y = 0.5), by ticks (m = 1 from 0.3), by k in level(r)"
+      Real s, r, x(start = 0, fixed = true), z(start = 0, fixed = true);
+      discrete Real y(start = 0, fixed = true), d(start = 0, fixed = true);
+      Integer n(start = 0, fixed = true), m, k, l;
+    algorithm
+      s := 0;
+      for i in 1:12 loop
+        s := s + (time + d) / 12;
+      end for;
+      when time > 0.5 then
+        y := s;
+        d := 1;
+      end when;
+      if sample(0.1, 0.1) then n := pre(n) + 1; end if;
+      s := n / 8 + n / 8 + n / 8 + n / 8 + n / 8 + n / 8 + n / 8 + n / 8;
+      m := if s > 2.5 then 1 else 0;
+      s := 0;
+      k := if time > 0.4 then 1 else 0;
+      r := 0;
+      for i in 1:12 loop
+        r := r + (k + 0 * i) / 12;
+      end for;
+      l := steps(r - 0.5);
+      r := 0;
+    equation
+      der(x) = m;
+      der(z) = l;
+    end LongAtEvents;
+
     model SumOfDiscrete "a sum of more terms than are written out, of Integers and of products"
       parameter Integer N = 50;
       Integer n[N];
@@ -611,6 +660,18 @@ end
   sol = OMBackend.simulate(_arrayRouteModel("MixedInOrder"); tspan = (0.0, 1.0), reltol = 1e-6)
   @test (last("n"), last("k"), last("i"), last("first"), last("m"), last("late"), last("r.k")) == (1, 1, 3, 7, 5, 0, 2)
   @test last("s") ≈ 3.3 && last("v[2]") ≈ 1.0
+end
+
+@testset "An algorithm's earlier values as variables" begin
+  local sol = OMBackend.simulate(_arrayRouteModel("LongInOrder"); tspan = (0.0, 1.0), reltol = 1e-6)
+  @test OMBackend.variableValues(sol, "x")[end] ≈ sum(max(0, 1 - 60 / (i * (i + 1))) for i in 1:60) atol = 1e-6
+  @test OMBackend.variableValues(sol, "y")[end] ≈ sum(1 - 2^k / 10000 for k in 0:13) atol = 1e-6
+  #= written out at each read the code grew with the square of the terms, and the halvings were past the limit =#
+  @test OMBackend.variableValues(sol, "\$ALG_VAL_1") !== nothing
+  sol = OMBackend.simulate(_arrayRouteModel("LongAtEvents"); tspan = (0.0, 0.95), reltol = 1e-6)
+  @test OMBackend.variableValues(sol, "y")[end] ≈ 0.5 atol = 1e-6
+  @test OMBackend.variableValues(sol, "x")[end] ≈ 0.65 atol = 1e-6
+  @test OMBackend.variableValues(sol, "z")[end] ≈ 0.55 atol = 1e-6
 end
 
 @testset "A sum kept as a loop: its terms are not shared before it" begin
