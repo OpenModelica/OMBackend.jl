@@ -3720,7 +3720,9 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
                 Set{String}(), Tuple{String, String}[], ObjectSlot[], false, DelaySite[], false,
                 Dict{String, SC.RECORD}(), Tuple{Symbol, String, Symbol}[], Set{String}(), _functionInverses(sc.functions),
                 Dict{String, IR}(), Dict{String, Vector{String}}(), Set{String}(), false, Dict{String, Int}(),
-                Dict{String, Int}(), Dict{String, Int}(), Set{Symbol}(), Set{String}())
+                Dict{String, Int}(), Dict{String, Int}(), Set{Symbol}(), Set{String}(),
+                Dict{String, Vector{Bool}}(f.name => Bool[o.ty isa SC.TYPE_REAL && isempty(o.dimensions) for o in f.outputs]
+                                           for f in sc.functions))
   local stateNamesOrdered::Vector{String} = String[]; local algNamesOrdered::Vector{String} = String[]
   local discreteNamesOrdered::Vector{String} = String[]
   local u0::Vector{Float64} = Float64[]; local d0::Vector{Float64} = Float64[]; local a0::Vector{Float64} = Float64[]

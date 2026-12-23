@@ -464,6 +464,8 @@ mutable struct Gen
   #= the algebraic variables whose elements are all time-invariant (`_algebraicCodeLayout!`): constant between events, as a
      parameter =#
   invariants::Set{String}
+  #= the model's functions with, for each output, whether it is one Real (`_hoistFixed`) =#
+  realOutputs::Dict{String, Vector{Bool}}
 end
 
 "Appends the external object `slot` to `g.objects`, with its indices (`Gen.objectAt`, `Gen.objectOfParam`)."

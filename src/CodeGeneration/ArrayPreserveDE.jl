@@ -127,6 +127,7 @@ include("arrayInitialBlocks.jl")
 include("arraySharedCalls.jl")
 include("arrayStatementOrder.jl")
 include("arraySubexpressions.jl")
+include("arrayFixedParts.jl")
 include("arrayAliasCopies.jl")
 include("arraySpecializedCalls.jl")
 
@@ -361,6 +362,7 @@ function _passBlock!(s::BlockSolver, residual!::R, pass::InitialPass, base::Int,
   for j::Int in eachindex(s.x)
     s.x[j] = pass.x[base + j]
   end
+  (s.solving, s.hasFixed) = (false, false)
   residual!(s.r, s.x, du, a, u, p, t, NO_CROSSINGS, false, fire)
   for j::Int in eachindex(s.r)
     pass.r[base + j] = s.r[j]
@@ -2319,8 +2321,8 @@ until LLVM, 18 statements for 3.
 end
 @inline _put!(v::AbstractVector, x, i::Int) = (@inbounds v[i] = x; x)
 
-"Whether `x` is a buffer of the generated functions: `a`, `u`, `du`, a loop's `res` and `y`, `p.values`, `p.d`, `p.dpre`, `p.aleft`."
-_isBuffer(@nospecialize(x::Any))::Bool = x isa Symbol ? x in (:a, :u, :du, :res, :y) :
+"Whether `x` is a buffer of the generated functions: `a`, `u`, `du`, a loop's `res` and `y`, `p.values`, `p.d`, `p.dpre`, `p.aleft`, a block's `FIXED_PARTS`."
+_isBuffer(@nospecialize(x::Any))::Bool = x isa Symbol ? x in (:a, :u, :du, :res, :y, FIXED_PARTS) :
   x isa Expr && x.head === :. && x.args[1] === :p && x.args[2] isa QuoteNode && (x.args[2]::QuoteNode).value in (:values, :d, :dpre, :aleft)
 
 "Whether `x` is the code of one element of a buffer; a slice `a[4:6]` is not."
@@ -2346,7 +2348,7 @@ function _directAccess(@nospecialize(x::Any))::Any
 end
 
 "The generated functions over the model's buffers (`_directAccess`); a Modelica function's `a` or `y` is its own."
-const _BUFFER_FUNCTIONS = r"^(RHS!|equations!|crossings!|invariants!|assertRows!|whens!|checkAsserts|assertCrossings!|BLOCK_\d+!|LOOPRES_\d+!)(_chunk\d+|_compiled)?$"
+const _BUFFER_FUNCTIONS = r"^(RHS!|equations!|crossings!|invariants!|assertRows!|whens!|checkAsserts|assertCrossings!|BLOCK_\d+(_fixed)?!|LOOPRES_\d+!)(_chunk\d+|_compiled)?$"
 
 """
     moduleToEvaluate(code) -> Expr
@@ -3310,6 +3312,53 @@ function _blocksFunction(n::Int)::Union{Nothing, Expr}
              $(branches...)
              return nothing
            end)
+end
+
+"""
+    _blockFunctions(k, code, unknowns, paramLocals, parameters, pure, realOutputs, sizes) -> defs
+
+The residual function of the `k`-th large algebraic loop, `BLOCK_k!(res, y, du, a, u, p, t, z, mode, fire)`, of the
+statements `code`, in parts where it is large (`_splitStatements`). What of it does not depend on the loop's unknowns, placed
+at `unknowns`, is a function of its own, `BLOCK_k_fixed!(du, a, u, p, t)`, called by the first evaluation of a solve
+(`_hoistFixed`; `_evaluatesFixed!`).
+"""
+function _blockFunctions(k::Int, code::Vector{Any}, unknowns::Vector{StateRead}, paramLocals::Vector{Any},
+                         parameters::Dict{Symbol, Symbol}, pure::Set{Symbol},
+                         realOutputs::Dict{Symbol, Vector{Bool}}, sizes::Dict{Symbol, Int})::Vector{Expr}
+  local (fixed::Vector{Any}, rest::Vector{Any}, size::Int) =
+    _hoistFixed(_rollRuns(code; tables = false), unknowns, parameters, pure, realOutputs, sizes)
+  local name::Symbol = Symbol("BLOCK_", k, "!")
+  local fixedName::Symbol = Symbol("BLOCK_", k, "_fixed!")
+  local locals::Vector{Any} = isempty(fixed) ? paramLocals : Any[paramLocals; :(local $FIXED_PARTS = p.blocks[$k].fixed)]
+  local (defs::Vector{Expr}, stmts::Vector{Any}) =
+    _splitStatements(name, Symbol[:res, :y, :du, :a, :u, :p, :t, :z, :mode, :fire], Symbol[], locals, _shareSubexpressions(rest);
+                     fired = false, pure)
+  local first::Vector{Any} = Any[]
+  if !isempty(fixed)
+    local (fixedDefs::Vector{Expr}, fixedStmts::Vector{Any}) =
+      _splitStatements(fixedName, Symbol[:du, :a, :u, :p, :t], Symbol[], locals, _shareSubexpressions(fixed); fired = false, pure)
+    append!(defs, fixedDefs)
+    push!(defs, :(function $fixedName(du, a, u, p, t)
+                    $(_usedLocals(locals, Expr(:block, fixedStmts...))...)
+                    @inbounds begin
+                      $(fixedStmts...)
+                    end
+                    return nothing
+                  end))
+    push!(first, :(if $(_evaluatesFixed!)(p.blocks[$k], $size)
+                     $fixedName(du, a, u, p, t)
+                     p.blocks[$k].hasFixed = p.blocks[$k].solving
+                   end))
+  end
+  push!(defs, :(function $name(res, y, du, a, u, p, t, z, mode, fire)
+                  $(first...)
+                  $(_usedLocals(locals, Expr(:block, stmts...))...)
+                  @inbounds begin
+                    $(stmts...)
+                  end
+                  return nothing
+                end))
+  return defs
 end
 
 "The name of a part `_splitStatements` defines (`function name(args...) ... end`)."
@@ -4720,6 +4769,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   #= the large blocks, in schedule order: each a residual function (its unknowns placed where the equations read them,
      then its instances' residuals, a loop per class over their columns) and its solver's call (blockSolve!) =#
   local blockBodies::Vector{Expr} = Expr[]
+  local blockUnknowns::Vector{Vector{StateRead}} = Vector{StateRead}[]
   local blockPatterns::Vector{Tuple{Vector{Int}, Vector{Int}}} = Tuple{Vector{Int}, Vector{Int}}[]
   local blockGuesses::Vector{Vector{Float64}} = Vector{Float64}[]
   local blockNominals::Vector{Vector{Float64}} = Vector{Float64}[]
@@ -4729,6 +4779,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local torn::TornBlock = schedule.torn[b]::TornBlock
     local ids::Vector{Int} = torn.tears
     push!(blockPatterns, torn.pattern)
+    push!(blockUnknowns, StateRead[u <= g.nStates ? (:du, u) : (:a, slotOf[u - g.nStates]) for u in ids])
     push!(blockGuesses, Float64[u <= g.nStates ? 0.0 : a0[u - g.nStates] for u in ids])
     push!(blockNominals, Float64[u <= g.nStates ? 1.0 : aNominal[u - g.nStates] for u in ids])
     for (j::Int, u::Int) in enumerate(ids)
@@ -5204,6 +5255,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       push!(paramLocals, :(local $sym = $(_discreteRead(info, :(p.values[$(off + 1)])))))
     end
   end
+  #= the parameters' locals by what they are: an array's view, a Float64 read as it is, a discrete one (`_discreteRead`) =#
+  local parameters::Dict{Symbol, Symbol} = Dict{Symbol, Symbol}(
+    _localName(l) => haskey(places, _localName(l)) ? :array : l.args[1].args[2].head === :ref ? :real : :other for l in paramLocals)
   for stmts::Vector{Any} in (body, rhsBody, condBody, invariantBody, assertRowBody, whenBody, whenConds, assertBody, crossBody)
     _flatParameters!(stmts, places)
   end
@@ -5297,15 +5351,11 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local (assertRowDefs::Vector{Expr}, assertRowStmts::Vector{Any}) =
     _splitStatements(:assertRows!, Symbol[:du, :a, :u, :p, :t], Symbol[:z, :mode, :fire], paramLocals,
                      _shareSubexpressions(_rollRuns(assertRowBody)); fired = true, pure, limit = COLD_CHUNK_NODES[])
-  local blockSplits::Vector{Tuple{Vector{Expr}, Vector{Any}}} =
-    Tuple{Vector{Expr}, Vector{Any}}[_splitStatements(Symbol("BLOCK_", k, "!"),
-                                                      Symbol[:res, :y, :du, :a, :u, :p, :t, :z, :mode, :fire], Symbol[],
-                                                      paramLocals,
-                                                      _shareSubexpressions(_rollRuns(code.args; tables = false));
-                                                      fired = false, pure)
-                                     for (k, code) in enumerate(blockBodies)]
-  local splitDefs::Vector{Expr} = vcat(rhsDefs,
-                                       Expr[d for (defs, _) in blockSplits for d in defs])
+  local realOutputs::Dict{Symbol, Vector{Bool}} = Dict{Symbol, Vector{Bool}}(Symbol(f) => v for (f, v) in g.realOutputs)
+  local sizes::Dict{Symbol, Int} = Dict{Symbol, Int}(:a => g.nAlg, :u => g.nStates, :du => g.nStates)
+  local splitDefs::Vector{Expr} =
+    vcat(rhsDefs, Vector{Expr}[_blockFunctions(k, code.args, blockUnknowns[k], paramLocals, parameters, pure, realOutputs, sizes)
+                               for (k, code) in enumerate(blockBodies)]...)
   #= The relations' crossing functions into z (and their values, in mode): only what the relations need, on p.abuf
      (the invariant values from invariants!). A model with when-equations (`whenCrossings`): what its when-conditions
      and discrete values need too, then the when-conditions (into p.wnew, their crossing functions into z), as whens!
@@ -5341,22 +5391,15 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     $([_loopResidualFunction(f, body, paramLocals, pure) for (f, body) in sort!(collect(loopResiduals); by = first)]...)
     $(_loopResidualsFunction(sort!(collect(keys(loopResiduals)))))
     $((erasedResiduals && !isempty(loopResiduals)) ? :(const LOOP_RESIDUAL = $(ErasedLoopResidual)(LOOPRES!)) : nothing)
-    $([:(function $(Symbol("BLOCK_", k, "!"))(res, y, du, a, u, p, t, z, mode, fire)
-           $(paramLocals...)
-           @inbounds begin
-             $(stmts...)
-           end
-           return nothing
-         end) for (k, (_, stmts)) in enumerate(blockSplits)]...)
-    $(_blocksFunction(length(blockSplits)))
+    $(_blocksFunction(length(blockBodies)))
     #= the blocks' residuals of a translate's module: with one type for every model (`ErasedBlocks`) where the blocks
        are small; a large block's own (MSL EngineV6's 13 blocks, one of 4 parts: its first simulate compiled 0.38 s
        longer behind the function pointer) =#
-    $((erasedResiduals && !isempty(blockSplits)) ?
+    $((erasedResiduals && !isempty(blockBodies)) ?
       (sum(_nodeCount, blockBodies; init = 0) < CHUNK_NODES[] ?
          :(const BLOCK_RESIDUALS = $(BlockResidual){$(ErasedBlocks)}[
-             $(BlockResidual)($(ErasedBlocks)(BLOCKS!), k) for k in 1:$(length(blockSplits))]) :
-         :(const BLOCK_RESIDUALS = [$(BlockResidual)(BLOCKS!, k) for k in 1:$(length(blockSplits))])) : nothing)
+             $(BlockResidual)($(ErasedBlocks)(BLOCKS!), k) for k in 1:$(length(blockBodies))]) :
+         :(const BLOCK_RESIDUALS = [$(BlockResidual)(BLOCKS!, k) for k in 1:$(length(blockBodies))])) : nothing)
     #= the time-invariant algebraic variables' places (`keptInvariants!`) =#
     const INVARIANT_SLOTS = $(_slotRanges(sort!(Int[slotOf[matchRow[r] - g.nStates] for r in findall(invariant)])))
     const STATE_NAMES = $(stateNamesOrdered)

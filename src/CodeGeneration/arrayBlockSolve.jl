@@ -111,6 +111,8 @@ converges.
 matrix that stopped contracting, times `FLOOR_MARGIN`; a step within it is converged (`_relativeStep`). Zero until
 measured and after `floorLife` solves with kept factors (`FLOOR_LIFE`), when it is measured again.
 `past`: the last solution on another branch than the run's (`_keepPastRoots!`); empty before there was one.
+`fixed`: the values of the residuals' parts that do not depend on the iteration variables (`_hoistFixed`); `hasFixed`: they are
+those of the present solve (`solving`).
 """
 mutable struct BlockSolver
   const groups::Vector{Vector{Int}}
@@ -140,6 +142,21 @@ mutable struct BlockSolver
   jacobians::Int
   failures::Int
   past::Vector{Float64}
+  const fixed::Vector{Float64}
+  solving::Bool
+  hasFixed::Bool
+end
+
+"""
+    _evaluatesFixed!(s, size) -> Bool
+
+Whether this evaluation of the loop's residuals evaluates their fixed parts, `size` values in `s.fixed` (`BLOCK_k_fixed!`): the first
+one of a solve, and each outside a solve (`_passBlock!`).
+"""
+@inline function _evaluatesFixed!(s::BlockSolver, size::Int)::Bool
+  s.hasFixed && return false
+  length(s.fixed) == size || resize!(s.fixed, size)
+  return true
 end
 
 """
@@ -154,7 +171,7 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
                                      copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), copy(s.start), copy(s.floor), s.floorLife,
                                      s.solved, copy(s.rsolved),
                                      s.residuals, s.jacobians,
-                                     s.failures, copy(s.past))
+                                     s.failures, copy(s.past), copy(s.fixed), false, false)
   dict[s] = c
   return c
 end
@@ -168,7 +185,7 @@ function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vec
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),
-                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, fill(-1.0, n), 0, 0, 0, Float64[])
+                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, fill(-1.0, n), 0, 0, 0, Float64[], Float64[], false, false)
 end
 
 "A solve without parameters (the solver's own tests): its residuals read no discrete state (`_holdDiscretes!`)."
@@ -219,6 +236,7 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
   local args::Tuple{typeof(du), typeof(a), typeof(u), typeof(p), typeof(t), CrossingOut, Bool, Bool} =
     (du, a, u, p, t, NO_CROSSINGS, false, fire)
   local before::Int = s.residuals
+  (s.solving, s.hasFixed) = (true, false)
   s.x .= s.y
   local ok::Bool = s.linear && length(s.groups) <= LINEAR_DIRECT_COLORS && _blockAttempt!(s, residual!, args, :linear)
   if !(ok && !s.rankDeficient)
@@ -315,7 +333,10 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     (_noCrossings(z) && !mode) || residual!(s.r, s.x, du, a, u, p, t, z, mode, fire)
   else
     #= of a loop that did not solve at its NaN unknowns, for what the equations after it read; a function's assert
-       there (`x0 < x1` of NaN: MSL Fluid's regFun3 in a pipe's friction) is no other failure than the loop's =#
+       there (`x0 < x1` of NaN: MSL Fluid's regFun3 in a pipe's friction) is no other failure than the loop's. Fixed parts
+       that throw are NaN too: thrown again here, before the unknowns are placed, they left the loop's unknowns at their
+       last values, and the run went on =#
+    s.hasFixed || (fill!(s.fixed, NaN); s.hasFixed = true)
     try
       residual!(s.r, s.x, du, a, u, p, t, z, mode, fire)
     catch err
@@ -323,6 +344,7 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
       fill!(s.r, NaN)
     end
   end
+  (s.solving, s.hasFixed) = (false, false)
   return nothing
 end
 

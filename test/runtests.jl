@@ -511,6 +511,8 @@ import .ExampleModels
     include("loopBranchTests.jl")
     #= the cold functions by their tapes, against the compiled ones =#
     include("coldTapeTests.jl")
+    #= the parts of a large loop's residuals that its unknowns do not change, once per solve =#
+    include("fixedPartsTests.jl")
 
     #= ── 20q. sample() in a discrete cluster; an initial section after the initialization ── =#
     include("sampleClusterTests.jl")
