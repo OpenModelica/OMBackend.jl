@@ -372,7 +372,7 @@ function clearCaches!(; models::Bool=true,
                       empty!(CodeGeneration.DAE_REINIT);
                       empty!(Runtime.RECOMPILED_MODES);
                       empty!(ARRAY_MODULES);
-                      CodeGeneration.ArrayPreserveDE.KEPT_START[] = nothing;
+                      CodeGeneration.ArrayPreserveDE.dropStart!();
                       Cache.clear!();
                       push!(cleared, "models"))
   implementations && (empty!(CodeGeneration.MODELICA_FUNCTION_IMPLS); empty!(CodeGeneration.MODELICA_FUNCTION_OWNERS);
@@ -403,8 +403,7 @@ function forgetModel(modelName::String)::Nothing
   IMTKGen.forgetBuild(cname)
   Cache.remove!(cname)
   Runtime.forgetRecompiledModes!(cname)
-  local kept::Union{Nothing, CodeGeneration.ArrayPreserveDE.KeptStart} = CodeGeneration.ArrayPreserveDE.KEPT_START[]
-  (kept !== nothing && nameof(kept.model) === Symbol(cname)) && (CodeGeneration.ArrayPreserveDE.KEPT_START[] = nothing)
+  CodeGeneration.ArrayPreserveDE.dropStart!(Symbol(cname))
   for name in unique((modelName, cname))
     delete!(COMPILED_MODELS_MTK, name)
     delete!(COMPILED_MODELS_ARRAY_PRESERVE_DE, name)
@@ -1458,7 +1457,7 @@ withFixedParameters(f::Function) = Base.ScopedValues.with(f, FIXED_PARAMETERS =>
 Whether `simulate(...; parameters)` of the translated `modelName` can set all `names` without a new translation.
 - A model the arrays-kept path translated: every parameter it has, by name or element (`k`, `k[2]`; Modelica's or
   canonical names), except structural ones (array sizes, subscripts, if-equation conditions, values in differentiated equations) and the parameters their
-  bindings read.
+  bindings read. Of a model on the code of its elements (`elementsArrayTargetCode`) the elements only (`k[2]`, not `k`).
 - Another: its cached build ([`MTK_MODE`](@ref)) was compiled with all `names` tunable
   ([`withTunableParameters`](@ref); an array as a whole) and has them as parameters. False without a cached build, or
   after the model was compiled again with other tunable parameters.

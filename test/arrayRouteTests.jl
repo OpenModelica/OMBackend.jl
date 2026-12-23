@@ -22,6 +22,61 @@ const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       der(z) = y;
     end DelayedLevel;
 
+    model DelayedByTime "a pulse of 0.05 s from 1 on delayed by 1 + 0.5 time: from 4 to 4.1; as an algebraic and as a discrete value"
+      Real u, y(start = 0, fixed = true), z(start = 0, fixed = true);
+      discrete Real d(start = 0, fixed = true);
+    equation
+      u = if time > 1 and time < 1.05 then 1 else 0;
+      when time > 1 then d = 1; elsewhen time > 1.05 then d = 0; end when;
+      der(y) = delay(u, 1 + 0.5 * time, 20);
+      der(z) = delay(d, 1 + 0.5 * time, 20);
+    end DelayedByTime;
+
+    function steps "an Integer of a Real, without an event"
+      input Real u;
+      output Integer i;
+    algorithm
+      i := if u > 0 then 1 else 0;
+    end steps;
+
+    model DelayedOfFunction "an Integer that changes without an event, 1 from 3 to 7: y(20) = 4"
+      Integer i;
+      Real u, y(start = 0, fixed = true), z(start = 0, fixed = true);
+    equation
+      i = steps((time - 3) * (7 - time));
+      u = 2 * i;
+      der(y) = delay(u, 0.5) / 2;
+      der(z) = delay(i, 0.5);
+    end DelayedOfFunction;
+
+    model DelayedSmall "a step of 5e-7 at 1, delayed by 0.5"
+      Real u, y(start = 0, fixed = true, nominal = 1e-6);
+    equation
+      u = if time > 1 then 5e-7 else 0;
+      der(y) = delay(u, 0.5);
+    end DelayedSmall;
+
+    model ArrayByElement "taken by its elements: a derivative of k[i] * x[i]"
+      parameter Real k[3] = {0, 2, 3};
+      parameter Real c[3] = {1, 1, 1};
+      Real x[3], y[3], z[3], q[3];
+    equation
+      for i in 1:3 loop
+        x[i] = sin(i * time);
+        y[i] = k[i] * x[i];
+        z[i] = der(y[i]);
+        q[i] = c[i] * time;
+      end for;
+    end ArrayByElement;
+
+    model SharedStart "a loop, solved at the translate for the first simulation"
+      Real x(start = 1, fixed = true), a, b;
+    equation
+      a + sin(b) = x;
+      b + 0.5 * cos(a) = 2 * x;
+      der(x) = -a;
+    end SharedStart;
+
     model EventClocks "a clock whose condition is true at the start ticks there"
       Real x(start = 1, fixed = true);
       Clock early = Clock(x > 0.5 and x < 2 or x > 3);
@@ -374,6 +429,55 @@ end
   #= y = 2, 4, ..., 10 from 0.01 after each sample on =#
   @test sol.u[end][1] ≈ 2 * 0.11 + (4 + 6 + 8) * 0.25 + 10 * 0.14 atol = 1e-9
   @test length(sol.t) < 200
+end
+
+"The model `ArrayRoute.name` of the tests translated, its name for `simulate`."
+function _arrayRouteModel(name::String)::String
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ArrayRoute." * name, OMFrontend.translateToSCode(_ARRAY_ROUTE_MODELS); scalarize = false)
+  OMBackend.translate(fm; functionList = OMFrontend.cacheToFunctionList(cache), scalarize = false)
+  local canonical::String = "ArrayRoute_" * name
+  @test canonical in OMBackend.ARRAY_PRESERVE_DE_MODELS
+  return canonical
+end
+
+@testset "delay() of a value constant between events: a varying delay time, a small step" begin
+  #= the jump comes out where the solver has no stop: MSL VariableDelay after a Pulse gave 0 =#
+  local name::String = _arrayRouteModel("DelayedByTime")
+  local sol = OMBackend.simulate(name; tspan = (0.0, 20.0), reltol = 1e-6)
+  @test string(sol.retcode) == "Success"
+  @test OMBackend.variableValues(sol, "y")[end] ≈ 0.1 atol = 1e-3
+  @test OMBackend.variableValues(sol, "z")[end] ≈ 0.1 atol = 1e-3
+  #= an Integer is not held for being discrete =#
+  name = _arrayRouteModel("DelayedOfFunction")
+  sol = OMBackend.simulate(name; tspan = (0.0, 20.0), reltol = 1e-6)
+  @test OMBackend.variableValues(sol, "y")[end] ≈ 4 atol = 0.05
+  @test OMBackend.variableValues(sol, "z")[end] ≈ 4 atol = 0.05
+  name = _arrayRouteModel("DelayedSmall")
+  sol = OMBackend.simulate(name; tspan = (0.0, 20.0), reltol = 1e-6)
+  @test OMBackend.variableValues(sol, "y")[end] ≈ 18.5 * 5e-7 rtol = 1e-6
+end
+
+@testset "The array parameters of a model on the code of its elements: by element" begin
+  local name::String = _arrayRouteModel("ArrayByElement")
+  @test OMBackend.isTunable(name, ["c[2]"]) && !OMBackend.isTunable(name, ["c"])
+  local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), parameters = Dict("c[2]" => 7.0))
+  @test [OMBackend.variableValues(sol, "q[$i]")[end] for i in 1:3] ≈ [1.0, 7.0, 1.0]
+  @test_throws "override c[1], ... instead" OMBackend.simulate(name; tspan = (0.0, 1.0), parameters = Dict("c" => [4.0, 5.0, 6.0]))
+end
+
+@testset "The start kept at the translate goes to one simulation" begin
+  local APD::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+  local name::String = _arrayRouteModel("SharedStart")
+  local entry = Base.invokelatest(() -> OMBackend._modelModule(Symbol(name)).ENTRY)
+  local take = () -> Base.invokelatest(APD.takeStart!, entry, (0.0, 1.0), Dict{String, Any}(), nothing)
+  @test APD.KEPT_START[] !== nothing
+  local takers::Vector{Task} = Task[]
+  lock(APD.KEPT_START_LOCK) do
+    append!(takers, Task[Threads.@spawn take() for _ in 1:8])
+    #= none while another holds it =#
+    @test timedwait(() -> any(istaskdone, takers), 0.2) === :timed_out
+  end
+  @test count(t -> fetch(t) !== nothing, takers) == 1
 end
 
 @testset "Forms the frontend or the inlining makes of MSL models" begin

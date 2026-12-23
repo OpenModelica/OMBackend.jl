@@ -109,6 +109,7 @@ _pointsOf(sol, model::Module) =
   @test isequal(sol.t, compiled.t) && isequal(sol.u, compiled.u)
   @test isequal(_pointsOf(sol, tapeModel), expected)
   local equations::Function = Base.invokelatest(() -> tapeModel.ColdCode.equations!)
+  @test length(sprint(show, equations)) < 200
   @test equations.compiled === nothing
 
   #= one solution read from several threads, whose points share the state =#
@@ -124,17 +125,13 @@ end
 @testset "A tape's operations" begin
   local none = s -> nothing
   local own = s -> error("a statement of its own")
-  local run = (stmts::Vector{Any}, a::Vector{Float64}) -> begin
-    local tape = _TAPE_CODE.coldTape(stmts, Dict{Symbol, Any}(), own, none)
-    local buffers = Vector{Float64}[a, [0.5], [0.0], [2.0], [3.0], [0.0], [0.0], [0.0], [1.0]]
-    #= the operations alone: no parameters are read =#
-    (tape, buffers)
-  end
+  #= the operations made; what they compute: the test set above =#
+  local taped = (stmts::Vector{Any}) -> _TAPE_CODE.coldTape(stmts, Dict{Symbol, Any}(), own, none)
   #= a loop's executed operations: its body by its passes =#
-  local (tape, _) = run(Any[:(for _k = 0:9; a[1 + _k] = 2.0 * a[1 + _k]; end)], zeros(10))
+  local tape = taped(Any[:(for _k = 0:9; a[1 + _k] = 2.0 * a[1 + _k]; end)])
   @test tape.executed > 30 && length(tape.code) == 5
   #= a table picks the elements: written out =#
-  local (table, _) = run(Any[:(for _c = 1:2; local s1 = $([3 1])[1, _c]; a[s1] = 1.0; end)], zeros(3))
+  local table = taped(Any[:(for _c = 1:2; local s1 = $([3 1])[1, _c]; a[s1] = 1.0; end)])
   @test all(i -> i.op !== _TAPE_CODE.T_LOOP, table.code)
   #= what it refuses is the model's own, with the statements around that share a local =#
   local taken = Vector{Any}[]

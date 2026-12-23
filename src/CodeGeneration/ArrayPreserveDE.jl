@@ -171,7 +171,9 @@ A model whose delay() reads a continuous argument (`continuousDelays`): its hist
 ends, so the steps at most an output interval, as on the scalarized path (`relationStepKwargs`), and not longer than
 the shortest delay time `minDelay` (`MIN_DELAY_TIME`): within a step longer than the delay time the history has no
 point (Buildings CDL MovingAverage, delta = 300 s: steps of 1555 s over a day, its average 35% off). A piecewise
-constant argument needs neither: its jumps are recorded and due again a delay later (delays.jl).
+constant argument needs neither where the delay time is of parameters: its jumps are recorded and due again a delay later
+(delays.jl). With another delay time they come out at a time not known at the jump, where the solver has no stop (MSL
+VariableDelay after a Pulse: the pulse lost), so the steps are limited there too.
 """
 function _stepKwargs(kwargs::Base.Pairs, tspan::Tuple{Real, Real}, nRelations::Int, minDelay::Float64 = Inf,
                      continuousDelays::Bool = false)::NamedTuple
@@ -1808,17 +1810,21 @@ function _constantJacobian(g::Gen, el::InstanceTable, matchRow::Vector{Int}, nee
 end
 
 """
-    _heldAlgebraics(g, el, matchRow) -> Set{String}
+    _heldAlgebraics(g, el, matchRow; discretes = false) -> Set{String}
 
 The algebraic variables whose every element is given by an equation `v = e` (or `e = v`) whose `e` is constant
 between events (`_jcKind` `_JC_CONST`, these variables counted as constant): an if-expression's lifted value
 (`ifEq_tmp = if rel then Goff else 1`, MSL Analog's ideal switches), a coefficient of parameters. To a fixed point:
 one such variable can define the next.
+
+With `discretes` the discrete variables too, each by the same rule where an equation computes it: an Integer that a
+function gives of a continuous value changes without an event (`i = steps(x)`, the order `sort(v)` gives). One that a
+when-equation assigns is held; one that an algorithm assigns is not taken for it.
 """
-function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int})::Set{String}
+function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int}; discretes::Bool = false)::Set{String}
   local nS::Int = g.nStates
-  #= the algebraic unknowns' variable names, by their number after the states =#
-  local nameOf::Vector{String} = fill("", g.nAlg)
+  #= the algebraic (and the discrete) unknowns' variable names, by their number after the states =#
+  local nameOf::Vector{String} = fill("", g.nAlg + (discretes ? length(g.discUnknown) : 0))
   for (name::String, info::VarInfo) in g.vars
     info.kind === :alg || continue
     for k::Int in (info.offset + 1):(info.offset + prod(info.dims; init = 1))
@@ -1826,21 +1832,33 @@ function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int})::Set{
     end
   end
   local held::Set{String} = Set{String}()
+  if discretes
+    for (name::String, info::VarInfo) in g.vars
+      info.kind === :discrete || continue
+      local computed::Bool = false
+      for k::Int in (info.offset + 1):(info.offset + prod(info.dims; init = 1))
+        local id::Int = get(g.discUnknown, k, 0)
+        id == 0 || (nameOf[id - nS] = name; computed = true)
+      end
+      computed || push!(held, name)
+    end
+  end
+  local constant::Function = (x::IR) -> _jcKind(g, x, held) == _JC_CONST && !(discretes && _readsUnheldDiscrete(g, x, held))
   while true
     local defining::Dict{String, Bool} = Dict{String, Bool}()
     for r::Int in eachindex(matchRow)
       local u::Int = matchRow[r] - nS
-      (1 <= u <= g.nAlg) || continue
+      (1 <= u <= length(nameOf)) || continue
       local v::String = nameOf[u]
       (isempty(v) || v in held || get(defining, v, true) == false) && continue
       local ci::Int = el.class[r]
       local ok::Bool = false
       if ci > 0
         local c::EqClass = g.classes[ci]
-        ok = (c.lhs isa Ref && (c.lhs::Ref).name == v && !(c.lhs::Ref).der && _jcKind(g, c.rhs, held) == _JC_CONST &&
-              all(s::IR -> _jcKind(g, s, held) == _JC_CONST, (c.lhs::Ref).subs)) ||
-             (c.rhs isa Ref && (c.rhs::Ref).name == v && !(c.rhs::Ref).der && _jcKind(g, c.lhs, held) == _JC_CONST &&
-              all(s::IR -> _jcKind(g, s, held) == _JC_CONST, (c.rhs::Ref).subs))
+        ok = (c.lhs isa Ref && (c.lhs::Ref).name == v && !(c.lhs::Ref).der && constant(c.rhs) &&
+              all(constant, (c.lhs::Ref).subs)) ||
+             (c.rhs isa Ref && (c.rhs::Ref).name == v && !(c.rhs::Ref).der && constant(c.lhs) &&
+              all(constant, (c.rhs::Ref).subs))
       end
       defining[v] = ok
     end
@@ -1850,6 +1868,17 @@ function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int})::Set{
     end
     added || return held
   end
+end
+
+"""
+Whether `x` reads a discrete variable not in `held` (`_heldAlgebraics` with `discretes`), other than by its pre(), a
+relation or an event-generating function: these hold their values between events.
+"""
+function _readsUnheldDiscrete(g::Gen, x::IR, held::Set{String})::Bool
+  x isa Ref && return (g.vars[x.name].kind === :discrete && !(x.name in held)) || any(s::IR -> _readsUnheldDiscrete(g, s, held), x.subs)
+  x isa Pre && return any(s::IR -> _readsUnheldDiscrete(g, s, held), x.ref.subs)
+  x isa Op && return any(a::IR -> _readsUnheldDiscrete(g, a, held), x.args)
+  return false
 end
 
 """
@@ -3416,14 +3445,18 @@ end
 
 #= ---------------------------------------------------------------- delay() =#
 
+"Whether events alone change the argument of the delay() call `site` (`held`: `_heldAlgebraics` with `discretes`)."
+_heldArgument(g::Gen, site::DelaySite, held::Set{String})::Bool =
+  _jcKind(g, site.value, held) == _JC_CONST && !_readsUnheldDiscrete(g, site.value, held)
+
 """
-    _delayRecords(g) -> Tuple{Vector{Any}, Int}
+    _delayRecords(g, held) -> Tuple{Vector{Any}, Int}
 
 The code that takes the present values of the delay() calls' arguments and delay times (`Gen.delays`), each call
-over its class's domain, into the run's delay state (`_now`, `_times` at the call's base plus the column), and the
-number of histories. Run after the equations (`delayNow!`): the arguments are read where the equations left them.
+over its class's domain, into the run's delay state (`_now`, `_times` at the call's base plus the column; `_held` for an
+argument that events alone change, `_heldArgument`), and the number of histories. Run after the equations (`delayNow!`): the arguments are read where the equations left them.
 """
-function _delayRecords(g::Gen)::Tuple{Vector{Any}, Int}
+function _delayRecords(g::Gen, held::Set{String})::Tuple{Vector{Any}, Int}
   local body::Vector{Any} = Any[]
   local total::Int = 0
   for site::DelaySite in g.delays
@@ -3432,6 +3465,7 @@ function _delayRecords(g::Gen)::Tuple{Vector{Any}, Int}
       _now[$(site.base) + _col] = Float64($(jl(g, site.value)))
       _times[$(site.base) + _col] = Float64($(jl(g, site.time)))
     end
+    _heldArgument(g, site, held) && push!(record.args, :(_held[$(site.base) + _col] = true))
     push!(body, site.nslots == 0 ? _oneColumn(record) :
                                    _loopCode(site.nslots, site.domain, collect(1:n), record))
     total = site.base + n
@@ -5134,16 +5168,16 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     (buffer === :d && _readsParameterOf(x, free) && !(get(discreteOwner, k, "") in initAssigned)) &&
       push!(freeStartStmts, :(p.d[$k] = Float64($v); p.dpre[$k] = p.d[$k]))
   end
-  local (delayBody::Vector{Any}, nDelays::Int) = _delayRecords(g)
-  #= the delays of continuous arguments, and the shortest of their times the translated parameter values give (not
+  #= the delays of continuous arguments or of a time that is not of parameters (`_stepKwargs`), and the shortest of their times the translated parameter values give (not
      of parameters the initialization or the start computes): the solver's largest step (`_stepKwargs`) =#
   local minDelay::Float64 = Inf
   local continuousDelays::Bool = false
   #= constant between events through algebraic variables too: MSL Digital's TransportDelay, `xr = Integer(pre(x))` and
      `delay(xr, delayTime)`; its FlipFlop took a step per delay time, 250000 of 0.001 s =#
-  local held::Set{String} = any(site::DelaySite -> _continuous(g, site.value), g.delays) ? _heldAlgebraics(g, el, matchRow) : Set{String}()
+  local held::Set{String} = isempty(g.delays) ? Set{String}() : _heldAlgebraics(g, el, matchRow; discretes = true)
+  local (delayBody::Vector{Any}, nDelays::Int) = _delayRecords(g, held)
   for site::DelaySite in g.delays
-    (_continuous(g, site.value) && _jcKind(g, site.value, held) != _JC_CONST) || continue
+    (_heldArgument(g, site, held) && _parametersOnly(g, site.time)) && continue
     continuousDelays = true
     any((r::Ref) -> r.name in g.freeParams || r.name in g.startComputed, SimCode.Domains.accesses!(Ref[], site.time)) &&
       continue
@@ -5532,7 +5566,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       local (du, a) = $(_eventBuffers)(u, p)
       equations!(du, a, u, p, t, $(NO_CROSSINGS), false)
       $(paramLocals...)
-      local _now = p.state.delays.now; local _times = p.state.delays.times
+      local _now = p.state.delays.now; local _times = p.state.delays.times; local _held = p.state.delays.held
       @inbounds begin
         $(delayBody...)
       end

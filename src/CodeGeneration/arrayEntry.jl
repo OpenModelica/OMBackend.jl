@@ -352,6 +352,10 @@ function parameterValues(table::ParameterTable, overrides::Dict{String, Any}, ti
     elseif haskey(table.elements, name)
       local (array::Symbol, at::Tuple) = table.elements[name]
       push!(get!(Vector{Tuple{Tuple, Any}}, later, array), (at, _overrideValue(name, vals[array][at...], v)))
+    elseif any(n::String -> startswith(n, name * "["), keys(table.names))
+      #= a model on the code of its elements (`elementsArrayTargetCode`): only those the equations read have a parameter, so
+         an array cannot be checked against its size =#
+      error(string("array model: the elements of ", name, " are parameters of their own in this model's code: override ", name, "[1], ... instead"))
     else
       error(string("array model: no parameter named ", name, " (or it is not used by the equations)"))
     end
@@ -753,8 +757,21 @@ struct KeptStart
   callbacks::Vector{Any}
 end
 
-"The start kept for the next simulation: the last translate's (one at a time); `nothing` once taken."
+"""
+The start kept for the next simulation: the last translate's (one at a time); `nothing` once taken. Read and set under
+`KEPT_START_LOCK`: two simulations at once would else take the same one, and run in the same buffers.
+"""
 const KEPT_START = Base.RefValue{Union{Nothing, KeptStart}}(nothing)
+const KEPT_START_LOCK = ReentrantLock()
+
+"The kept start dropped: any, or that of the array model named `model` only."
+function dropStart!(model::Union{Nothing, Symbol} = nothing)::Nothing
+  @lock KEPT_START_LOCK begin
+    local kept::Union{Nothing, KeptStart} = KEPT_START[]
+    (kept !== nothing && (model === nothing || nameof(kept.model) === model)) && (KEPT_START[] = nothing)
+  end
+  return nothing
+end
 
 """
     keepStart!(e, t0) -> Nothing
@@ -763,10 +780,10 @@ The start of the model of `e` at `t0`, without overrides, kept for its first sim
 the start time and the parameters only, and the simulation solved it again (MSL BranchingDynamicPipes: 10 s each time).
 """
 function keepStart!(e::ArrayEntry, t0::Float64)::Nothing
-  KEPT_START[] = nothing
+  dropStart!()
   local (p::ArrayModelParameters, u0::AbstractVector, cbs::Vector{Any}) =
     entryProblemParts(e, (t0, t0), Dict{String, Any}(), nothing)
-  KEPT_START[] = KeptStart(e.parameters.model, t0, p, u0, cbs)
+  @lock KEPT_START_LOCK KEPT_START[] = KeptStart(e.parameters.model, t0, p, u0, cbs)
   return nothing
 end
 
@@ -778,12 +795,14 @@ no values of a mode before; its stop time set. Given once: a run changes it. `no
 """
 function takeStart!(e::ArrayEntry, tspan::Tuple{Real, Real}, parameters::AbstractDict,
                     starts::Union{Nothing, AbstractDict{String, Float64}})::Union{Nothing, KeptStart}
-  local kept::Union{Nothing, KeptStart} = KEPT_START[]
-  (kept !== nothing && kept.model === e.parameters.model && kept.t0 === Float64(tspan[1]) && isempty(parameters) &&
-   starts === nothing) || return nothing
-  KEPT_START[] = nothing
-  kept.p.tend[1] = Float64(tspan[2])
-  return kept
+  (isempty(parameters) && starts === nothing) || return nothing
+  @lock KEPT_START_LOCK begin
+    local kept::Union{Nothing, KeptStart} = KEPT_START[]
+    (kept !== nothing && kept.model === e.parameters.model && kept.t0 === Float64(tspan[1])) || return nothing
+    KEPT_START[] = nothing
+    kept.p.tend[1] = Float64(tspan[2])
+    return kept
+  end
 end
 
 """

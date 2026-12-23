@@ -311,16 +311,21 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
   return (statements, initialWhens)
 end
 
-"The equations with each for-equation of a literal range as its body at each value (a tick's assignments, by element)."
-function unrolledLoops(equations::Vector{IR.Equation})::Vector{IR.Equation}
+"""
+    unrolledLoops(equations, unrolls = eq -> true) -> Vector{IR.Equation}
+
+The equations with each for-equation of a literal range that `unrolls` takes as its body at each value (a tick's
+assignments, by element).
+"""
+function unrolledLoops(equations::Vector{IR.Equation}, unrolls::F = Returns(true))::Vector{IR.Equation} where {F <: Function}
   any((eq::IR.Equation) -> eq isa IR.FOR_EQUATION, equations) || return equations
   local out::Vector{IR.Equation} = IR.Equation[]
   for eq::IR.Equation in equations
-    local values::Union{Nothing, Vector{Int}} = eq isa IR.FOR_EQUATION ? rangeValues(eq.iterator.range) : nothing
+    local values::Union{Nothing, Vector{Int}} = (eq isa IR.FOR_EQUATION && unrolls(eq)) ? rangeValues(eq.iterator.range) : nothing
     values === nothing && (push!(out, eq); continue)
     for v::Int in values
       append!(out, unrolledLoops(IR.Equation[withIterator(b, Dict{Symbol, Int}((eq::IR.FOR_EQUATION).iterator.name => v))
-                                             for b in (eq::IR.FOR_EQUATION).body]))
+                                             for b in (eq::IR.FOR_EQUATION).body], unrolls))
     end
   end
   return out

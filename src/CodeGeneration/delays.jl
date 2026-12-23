@@ -85,7 +85,8 @@ second point: `DELAY_LEFT`, `DELAY_RIGHT`). Before and after that time the time 
 
 A solve's delay histories of one model (a structural mode's own), one per delay() call (the array code: per
 instance of a call), how a read at a jump's event time takes it (`limit`), and the present values of the calls'
-arguments and delay times, which the recorders fill before they record (`now`, `times`). The array code keeps where
+arguments and delay times, which the recorders fill before they record (`now`, `times`), and which arguments events
+alone change, by the array code (`held`). The array code keeps where
 it took the present values last: the time (`at`), the state (`u`) and the values events hold (`key`), so that the
 recorder after a step's events takes them again only where one of these moved; and how often it took them
 (`evaluations`).
@@ -95,6 +96,7 @@ mutable struct DelayState
   limit::DelayLimit
   now::Vector{Float64}
   times::Vector{Float64}
+  held::Vector{Bool}
   at::Float64
   u::Vector{Float64}
   key::Vector{Float64}
@@ -102,7 +104,7 @@ mutable struct DelayState
 end
 DelayState(n::Integer) = DelayState([DelayHistory() for _ in 1:n], DELAY_BY_EVENT, zeros(n), zeros(n))
 DelayState(histories::Vector{DelayHistory}, limit::DelayLimit, now::Vector{Float64}, times::Vector{Float64}) =
-  DelayState(histories, limit, now, times, NaN, Float64[], Float64[], 0)
+  DelayState(histories, limit, now, times, zeros(Bool, length(histories)), NaN, Float64[], Float64[], 0)
 
 "The key of the delay states in a task's local storage."
 const DELAY_STATE_KEY = :omjl_delay_states
@@ -234,14 +236,16 @@ end
 After the events at `t`: a present value (`s.now`) that differs from the last point at `t` is a jump, recorded as the
 right limit and due again its delay time later (`s.times`, filled by `times!()` when the first jump is found): a
 stop time of the solve within its time span, pending until its event (`delayJumpsDue!`). Round-off from an event's
-algebraic re-solve is no jump.
+algebraic re-solve is no jump: a change within 1e-6, absolute below 1; of a value that events alone change (`s.held`), which
+no solve's tolerance is in, within 1e-12 of it (a step of 5e-7 came out as a ramp over the solver's next step).
 """
 function recordDelayJumps!(times!::F, s::DelayState, t::Float64, integrator)::Nothing where {F}
   local filled::Bool = false
   for (k, h) in enumerate(s.histories)
     isempty(h.t) && continue
     local x::Float64 = s.now[k]
-    (t == h.t[end] && abs(x - h.v[end]) <= 1e-6 * max(1.0, abs(x))) && continue
+    local roundOff::Float64 = s.held[k] ? 1e-12 * max(abs(x), abs(h.v[end])) : 1e-6 * max(1.0, abs(x))
+    (t == h.t[end] && abs(x - h.v[end]) <= roundOff) && continue
     push!(h.t, t); push!(h.v, x)
     filled || (times!(); filled = true)
     local tDue::Float64 = t + s.times[k]

@@ -70,7 +70,7 @@ end
   @test isempty(FixedParts.parts([:(res[1] = u[1] * u[2] * u[3] + a[1])])[1])
   #= one read before its write either: that is the value of before the solve =#
   (ok, once, each) = FixedParts.same([filler; :(res[1] = a[4] * a[1]); :(a[4] = exp(u[1]) * u[2])])
-  @test !occursin("a[4] =", once) && occursin("a[4] =", each)
+  @test ok && !occursin("a[4] =", once) && occursin("a[4] =", each)
   #= arithmetic on a function's array is no Float64 =#
   @test first(FixedParts.same([filler; :(res[1] = sum(v(u[1]) * 2.0) * a[1])]))
   #= a write the code does not tell the place of =#

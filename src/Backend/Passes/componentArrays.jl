@@ -248,6 +248,8 @@ function splitObjectArrays!(model::IR.Model)::IR.Model
   isempty(split) && return model
   local names::Set{Symbol} = Set{Symbol}(v.name for v in split)
   local reads::Function = (@nospecialize(e::IR.Expression)) -> e isa IR.CREF && IndexReduction.unsubscriptedName(e.cref) in names
+  #= the iterators the array form gives (`$i`) =#
+  local unrolls::Function = (eq::IR.FOR_EQUATION) -> startswith(String(eq.iterator.name), "\$i") && IR.anyExp(reads, eq)
   local expanded::Function = (@nospecialize(e::IR.Expression)) ->
     (e isa IR.ARRAY_CONSTRUCTOR && IR.anyExp(reads, e.body)) ? _writtenOut(e, e.ty.dimensions, IR.Subscript[]) : e
   local variables::Vector{IR.Variable} = IR.Variable[]
@@ -268,8 +270,8 @@ function splitObjectArrays!(model::IR.Model)::IR.Model
   empty!(model.variables.index); empty!(model.variables.variables)
   foreach((v::IR.Variable) -> push!(model.variables, v), variables)
   for p::IR.Partition in model.continuous
-    p.equations = _unrolledReaders(p.equations, reads)
-    p.initialEquations = _unrolledReaders(p.initialEquations, reads)
+    p.equations = unrolledLoops(p.equations, unrolls)
+    p.initialEquations = unrolledLoops(p.initialEquations, unrolls)
   end
   return model
 end
@@ -320,20 +322,4 @@ function _writtenOut(e::IR.ARRAY_CONSTRUCTOR, dimensions::Vector{IR.Dimension}, 
   (n === nothing || length(e.iterators) != length(e.ty.dimensions)) && return e
   return IR.ARRAY(IR.Expression[_writtenOut(e, dimensions[2:end], IR.Subscript[at; IR.INDEX(IR.INTEGER(k))]) for k in 1:n],
                   IR.T_ARRAY(e.ty.elementType, dimensions))
-end
-
-"`equations` with each for-equation of a literal range that reads (`reads`) by its iterators as its body at each value."
-function _unrolledReaders(equations::Vector{IR.Equation}, reads::F)::Vector{IR.Equation} where {F <: Function}
-  local out::Vector{IR.Equation} = IR.Equation[]
-  for eq::IR.Equation in equations
-    local values::Union{Nothing, Vector{Int}} =
-      (eq isa IR.FOR_EQUATION && startswith(String(eq.iterator.name), "\$i") && IR.anyExp(reads, eq)) ?
-        rangeValues(eq.iterator.range) : nothing
-    values === nothing && (push!(out, eq); continue)
-    for v::Int in values
-      append!(out, _unrolledReaders(IR.Equation[withIterator(b, Dict{Symbol, Int}((eq::IR.FOR_EQUATION).iterator.name => v))
-                                                for b in (eq::IR.FOR_EQUATION).body], reads))
-    end
-  end
-  return out
 end
