@@ -38,7 +38,7 @@
    when-equations, residual equations and asserts, not algorithm sections. =#
 
 """
-    liftAlgorithms!(model)
+    liftAlgorithms!(model; starts = false)
 
 The algorithm and initial algorithm sections of the continuous-time partitions (and of the
 structural modes) as equations, after the partition's other equations, in this order:
@@ -50,18 +50,21 @@ structural modes) as equations, after the partition's other equations, in this o
    assignments as when-equations (`liftAlgorithmWhens`), their single discrete-time
    assignments as residuals, their Real assignments run symbolically as equations
    (`residualsOfAlgorithms`), their top-level asserts as assert equations.
+
+`starts`: a start for the variables of long values (`earlierValues!`), with the arrays kept. In the scalar code the start
+of an alias (`s = \$ALG_VAL_1`) is the variable's: a state's initial value.
 """
-function liftAlgorithms!(model::IR.Model)::IR.Model
+function liftAlgorithms!(model::IR.Model; starts::Bool = false)::IR.Model
   for p in model.continuous
-    liftAlgorithms!(model.variables, p)
+    liftAlgorithms!(model.variables, p, starts ? model.functions : nothing)
   end
   for mode in model.modes
-    liftAlgorithms!(mode.variables, mode.system)
+    liftAlgorithms!(mode.variables, mode.system, starts ? model.functions : nothing)
   end
   return model
 end
 
-function liftAlgorithms!(variables::IR.VariableSet, partition::IR.Partition)::Nothing
+function liftAlgorithms!(variables::IR.VariableSet, partition::IR.Partition, functions::Union{Nothing, Vector{IR.ModelicaFunction}})::Nothing
   local algorithms = IR.ALGORITHM[eq for eq in partition.equations if eq isa IR.ALGORITHM]
   local initialAlgorithms = IR.ALGORITHM[eq for eq in partition.initialEquations if eq isa IR.ALGORITHM]
   (isempty(algorithms) && isempty(initialAlgorithms)) && return nothing
@@ -76,7 +79,7 @@ function liftAlgorithms!(variables::IR.VariableSet, partition::IR.Partition)::No
     #= each section's temporaries, shared by its lowerings as when-equations (its symbolic run has its own) =#
     local pools::IdDict{IR.ALGORITHM, Temporaries} = IdDict{IR.ALGORITHM, Temporaries}(alg => Temporaries(variables, false)
                                                                                          for alg in algorithms)
-    local (whens::Vector{IR.Equation}, whenLifted::Set{Symbol}) = liftAlgorithmWhens(algorithms, known, pools, realStartValues(variables))
+    local (whens::Vector{IR.Equation}, whenLifted::Set{Symbol}) = liftAlgorithmWhens(algorithms, known, pools, realStartValues(variables), functions)
     append!(equations, whens)
     append!(equations, residualsOfAlgorithms(algorithms, constrained, whenLifted, realStartValues(variables), pools))
     append!(equations, assertsOfAlgorithms(algorithms))
@@ -937,7 +940,8 @@ A Real variable the section assigns outside its when statements is an equation o
 assignment, its value there is in its place (`valuesInOrder`, `SectionInOrder`; `realStarts` as `AlgorithmRun`'s).
 """
 function liftAlgorithmWhens(algorithms::Vector{IR.ALGORITHM}, known::Set{Symbol}, pools::IdDict{IR.ALGORITHM, Temporaries},
-                            realStarts::Dict{Symbol, IR.Expression})::Tuple{Vector{IR.Equation}, Set{Symbol}}
+                            realStarts::Dict{Symbol, IR.Expression},
+                            functions::Union{Nothing, Vector{IR.ModelicaFunction}})::Tuple{Vector{IR.Equation}, Set{Symbol}}
   local out = IR.Equation[]
   local lifted = Set{Symbol}()
   for alg in algorithms
@@ -949,7 +953,7 @@ function liftAlgorithmWhens(algorithms::Vector{IR.ALGORITHM}, known::Set{Symbol}
     end
     local counts = assignmentCounts(alg.statements)
     local last::LastAssignments = LastAssignments(alg.statements)
-    earlierValues!(temps, alg.statements, last, realStarts)
+    earlierValues!(temps, alg.statements, last, realStarts, functions)
     #= the conditions of the ifs lifted on their own: the body's lifting has no when of their sample() =#
     local own::Vector{Int} = ownIfs(alg.statements, counts, last)
     foreach(k::Int -> liftIfToWhen!(out, alg.statements[k], alg.source), own)
@@ -1896,44 +1900,77 @@ function readsRealsCompared(@nospecialize(e::IR.Expression), names::Dict{Symbol,
   return !found[]
 end
 
+"How often the statements after the `k`-th of `ops` read the variable it assigns, up to the one that assigns it again."
+function readsUntilReplaced(ops::Vector{IR.Statement}, k::Int)::Int
+  local target::IR.ComponentRef = (ops[k]::IR.ASSIGNMENT).lhs.cref
+  local reads::Base.RefValue{Int} = Ref(0)
+  local note::Function = (e::IR.Expression) -> begin
+    reads[] += count((c::IR.ComponentRef) -> c == target || (elementBase(c) === elementBase(target) && readExtent(c) != c), crefsReadOutsidePre(e))
+    return e
+  end
+  for op::IR.Statement in @view(ops[(k + 1):end])
+    if op isa IR.ASSIGNMENT
+      note(op.rhs)
+      op.lhs.cref == target && break
+    else
+      mapRoots(note, op)
+    end
+  end
+  return reads[]
+end
+
 "Above this many nodes an earlier value of a Real variable is a variable of its own (`earlierValues!`)."
 const EARLIER_VALUE_NODES = 30
 
-"""
-    earlierValues!(temps, stmts, last, realStarts) -> Nothing
+"In a section without reads by discrete statements only where a value written out has more than this many nodes."
+const WRITTEN_OUT_NODES = 1000
 
-The variables of the earlier values of a section, where a discrete assignment or a when statement reads a Real variable
-before the section's last assignment of it: each value of more than `EARLIER_VALUE_NODES` nodes that a Real assignment
-gives and a later one replaces is a protected variable `\$ALG_VAL_k` (`temps.earlier`), its equation the run's
-(`realAssignmentEquations`). Not one that changes at events otherwise than its reader sees it (`isNamed`). Written out at each read, the k-th value of a running sum has k terms (`s := s + sin(i*u);
-n[i] := if s > 0.5 then 1 else 0` of 200: 64 s for a simulation), and `if s > 1 then s := s/2` doubles it.
+"""
+    earlierValues!(temps, stmts, last, realStarts, functions) -> Nothing
+
+The variables of the earlier values of a section: each value of more than `EARLIER_VALUE_NODES` nodes that a Real
+assignment gives and a later one replaces is a protected variable `\$ALG_VAL_k` (`temps.earlier`), its equation the run's
+(`realAssignmentEquations`), where a discrete assignment or a when statement of the section reads a Real variable before
+its last assignment, or where the value is read more than once until it is replaced and the section's values get long
+(`WRITTEN_OUT_NODES`). Its start is its value at the start values of what it reads, where that evaluates: in an algebraic
+loop with the section Newton starts from it, as it did from the variables' own (`s = F(u)` with s given and u(start = -2)
+went to the other root from 0). Where they get long, a last
+value that later statements read gets one too, not the assigned variable, whose start and `fixed` are the model's. Written out at each read, the k-th
+value of a running sum has k terms (`s := s + sin(i*u); n[i] := if s > 0.5 then 1 else 0` of 200: 64 s for a simulation),
+and each step of `s := s + 0.1*sin(s)` doubles it. Not one that changes at events otherwise than its reader sees it
+(`isNamed`).
 """
 function earlierValues!(temps::Temporaries, stmts::Vector{IR.Statement}, last::LastAssignments,
-                        realStarts::Dict{Symbol, IR.Expression})::Nothing
+                        realStarts::Dict{Symbol, IR.Expression}, functions::Union{Nothing, Vector{IR.ModelicaFunction}})::Nothing
   local body::Vector{IR.Statement} = IR.Statement[s for s in stmts if !(s isa IR.WHEN_STATEMENT)]
   (isempty(realTargets(body)) || any(statementMentionsInitial, body)) && return nothing
   local section::Union{Nothing, SectionInOrder} = sectionInOrder(stmts, false, temps, realStarts)
   section === nothing && return nothing
-  (any(k -> stmts[k] isa IR.WHEN_STATEMENT && readsAssignedLater(stmts[k], k, last), eachindex(stmts)) ||
-   any(((k, op),) -> op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty) && readsRealAfter(section, k, op.rhs), enumerate(section.ops))) ||
-    return nothing
+  local readInOrder::Bool = any(k -> stmts[k] isa IR.WHEN_STATEMENT && readsAssignedLater(stmts[k], k, last), eachindex(stmts)) ||
+    any(((k, op),) -> op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty) && readsRealAfter(section, k, op.rhs), enumerate(section.ops))
+  local long::Bool = growsLong(section)
+  (readInOrder || long) || return nothing
+  section = sectionInOrder(stmts, false, temps, realStarts)::SectionInOrder
   local lastOf::Dict{Symbol, Int} = Dict{Symbol, Int}(op.lhs.cref.name => k for (k, op) in enumerate(section.ops) if op isa IR.ASSIGNMENT)
   local inWhens::Set{Symbol} = Set{Symbol}(keys(assignmentCounts(IR.Statement[s for s in stmts if s isa IR.WHEN_STATEMENT])))
   local compared::Bool = all(op -> !(op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty)) || readsRealsCompared(op.rhs, lastOf), section.ops) &&
     all(s -> !(s isa IR.WHEN_STATEMENT) || all(b -> all(t -> readsRealsCompared(t, lastOf), b.triggers), s.branches), stmts)
-  local found::Dict{Int, IR.CREF} = Dict{Int, IR.CREF}()
+  local found::Vector{Tuple{Int, IR.CREF, IR.Expression}} = Tuple{Int, IR.CREF, IR.Expression}[]
   local next::Int = 1
   try
     for (k::Int, op::IR.Statement) in enumerate(section.ops)
       op isa IR.ASSIGNMENT || continue
       local value::Union{Nothing, IR.Expression} = runAssignment!(section.run, op)
-      (op.lhs.ty isa IR.T_REAL && k < lastOf[op.lhs.cref.name] && expressionLargerThan(value, EARLIER_VALUE_NODES) &&
+      local replaced::Bool = k < lastOf[op.lhs.cref.name]
+      (op.lhs.ty isa IR.T_REAL && expressionLargerThan(value, EARLIER_VALUE_NODES) &&
+       ((readInOrder && replaced) || (long && readsUntilReplaced(section.ops, k) > (replaced ? 1 : 0))) &&
        isNamed(value, temps.variables, inWhens, compared)) || continue
       while haskey(temps.variables, Symbol("\$ALG_VAL_", next))
         next += 1
       end
-      found[k] = IR.CREF(IR.ComponentRef(Symbol("\$ALG_VAL_", next), op.lhs.ty), op.lhs.ty)
-      section.run.values[op.lhs.cref.name] = found[k]
+      local v::IR.CREF = IR.CREF(IR.ComponentRef(Symbol("\$ALG_VAL_", next), op.lhs.ty), op.lhs.ty)
+      push!(found, (k, v, value))
+      section.run.values[op.lhs.cref.name] = v
       next += 1
     end
   catch err
@@ -1941,13 +1978,37 @@ function earlierValues!(temps::Temporaries, stmts::Vector{IR.Statement}, last::L
     err isa UnsupportedLowering || rethrow()
     return nothing
   end
-  for k::Int in sort!(collect(keys(found)))
-    local v::IR.CREF = found[k]
+  local starts::Union{Nothing, Evaluation.StartValues} = functions === nothing ? nothing : Evaluation.StartValues(temps.variables, functions)
+  for (k::Int, v::IR.CREF, value::IR.Expression) in found
     temps.earlier[k] = v
-    push!(temps.variables, IR.Variable(v.cref, v.ty, IR.ALGEBRAIC(), nothing, IR.NO_ATTRIBUTES, IR.NO_DIRECTION, true,
-                                       IR.NOT_CONNECTOR, IR.NO_SOURCE, :liftAlgorithms))
+    #= in their order: a later one reads the earlier ones' starts =#
+    local start::Union{Nothing, Float64} = starts === nothing ? nothing : Evaluation.evaluate(value, starts)
+    local a::IR.VariableAttributes = IR.NO_ATTRIBUTES
+    (start === nothing || !isfinite(start)) ||
+      (a = withStart(a, start))
+    push!(temps.variables, IR.Variable(v.cref, v.ty, IR.ALGEBRAIC(), nothing, a, IR.NO_DIRECTION, true, IR.NOT_CONNECTOR,
+                                       IR.NO_SOURCE, :liftAlgorithms))
   end
   return nothing
+end
+
+"The attributes `a` with the start value `start`."
+withStart(a::IR.VariableAttributes, start::Float64)::IR.VariableAttributes =
+  IR.VariableAttributes(IR.REAL(start), a.fixed, a.nominal, a.min, a.max, a.unit, a.displayUnit, a.quantity, a.stateSelect)
+
+"Whether a value of `section` written out has more than `WRITTEN_OUT_NODES` nodes, or its run is refused; runs it."
+function growsLong(section::SectionInOrder)::Bool
+  try
+    for op::IR.Statement in section.ops
+      op isa IR.ASSIGNMENT || continue
+      local value::Union{Nothing, IR.Expression} = runAssignment!(section.run, op)
+      (value === nothing || expressionLargerThan(value, WRITTEN_OUT_NODES)) && return true
+    end
+  catch err
+    err isa UnsupportedLowering || rethrow()
+    return true
+  end
+  return false
 end
 
 """

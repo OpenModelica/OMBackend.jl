@@ -178,6 +178,118 @@ const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       der(y) = k;
     end LongInOrder;
 
+    function iterate "the values of LongContinuous in a function"
+      input Real t;
+      output Real s;
+    algorithm
+      s := t;
+      for i in 1:20 loop
+        s := s + 0.1 * sin(s);
+      end for;
+    end iterate;
+
+    model LongContinuous "no discrete variable: each step reads the value before it twice"
+      Real s, x(start = 0, fixed = true), y(start = 0, fixed = true);
+    algorithm
+      s := time;
+      for i in 1:20 loop
+        s := s + 0.1 * sin(s);
+      end for;
+    equation
+      der(x) = s;
+      der(y) = iterate(time);
+    end LongContinuous;
+
+    function sweep "the values of LongSweep in a function"
+      input Real t;
+      output Real y;
+    protected
+      Real v[30];
+    algorithm
+      for i in 1:30 loop
+        v[i] := sin(i * t);
+      end for;
+      for k in 1:5, i in 2:30 loop
+        v[i] := 0.5 * v[i] + 0.4 * v[i - 1] * cos(v[i]);
+      end for;
+      y := v[30];
+    end sweep;
+
+    model LongSweep "an array swept five times: the last sweep's elements read each other's last values"
+      Real v[30], t, x(start = 0, fixed = true), y(start = 0, fixed = true);
+    algorithm
+      for i in 1:30 loop
+        v[i] := sin(i * t);
+      end for;
+      for k in 1:5, i in 2:30 loop
+        v[i] := 0.5 * v[i] + 0.4 * v[i - 1] * cos(v[i]);
+      end for;
+    equation
+      t = time;
+      der(x) = v[30];
+      der(y) = sweep(time);
+    end LongSweep;
+
+    model LongInLoop "s is given, u solved through the section: its start picks the negative solution"
+      Real s, u(start = -2), x(start = 0, fixed = true);
+      Integer n;
+    algorithm
+      s := u;
+      for i in 1:4 loop
+        s := s + 0.1 * sin(s);
+      end for;
+      n := if s > 0 then 2 else 1;
+      s := s * s + 0.1 * s;
+    equation
+      s = 4 + time;
+      der(x) = u;
+    end LongInLoop;
+
+    model LongOfState "s is a state: its start stays 0; r is read before it is assigned; x := {f(x), g(x)}"
+      Real s, r(start = 2), y, z, x[2], u = 1 + time;
+      Integer n;
+    algorithm
+      y := r;
+      r := u;
+      for i in 1:12 loop
+        r := r + 0.1 * sin(r);
+      end for;
+      z := r * r;
+      x := {1, time};
+      for i in 1:12 loop
+        x := {x[2] + 0.1 * sin(x[1]), x[1] * cos(x[2])};
+      end for;
+      n := if x[1] > 5 then 2 else 1;
+    equation
+      der(s) = r - z / r + 1 - s;
+    end LongOfState;
+
+    model NestedConditions "each condition a Boolean if-expression of the one before: b = true at the end, x = 1"
+      Real p(start = 1, fixed = true), x(start = 0, fixed = true);
+      Boolean b;
+    algorithm
+      b := true;
+      for i in 1:20 loop
+        b := if b then p > -i else not p > -i;
+      end for;
+    equation
+      der(p) = -0.1 * p;
+      der(x) = if b then 1 else 0;
+    end NestedConditions;
+
+    model ElseIfOfOwn "an if-statement whose branches assign what its conditions read: x = 0.5 + 0.1 * 0.6 + 0.1 * 0.06"
+      Real s, x(start = 0, fixed = true);
+    algorithm
+      s := time;
+      if s > 0.4 then
+        s := s + 0.1;
+      elseif s > 0.2 then
+        s := 1.1 * s;
+      end if;
+    equation
+      der(x) = s;
+    end ElseIfOfOwn;
+
     model LongAtEvents "earlier values that change at events: by the when's own d (y = 0.5), by ticks (m = 1 from 0.3), by k in level(r)"
       Real s, r, x(start = 0, fixed = true), z(start = 0, fixed = true);
       discrete Real y(start = 0, fixed = true), d(start = 0, fixed = true);
@@ -668,10 +780,29 @@ end
   @test OMBackend.variableValues(sol, "y")[end] ≈ sum(1 - 2^k / 10000 for k in 0:13) atol = 1e-6
   #= written out at each read the code grew with the square of the terms, and the halvings were past the limit =#
   @test OMBackend.variableValues(sol, "\$ALG_VAL_1") !== nothing
+  for model in ("LongContinuous", "LongSweep")
+    sol = OMBackend.simulate(_arrayRouteModel(model); tspan = (0.0, 1.0), reltol = 1e-8)
+    @test OMBackend.variableValues(sol, "x")[end] ≈ OMBackend.variableValues(sol, "y")[end] atol = 1e-10
+  end
+  #= 1.81875 from 0 =#
+  sol = OMBackend.simulate(_arrayRouteModel("LongInLoop"); tspan = (0.0, 1.0), reltol = 1e-6)
+  @test OMBackend.variableValues(sol, "u")[end] ≈ -1.93798 atol = 1e-4
+  #= the model's own variables keep their starts =#
+  sol = OMBackend.simulate(_arrayRouteModel("LongOfState"); tspan = (0.0, 1.0), reltol = 1e-8)
+  @test OMBackend.variableValues(sol, "s")[1] == 0
+  @test OMBackend.variableValues(sol, "s")[end] ≈ 1 - exp(-1) atol = 1e-7
+  @test OMBackend.variableValues(sol, "y")[1] == 2
   sol = OMBackend.simulate(_arrayRouteModel("LongAtEvents"); tspan = (0.0, 0.95), reltol = 1e-6)
   @test OMBackend.variableValues(sol, "y")[end] ≈ 0.5 atol = 1e-6
   @test OMBackend.variableValues(sol, "x")[end] ≈ 0.65 atol = 1e-6
   @test OMBackend.variableValues(sol, "z")[end] ≈ 0.55 atol = 1e-6
+end
+
+@testset "A condition that is a Boolean if-expression" begin
+  local sol = OMBackend.simulate(_arrayRouteModel("ElseIfOfOwn"); tspan = (0.0, 1.0), reltol = 1e-6)
+  @test OMBackend.variableValues(sol, "x")[end] ≈ 0.566 atol = 1e-6
+  sol = OMBackend.simulate(_arrayRouteModel("NestedConditions"); tspan = (0.0, 1.0), reltol = 1e-6)
+  @test OMBackend.variableValues(sol, "x")[end] ≈ 1 atol = 1e-6
 end
 
 @testset "A sum kept as a loop: its terms are not shared before it" begin
