@@ -311,7 +311,12 @@ typeOf(::ENUM_LITERAL)::SType = TYPE_ENUM(())
 typeOf(::DER)::SType = TYPE_REAL()
 typeOf(::Union{WILD, WHOLE_DIMENSION})::SType = TYPE_UNKNOWN()
 typeOf(e::Union{EXP_CREF, PRE, CALL, CAST, RSUB, TSUB, RECORD, ARRAY_EXP, RANGE, REDUCTION, PARTEVALFUNCTION})::SType = e.ty
-typeOf(::LogicalExp)::SType = TYPE_BOOL()
+typeOf(::RELATION)::SType = TYPE_BOOL()
+#= of Boolean arrays, element by element (`fire and active`: omc's, not Modelica's): their type =#
+typeOf(e::LUNARY)::SType = logicalType(typeOf(e.exp))
+typeOf(e::LBINARY)::SType = logicalType(typeOf(e.exp1))
+logicalType(t::TYPE_ARRAY)::SType = t
+logicalType(::SType)::SType = TYPE_BOOL()
 typeOf(e::UNARY)::SType = typeOf(e.exp)
 typeOf(e::IFEXP)::SType = typeOf(e.thenExp)
 typeOf(e::TUPLE)::SType = TYPE_TUPLE(SType[typeOf(x) for x in e.elements])

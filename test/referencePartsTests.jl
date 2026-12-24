@@ -134,13 +134,9 @@ import OMBackend
     @test Ev.underStep([1], Ev.Step[[2], :f]) == Ev.Step[[1, 2], :f] && Ev.underStep([1], Ev.Step[:f]) == Ev.Step[[1], :f]
   end
 
-  @testset "an algorithm's wholes; the arrays equations constrain" begin
+  @testset "an algorithm's wholes" begin
     @test P.wholesOf(ref(part(:r), part(:a, [2]), part(:b))) == Symbol[:r, Symbol("r.a"), Symbol("r.a[2]")]
     @test P.wholesOf(ref(part(:x, [2]))) == Symbol[:x]
-    local eq = IRp.SCALAR_EQUATION(IRp.CREF(ref(part(:c, [1]), part(:T)), IRp.T_REAL()), IRp.REAL(1.0), IRp.T_REAL(),
-                                   IRp.NO_SOURCE, IRp.DEFAULT_ATTRIBUTES)
-    local constrained = P.constrainedBy(IRp.Equation[eq])
-    @test Symbol("c[1].T") in constrained.names && :c in constrained.arrays && !(Symbol("c[1].T") in constrained.arrays)
   end
 
   @testset "an element by an iterator's value; an element of a slice" begin

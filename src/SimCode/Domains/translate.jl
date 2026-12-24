@@ -1173,6 +1173,8 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   #= an element of the negation of a Boolean array (`not fire_p`, element by element: MSL PowerConverters' space
      vector PWM): the negation of the element =#
   (base isa SC.LUNARY && base.op == SC.OP_NOT) && return Op(:!, IR[_subscriptedIRx(g, SC.ASUB(base.exp, e.subs), ctx)])
+  base isa SC.LBINARY &&
+    return Op(base.op === SC.OP_AND ? :&& : :||, IR[_subscriptedIRx(g, SC.ASUB(x, e.subs), ctx) for x in (base.exp1, base.exp2)])
   if base isa SC.ARRAY_EXP
     local literal::Union{Nothing, Array} = _literalArray(base)
     literal === nothing || return Op(:index, IR[Lit(literal); subs])
@@ -1337,7 +1339,7 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     return Op(:arrayval, IR[Lit((length(picks),)); sourceElements[picks]])
   end
   #= an array's sum, difference, negation or scaling (`f(v - w)`): the array of its elements =#
-  if e isa Union{SC.BINARY, SC.UNARY} && _expType(e) isa SC.TYPE_ARRAY
+  if e isa Union{SC.BINARY, SC.UNARY, SC.LBINARY, SC.LUNARY} && _expType(e) isa SC.TYPE_ARRAY
     local opDims::Vector{Int} = _knownDims(_expType(e), "an array argument of a size not known: $(_str(e))")
     prod(opDims) <= Passes.MAX_ELEMENT_TERMS || ns("an array argument of $(prod(opDims)) elements")
     local opElements::Vector{IR} = IR[]
@@ -1421,11 +1423,15 @@ end
 
 """
 The element `idx` of an array-valued expression (of a function's argument, `f(v - w)`): of a sum, difference or
-negation of arrays the operation on the elements, of an array and a scalar the element with the scalar; of another (a
+negation of arrays, a logical operation of Boolean ones, the operation on the elements, of an array and a scalar the element with the scalar; of another (a
 variable, a call, a literal) the expression subscripted (`_subscriptedIRx`).
 """
 function _elementIRx(g::Gen, e::SC.Exp, idx::Vector{Int}, ctx::Ctx)::IR
   (e isa SC.UNARY && e.op == SC.OP_UMINUS) && return Op(:neg, IR[_elementIRx(g, e.exp, idx, ctx)])
+  #= of Boolean arrays (PNlib's `decreasingFactor(..., fireIn and not disTransitionIn)`) =#
+  (e isa SC.LUNARY && _expType(e) isa SC.TYPE_ARRAY) && return Op(:!, IR[_elementIRx(g, e.exp, idx, ctx)])
+  (e isa SC.LBINARY && _expType(e) isa SC.TYPE_ARRAY) &&
+    return Op(e.op === SC.OP_AND ? :&& : :||, IR[_elementIRx(g, e.exp1, idx, ctx), _elementIRx(g, e.exp2, idx, ctx)])
   if e isa SC.BINARY
     local array1::Bool = _expType(e.exp1) isa SC.TYPE_ARRAY
     local array2::Bool = _expType(e.exp2) isa SC.TYPE_ARRAY
@@ -2816,7 +2822,8 @@ function _addWhen!(g::Gen, eq::SC.WHEN_EQUATION, iterNames::Vector{String}, idom
     branch = branch.elsewhenPart
   end
   local cond::IR = length(conds) == 1 ? conds[1] : Op(:elsewhen, conds)
-  push!(g.whens, WhenClass(cond, body, starts, length(iterNames), idom, ctx.nrel[], ctx.nsam[], _str(eq), eq.attr.everyEvent))
+  push!(g.whens, WhenClass(cond, body, starts, length(iterNames), idom, ctx.nrel[], ctx.nsam[], _str(eq), eq.attr.everyEvent,
+                            eq.attr.everyChange))
   return nothing
 end
 

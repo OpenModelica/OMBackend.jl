@@ -50,6 +50,7 @@ const IR = OMJLIR
 include("util.jl")
 include("records.jl")
 include("algorithms.jl")
+include("algorithmFunctions.jl")
 include("equations.jl")
 include("discrete.jl")
 include("clocks.jl")
@@ -141,7 +142,7 @@ function runPassesKeepingArrays!(model::IR.Model)::IR.Model
        OpenModelica: the array code's flows are computed from the states =#
     name == "removeSmooth" && (model = streamsWithoutEvents!(streamsOfKnownDirection!(model)))
     model = pass === lowerClockedPartitions! ? lowerClockedPartitions!(model; startTicks = true) :
-            pass === liftAlgorithms! ? liftAlgorithms!(model; starts = true) :
+            pass === liftAlgorithms! ? liftAlgorithms!(whenPulsesAsEquations!(whenBodiesAsFunctions!(model)); starts = true) :
             pass === liftIfExpressions! ? liftIfExpressions!(model; logical = true) : pass(model)
   end
   #= the array form has Real values only: what is left of Complex ones is their projections =#

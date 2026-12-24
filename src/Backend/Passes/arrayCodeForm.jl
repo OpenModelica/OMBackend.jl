@@ -171,7 +171,7 @@ end
 
 "Whether `eq` is a lifted cluster run at every pass: one branch, triggered by `change(pre(v))` (or several of them), assignments."
 function isEveryPassCluster(eq::IR.Equation)::Bool
-  (eq isa IR.WHEN_EQUATION && eq.kind == IR.REGULAR_WHEN && length(eq.branches) == 1) || return false
+  (eq isa IR.WHEN_EQUATION && IR.isRuntimeWhen(eq.kind) && length(eq.branches) == 1) || return false
   local br::IR.WhenBranch = eq.branches[1]
   return !br.atInitial && !br.atTerminal && !isempty(br.triggers) && all(isChangeOfPre, br.triggers) &&
          all(st::IR.Statement -> st isa IR.ASSIGNMENT && st.lhs isa IR.CREF, br.body)
