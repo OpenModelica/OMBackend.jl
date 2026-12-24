@@ -167,6 +167,16 @@ const _NETWORK_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       p = power(v, q);
     end Turning;
 
+    model SteadyFlux "one steady state of two that are free: b is solved for, a keeps its start"
+      Real a(start = 1);
+      Real b(start = 2);
+    initial equation
+      der(b) = 0;
+    equation
+      der(a) = -a;
+      der(b) = 3 * a - b;
+    end SteadyFlux;
+
     model InitialAlgorithms "parameters from a variable and from each other: x starts at 2, z at 8"
       parameter Real p0(fixed = false);
       parameter Real a0(fixed = false);
@@ -238,6 +248,12 @@ end
   local (c, d) = (cos(3.0), sin(3.0))
   @test _values(sol, ["i[1,1]", "i[1,3]", "i[2,1]", "i[2,3]", "i[3,2]"]) ≈ [c, 3c, d, 3d, 6.0] rtol = 1e-6
   @test _values(sol, ["p[1]", "p[2]"]) ≈ [2c + d + 2.5, -c + 2d] rtol = 1e-6
+end
+
+@testset "A steady state among free ones" begin
+  local sol = _networkRun("SteadyFlux", 1.0)
+  @test OMBackend.variableValues(sol, "a")[1] ≈ 1.0 rtol = 1e-9
+  @test OMBackend.variableValues(sol, "b")[1] ≈ 3.0 rtol = 1e-9
 end
 
 @testset "Initial algorithms the initial system reads" begin
