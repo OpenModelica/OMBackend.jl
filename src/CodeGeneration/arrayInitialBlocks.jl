@@ -180,8 +180,12 @@ function _differenceColumn!(J::AbstractMatrix, k::Int, rows::Vector{Int}, rp::Ve
   return nothing
 end
 
+"How many times `scaledTrustRegionSolve` solves again with other scales (`_stepScale`)."
+const INITIAL_RESCALINGS = 3
+
 """
-    scaledTrustRegionSolve(residual!, z0, scale, steps = INITIAL_SOLVE_STEPS, reads = nothing) -> (ok, z, retcode)
+    scaledTrustRegionSolve(residual!, z0, scale, steps = INITIAL_SOLVE_STEPS, reads = nothing,
+                           rescalings = INITIAL_RESCALINGS) -> (ok, z, retcode)
 
 The solution of `residual!(res, z) = 0` from `z0`, as OpenModelica scales its nonlinear systems: each unknown by
 `scale` (its start's magnitude, 1 for a zero start), so the finite differences step relative to it (MSL
@@ -197,7 +201,7 @@ not solved there (MSL SMEE_LoadDump: its relations at the start then did not set
 """
 function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{Float64},
                                 scale::Vector{Float64}, steps::Int = INITIAL_SOLVE_STEPS,
-                                reads::RowReads = nothing)::Tuple{Bool, Vector{Float64}, Any}
+                                reads::RowReads = nothing, rescalings::Int = INITIAL_RESCALINGS)::Tuple{Bool, Vector{Float64}, Any}
   local r0::Vector{Float64} = similar(z0)
   local rows::Vector{Float64} = zeros(length(z0))
   residual!(r0, z0)
@@ -217,10 +221,12 @@ function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{F
   local sol = NonlinearSolve.solve(prob, NonlinearSolve.TrustRegion(autodiff = ADTypes.AutoFiniteDiff());
                                    abstol = INITIAL_SOLVE_ABSTOL, reltol = 1e-10, maxiters = steps)
   NonlinearSolve.SciMLBase.successful_retcode(sol) && return (true, sol.u .* scale, sol.retcode)
-  #= a start gives no magnitude where it is 0: the scales again from a Newton step, the solve once more =#
+  #= a start gives no magnitude where it is 0: the scales again from a Newton step, the solve once more. The step's
+     differences move with the scales, so the next ones differ by rounding at least: a limit, not until they are equal =#
+  rescalings == 0 && return (false, sol.u .* scale, sol.retcode)
   local stepped::Vector{Float64} = _stepScale(residual!, z0, r0, scale, columns)
   stepped == scale && return (false, sol.u .* scale, sol.retcode)
-  return scaledTrustRegionSolve(residual!, z0, stepped, steps, reads)
+  return scaledTrustRegionSolve(residual!, z0, stepped, steps, reads, rescalings - 1)
 end
 
 """

@@ -513,6 +513,8 @@ import .ExampleModels
     include("coldTapeTests.jl")
     #= the parts of a large loop's residuals that its unknowns do not change, once per solve =#
     include("fixedPartsTests.jl")
+    #= power networks: Complex equations in branches, starts, a stiff row replaced at an event =#
+    include("networkModelTests.jl")
 
     #= ── 20q. sample() in a discrete cluster; an initial section after the initialization ── =#
     include("sampleClusterTests.jl")

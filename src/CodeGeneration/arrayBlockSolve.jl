@@ -102,7 +102,7 @@ call's guess; the start values until a solve succeeded), the size of each of its
 before the first) and counters (residual evaluations, Jacobians, failed solves).
 `rankDeficient`: the dense Jacobian was singular and `factors` holds its pseudo-inverse (`_blockJacobian!`).
 `linear`: the residuals are affine in the iteration variables (`_affineIn` of the explicit solutions and residuals).
-`held`: of a linear loop, the discrete state at its last Jacobian (`_holdDiscretes!`), which its kept factors are for.
+`held`: the discrete state at its last Jacobian (`_holdDiscretes!`), which its kept factors are for.
 `nominal`: the iteration variables' nominal values (1 without the attribute), the scale of the differences, the steps
 and the varied starts below 1 in size: as in OpenModelica's solvers, max(nominal, |x|) where the scale was max(1, |x|).
 `start`: the start values (the guess the solver was made with), the last guess where none from the last solution
@@ -510,6 +510,10 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
        mean values off from the first period). Each residual against its own size there, not the largest of all
        (`_withinSolved`) =#
     if iteration == 1 && (step <= 1.0e-5 || (step <= 100.0 && _withinSolved(r, s.rsolved)))
+      #= else on with the fresh Jacobian's step, in s.dx =#
+      fresh || _solvedByFresh!(s, residual!, args, differences) || ((fresh, step) = (true, Inf))
+    end
+    if iteration == 1 && (step <= 1.0e-5 || (step <= 100.0 && _withinSolved(r, s.rsolved)))
       #= a Jacobian of this call evaluated last at its perturbed points (the equations' du and a there): back at the
          iterate =#
       if fresh
@@ -525,7 +529,11 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
     local rate::Float64 = step / previous
     previous = step
     (exact && fresh) && (exactSteps += 1)
-    (step <= 1.0e-5 || (step <= 1.0 && rate > 0.5)) && return all(isfinite, r)
+    if step <= 1.0e-5 || (step <= 1.0 && rate > 0.5)
+      (fresh || _solvedByFresh!(s, residual!, args, differences)) && return all(isfinite, r)
+      (fresh, previous) = (true, Inf)
+      continue
+    end
     step <= 1.0 && continue
     if rate >= 1.0 && fresh && _relativeStep(x, dx, s.nominal) <= 1.0e5
       all(isfinite, r) || return false
@@ -555,6 +563,72 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
   end
   #= the iterations used up while polishing: within 1e-10 =#
   return previous <= 1.0 && all(isfinite, r)
+end
+
+"""
+    _solvedByFresh!(s, residual!, args, differences) -> Bool
+
+Whether the iterate `s.x`, a solution by the size of the step the block's kept factors give, is one: with factors of the
+present discrete state, or residuals no larger than at the solution last accepted; else by the step of a Jacobian there,
+within 1e-8 of the values. An event can replace a row: of OpenIPSL's line fault (2e-16 ohm: a coefficient of 2e15) the
+factors gave a step of 1e-15 for a residual of 4.75 of the row after it, and the fault stayed on until the next Jacobian. A
+singular Jacobian, or residuals that throw beside the iterate, say nothing: the iterate stands. Where it stands the kept
+factors do too, from here on for this discrete state: a loop of several solutions close to each other (MSL
+HeatingNPN_NORGate's transistors, heated by their currents) took another one with the new factors. Not factors with a row
+that hides residuals now (`_hidesResiduals`): a fault cleared where its current is zero has a solution that fits both rows,
+and the old one accepted every iterate after it. Where it does not stand, the new Jacobian is the block's, its step in
+`s.dx`. The last evaluation is at `s.x`.
+"""
+function _solvedByFresh!(s::BlockSolver, residual!::R, args::Tuple, differences::Symbol)::Bool where {R <: Function}
+  (_withinSolved(s.r, s.rsolved) || _sameDiscretes(s, args[4])) && return true
+  local values::Vector{Float64} = copy(s.J.nzval)
+  local factors::Matrix{Float64} = copy(s.factors)
+  local pivots::Vector{_LINALG.BlasInt} = copy(s.pivots)
+  local F::Union{Nothing, _UMFPACK_LU} = s.F
+  s.F = nothing   #= the kept one is not factored again in place =#
+  local regular::Bool = false
+  local evaluated::Bool = true
+  try
+    regular = _blockJacobian!(s, residual!, args; differences) && !s.rankDeficient
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    evaluated = false
+  end
+  residual!(s.r, s.x, args...)
+  s.residuals += 1
+  if regular
+    _blockStep!(s)
+    _relativeStep(s.x, s.dx, s.nominal, s.floor) > 100.0 && return false
+  end
+  if evaluated && _hidesResiduals(s.J, values)
+    #= the new factors; none of a singular Jacobian =#
+    regular || ((s.factored, s.rankDeficient) = (false, false))
+    return true
+  end
+  copyto!(s.J.nzval, values)
+  copyto!(s.factors, factors)
+  copyto!(s.pivots, pivots)
+  s.F = F
+  (s.factored, s.rankDeficient) = (true, false)
+  _holdDiscretes!(s, args[4])
+  return true
+end
+
+"How many times larger than now a row of the kept factors' Jacobian can be for them to be kept (`_hidesResiduals`)."
+const STIFFER_ROW = 1.0e3
+
+"""
+Whether a row of the Jacobian with the values `before` is more than `STIFFER_ROW` times larger than that row of `J`: a step of
+its factors is as much too small for the row's residual.
+"""
+function _hidesResiduals(J::_SPARSE.SparseMatrixCSC{Float64, Int}, before::Vector{Float64})::Bool
+  local now::Vector{Float64} = zeros(size(J, 1))
+  local then::Vector{Float64} = zeros(size(J, 1))
+  for (k::Int, row::Int) in enumerate(J.rowval)
+    now[row] = max(now[row], abs(J.nzval[k]))
+    then[row] = max(then[row], abs(before[k]))
+  end
+  return any(i::Int -> then[i] > STIFFER_ROW * now[i], eachindex(now))
 end
 
 """
@@ -788,7 +862,7 @@ function _blockJacobian!(s::BlockSolver, residual!::R, args::Tuple;
   s.jacobians += 1
   s.factored = false
   s.rankDeficient = false
-  s.linear && _holdDiscretes!(s, args[4])
+  _holdDiscretes!(s, args[4])
   all(isfinite, J.nzval) || return false
   if s.dense
     fill!(s.factors, 0.0)
