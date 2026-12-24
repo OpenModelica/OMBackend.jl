@@ -948,9 +948,10 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
        its derivatives in array form reading those iterators as it does (as subscripts alone): the check of an
        iteration is that of another of the same other iterators' values, renamed (the key says so; no references
        to compare, `NO_REFERENCES`) =#
-    local renaming::Union{Nothing, LazyBody} = (shapes !== nothing && body isa IR.SCALAR_EQUATION) ? get(view.elements.lazy, body, nothing) : nothing
-    (renaming !== nothing && !renaming.regular &&
-     all(d -> d isa IR.SCALAR_EQUATION && issubset(renaming.naming, namingIterators(d, placeholders)), chain)) || (renaming = nothing)
+    local lazy::Union{Nothing, LazyBody} = (shapes !== nothing && body isa IR.SCALAR_EQUATION) ? get(view.elements.lazy, body, nothing) : nothing
+    local renaming::Union{Nothing, LazyBody} =
+      (lazy !== nothing && !lazy.regular &&
+       all(d -> d isa IR.SCALAR_EQUATION && issubset(lazy.naming, namingIterators(d, placeholders)), chain)) ? lazy : nothing
     local values = Dict{Symbol, Int}()
     for r in pathRows
       local shape::Union{Nothing, EquationShape} = shapes === nothing ? nothing : shapeAt!(shapes, viewEquations, r)

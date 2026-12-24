@@ -1950,27 +1950,27 @@ function earlierValues!(temps::Temporaries, stmts::Vector{IR.Statement}, last::L
     any(((k, op),) -> op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty) && readsRealAfter(section, k, op.rhs), enumerate(section.ops))
   local long::Bool = growsLong(section)
   (readInOrder || long) || return nothing
-  section = sectionInOrder(stmts, false, temps, realStarts)::SectionInOrder
-  local lastOf::Dict{Symbol, Int} = Dict{Symbol, Int}(op.lhs.cref.name => k for (k, op) in enumerate(section.ops) if op isa IR.ASSIGNMENT)
+  local running::SectionInOrder = sectionInOrder(stmts, false, temps, realStarts)::SectionInOrder
+  local lastOf::Dict{Symbol, Int} = Dict{Symbol, Int}(op.lhs.cref.name => k for (k, op) in enumerate(running.ops) if op isa IR.ASSIGNMENT)
   local inWhens::Set{Symbol} = Set{Symbol}(keys(assignmentCounts(IR.Statement[s for s in stmts if s isa IR.WHEN_STATEMENT])))
-  local compared::Bool = all(op -> !(op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty)) || readsRealsCompared(op.rhs, lastOf), section.ops) &&
+  local compared::Bool = all(op -> !(op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty)) || readsRealsCompared(op.rhs, lastOf), running.ops) &&
     all(s -> !(s isa IR.WHEN_STATEMENT) || all(b -> all(t -> readsRealsCompared(t, lastOf), b.triggers), s.branches), stmts)
   local found::Vector{Tuple{Int, IR.CREF, IR.Expression}} = Tuple{Int, IR.CREF, IR.Expression}[]
   local next::Int = 1
   try
-    for (k::Int, op::IR.Statement) in enumerate(section.ops)
+    for (k::Int, op::IR.Statement) in enumerate(running.ops)
       op isa IR.ASSIGNMENT || continue
-      local value::Union{Nothing, IR.Expression} = runAssignment!(section.run, op)
+      local value::Union{Nothing, IR.Expression} = runAssignment!(running.run, op)
       local replaced::Bool = k < lastOf[op.lhs.cref.name]
       (op.lhs.ty isa IR.T_REAL && expressionLargerThan(value, EARLIER_VALUE_NODES) &&
-       ((readInOrder && replaced) || (long && readsUntilReplaced(section.ops, k) > (replaced ? 1 : 0))) &&
+       ((readInOrder && replaced) || (long && readsUntilReplaced(running.ops, k) > (replaced ? 1 : 0))) &&
        isNamed(value, temps.variables, inWhens, compared)) || continue
       while haskey(temps.variables, Symbol("\$ALG_VAL_", next))
         next += 1
       end
       local v::IR.CREF = IR.CREF(IR.ComponentRef(Symbol("\$ALG_VAL_", next), op.lhs.ty), op.lhs.ty)
       push!(found, (k, v, value))
-      section.run.values[op.lhs.cref.name] = v
+      running.run.values[op.lhs.cref.name] = v
       next += 1
     end
   catch err

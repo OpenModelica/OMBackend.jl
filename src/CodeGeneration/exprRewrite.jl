@@ -407,8 +407,8 @@ function eliminateIfEqRelays(equations::Vector{Expr};
     isempty(parent) && return (equations, Dict{Symbol,Symbol}())
     #= Re-root any component that contains a preferKeep symbol onto that symbol,
        so the alias map substitutes the other members toward it. =#
+    local rank = Dict{Symbol,Int}(s => i for (i, s) in enumerate(preferKeep))
     if !isempty(preferKeep)
-        local rank = Dict{Symbol,Int}(s => i for (i, s) in enumerate(preferKeep))
         local rootOf = Dict{Symbol,Symbol}()
         for k in keys(parent)
             local r = getroot(k)
@@ -430,7 +430,6 @@ function eliminateIfEqRelays(equations::Vector{Expr};
     local pinned = Set{Symbol}()
     if !isempty(avoid)
         foreach(eq -> (s = _constantPinnedSymbol(eq); s === nothing || push!(pinned, s)), non_relay)
-        local rank = Dict{Symbol,Int}(s => i for (i, s) in enumerate(preferKeep))
         local members = Dict{Symbol,Vector{Symbol}}()
         for k in keys(parent)
             push!(get!(Vector{Symbol}, members, getroot(k)), k)

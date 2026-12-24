@@ -1017,31 +1017,12 @@ function coldFunction(model::Module, name::Symbol, code::Vector{Expr})::ColdFunc
   local parameters::Dict{Symbol, Any} = Dict{Symbol, Any}()
   local views::Dict{Symbol, Any} = Dict{Symbol, Any}()
   local stmts::Vector{Any} = Any[]
-  local kept::Union{Nothing, Vector{UnitRange{Int}}} = nothing
   local constantOf::Function = (s::Symbol) -> Base.invokelatest(isdefined, model, s) ? Base.invokelatest(getfield, model, s) : nothing
-  local take!::Function = function (body::Vector{Any})
-    for s::Any in body
-      s isa Expr || continue
-      if s.head === :local
-        local target::Any = s.args[1] isa Expr ? s.args[1].args[1] : nothing
-        target isa Symbol && startswith(String(target), "P_") || continue   #= _fired, z, mode, fire: the tape's own =#
-        local value::Any = s.args[1].args[2]
-        _isView(value) ? (views[target] = s) : (parameters[target] = value)
-      elseif s.head === :macrocall
-        local inner::Any = s.args[end]
-        for x::Any in (inner isa Expr && inner.head === :block ? inner.args : Any[inner])
-          local part::Union{Nothing, Symbol} = _partCalled(x, parts)
-          part === nothing ? (x isa Expr && push!(stmts, x)) : take!(parts[part].args[2].args)
-        end
-      elseif s.head === :||
-        kept = constantOf(:INVARIANT_SLOTS)
-      end
-    end
-  end
-  take!(parts[name].args[2].args)
-  local owns::Int = 0
+  local kept::Union{Nothing, Vector{UnitRange{Int}}} =
+    _takeStatements!(stmts, parameters, views, parts[name].args[2].args, parts) ? constantOf(:INVARIANT_SLOTS) : nothing
+  local owns::Base.RefValue{Int} = Base.RefValue{Int}(0)
   local evaluateOwn::Function = function (own::Vector{Any})
-    local f::Symbol = Symbol(name, "_own", owns += 1)
+    local f::Symbol = Symbol(name, "_own", owns[] += 1)
     local used::Set{Symbol} = _symbolsIn!(Set{Symbol}(), Expr(:block, own...))
     local locals::Vector{Any} = Any[haskey(views, q) ? views[q] : :(local $q = $(parameters[q]))
                                     for q in sort!(collect(used)) if haskey(views, q) || haskey(parameters, q)]
@@ -1062,6 +1043,34 @@ function coldFunction(model::Module, name::Symbol, code::Vector{Expr})::ColdFunc
   local main::Expr = parts[name]
   local renamed::Expr = Expr(:function, _renamedCall(main.args[1], Symbol(name, "_compiled")), main.args[2])
   return ColdFunction(model, name, Expr[code[1:(end - 1)]; renamed], tape, name === :equations!, kept, ReentrantLock(), 0, nothing)
+end
+
+"""
+The statements of a cold function's `body`, those of the parts it calls in their places, into `stmts`; the parameters' locals
+into `parameters` (their values) and `views` (an array's). Whether the body keeps the invariants' slots (`... || ...`).
+"""
+function _takeStatements!(stmts::Vector{Any}, parameters::Dict{Symbol, Any}, views::Dict{Symbol, Any}, body::Vector{Any},
+                          parts::Dict{Symbol, Expr})::Bool
+  local keeps::Bool = false
+  for s::Any in body
+    s isa Expr || continue
+    if s.head === :local
+      local target::Any = s.args[1] isa Expr ? s.args[1].args[1] : nothing
+      target isa Symbol && startswith(String(target), "P_") || continue   #= _fired, z, mode, fire: the tape's own =#
+      local value::Any = s.args[1].args[2]
+      _isView(value) ? (views[target] = s) : (parameters[target] = value)
+    elseif s.head === :macrocall
+      local inner::Any = s.args[end]
+      for x::Any in (inner isa Expr && inner.head === :block ? inner.args : Any[inner])
+        local part::Union{Nothing, Symbol} = _partCalled(x, parts)
+        part === nothing ? (x isa Expr && push!(stmts, x)) :
+          (keeps |= _takeStatements!(stmts, parameters, views, parts[part].args[2].args, parts))
+      end
+    elseif s.head === :||
+      keeps = true
+    end
+  end
+  return keeps
 end
 
 "Whether `x` is a view of `p.values` (an array parameter's local)."

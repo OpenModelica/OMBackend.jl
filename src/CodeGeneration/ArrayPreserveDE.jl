@@ -4433,19 +4433,16 @@ class's columns and its boundary instances (`der(T[i])` for 2:N-1, then N and 1)
 of 1000 columns, an indirect read and write each, not vectorized: the right-hand side 389 ns; as one range 191 ns.
 """
 function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Expr, independent::Bool = false)
-  local M::Matrix{Int} = vcat(domain[:, cols], reshape(cols, 1, :))
-  local m = size(M, 2)
+  local given::Matrix{Int} = vcat(domain[:, cols], reshape(cols, 1, :))
+  local m = size(given, 2)
   local syms = [[Symbol("s", k) for k in 1:nslots]; :_col]
   local rows = nslots + 1
   if m == 1
-    return Expr(:let, Expr(:block), _foldSlots(body, Dict{Symbol, Int}(syms[k] => M[k, 1] for k in 1:rows)))
+    return Expr(:let, Expr(:block), _foldSlots(body, Dict{Symbol, Int}(syms[k] => given[k, 1] for k in 1:rows)))
   end
   local read::Set{Symbol} = _symbolsIn!(Set{Symbol}(), body)
   local readRows::Vector{Int} = Int[k for k in 1:rows if syms[k] in read]
-  if independent && !_affineRows(M, readRows)
-    local sorted::Matrix{Int} = M[:, sortperm(collect(eachcol(M[readRows, :])))]
-    _affineRows(sorted, readRows) && (M = sorted)
-  end
+  local M::Matrix{Int} = independent ? _affineOrder(given, readRows) : given
   if _affineRows(M, readRows)
     local a = M[:, 1]
     local b = M[:, 2] .- M[:, 1]
@@ -4459,6 +4456,13 @@ function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Ex
   end
   local sets = [:(local $(syms[k]) = $M[$k, _c]) for k in readRows]
   return _withNoUnroll(:(for _c in 1:$m; $(sets...); $body; end))
+end
+
+"The columns of `M` in the order in which its rows `rowsOf` are affine (`_affineRows`); `M` where they are, or no order makes them so."
+function _affineOrder(M::Matrix{Int}, rowsOf::Vector{Int})::Matrix{Int}
+  _affineRows(M, rowsOf) && return M
+  local sorted::Matrix{Int} = M[:, sortperm(collect(eachcol(M[rowsOf, :])))]
+  return _affineRows(sorted, rowsOf) ? sorted : M
 end
 
 "Whether the rows `rowsOf` of `M` are affine in the column: `M[k, j] == M[k, 1] + (M[k, 2] - M[k, 1]) * (j - 1)`."

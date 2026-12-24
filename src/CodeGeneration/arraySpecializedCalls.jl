@@ -85,21 +85,23 @@ end
 "The names the definitions `defs` of a model's functions give them: `const f = (args...) -> ...` and `function f(args...)`."
 function _definedFunctionNames(defs::Vector{Any})::Set{Symbol}
   local names::Set{Symbol} = Set{Symbol}()
-  local scan!(@nospecialize(x::Any))::Nothing = begin
-    x isa Expr || return nothing
-    if x.head === :function
-      local name::Symbol = _functionName(x)
-      name === Symbol("") || push!(names, name)
-    elseif x.head === :const && length(x.args) == 1 && x.args[1] isa Expr && x.args[1].head === :(=) &&
-           x.args[1].args[1] isa Symbol
-      push!(names, x.args[1].args[1]::Symbol)
-    elseif x.head in (:block, :toplevel, :macrocall)
-      foreach(scan!, x.args)
-    end
-    return nothing
-  end
-  foreach(scan!, defs)
+  foreach(x::Any -> _definedFunctionNames!(names, x), defs)
   return names
+end
+
+"The names the definitions in the statement `x` give functions, into `names` (`_definedFunctionNames`)."
+function _definedFunctionNames!(names::Set{Symbol}, @nospecialize(x::Any))::Nothing
+  x isa Expr || return nothing
+  if x.head === :function
+    local name::Symbol = _functionName(x)
+    name === Symbol("") || push!(names, name)
+  elseif x.head === :const && length(x.args) == 1 && x.args[1] isa Expr && x.args[1].head === :(=) &&
+         x.args[1].args[1] isa Symbol
+    push!(names, x.args[1].args[1]::Symbol)
+  elseif x.head in (:block, :toplevel, :macrocall)
+    foreach(a::Any -> _definedFunctionNames!(names, a), x.args)
+  end
+  return nothing
 end
 
 """
@@ -123,19 +125,7 @@ function _specializedCalls(code::Expr, functions::Set{Symbol})::Expr
   #= the templates and how many calls have each =#
   local sites::Dict{Expr, Int} = Dict{Expr, Int}()
   local order::Vector{Expr} = Expr[]
-  local count!(@nospecialize(x::Any))::Nothing = begin
-    x isa Expr || return nothing
-    if x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in functions
-      local t = _callTemplate(x)
-      if t !== nothing && t[3] >= SPECIALIZED_CALL_LITERALS
-        haskey(sites, t[1]) || push!(order, t[1])
-        sites[t[1]] = get(sites, t[1], 0) + 1
-      end
-    end
-    foreach(count!, x.args)
-    return nothing
-  end
-  count!(code)
+  _countTemplates!(sites, order, code, functions)
   local chosen::Vector{Expr} = Expr[t for t in order if sites[t] >= SPECIALIZED_CALL_SITES]
   isempty(chosen) && return code
   sort!(chosen; by = t -> sites[t], rev = true, alg = MergeSort)
@@ -148,17 +138,7 @@ function _specializedCalls(code::Expr, functions::Set{Symbol})::Expr
     names[t] = Symbol(f, "__c", perFunction[f])
   end
   #= the calls through their functions, the inner ones first =#
-  local rewrite(@nospecialize(x::Any))::Any = begin
-    x isa Expr || return x
-    for i in eachindex(x.args)
-      x.args[i] = rewrite(x.args[i])
-    end
-    (x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in functions) || return x
-    local t = _callTemplate(x)
-    (t === nothing || !haskey(names, t[1])) && return x
-    return Expr(:call, names[t[1]], t[2]...)
-  end
-  rewrite(code)
+  _callsSpecialized!(code, names, functions)
   #= the definitions: after the last of the model's functions =#
   local definitions::Vector{Any} = Any[]
   for t in chosen
@@ -173,6 +153,32 @@ function _specializedCalls(code::Expr, functions::Set{Symbol})::Expr
   at === nothing && (at = 0)
   splice!(code.args, (at + 1):at, definitions)
   return code
+end
+
+"The templates of the calls of `functions` in `x` with enough literals (`_callTemplate`): how many calls have each, and their order."
+function _countTemplates!(sites::Dict{Expr, Int}, order::Vector{Expr}, @nospecialize(x::Any), functions::Set{Symbol})::Nothing
+  x isa Expr || return nothing
+  if x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in functions
+    local t = _callTemplate(x)
+    if t !== nothing && t[3] >= SPECIALIZED_CALL_LITERALS
+      haskey(sites, t[1]) || push!(order, t[1])
+      sites[t[1]] = get(sites, t[1], 0) + 1
+    end
+  end
+  foreach(a::Any -> _countTemplates!(sites, order, a, functions), x.args)
+  return nothing
+end
+
+"`x` with its calls of the templates `names` through their functions, the inner ones first."
+function _callsSpecialized!(@nospecialize(x::Any), names::Dict{Expr, Symbol}, functions::Set{Symbol})::Any
+  x isa Expr || return x
+  for i in eachindex(x.args)
+    x.args[i] = _callsSpecialized!(x.args[i], names, functions)
+  end
+  (x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in functions) || return x
+  local t = _callTemplate(x)
+  (t === nothing || !haskey(names, t[1])) && return x
+  return Expr(:call, names[t[1]], t[2]...)
 end
 
 "The parameters `_v1`, `_v2`, ... of the template `t` (`_callTemplate`), in order."
@@ -231,37 +237,42 @@ function _literalArrayConstants(code::Expr, functions::Set{Symbol})::Expr
     push!(order, a)
     Symbol("_LIT", length(order))
   end
-  #= the literal arrays of an argument: the argument itself or the fields of a record (a tuple, nested; splatted:
-     `h_Tlow(("H2O", 0.01801528, ..., [-39479.6083, ...], ...)..., T)`) =#
-  local argument!(x::Expr, i::Int)::Nothing = begin
-    local a::Any = x.args[i]
-    if _literalArrayExpr(a)
-      x.args[i] = constant!(a::Expr)
-    elseif a isa Expr && (a::Expr).head in (:tuple, :...)
-      for j::Int in eachindex((a::Expr).args)
-        argument!(a::Expr, j)
-      end
-    end
-    return nothing
-  end
-  local rewrite!(x::Expr)::Nothing = begin
-    _isSpecializedFunction(x) && return nothing
-    x.head in (:->, :function) && _uncopiedConstantLocals!(x, functions, constant!)
-    if x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in functions
-      for i::Int in 2:length(x.args)
-        argument!(x, i)
-      end
-    end
-    for a::Any in x.args
-      a isa Expr && rewrite!(a)
-    end
-    return nothing
-  end
-  rewrite!(code)
+  _literalArraysAsConstants!(code, functions, constant!)
   isempty(order) && return code
   local definitions::Vector{Any} = Any[:(const $(constants[a]) = $a) for a in order]
   splice!(code.args, 1:0, definitions)
   return code
+end
+
+"The literal arrays of the arguments of the calls of `functions` in `x` as constants (`constant!`), and those its functions copy."
+function _literalArraysAsConstants!(x::Expr, functions::Set{Symbol}, constant!::F)::Nothing where {F}
+  _isSpecializedFunction(x) && return nothing
+  x.head in (:->, :function) && _uncopiedConstantLocals!(x, functions, constant!)
+  if x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in functions
+    for i::Int in 2:length(x.args)
+      _literalArgument!(x, i, constant!)
+    end
+  end
+  for a::Any in x.args
+    a isa Expr && _literalArraysAsConstants!(a, functions, constant!)
+  end
+  return nothing
+end
+
+"""
+The literal arrays of the argument `i` of `x` as constants: the argument itself or the fields of a record (a tuple, nested;
+splatted: `h_Tlow(("H2O", 0.01801528, ..., [-39479.6083, ...], ...)..., T)`).
+"""
+function _literalArgument!(x::Expr, i::Int, constant!::F)::Nothing where {F}
+  local a::Any = x.args[i]
+  if _literalArrayExpr(a)
+    x.args[i] = constant!(a::Expr)
+  elseif a isa Expr && (a::Expr).head in (:tuple, :...)
+    for j::Int in eachindex((a::Expr).args)
+      _literalArgument!(a::Expr, j, constant!)
+    end
+  end
+  return nothing
 end
 
 """
@@ -276,23 +287,7 @@ integer case at compile time; RoomCO2WithControls' right-hand side 23.8 to 20.4 
 kept.
 """
 function _uncopiedConstantLocals!(f::Expr, functions::Set{Symbol}, constant!::F)::Nothing where {F}
-  local found::Vector{Expr} = Expr[]
-  local collect!(x::Expr)::Nothing = begin
-    if x.head === :local && length(x.args) == 1 && x.args[1] isa Expr && (x.args[1]::Expr).head === :(=)
-      local assignment::Expr = x.args[1]::Expr
-      local value::Any = assignment.args[2]
-      if assignment.args[1] isa Symbol && value isa Expr && (value::Expr).head === :call && length((value::Expr).args) == 2 &&
-         (value::Expr).args[1] == :(Base.copy) &&
-         ((value::Expr).args[2] isa AbstractArray{<:Real} || _literalArrayExpr((value::Expr).args[2]))
-        push!(found, assignment)
-      end
-    end
-    for a::Any in x.args
-      a isa Expr && collect!(a)
-    end
-    return nothing
-  end
-  collect!(f)
+  local found::Vector{Expr} = _copiedLiterals!(Expr[], f)
   for assignment::Expr in found
     local name::Symbol = assignment.args[1]::Symbol
     _onlyReads(f, name, functions) || continue
@@ -310,6 +305,23 @@ function _uncopiedConstantLocals!(f::Expr, functions::Set{Symbol}, constant!::F)
     assignment.args[2] = literal isa Expr ? constant!(literal) : literal
   end
   return nothing
+end
+
+"The assignments of `x` that give a local a copy of literals (`local a = Base.copy([...])`), into `found`."
+function _copiedLiterals!(found::Vector{Expr}, x::Expr)::Vector{Expr}
+  if x.head === :local && length(x.args) == 1 && x.args[1] isa Expr && (x.args[1]::Expr).head === :(=)
+    local assignment::Expr = x.args[1]::Expr
+    local value::Any = assignment.args[2]
+    if assignment.args[1] isa Symbol && value isa Expr && (value::Expr).head === :call && length((value::Expr).args) == 2 &&
+       (value::Expr).args[1] == :(Base.copy) &&
+       ((value::Expr).args[2] isa AbstractArray{<:Real} || _literalArrayExpr((value::Expr).args[2]))
+      push!(found, assignment)
+    end
+  end
+  for a::Any in x.args
+    a isa Expr && _copiedLiterals!(found, a)
+  end
+  return found
 end
 
 "How often the code `x` binds `s` (`s = ...`, `local s = ...`, a `for` variable, a parameter)."
@@ -387,23 +399,25 @@ d])` at each call: two vectors and their product allocated) as the sum of the pr
 elements: there `sum` adds from the left (`(p1 + p2) + p3`), as `+(p1, p2, p3)` does, the same value to the bit.
 """
 function _expandedVectorDots(code::Expr)::Expr
-  local rewrite!(x::Expr)::Nothing = begin
-    for i::Int in eachindex(x.args)
-      local a::Any = x.args[i]
-      a isa Expr || continue
-      rewrite!(a::Expr)
-      local c::Expr = a::Expr
-      if c.head === :call && length(c.args) == 3 && c.args[1] == :(OMBackend.CodeGeneration.vectorDot) &&
-         _writtenOutVector(c.args[2]) && _writtenOutVector(c.args[3]) &&
-         length((c.args[2]::Expr).args) == length((c.args[3]::Expr).args) && length((c.args[2]::Expr).args) < 16
-        local products::Vector{Any} = Any[Expr(:call, :*, l, r) for (l, r) in zip((c.args[2]::Expr).args, (c.args[3]::Expr).args)]
-        x.args[i] = length(products) == 1 ? products[1] : Expr(:call, :+, products...)
-      end
-    end
-    return nothing
-  end
-  rewrite!(code)
+  _expandVectorDots!(code)
   return code
+end
+
+"The scalar products in `x` written out (`_expandedVectorDots`)."
+function _expandVectorDots!(x::Expr)::Nothing
+  for i::Int in eachindex(x.args)
+    local a::Any = x.args[i]
+    a isa Expr || continue
+    _expandVectorDots!(a::Expr)
+    local c::Expr = a::Expr
+    if c.head === :call && length(c.args) == 3 && c.args[1] == :(OMBackend.CodeGeneration.vectorDot) &&
+       _writtenOutVector(c.args[2]) && _writtenOutVector(c.args[3]) &&
+       length((c.args[2]::Expr).args) == length((c.args[3]::Expr).args) && length((c.args[2]::Expr).args) < 16
+      local products::Vector{Any} = Any[Expr(:call, :*, l, r) for (l, r) in zip((c.args[2]::Expr).args, (c.args[3]::Expr).args)]
+      x.args[i] = length(products) == 1 ? products[1] : Expr(:call, :+, products...)
+    end
+  end
+  return nothing
 end
 
 "Whether `x` is a vector written out element by element (`[a, b]`), none of them splatted (`v...`)."
@@ -422,23 +436,25 @@ the model's functions (the solver's functions have `_power` from their IR alread
 - `b ^ e` with `e` an integer from -8 to 8 (`_power`).
 """
 function _cheaperLiteralArithmetic!(code::Expr)::Expr
-  local rewrite!(x::Expr)::Nothing = begin
-    for i::Int in eachindex(x.args)
-      local a::Any = x.args[i]
-      a isa Expr || continue
-      rewrite!(a::Expr)
-      local c::Expr = a::Expr
-      (c.head === :call && length(c.args) == 3) || continue
-      if c.args[1] === :/ && _powerOfTwo(c.args[3])
-        x.args[i] = Expr(:call, :*, c.args[2], 1.0 / Float64(c.args[3]::Real))
-      elseif c.args[1] === :^ && _smallIntegerExponent(c.args[3])
-        x.args[i] = _power(c.args[2], c.args[3])
-      end
-    end
-    return nothing
-  end
-  rewrite!(code)
+  _cheaperArithmetic!(code)
   return code
+end
+
+"The operations on a literal in `x` as their cheaper equal (`_cheaperLiteralArithmetic!`)."
+function _cheaperArithmetic!(x::Expr)::Nothing
+  for i::Int in eachindex(x.args)
+    local a::Any = x.args[i]
+    a isa Expr || continue
+    _cheaperArithmetic!(a::Expr)
+    local c::Expr = a::Expr
+    (c.head === :call && length(c.args) == 3) || continue
+    if c.args[1] === :/ && _powerOfTwo(c.args[3])
+      x.args[i] = Expr(:call, :*, c.args[2], 1.0 / Float64(c.args[3]::Real))
+    elseif c.args[1] === :^ && _smallIntegerExponent(c.args[3])
+      x.args[i] = _power(c.args[2], c.args[3])
+    end
+  end
+  return nothing
 end
 
 "Whether `c` is a Float64 or Int literal `±2^k` with `c` and `1 / c` normal numbers (`_cheaperLiteralArithmetic!`)."
