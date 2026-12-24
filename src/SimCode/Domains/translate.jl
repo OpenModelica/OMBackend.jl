@@ -1173,6 +1173,8 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   #= an element of the negation of a Boolean array (`not fire_p`, element by element: MSL PowerConverters' space
      vector PWM): the negation of the element =#
   (base isa SC.LUNARY && base.op == SC.OP_NOT) && return Op(:!, IR[_subscriptedIRx(g, SC.ASUB(base.exp, e.subs), ctx)])
+  #= of a negated array: the element's negation =#
+  (base isa SC.UNARY && base.op == SC.OP_UMINUS) && return Op(:neg, IR[_subscriptedIRx(g, SC.ASUB(base.exp, e.subs), ctx)])
   base isa SC.LBINARY &&
     return Op(base.op === SC.OP_AND ? :&& : :||, IR[_subscriptedIRx(g, SC.ASUB(x, e.subs), ctx) for x in (base.exp1, base.exp2)])
   if base isa SC.ARRAY_EXP
@@ -1300,6 +1302,10 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
      elements =#
   if e isa SC.CALL && e.kind == SC.CALL_BUILTIN && e.name === :cat && length(e.args) >= 2 && e.args[1] isa SC.ICONST &&
      e.args[1].value == 1
+    local first_::SC.Exp = e.args[2]
+    #= of matrices, `cat(1, {-i[2, :], i[1, :]}, fill(0.0, 1, n))` =#
+    (first_ isa SC.ARRAY_EXP && !isempty(first_.elements) &&
+     (_expType(first_.elements[1]) isa SC.TYPE_ARRAY || _isSlice(first_.elements[1]))) && return _rowsConcatenated(g, e, ctx)
     local parts::Vector{IR} = IR[]
     for a::SC.Exp in @view e.args[2:end]
       #= a parameter vector as a whole (`cat(1, {roughnesses[1]}, roughnesses[:], ...)`, MSL Fluid's pipes): its
@@ -1324,6 +1330,8 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
   end
   #= an array by all of each dimension (`v[:]`): the array =#
   (e isa SC.ASUB && all((x::SC.Exp) -> x isa SC.WHOLE_DIMENSION, e.subs)) && return _valueIRx(g, e.exp, ctx)
+  #= a row or a column of a matrix (`i[2, :]`), a block of it: the elements it picks =#
+  (e isa SC.ASUB && length(e.subs) > 1 && any((x::SC.Exp) -> x isa Union{SC.WHOLE_DIMENSION, SC.RANGE}, e.subs)) && return _sliceIRx(g, e, ctx)
   #= a vector's slice by a range of structural bounds (`{Xi_outflow[2, 1]}[1:Medium.nXi]`, the mass fractions a medium
      function of MSL Fluid's pipes takes): the vector of the elements it picks =#
   if e isa SC.ASUB && length(e.subs) == 1 && e.subs[1] isa SC.RANGE
@@ -1331,15 +1339,18 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     local step::Int = range.step === nothing ? 1 : _structuralInt(g, range.step, ctx)
     step == 0 && ns("a slice of step 0: $(_str(e))")
     local picks::StepRange{Int, Int} = _structuralInt(g, range.start, ctx):step:_structuralInt(g, range.stop, ctx)
-    local source::IR = _valueIRx(g, e.exp, ctx)
-    local sourceElements::Vector{IR} =
-      (source isa Op && source.op === :arrayval && length((source.args[1]::Lit).v) == 1) ? source.args[2:end] :
-      (source isa Lit && source.v isa AbstractVector) ? IR[Lit(x) for x in source.v] : ns("a slice of $(_str(e.exp))")
+    local sourceElements::Vector{IR} = _vectorElements(g, e.exp, ctx)
     all(k::Int -> 1 <= k <= length(sourceElements), picks) || ns("a slice outside its vector: $(_str(e))")
     return Op(:arrayval, IR[Lit((length(picks),)); sourceElements[picks]])
   end
   #= an array's sum, difference, negation or scaling (`f(v - w)`): the array of its elements =#
-  if e isa Union{SC.BINARY, SC.UNARY, SC.LBINARY, SC.LUNARY} && _expType(e) isa SC.TYPE_ARRAY
+  if e isa Union{SC.BINARY, SC.UNARY, SC.LBINARY, SC.LUNARY} && (_expType(e) isa SC.TYPE_ARRAY || _isSlice(e))
+    #= of an operand known by its elements only (`-i[2, :]`) =#
+    if e isa SC.UNARY && e.op == SC.OP_UMINUS && !(e.exp isa SC.EXP_CREF)
+      local operand::IR = _valueIRx(g, e.exp, ctx)
+      (operand isa Op && operand.op === :arrayval) &&
+        return Op(:arrayval, IR[operand.args[1]; IR[Op(:neg, IR[x]) for x in @view operand.args[2:end]]])
+    end
     local opDims::Vector{Int} = _knownDims(_expType(e), "an array argument of a size not known: $(_str(e))")
     prod(opDims) <= Passes.MAX_ELEMENT_TERMS || ns("an array argument of $(prod(opDims)) elements")
     local opElements::Vector{IR} = IR[]
@@ -1356,6 +1367,9 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     return Op(:arrayval, IR[Lit(Tuple(filledDims)); IR[value for _ in 1:prod(filledDims)]])
   end
   e isa SC.ARRAY_EXP || return toIR(g, e, ctx)
+  #= of arrays that are no literals (`{-i[2, :], i[1, :]}`, PowerSystems' lines) =#
+  (!isempty(e.elements) && any((x::SC.Exp) -> !(x isa SC.ARRAY_EXP) && (_expType(x) isa SC.TYPE_ARRAY || _isSlice(x)), e.elements)) &&
+    return _stackedIRx(g, e, ctx)
   local dims::Vector{Int} = _knownDims(e.ty, "an array argument of a size not known: $(_str(e))")
   prod(dims) <= Passes.MAX_ELEMENT_TERMS || ns("an array argument of $(prod(dims)) elements")
   local rowMajor::Vector{SC.Exp} = _rowMajorElements(e)
@@ -1369,6 +1383,47 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     return Lit(length(dims) == 1 ? constant : reshape(constant, dims...))
   end
   return Op(:arrayval, IR[Lit(Tuple(dims)); elements])
+end
+
+"`cat(1, A1, A2, ...)` of matrices of one number of columns (`Op(:arrayval)`): their rows below each other."
+function _rowsConcatenated(g::Gen, e::SC.CALL, ctx::Ctx)::IR
+  local blocks::Vector{IR} = IR[_valueIRx(g, a, ctx) for a in @view e.args[2:end]]
+  all((b::IR) -> b isa Op && b.op === :arrayval && length((b.args[1]::Lit).v) == 2, blocks) || ns("cat of matrices: $(_str(e))")
+  local dims::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[(b.args[1]::Lit).v for b in blocks]
+  #= one without rows has any number of columns =#
+  local columns::Int = maximum(last, dims)
+  all(d -> d[1] == 0 || d[2] == columns, dims) || ns("cat of matrices of different numbers of columns: $(_str(e))")
+  local elements::Vector{IR} = IR[b.args[1 + (j - 1) * d[1] + i] for j in 1:columns for (b, d) in zip(blocks, dims) for i in 1:d[1]]
+  return Op(:arrayval, IR[Lit((sum(first, dims), columns)); elements])
+end
+
+"Whether `e` is a slice by several subscripts (`i[2, :]`), or its negation."
+_isSlice(e::SC.Exp)::Bool = e isa SC.UNARY ? e.op == SC.OP_UMINUS && _isSlice(e.exp) :
+  e isa SC.ASUB && length(e.subs) > 1 && any((x::SC.Exp) -> x isa Union{SC.WHOLE_DIMENSION, SC.RANGE}, e.subs)
+
+"The array `e`, a slice of a variable by several subscripts, as its elements (column-major, `Op(:arrayval)`)."
+function _sliceIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
+  local variable::Union{Nothing, VarInfo} = e.exp isa SC.EXP_CREF ? get(g.vars, String(e.exp.cref.sym), nothing) : nothing
+  local dims::Vector{Int} = variable !== nothing ? variable.dims : _knownDims(_expType(e.exp), "a slice of an array of a size not known: $(_str(e))")
+  length(dims) == length(e.subs) || ns("a slice by leading subscripts: $(_str(e))")
+  local picks::Vector{Vector{SC.Exp}} = map(e.subs, dims) do s::SC.Exp, n::Int
+    s isa SC.WHOLE_DIMENSION && return SC.Exp[SC.ICONST(k) for k in 1:n]
+    s isa SC.RANGE || return SC.Exp[s]
+    local step::Int = s.step === nothing ? 1 : _structuralInt(g, s.step, ctx)
+    step == 0 && ns("a slice of step 0: $(_str(e))")
+    return SC.Exp[SC.ICONST(k) for k in _structuralInt(g, s.start, ctx):step:_structuralInt(g, s.stop, ctx)]
+  end
+  local kept::Vector{Int} = Int[length(p) for (p, s) in zip(picks, e.subs) if s isa Union{SC.WHOLE_DIMENSION, SC.RANGE}]
+  local elements::Vector{IR} = IR[_subscriptedIRx(g, SC.ASUB(e.exp, SC.Exp[x for x in at]), ctx) for at in vec(collect(Iterators.product(picks...)))]
+  return Op(:arrayval, IR[Lit(Tuple(kept)); elements])
+end
+
+"The array `e` of arrays of one size as its elements (column-major, `Op(:arrayval)`)."
+function _stackedIRx(g::Gen, e::SC.ARRAY_EXP, ctx::Ctx)::IR
+  local rows::Vector{IR} = IR[_valueIRx(g, x, ctx) for x in e.elements]
+  all((x::IR) -> x isa Op && x.op === :arrayval && x.args[1] == rows[1].args[1], rows) || ns("an array of $(_str(e.elements[1]))")
+  local dims::Tuple = (rows[1].args[1]::Lit).v
+  return Op(:arrayval, IR[Lit((length(rows), dims...)); IR[row.args[k] for k in 2:length(rows[1].args) for row in rows]])
 end
 
 "The operators of arrays taken element by element (`_elementIRx`): of two arrays."
@@ -1917,8 +1972,43 @@ function _binaryIR(g::Gen, e::SC.BINARY, ctx::Ctx, types::Vector{SC.SType}, pos:
   if types[pos[] += 1] isa SC.TYPE_STRING
     return Op(:string, IR[_operandIR(g, e.exp1, ctx, types, pos), _operandIR(g, e.exp2, ctx, types, pos)])
   end
-  e.op == SC.OP_SCALAR_PRODUCT && ns("a scalar product of $(_str(e))")
+  if e.op == SC.OP_SCALAR_PRODUCT
+    #= past the types of the operations in its operands =#
+    for x::SC.Exp in (e.exp1, e.exp2)
+      x isa SC.BINARY && (pos[] += _binaryCount(x))
+    end
+    return _scalarProductIR(g, e, ctx)
+  end
   return Op(_binaryOp(e.op), IR[_operandIR(g, e.exp1, ctx, types, pos), _operandIR(g, e.exp2, ctx, types, pos)])
+end
+
+"The binary operations `_binaryTypes!` counts in `e`: itself and those nested through binary operations."
+_binaryCount(e::SC.BINARY)::Int =
+  1 + (e.exp1 isa SC.BINARY ? _binaryCount(e.exp1) : 0) + (e.exp2 isa SC.BINARY ? _binaryCount(e.exp2) : 0)
+
+"""
+The scalar product `v * w` of two vectors as the sum of their elements' products, from the left (PowerSystems' sensors:
+`cat(1, {-v[2], v[1]}, fill(0.0, 0)) * i[1:2]`).
+"""
+function _scalarProductIR(g::Gen, e::SC.BINARY, ctx::Ctx)::IR
+  local v::Vector{IR} = _vectorElements(g, e.exp1, ctx)
+  local w::Vector{IR} = _vectorElements(g, e.exp2, ctx)
+  length(v) == length(w) || ns("a scalar product of $(length(v)) and $(length(w)) elements: $(_str(e))")
+  isempty(v) && return Lit(0.0)
+  return foldl((a::IR, b::IR) -> Op(:+, IR[a, b]), IR[Op(:*, IR[a, b]) for (a, b) in zip(v, w)])
+end
+
+"The elements of the vector `e` (`_valueIRx`)."
+function _vectorElements(g::Gen, e::SC.Exp, ctx::Ctx)::Vector{IR}
+  local value::IR = _valueIRx(g, e, ctx)
+  (value isa Op && value.op === :arrayval && length((value.args[1]::Lit).v) == 1) && return value.args[2:end]
+  (value isa Lit && value.v isa AbstractVector) && return IR[Lit(x) for x in value.v]
+  #= a parameter vector as a whole =#
+  if value isa Ref && isempty(value.subs)
+    local info::VarInfo = g.vars[value.name]
+    length(info.dims) == 1 && return IR[Ref(value.name, IR[Lit(k)], false) for k in 1:info.dims[1]]
+  end
+  ns("the elements of the vector $(_str(e))")
 end
 
 "An operand's IR: a binary operation's by `_binaryIR` (its type the next of `types`), another's by `toIR`."

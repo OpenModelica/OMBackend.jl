@@ -137,6 +137,36 @@ const _NETWORK_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       p := a * b;
     end sumAndProduct;
 
+    function turned "a quarter turn of the first two rows, the others 0"
+      input Real u[:, :];
+      output Real y[size(u, 1), size(u, 2)];
+    algorithm
+      y := cat(1, {-u[2, :], u[1, :]}, fill(0.0, size(u, 1) - 2, size(u, 2)));
+      annotation(Inline = true);
+    end turned;
+
+    function power
+      input Real v[:];
+      input Real i[:];
+      output Real p[2];
+    algorithm
+      p := {v * i, cat(1, {-v[2], v[1]}, fill(0.0, size(v, 1) - 2)) * i};
+      annotation(Inline = true);
+    end power;
+
+    model Turning "dq rows of three elements, and the power of the first"
+      Real i[3, 3](start = {{1, 2, 3}, {0, 0, 0}, {5, 6, 7}}, each fixed = true);
+      Real w[3, 3];
+      Real v[3] = {2, 1, 0.5};
+      Real q[3];
+      Real p[2];
+    equation
+      w = turned(i);
+      der(i) = 3 * w;
+      q = {i[1, 1], i[2, 1], i[3, 1]};
+      p = power(v, q);
+    end Turning;
+
     model InitialAlgorithms "parameters from a variable and from each other: x starts at 2, z at 8"
       parameter Real p0(fixed = false);
       parameter Real a0(fixed = false);
@@ -201,6 +231,13 @@ end
 @testset "A loop's array elements take the starts of their aliases" begin
   local sol = _networkRun("AliasStarts", 1.0)
   @test _values(sol, ["l[1].v", "l[2].v"]) ≈ [2.0, 2.0] rtol = 1e-9
+end
+
+@testset "Rows of matrices, concatenated; scalar products of written-out vectors" begin
+  local sol = _networkRun("Turning", 1.0)
+  local (c, d) = (cos(3.0), sin(3.0))
+  @test _values(sol, ["i[1,1]", "i[1,3]", "i[2,1]", "i[2,3]", "i[3,2]"]) ≈ [c, 3c, d, 3d, 6.0] rtol = 1e-6
+  @test _values(sol, ["p[1]", "p[2]"]) ≈ [2c + d + 2.5, -c + 2d] rtol = 1e-6
 end
 
 @testset "Initial algorithms the initial system reads" begin
