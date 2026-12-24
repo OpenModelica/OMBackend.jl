@@ -3768,18 +3768,26 @@ function _aliasStarts!(a0::Vector{Float64}, g::Gen, placeholders::Set{String})::
       end
     end
   end
-  #= a chain passes a start on, the pairs forwards, then backwards, until none takes one =#
-  local forwards::Bool = true
-  while true
-    local before::Int = length(started)
-    for (l::Int, r::Int) in (forwards ? pairs : Iterators.reverse(pairs)), (from::Int, to::Int) in ((l, r), (r, l))
-      (from in started && !(to in started) && !(to in closed)) || continue
+  isempty(started) && return nothing
+  #= each element's aliases, in the equations' order; a start goes on from one to the next =#
+  local aliases::Dict{Int, Vector{Int}} = Dict{Int, Vector{Int}}()
+  local queue::Vector{Int} = Int[]
+  for (l::Int, r::Int) in pairs, (from::Int, to::Int) in ((l, r), (r, l))
+    haskey(aliases, from) || (from in started && push!(queue, from))
+    push!(get!(() -> Int[], aliases, from), to)
+  end
+  local next::Int = 1
+  while next <= length(queue)
+    local from::Int = queue[next]
+    next += 1
+    for to::Int in aliases[from]
+      (to in started || to in closed) && continue
       a0[to + 1] = a0[from + 1]
       push!(started, to)
+      push!(queue, to)
     end
-    length(started) == before && return nothing
-    forwards = !forwards
   end
+  return nothing
 end
 
 "Whether `x` refers to a scalar algebraic variable or to one element of an array of them, not to a derivative."

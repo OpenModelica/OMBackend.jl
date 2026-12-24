@@ -129,7 +129,7 @@ The when body `body` as the assignment of the variables it assigns from a call o
 function bodyAsCall(body::Vector{IR.Statement}, model::IR.Model, source::IR.Source)::Vector{IR.Statement}
   local none::Vector{IR.Statement} = IR.Statement[]
   local iterators::Set{Symbol} = Set{Symbol}()
-  all(s::IR.Statement -> isFunctionStatement!(iterators, s), body) || return none
+  all(isFunctionStatement, body) || return none
   local assigned::Vector{IR.ComponentRef} = IR.ComponentRef[]
   foreach(s::IR.Statement -> foreachTarget((c::IR.ComponentRef) -> push!(assigned, c), s), body)
   local targets::Vector{IR.Variable} = IR.Variable[]
@@ -148,7 +148,7 @@ function bodyAsCall(body::Vector{IR.Statement}, model::IR.Model, source::IR.Sour
     push!(statements, IR.ASSIGNMENT(IR.CREF(IR.ComponentRef(at.names[v.name], v.ty), v.ty),
                                     bodyInput!(at, IR.CREF(v.cref, v.ty)), source))
   end
-  append!(statements, mapRoots(e::IR.Expression -> inFunction(e, at), body))
+  append!(statements, mapRoots(e::IR.Expression -> inFunction(e, at), withOwnIterators(body, iterators)))
   at.known || return none
   local variable(name::Symbol, ty::IR.ModelicaType) = IR.FunctionVariable(name, ty, nothing, Pair{Symbol, IR.Expression}[])
   local name::Symbol =
@@ -165,18 +165,60 @@ function bodyAsCall(body::Vector{IR.Statement}, model::IR.Model, source::IR.Sour
   return IR.Statement[IR.ASSIGNMENT(IR.TUPLE(results, ty), IR.CALL(name, arguments, ty, IR.FUNCTION_CALL), source)]
 end
 
-"Whether a function's body can have the statement `s`; the iterators of its loops into `iterators`."
-function isFunctionStatement!(iterators::Set{Symbol}, s::IR.Statement)::Bool
-  if s isa IR.FOR_STATEMENT
-    push!(iterators, s.iterator.name)
-    return all(x::IR.Statement -> isFunctionStatement!(iterators, x), s.body)
-  elseif s isa IR.WHILE_STATEMENT
-    return all(x::IR.Statement -> isFunctionStatement!(iterators, x), s.body)
-  elseif s isa IR.IF_STATEMENT
-    return all(b -> all(x::IR.Statement -> isFunctionStatement!(iterators, x), b.body), s.branches) &&
-           all(x::IR.Statement -> isFunctionStatement!(iterators, x), s.elseBody)
+"Whether a function's body can have the statement `s`."
+isFunctionStatement(s::IR.Statement)::Bool = s isa Union{IR.ASSIGNMENT, IR.ASSERT, IR.BREAK}
+isFunctionStatement(s::Union{IR.FOR_STATEMENT, IR.WHILE_STATEMENT})::Bool = all(isFunctionStatement, s.body)
+isFunctionStatement(s::IR.IF_STATEMENT)::Bool =
+  all(b -> all(isFunctionStatement, b.body), s.branches) && all(isFunctionStatement, s.elseBody)
+
+"""
+    withOwnIterators(stmts, names) -> Vector{Statement}
+
+The statements with each loop's, reduction's and array constructor's iterator under a name of its own, `\$iterator_k`, into
+`names`: an iterator can have the name of a variable the body reads elsewhere (`y := i; for i in 1:n loop ...`).
+"""
+withOwnIterators(stmts::Vector{IR.Statement}, names::Set{Symbol})::Vector{IR.Statement} =
+  IR.Statement[withOwnIterators(s, names) for s in stmts]
+
+withOwnIterators(s::IR.Statement, names::Set{Symbol})::IR.Statement = mapRoots(e::IR.Expression -> withOwnIterators(e, names), s)
+
+withOwnIterators(s::IR.IF_STATEMENT, names::Set{Symbol})::IR.Statement =
+  IR.IF_STATEMENT(IR.StatementBranch[IR.StatementBranch(withOwnIterators(b.condition, names), withOwnIterators(b.body, names)) for b in s.branches],
+                  withOwnIterators(s.elseBody, names), s.source)
+
+withOwnIterators(s::IR.WHILE_STATEMENT, names::Set{Symbol})::IR.Statement =
+  IR.WHILE_STATEMENT(withOwnIterators(s.condition, names), withOwnIterators(s.body, names), s.source)
+
+function withOwnIterators(s::IR.FOR_STATEMENT, names::Set{Symbol})::IR.Statement
+  #= the inner ones first: what is left of the name in the body is this loop's =#
+  local body::Vector{IR.Statement} = withOwnIterators(s.body, names)
+  local own::Symbol = ownIterator!(names)
+  return IR.FOR_STATEMENT(IR.Iterator(own, withOwnIterators(s.iterator.range, names)),
+                          mapRoots(e::IR.Expression -> renamedIterator(e, s.iterator.name, own), body), s.source)
+end
+
+withOwnIterators(e::IR.Expression, names::Set{Symbol})::IR.Expression = IR.mapExp(e) do x::IR.Expression
+  x isa Union{IR.REDUCTION, IR.ARRAY_CONSTRUCTOR} || return x
+  local body::IR.Expression = x.body
+  local iterators::Vector{IR.Iterator} = map(x.iterators) do i::IR.Iterator
+    local own::Symbol = ownIterator!(names)
+    body = renamedIterator(body, i.name, own)
+    return IR.Iterator(own, i.range)
   end
-  return s isa Union{IR.ASSIGNMENT, IR.ASSERT, IR.BREAK}
+  return x isa IR.REDUCTION ? IR.REDUCTION(x.reducer, body, iterators, x.ty) : IR.ARRAY_CONSTRUCTOR(body, iterators, x.ty)
+end
+
+"A new name for an iterator, into `names`."
+function ownIterator!(names::Set{Symbol})::Symbol
+  local own::Symbol = Symbol("\$iterator_", length(names) + 1)
+  push!(names, own)
+  return own
+end
+
+"`e` with the iterator `name` as `own`."
+renamedIterator(e::IR.Expression, name::Symbol, own::Symbol)::IR.Expression = IR.mapExp(e) do x::IR.Expression
+  (x isa IR.CREF && length(x.cref.parts) == 1 && x.cref.name === name) || return x
+  return IR.CREF(IR.ComponentRef(own, x.ty), x.ty)
 end
 
 "The function's input for the value `argument`, made at its first read."
@@ -200,8 +242,9 @@ function inFunction(e::IR.Expression, at::BodyVariables)::IR.Expression
         held isa IR.CREF || (at.known = false; return (x, false))
         return (bodyReference(held, at, true), false)
       end
-    elseif x isa IR.ARRAY_CONSTRUCTOR
-      foreach(i::IR.Iterator -> push!(at.iterators, i.name), x.iterators)
+    elseif x isa IR.CALL && x.attributes.impure
+      #= it runs in each pass of an event: a new value every time =#
+      at.known = false
     elseif x isa IR.CREF
       return (bodyReference(x, at, false), false)
     end
@@ -238,8 +281,8 @@ e; end when; w := v`, as equations and when-statements of their own. The section
 iteration (MLS 11.1.2), so `v` has the when's value in the pass in which `c` rises, and the other one in the next:
 `when c then \$ALG_PULSE_1 := e; end when`, `v = if edge(c) then \$ALG_PULSE_1 else false`, `w = v`'s value. Lifted apart, the
 statement outside ran when an input of its own changed only, and `v` stayed (PNlib's enabled transitions, whose places then
-counted one token and no more). A section the run does not take (a when with `initial()`, an assert, a trigger that reads
-what the section assigns) is left as it is.
+counted one token and no more). A trigger that reads what the section assigns has its value where the when stands. A
+section the run does not take is left as it is, reported (`_fallback`: its `v` keeps the when's value).
 """
 function whenPulsesAsEquations!(model::IR.Model)::IR.Model
   for p in model.continuous
@@ -269,13 +312,14 @@ function pulsesAsEquations(alg::IR.ALGORITHM, variables::IR.VariableSet)::Vector
   local outside::Set{Symbol} = assignedBases(others)
   local pulses::Set{Symbol} = intersect(assignedBases(whens), outside)
   isempty(pulses) && return unchanged
-  all(n::Symbol -> haskey(variables, n) && isDiscreteType(variables[n].ty), pulses) || return unchanged
-  all(s::IR.Statement -> s isa Union{IR.ASSIGNMENT, IR.IF_STATEMENT, IR.FOR_STATEMENT}, others) || return unchanged
-  #= a trigger that reads what the section assigns: its value where the when stands =#
-  local readsSection::Function = (t::IR.Expression) -> any(c::IR.ComponentRef -> elementBase(c) in outside, IR.crefsOf(t))
-  any(w -> any(b -> b.atInitial || b.atTerminal || any(readsSection, b.triggers), w.branches), whens) && return unchanged
   local before::Int = length(variables)
   try
+    for n in pulses
+      (haskey(variables, n) && isDiscreteType(variables[n].ty)) ||
+        unsupported("a variable that is not discrete assigned in a when-statement and outside it", n)
+    end
+    any(w -> any(b -> b.atTerminal, w.branches), whens) &&
+      unsupported("a when-statement with terminal() in a section that assigns its variables outside it too", IR.toString(alg))
     return pulseEquations(alg, variables, pulses, outside)
   catch err
     _fallback(err, :algorithmPulses; only = UnsupportedLowering, impact = :result)
@@ -288,17 +332,23 @@ end
 
 function pulseEquations(alg::IR.ALGORITHM, variables::IR.VariableSet, pulses::Set{Symbol}, outside::Set{Symbol})::Vector{IR.Equation}
   local out::Vector{IR.Equation} = IR.Equation[]
-  local held::Dict{Symbol, IR.Variable} =
-    Dict{Symbol, IR.Variable}(n => sectionVariable!(variables, "\$ALG_PULSE_", variables[n].ty, variables[n].attributes)
-                              for n in sort!(collect(pulses)))
+  #= per when-statement, the variables its pulses are held in: the next when's start from what this one gave =#
+  local held::Dict{Int, Dict{Symbol, IR.Variable}} = Dict{Int, Dict{Symbol, IR.Variable}}()
+  #= the variables of the triggers that are expressions, and per when-statement theirs in its branches =#
+  local triggers::Dict{Int, Vector{Vector{IR.Expression}}} = Dict{Int, Vector{Vector{IR.Expression}}}()
   #= the section without its when-statements: after each, the pulses it gave =#
-  local plain::Vector{IR.Statement} = map(alg.statements) do s::IR.Statement
+  local plain::Vector{IR.Statement} = map(enumerate(alg.statements)) do (k, s)
     s isa IR.WHEN_STATEMENT || return s
-    local branches::Vector{IR.StatementBranch} = map(s.branches) do b::IR.WhenBranch
-      local rises::IR.Expression = foldl(orCondition, IR.Expression[edgeCall(triggerVariable!(out, t, variables, s.source)) for t in b.triggers])
-      local given::Vector{Symbol} = sort!(collect(intersect(assignedBases(b.body), pulses)))
-      return IR.StatementBranch(rises, IR.Statement[IR.ASSIGNMENT(IR.CREF(variables[n].cref, variables[n].ty),
-                                                                  IR.CREF(held[n].cref, held[n].ty), s.source) for n in given])
+    local given::Vector{Symbol} = sort!(collect(intersect(assignedBases(IR.Statement[s]), pulses)))
+    held[k] = Dict{Symbol, IR.Variable}(n => sectionVariable!(variables, "\$ALG_PULSE_", variables[n].ty, variables[n].attributes) for n in given)
+    triggers[k] = Vector{IR.Expression}[IR.Expression[triggerVariable!(t, outside, variables) for t in b.triggers] for b in s.branches]
+    local branches::Vector{IR.StatementBranch} = map(enumerate(s.branches)) do (j, b)
+      local rises::Vector{IR.Expression} = IR.Expression[edgeCall(t) for t in triggers[k][j]]
+      b.atInitial && push!(rises, initialCall())
+      local here::Set{Symbol} = assignedBases(b.body)
+      return IR.StatementBranch(foldl(orCondition, rises),
+                                IR.Statement[IR.ASSIGNMENT(IR.CREF(variables[n].cref, variables[n].ty),
+                                                           IR.CREF(held[k][n].cref, held[k][n].ty), s.source) for n in given if n in here])
     end
     return IR.IF_STATEMENT(branches, IR.Statement[], s.source)
   end
@@ -310,9 +360,18 @@ function pulseEquations(alg::IR.ALGORITHM, variables::IR.VariableSet, pulses::Se
   local done::Int = 0
   for (k::Int, s::IR.Statement) in enumerate(alg.statements)
     #= a when's body reads the section's variables where it stands; its own, the pulses, start from their values there =#
-    s isa IR.WHEN_STATEMENT && push!(out, IR.ALGORITHM(IR.Statement[whenOfPulses(s, held, outside, variables, run)],
-                                                       IR.ComponentRef[], alg.source, alg.attributes))
+    if s isa IR.WHEN_STATEMENT
+      for (b, own) in zip(s.branches, triggers[k]), (t, c) in zip(b.triggers, own)
+        t === c || push!(out, IR.SCALAR_EQUATION(c, algorithmValue(t, run), IR.T_BOOLEAN(), s.source, IR.DEFAULT_ATTRIBUTES))
+      end
+      push!(out, IR.ALGORITHM(IR.Statement[whenOfPulses(s, triggers[k], held[k], outside, variables, run)], IR.ComponentRef[],
+                              alg.source, alg.attributes))
+    end
     for op::IR.Statement in @view ops[(done + 1):ends[k]]
+      if op isa IR.ASSERT
+        push!(out, IR.ASSERT_EQUATION(algorithmValue(op.condition, run), algorithmValue(op.message, run), op.level, op.source))
+        continue
+      end
       op isa IR.ASSIGNMENT || unsupported("this statement in an algorithm section with when-statements", op)
       runAssignment!(run, op) === nothing && oversized(op.lhs)
       any(t::IR.CREF -> t.cref.name === op.lhs.cref.name, targets) || push!(targets, op.lhs)
@@ -339,17 +398,18 @@ function sectionVariable!(variables::IR.VariableSet, stem::String, ty::IR.Modeli
   return v
 end
 
-"The Boolean variable whose rise is the trigger `t`'s: `t` itself, or a new one with the equation `\$ALG_WHEN_k = t` into `out`."
-function triggerVariable!(out::Vector{IR.Equation}, t::IR.Expression, variables::IR.VariableSet, source::IR.Source)::IR.CREF
-  (t isa IR.CREF && t.ty isa IR.T_BOOLEAN) && return t
+"The Boolean whose rise is the trigger `t`'s: `t` itself, a variable the section does not assign, or a new one for its value."
+function triggerVariable!(t::IR.Expression, outside::Set{Symbol}, variables::IR.VariableSet)::IR.Expression
+  (t isa IR.CREF && t.ty isa IR.T_BOOLEAN && !(elementBase(t.cref) in outside)) && return t
   local v::IR.Variable = sectionVariable!(variables, "\$ALG_WHEN_", IR.T_BOOLEAN(), IR.NO_ATTRIBUTES)
-  local c::IR.CREF = IR.CREF(v.cref, v.ty)
-  push!(out, IR.SCALAR_EQUATION(c, t, v.ty, source, IR.DEFAULT_ATTRIBUTES))
-  return c
+  return IR.CREF(v.cref, v.ty)
 end
 
-"The when-statement `s` with its pulses under their `held` names, the section's other variables read as their values so far (`run`)."
-function whenOfPulses(s::IR.WHEN_STATEMENT, held::Dict{Symbol, IR.Variable}, outside::Set{Symbol}, variables::IR.VariableSet,
+"""
+The when-statement `s` on its `triggers`' variables, with its pulses under their `held` names, the section's other variables
+read as their values so far (`run`).
+"""
+function whenOfPulses(s::IR.WHEN_STATEMENT, triggers::Vector{Vector{IR.Expression}}, held::Dict{Symbol, IR.Variable}, outside::Set{Symbol}, variables::IR.VariableSet,
                       run::AlgorithmRun)::IR.WHEN_STATEMENT
   local renamed::Function = (c::IR.ComponentRef) -> IR.withLastSubscripts(held[elementBase(c)].cref, IR.subscripts(c))
   local read::Function = (e::IR.Expression) -> IR.mapExpTopDown(e) do x::IR.Expression
@@ -360,12 +420,12 @@ function whenOfPulses(s::IR.WHEN_STATEMENT, held::Dict{Symbol, IR.Variable}, out
     haskey(held, base) && return (IR.CREF(renamed(x.cref), x.ty), true)
     return base in outside ? (algorithmValue(x, run), false) : (x, true)
   end
-  local branches::Vector{IR.WhenBranch} = map(s.branches) do b::IR.WhenBranch
+  local branches::Vector{IR.WhenBranch} = map(zip(s.branches, triggers)) do (b, own)
     local seeds::Vector{IR.Statement} = IR.Statement[]
     for n in sort!(collect(intersect(assignedBases(b.body), keys(held)))), (t, _, _) in scalarTargets(IR.CREF(variables[n].cref, variables[n].ty))
       push!(seeds, IR.ASSIGNMENT(IR.CREF(renamed(t.cref), t.ty), algorithmValue(t, run), s.source))
     end
-    return IR.WhenBranch(b.triggers, false, false, IR.Statement[seeds; mapRoots(read, b.body)])
+    return IR.WhenBranch(own, b.atInitial, false, IR.Statement[seeds; mapRoots(read, b.body)])
   end
   return IR.WHEN_STATEMENT(branches, s.source)
 end
