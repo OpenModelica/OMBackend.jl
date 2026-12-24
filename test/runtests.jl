@@ -418,8 +418,9 @@ import .ExampleModels
   end
 
   #= ── 19. Array-preserving code generation (no-scalarize models) ─ =#
+  #= in every group: networkModelTests.jl (PLATFORM_SECOND) uses the helpers too =#
+  include("arrayPathHelpers.jl")
   if ARRAY_MODELS
-    include("arrayPathHelpers.jl")
     TEST_GROUP in ("all", "kept") && include("arrayPathTests.jl")
     include("arrayPathRoutesTests.jl")
     #= a function's part that reads its calls' constant arguments only, computed once =#
