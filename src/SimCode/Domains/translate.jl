@@ -2082,6 +2082,72 @@ function _initAssigned(g::Gen, assigned::Dict{String, Union{Nothing, Set{Vector{
 end
 
 """
+    _solvedInitialAlgorithms!(g) -> Nothing
+
+The initial algorithms that run after the initial system (not among `_parameterAlgorithms`) and assign parameters with
+fixed = false its equations read, as initial equations, `target = value`, where their statements are assignments in an
+order that equations say as well (`_assignmentEquations`): OpenIPSL's `vf00 := vf0` (an initial algorithm, `vf0` an
+input) with the start `y_start = vf00`, and `(VRMAX0, VRMIN0, KE0) = f(..., Efd0, SE_Efd0)` with `VR0 = Efd0 * (KE0 +
+SE_Efd0)`. One whose results no initial equation reads runs after the system, as before.
+"""
+function _solvedInitialAlgorithms!(g::Gen)::Nothing
+  while !isempty(g.initAlgs) && !isempty(g.initClasses)
+    local early::BitVector = _parameterAlgorithms(g)
+    local read::Set{String} = Set{String}(r.name for c in g.initClasses for r in accesses!(accesses!(Ref[], c.lhs), c.rhs))
+    local changed::Bool = false
+    for k in eachindex(g.initAlgs)
+      early[k] && continue
+      any(t::Ref -> t.name in read, _assignedTargets!(Ref[], g.initAlgs[k].body)) || continue
+      local equations::Vector{EqClass} = _assignmentEquations(g, g.initAlgs[k])
+      isempty(equations) && continue
+      append!(g.initClasses, equations)
+      deleteat!(g.initAlgs, k)
+      changed = true
+      break
+    end
+    changed || return nothing
+  end
+  return nothing
+end
+
+"""
+    _assignmentEquations(g, a) -> Vector{EqClass}
+
+The statements of the initial algorithm `a` as equations: assignments to parameters with fixed = false, each variable's
+elements once, none read before its assignment, or a tuple call's local and its outputs. Empty for another algorithm.
+"""
+function _assignmentEquations(g::Gen, a::AlgClass)::Vector{EqClass}
+  local out::Vector{EqClass} = EqClass[]
+  local targets::Vector{Ref} = Ref[st.target for st in a.body if st isa SAssign]
+  #= a tuple call's local and its value: `Lit(0)` before there is one =#
+  local result::IR = Lit(0)
+  local value::IR = Lit(0)
+  for st::Stmt in a.body
+    if st isa SCall && st.call isa Op && st.call.op === :setlocal
+      (result, value) = (st.call.args[1], st.call.args[2])
+    elseif st isa SAssign && st.target.name in g.freeParams
+      local later::SubArray{Ref} = @view targets[(length(out) + 1):end]
+      local rhs::IR = result isa Lit ? st.value : _withLocal(st.value, result, value)
+      any(r::Ref -> any(t::Ref -> t.name == r.name, later), accesses!(Ref[], rhs)) && return EqClass[]
+      any(c::EqClass -> (c.lhs::Ref).name == st.target.name && _str(c.lhs) == _str(st.target), out) && return EqClass[]
+      push!(out, EqClass(st.target, rhs, a.nslots, a.domain, 0, a.text))
+    else
+      return EqClass[]
+    end
+  end
+  return out
+end
+
+"The expression `x` with the local `name` (`Op(:setlocal, [name, value])`) replaced by `value`."
+function _withLocal(x::IR, name::IR, value::IR)::IR
+  x === name && return value
+  x isa Op && return Op(x.op, IR[_withLocal(y, name, value) for y in x.args])
+  x isa Rel && return Rel(x.op, _withLocal(x.lhs, name, value), _withLocal(x.rhs, name, value), x.id)
+  x isa EvFn && return EvFn(x.kind, _withLocal(x.arg, name, value), x.id)
+  return x
+end
+
+"""
 The scalar parameters with fixed = false that an initial assignment (`_initialAssignment`) gives from the start time,
 from parameters and from others of them (CDL TimeTable's `t0 = integer(time / period) * period`, a table's
 `startTime = t0`): computed at each start from it, before the initialization (`Gen.startComputed`,
@@ -3667,41 +3733,53 @@ _elementSubscripts(dims::Vector{Int})::Vector{Tuple{Vararg{Int}}} = isempty(dims
 """
     _aliasStarts!(a0, g, placeholders) -> Nothing
 
-The start of a scalar algebraic variable without a start attribute: that of a variable it equals (`x = y`, both
-scalar and algebraic; through a chain of them), as omc gives an alias set the start of a member that has one. The
-loops' and blocks' first guesses come from these starts: Buildings DXSystems WetCoil's `coiCap.TEvaIn` (an input,
-no start) = `wetBul.TWetBul` (start 293), the unknown of the wet bulb's nonlinear equation, took 0 and the solve
-found its other root, 919 K. A start computed at the start (`placeholders`) is not taken.
+The start of an algebraic variable without a start attribute, or of an element of one: that of a variable or element it
+equals (`x = y`, both algebraic; through a chain of them), as omc gives an alias set the start of a member that has
+one. The loops' and blocks' first guesses come from these starts: Buildings DXSystems WetCoil's `coiCap.TEvaIn` (an
+input, no start) = `wetBul.TWetBul` (start 293), the unknown of the wet bulb's nonlinear equation, took 0 and the solve
+found its other root, 919 K; the voltages of OpenIPSL's lines (a component array's) = their buses' (start near 1) took
+0, and a load of constant power has a root there. A start computed at the start (`placeholders`) is not taken.
 """
 function _aliasStarts!(a0::Vector{Float64}, g::Gen, placeholders::Set{String})::Nothing
-  local scalarAlg = (x::IR) -> begin
-    (x isa Ref && !x.der && isempty(x.subs)) || return nothing
-    local info::Union{Nothing, VarInfo} = get(g.vars, x.name, nothing)
-    (info === nothing || info.kind !== :alg || !isempty(info.dims)) && return nothing
-    return info
-  end
-  local hasStart = (info::VarInfo) -> info.var.simVar.attributes.start !== nothing && !(info.var.simVar.name in placeholders)
-  local pairs::Vector{Tuple{VarInfo, VarInfo}} = Tuple{VarInfo, VarInfo}[]
+  local pairs::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[]
+  #= the elements that have a start, own or taken, and those that take none =#
+  local started::Set{Int} = Set{Int}()
+  local closed::Set{Int} = Set{Int}()
   for c in g.classes
-    local l = scalarAlg(c.lhs)
-    local r = scalarAlg(c.rhs)
-    (l === nothing || r === nothing || l === r) && continue
-    push!(pairs, (l, r))
-  end
-  isempty(pairs) && return nothing
-  #= the variables that have a start, own or taken: a chain passes it on, one pass per link =#
-  local started::Set{Int} = Set{Int}(i.offset for (l, r) in pairs for i in (l, r) if hasStart(i))
-  local changed::Bool = true
-  while changed
-    changed = false
-    for (l, r) in pairs, (from, to) in ((l, r), (r, l))
-      (from.offset in started && !(to.offset in started) && !(to.var.simVar.name in placeholders)) || continue
-      a0[to.offset + 1] = a0[from.offset + 1]
-      push!(started, to.offset)
-      changed = true
+    (_isAlgebraicRef(g, c.lhs) && _isAlgebraicRef(g, c.rhs)) || continue
+    local sides::NTuple{2, Ref} = (c.lhs, c.rhs)
+    local infos::NTuple{2, VarInfo} = (g.vars[sides[1].name], g.vars[sides[2].name])
+    for col::Int in axes(c.domain, 2)
+      local places::NTuple{2, Int} = map(sides, infos) do x::Ref, info::VarInfo
+        info.offset + _elementOffset(info, Int[_evalInt(g, s, c.domain, col) for s in x.subs], x.name)
+      end
+      places[1] == places[2] && continue
+      push!(pairs, places)
+      for (info::VarInfo, k::Int) in zip(infos, places)
+        info.var.simVar.name in placeholders ? push!(closed, k) :
+          info.var.simVar.attributes.start === nothing || push!(started, k)
+      end
     end
   end
-  return nothing
+  #= a chain passes a start on, the pairs forwards, then backwards, until none takes one =#
+  local forwards::Bool = true
+  while true
+    local before::Int = length(started)
+    for (l::Int, r::Int) in (forwards ? pairs : Iterators.reverse(pairs)), (from::Int, to::Int) in ((l, r), (r, l))
+      (from in started && !(to in started) && !(to in closed)) || continue
+      a0[to + 1] = a0[from + 1]
+      push!(started, to)
+    end
+    length(started) == before && return nothing
+    forwards = !forwards
+  end
+end
+
+"Whether `x` refers to a scalar algebraic variable or to one element of an array of them, not to a derivative."
+function _isAlgebraicRef(g::Gen, x::IR)::Bool
+  (x isa Ref && !x.der) || return false
+  local info::Union{Nothing, VarInfo} = get(g.vars, x.name, nothing)
+  return info !== nothing && info.kind === :alg && length(x.subs) == length(info.dims)
 end
 
 """
@@ -3906,6 +3984,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
   end
   _addInitialEquations!(g, sc.arrayInitialEquations)
   _startParameters!(g)
+  _solvedInitialAlgorithms!(g)
   _objectStructure!(g)
   #= arrays it keeps: of its own, or (rolled components too) of a model whose index was reduced in array form; the
      components of a model of index 1 are rolled for nothing it keeps (its loops the scalar path's) =#

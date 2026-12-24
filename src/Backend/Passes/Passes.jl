@@ -125,6 +125,9 @@ before `expandEquations`, which splits the others), its for-equations' if-equati
 the values taking each branch (`IndexReduction.splitStaticIfs!`): what the array form of index reduction takes.
 """
 function runPassesKeepingArrays!(model::IR.Model)::IR.Model
+  #= a Complex parameter's binding, an initial equation from omc: a binding again, before the next asks which are not =#
+  local main::IR.Partition = model.continuous[1]
+  main.initialEquations = bindRecordParameters!(model, main.initialEquations)
   #= a parameter bound to one with fixed = false: computed by the initialization too =#
   model = freeDependentParameters!(model)
   for (name, pass) in PIPELINE
