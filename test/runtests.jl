@@ -418,8 +418,9 @@ import .ExampleModels
   end
 
   #= ── 19. Array-preserving code generation (no-scalarize models) ─ =#
+  #= in every group: networkModelTests.jl (PLATFORM_SECOND) uses the helpers too =#
+  include("arrayPathHelpers.jl")
   if ARRAY_MODELS
-    include("arrayPathHelpers.jl")
     TEST_GROUP in ("all", "kept") && include("arrayPathTests.jl")
     include("arrayPathRoutesTests.jl")
     #= a function's part that reads its calls' constant arguments only, computed once =#
@@ -474,6 +475,7 @@ import .ExampleModels
     #= ── 20h2. The array code's calls of pure functions shared: one call per function and arguments ── =#
     include("sharedCallsTests.jl")
     include("aliasCopiesTests.jl")
+    include("familySlotsTests.jl")
     include("whenConditionRowsTests.jl")
     include("erasedResidualsTests.jl")
     include("shapePartialsTests.jl")
@@ -502,6 +504,18 @@ import .ExampleModels
 
     #= ── 20p. Clocked discretized continuous-time partitions (solver clocks) ── =#
     include("solverClockTests.jl")
+    #= ── 20p2. An override of a parameter a differentiated equation holds the value of ── =#
+    include("foldedParameterTests.jl")
+    #= ── 20p3. Constructs that fell back to the ModelingToolkit route ── =#
+    include("arrayRouteTests.jl")
+    #= ── 20p4. A loop with several solutions follows its branch ── =#
+    include("loopBranchTests.jl")
+    #= the cold functions by their tapes, against the compiled ones =#
+    include("coldTapeTests.jl")
+    #= the parts of a large loop's residuals that its unknowns do not change, once per solve =#
+    include("fixedPartsTests.jl")
+    #= power networks: Complex equations in branches, starts, a stiff row replaced at an event =#
+    include("networkModelTests.jl")
 
     #= ── 20q. sample() in a discrete cluster; an initial section after the initialization ── =#
     include("sampleClusterTests.jl")
@@ -579,6 +593,8 @@ import .ExampleModels
     include("wideReductionTests.jl")
     #= ── 20w10. The initial system's blocks of one level solved in lockstep ── =#
     include("initialLevelTests.jl")
+    #= ── 20w10b. An event that settles once pre() is updated; a state past a range by rounding ── =#
+    include("eventEdgeTests.jl")
     #= ── 20w11. A binding that reads a parameter with fixed = false: an initial equation ── =#
     include("freeBindingTests.jl")
     #= ── 20w12. A component array's field subscripted on its own dimensions ── =#
@@ -608,6 +624,9 @@ import .ExampleModels
 
     #= ── 20z3. If-equations of constant conditions resolved before index reduction ── =#
     include("constantConditionTests.jl")
+
+    #= ── 20z4. The forms of omc's flat model of an array of components ── =#
+    include("componentArrayTests.jl")
 
     #= ── 21. The backend reads the frontend's flat model only ──────── =#
     @testset "No DAE in the backend" begin

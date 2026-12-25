@@ -64,7 +64,11 @@ function _aliasTestCode()::Expr
       k == 1 && return BLOCK_1!(res, y, du, a, u, p, t, z, mode, fire)
       return nothing
     end
+    function BLOCK_1_fixed!(du, a, u, p, t)
+      _fixed[1] = sin(a[4])
+    end
     function BLOCK_1!(res, y, du, a, u, p, t, z, mode, fire)
+      BLOCK_1_fixed!(du, a, u, p, t)
       a[7] = a[1]
       res[1] = a[7] - y[1]
     end
@@ -94,6 +98,8 @@ end
   #= the block's copy writes a result of equations!, which has none of its own: it stays; its read is the source =#
   @test _copiesIn(out, :BLOCK_1!) == 1
   @test _literalReads(out, :BLOCK_1!) == Set([1])
+  #= its fixed parts read the source too =#
+  @test _literalReads(out, :BLOCK_1_fixed!) == Set([1])
   #= the loop family's residuals: a[4], a[5] of both members read as a[1] =#
   local residuals::String = string(out)
   @test !occursin("a[3 + s1]", residuals)

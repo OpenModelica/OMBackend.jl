@@ -530,8 +530,11 @@ function derivativeFunctionCall(call::IR.CALL, seeds::Seeds)::Union{Nothing, IR.
   (n === nothing || n >= length(call.arguments)) && return nothing
   local leading = call.arguments[1:n]
   any((@nospecialize(a::IR.Expression)) -> readsSeeded(a, seeds), leading) && return nothing
-  return IR.CALL(call.name, IR.Expression[leading..., (differentiate(a, seeds) for a in call.arguments[(n + 1):end])...],
-                 call.ty, call.attributes)
+  local arguments::Vector{IR.Expression} = copy(leading)
+  for a::IR.Expression in @view call.arguments[(n + 1):end]
+    push!(arguments, differentiate(a, seeds))
+  end
+  return IR.CALL(call.name, arguments, call.ty, call.attributes)
 end
 
 """

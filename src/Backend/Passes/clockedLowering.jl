@@ -45,7 +45,7 @@
    A solver clock's partition is discretized first (ExplicitEuler, ImplicitEuler: discretizedPartition).
    Not lowered (unsupported): other solver methods, Boolean when-clauses in a partition (MLS 16.8.1),
    interval() of a sub-clock of an event clock, equations that are not assignments of one of
-   the partition's variables (an algebraic loop at a tick). A periodic clock's first tick is at
+   the partition's variables (an algebraic loop at a tick; a solver clock's: solved first, clockedInverse.jl). A periodic clock's first tick is at
    time 0, and `sample(u)` reads u at the tick, not its left limit. =#
 
 "Whether `e` is a clock: a clock constructor, a clock-typed reference, a sub-clock operator of one."
@@ -240,7 +240,7 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
   local assigned = Set{Symbol}()
   #= equations of scalars or of arrays as a whole (`{1.0, 1.0, 1.0} = FIR1.a`, `sample(u, c) = y`) =#
   local pending = Union{IR.SCALAR_EQUATION, IR.ARRAY_EQUATION}[]
-  for eq in partition.equations
+  for eq in unrolledLoops(partition.equations)
     if eq isa IR.WHEN_EQUATION
       local b = eq.branches[1]
       if b.atInitial && isempty(b.triggers)
@@ -312,6 +312,26 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
 end
 
 """
+    unrolledLoops(equations, unrolls = eq -> true) -> Vector{IR.Equation}
+
+The equations with each for-equation of a literal range that `unrolls` takes as its body at each value (a tick's
+assignments, by element).
+"""
+function unrolledLoops(equations::Vector{IR.Equation}, unrolls::F = Returns(true))::Vector{IR.Equation} where {F <: Function}
+  any((eq::IR.Equation) -> eq isa IR.FOR_EQUATION, equations) || return equations
+  local out::Vector{IR.Equation} = IR.Equation[]
+  for eq::IR.Equation in equations
+    local values::Union{Nothing, Vector{Int}} = (eq isa IR.FOR_EQUATION && unrolls(eq)) ? rangeValues(eq.iterator.range) : nothing
+    values === nothing && (push!(out, eq); continue)
+    for v::Int in values
+      append!(out, unrolledLoops(IR.Equation[withIterator(b, Dict{Symbol, Int}((eq::IR.FOR_EQUATION).iterator.name => v))
+                                             for b in (eq::IR.FOR_EQUATION).body], unrolls))
+    end
+  end
+  return out
+end
+
+"""
 A clocked if-equation whose branches assign the same variables, as one assignment per variable
 of an if-expression.
 """
@@ -363,6 +383,24 @@ tickCounter(b::Int)::Tuple{IR.Variable, IR.CREF} = clockVariable(Symbol("omjl_cl
 "The time of base clock `b`'s latest tick, for the interval of an event clock."
 previousTickTime(b::Int)::Tuple{IR.Variable, IR.CREF} = clockVariable(Symbol("omjl_clock", b, "_tickTime"), 0.0)
 
+"""
+The variable of the event clock `b` whose pre() is false at the initialization's solution and true from the event
+iteration after it, with its reference and its equation (`true`). An event clock's when-condition has it as a factor: a
+clock whose condition is true from the start ticks at the start, as in OpenModelica and MSL's reference result of
+LogicalSample (a rotational clock past its interval at t = 0). A when-equation of the same condition does not fire
+there (MLS 8.3.5).
+"""
+function startedVariable(b::Int)::Tuple{IR.Variable, IR.CREF, IR.Equation}
+  local name = Symbol("omjl_clock", b, "_started")
+  local attributes = IR.VariableAttributes(IR.BOOLEAN(false), IR.NO_ATTRIBUTES.fixed, IR.NO_ATTRIBUTES.nominal, IR.NO_ATTRIBUTES.min,
+                                           IR.NO_ATTRIBUTES.max, IR.NO_ATTRIBUTES.unit, IR.NO_ATTRIBUTES.displayUnit,
+                                           IR.NO_ATTRIBUTES.quantity, IR.NO_ATTRIBUTES.stateSelect)
+  local v = IR.Variable(name, IR.T_BOOLEAN(), IR.DISCRETE(), nothing, attributes, IR.NO_DIRECTION, false,
+                        IR.NOT_CONNECTOR, IR.NO_SOURCE, :lowerClockedPartitions)
+  local ref = IR.CREF(IR.ComponentRef(name, IR.T_BOOLEAN()), IR.T_BOOLEAN())
+  return (v, ref, IR.SCALAR_EQUATION(ref, IR.BOOLEAN(true), IR.T_BOOLEAN(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
+end
+
 "A condition combining relations with and, or, not, without `sample()` or `terminal()`."
 isCompoundExpression(c::IR.Expression)::Bool = !callsAnyOf(c, (:sample, :terminal)) && (c isa IR.LBINARY || c isa IR.LUNARY)
 
@@ -380,7 +418,7 @@ function eventClockCondition(b::Int, c::IR.Expression, known::Set{Symbol})::Tupl
   local lhs = IR.CREF(IR.ComponentRef(name, IR.T_BOOLEAN()), IR.T_BOOLEAN())
   local definition = IR.SCALAR_EQUATION(lhs, c, IR.T_BOOLEAN(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES)
   local constants = (values = Dict{Symbol, IR.Expression}(), valueOrder = Symbol[], pre = Dict{Symbol, IR.Expression}(),
-                     preOrder = Symbol[])
+                     preOrder = Symbol[], preExpressions = Dict{Symbol, IR.Expression}())
   local (lifted, names) = liftDiscreteEquations(IR.Equation[definition], known, Dict{Symbol, IR.Expression}(), constants,
                                                 IR.VariableSet())
   #= without relations (`b1 or b2` of discrete Booleans) the condition stays, as a when's =#
@@ -449,13 +487,13 @@ function usesOperator(eq::IR.Equation, name::Symbol)::Bool
 end
 
 """
-    lowerBaseClock(b, base, parts, known)
+    lowerBaseClock(b, base, parts, known, variables, startTicks)
 
 The when-equation of base clock `b` and its sub-partitions, its new variables and its other new
 equations (the partitions' initial when-equations, an event clock's condition's).
 """
 function lowerBaseClock(b::Int, base::IR.ClockKind, parts::Vector{IR.Partition}, known::Set{Symbol},
-                        variables::IR.VariableSet)::Tuple{IR.Equation, Vector{IR.Variable}, Vector{IR.Equation}}
+                        variables::IR.VariableSet, startTicks::Bool)::Tuple{IR.Equation, Vector{IR.Variable}, Vector{IR.Equation}}
   local subClocks = IR.SubClock[p.association.subClock for p in parts]
   any(c -> c.shift < 0, subClocks) && unsupported("a sub-clock that starts before its base clock (MLS 16.5.2)", IR.toString(base))
   local interval = baseInterval(base)
@@ -477,6 +515,12 @@ function lowerBaseClock(b::Int, base::IR.ClockKind, parts::Vector{IR.Partition},
     local (c, cVars, cEqs) = eventClockCondition(b, withoutHold(base.condition), known)
     append!(newVars, cVars)
     append!(extraEqs, cEqs)
+    if startTicks
+      local (sv::IR.Variable, se::IR.CREF, sDefinition::IR.Equation) = startedVariable(b)
+      push!(newVars, sv)
+      push!(extraEqs, sDefinition)
+      c = IR.LBINARY(c, IR.AND, preCall(se))
+    end
     c
   else
     builtinCall(:sample, IR.Expression[IR.REAL(0.0), scaled(interval, grid)], IR.T_BOOLEAN())
@@ -586,14 +630,21 @@ function sortStatements(statements::Vector{IR.Statement}, variables::IR.Variable
 end
 
 """
-    lowerClockedPartitions!(model)
+    lowerClockedPartitions!(model; startTicks = false)
 
 The clocked partitions as when-equations of the continuous system (one per base clock), their
 variables discrete and, with the lowering's new variables, after the others (as the previous
-backend had them); `hold(y)` in the continuous system `y`. The model itself without them.
+backend had them); `hold(y)` in the continuous system `y`. The model itself without them. `startTicks`: an event clock
+whose condition is true from the start ticks there (`startedVariable`), for the array code; the scalar code's
+callbacks do not fire at the start, and take a condition of one relation as it is.
 """
-function lowerClockedPartitions!(model::IR.Model)::IR.Model
+function lowerClockedPartitions!(model::IR.Model; startTicks::Bool = false)::IR.Model
   isempty(model.clocked) && return model
+  if any(p::IR.Partition -> needsExplicitForm(p, model.variables), model.clocked)
+    #= an inverse model on a solver clock: its index reduced, its arrays as their elements =#
+    model = IndexReduction.scalarizeModel(model)
+    map!(p::IR.Partition -> needsExplicitForm(p, model.variables) ? explicitPartition!(model, p) : p, model.clocked, model.clocked)
+  end
   local system = model.continuous[1]
   foreach(eq -> IR.mapEquation!(withoutHold, eq), system.equations)
   foreach(eq -> IR.mapEquation!(withoutHold, eq), system.initialEquations)
@@ -603,7 +654,7 @@ function lowerClockedPartitions!(model::IR.Model)::IR.Model
   for (b, base) in enumerate(model.baseClocks)
     local parts = IR.Partition[p for p in model.clocked if p.association.baseClock == b]
     isempty(parts) && continue
-    local (whenEq, newVars, extraEqs) = lowerBaseClock(b, base, parts, known, model.variables)
+    local (whenEq, newVars, extraEqs) = lowerBaseClock(b, base, parts, known, model.variables, startTicks)
     for p in parts
       for n in p.unknowns
         local v = model.variables[n]

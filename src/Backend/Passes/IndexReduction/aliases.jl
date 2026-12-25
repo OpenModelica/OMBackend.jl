@@ -187,9 +187,15 @@ expression).
 """
 fixedStart(v::IR.Variable)::Bool = v.attributes.fixed !== nothing && !(v.attributes.fixed isa IR.BOOLEAN && !v.attributes.fixed.value)
 
-"`-e` of a start value: an array literal element by element (its type kept), a scalar by `negate`."
+"""
+`-e` of a start value: an array literal element by element (its type kept), a fill's and an array constructor's value
+in it (omc's `fill(0.0, 2)`: `-fill(0.0, 2)` did not evaluate), a scalar by `negate`.
+"""
 function negatedStart(e::IR.Expression)::IR.Expression
   e isa IR.ARRAY && return IR.ARRAY(IR.Expression[negatedStart(x) for x in e.elements], e.ty)
+  (IR.isBuiltinCall(e, :fill) && length(e.arguments) >= 2) &&
+    return IR.CALL(e.name, IR.Expression[negatedStart(e.arguments[1]); e.arguments[2:end]], e.ty, e.attributes)
+  e isa IR.ARRAY_CONSTRUCTOR && return IR.ARRAY_CONSTRUCTOR(negatedStart(e.body), e.iterators, e.ty)
   return negate(e)
 end
 

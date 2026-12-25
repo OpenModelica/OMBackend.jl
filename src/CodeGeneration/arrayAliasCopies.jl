@@ -46,7 +46,7 @@
    DoublePendulum; the right-hand side's copies 104 -> 1). =#
 
 "The functions whose reads of a copied element read its source and whose copies go where no other code reads them."
-const _COPY_FREE = r"^(RHS!|crossings!|BLOCK_\d+!|LOOPRES_\d+!)(_chunk\d+)?$"
+const _COPY_FREE = r"^(RHS!|crossings!|BLOCK_\d+(_fixed)?!|LOOPRES_\d+!)(_chunk\d+)?$"
 
 "The most loop iterations `_aliasScan!` walks in one module; more and the copies stay."
 const COPY_ITERATIONS = 2_000_000

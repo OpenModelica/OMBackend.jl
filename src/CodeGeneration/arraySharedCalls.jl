@@ -42,14 +42,14 @@
 
 """
 A read of a generated function's state by a shared call's argument: the buffer (`:u`, `:a`, `:du`, `:y`, `:res`, a loop
-family's residuals `:_rv`; `:pd`
+family's residuals `:_rv`, a block's fixed parts `:_fixed`; `:pd`
 for the discrete values `p.d`, `:pv` for the parameter values `p.values`) and the element (its literal linear index;
 0 for any element). `(:all, 0)`: everything (a write the pass does not resolve).
 """
 const StateRead = Tuple{Symbol, Int}
 
 "The buffers a generated function's statements read and write by name (`StateRead`)."
-const _SHARED_BUFFERS = (:u, :a, :du, :y, :res, :_rv)
+const _SHARED_BUFFERS = (:u, :a, :du, :y, :res, :_rv, :_fixed)
 
 "Operations allowed around a shared call's argument reads (`_plainArgument!`): no state written, no call of the model."
 const _PLAIN_OPERATIONS = (:round, :Int, :Float64, :Bool, :float, :+, :-, :*, :/, :^, :abs, :!, :(==), :!=, :min, :max)

@@ -54,10 +54,12 @@ include("equations.jl")
 include("discrete.jl")
 include("clocks.jl")
 include("clockedLowering.jl")
+include("clockedInverse.jl")
 include("derivatives.jl")
 include("causalize.jl")
 include("Evaluation/Evaluation.jl")
 include("constantConditions.jl")
+include("componentArrays.jl")
 include("IndexReduction/IndexReduction.jl")
 include("arrayCodeForm.jl")
 include("structuralModes.jl")
@@ -69,6 +71,7 @@ Causalize passes (the derivative variables in the place of its detection of the 
 """
 const PIPELINE = Pair{String, Base.Function}[
   "removeEmptyEquations" => removeEmptyEquations!,
+  "elementsOfComponentArrays" => elementsOfComponentArrays!,
   "removeSmooth" => removeSmooth!,
   "decomposeRecordEquations" => decomposeRecordEquations!,
   "liftAlgorithms" => liftAlgorithms!,
@@ -134,7 +137,9 @@ function runPassesKeepingArrays!(model::IR.Model)::IR.Model
     #= actualStream of a flow whose min or max gives its direction: that branch; of another flow without events, as
        OpenModelica: the array code's flows are computed from the states =#
     name == "removeSmooth" && (model = streamsWithoutEvents!(streamsOfKnownDirection!(model)))
-    model = pass(model)
+    model = pass === lowerClockedPartitions! ? lowerClockedPartitions!(model; startTicks = true) :
+            pass === liftAlgorithms! ? liftAlgorithms!(model; starts = true) :
+            pass === liftIfExpressions! ? liftIfExpressions!(model; logical = true) : pass(model)
   end
   #= the array form has Real values only: what is left of Complex ones is their projections =#
   model = lowerComplexProjections!(model)

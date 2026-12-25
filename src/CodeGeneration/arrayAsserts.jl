@@ -67,6 +67,51 @@ function _violated!(u::AbstractVector, p::ArrayModelParameters, t::Real)::Bool
   return p.state.violated
 end
 
+"The parts of the solver's tolerance a state is moved by, in turn, in `_stepBackWithinTolerance!`."
+const TOLERANCE_PARTS = (1.0e-6, 1.0e-4, 1.0e-2)
+
+"""
+    _stepBackWithinTolerance!(integrator) -> Bool
+
+The state at the end of a step where a function of the equations throws, moved back towards the step's start, each
+state by at most a small part of its tolerance (`TOLERANCE_PARTS`), to where none does; it is the solver's solution as
+much as the one it had. MSL InverseIncompressible_sh_T: s1 is integrated to s_max, the end of the range
+solveOneNonlinearEquation searches, and was 1e-11 past it by rounding: no root in the range, and the simulation ended
+in an error at its last step. Whether it was moved; an error that is there within the tolerance too stands.
+"""
+function _stepBackWithinTolerance!(integrator::DiffEqBase.DEIntegrator)::Bool
+  local (u::AbstractVector, before::AbstractVector) = (integrator.u, integrator.uprev)
+  local tolerance::Vector{Float64} = integrator.opts.abstol .+ integrator.opts.reltol .* max.(abs.(u), abs.(before))
+  for part::Float64 in TOLERANCE_PARTS
+    local back::AbstractVector = u .- clamp.(u .- before, .-part .* tolerance, part .* tolerance)
+    if _evaluates(back, integrator.p, integrator.t)
+      copyto!(u, back)
+      return true
+    end
+  end
+  return false
+end
+
+"Whether the rows the asserts need evaluate at (u, t), no assert violated (`_violated!`)."
+function _evaluates(u::AbstractVector, p::ArrayModelParameters, t::Real)::Bool
+  try
+    return !_violated!(u, p, t)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    return false
+  end
+end
+
+"`_violated!` at the end of a step; where the equations throw there, `_stepBackWithinTolerance!` first."
+function _violatedAtStep!(u::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegrator)::Bool
+  try
+    return _violated!(u, integrator.p, t)
+  catch err
+    (err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS && _stepBackWithinTolerance!(integrator)) || rethrow()
+    return false
+  end
+end
+
 """
     _assertStep(u, t, integrator) -> Bool
 
@@ -84,7 +129,7 @@ function _assertStep(u::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegr
       _assertPending!(integrator)
       p.state.pending[1] == t && return false
     end
-    _violated!(u, p, t) || return false
+    _violatedAtStep!(u, t, integrator) || return false
     local stepStart::Tuple{Vector{Float64}, Vector{Float64}, Vector{Bool}, Vector{Float64}} = p.state.stepStart
     local uLeft::AbstractVector = p.state.leftLimit[1] == t ? p.state.leftLimit[2] : u
     _withDiscreteState(() -> _violated!(uLeft, p, t), p, stepStart) || return (c.checkAsserts(u, p, t); false)
@@ -147,6 +192,7 @@ end
 
 "A crossing of the asserts' relations: pending (`_assertPending!`), decided at the next check."
 function affectAssertCrossing!(integrator::DiffEqBase.DEIntegrator, ::AbstractVector{Int8})::Nothing
+  _ownRoots!(integrator.p, integrator.t)
   _assertPending!(integrator)
   isnan(integrator.p.state.pending[1]) && (integrator.p.state.pending = (Float64(integrator.t), copy(integrator.u)))
   DiffEqBase.derivative_discontinuity!(integrator, false)

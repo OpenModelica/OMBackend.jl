@@ -116,7 +116,7 @@ The value `values` (over the iterators of the template `t`) of the solved deriva
 iterators by `x`'s subscripts (`\$DER.x[\$i1]`'s value at `\$DER.x[j + 1]` with `\$i1` as `j + 1`); a scalar's as
 it is; at a reference to the whole array, `wholeArray`. NotHandled for a reference by a slice.
 """
-function instantiated(t::SolvedTemplate, x::IR.CREF, values::IR.Expression)::IR.Expression
+function instantiated(t::SolvedTemplate, x::IR.CREF, @nospecialize(values::IR.Expression))::IR.Expression
   isempty(t.iterators) && return values
   local subscripts::Vector{IR.Subscript} = allSubscripts(x.cref)
   local own::Vector{IR.Subscript} = allSubscripts(t.cref.cref)
@@ -201,13 +201,15 @@ end
     templateBody(partition, key) -> Tuple{SCALAR_EQUATION, Vector{Symbol}}
 
 The scalar equation of the arrays-kept partition an element view's equation comes from (`key`: the origin's equation
-and path), and the iterators around it; NotHandled for another kind of equation.
+and path; an if-equation's derivative as one, `asScalarEquation`), and the iterators around it; NotHandled for another
+kind of equation.
 """
 function templateBody(partition::IR.Partition, key::Tuple{Int, Vector{Int}})::Tuple{IR.SCALAR_EQUATION, Vector{Symbol}}
   local (i::Int, path::Vector{Int}) = key
   local eq::IR.Equation = partition.equations[i]
   local (body::IR.Equation, iterators::Vector{Symbol}) = isempty(path) ? (eq, Symbol[]) :
     eq isa IR.FOR_EQUATION ? bodyAt(eq, path) : throw(NotHandled("an equation path through a $(nameof(typeof(eq)))"))
+  body = asScalarEquation(body)
   body isa IR.SCALAR_EQUATION || throw(NotHandled("a derivative solved from a $(nameof(typeof(body))) in array form"))
   return (body, iterators)
 end

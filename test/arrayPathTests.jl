@@ -1172,6 +1172,18 @@ end
     @test ccall(:jl_get_module_optlevel, Cint, (Any,), mod) != 0
     @test parentmodule(getglobal(mod, :equations!)) === cold && parentmodule(getglobal(mod, :invariants!)) === cold
     @test parentmodule(getglobal(mod, :RHS!)) === mod
+    #= the time-invariant values, computed once the initialization is over, copied into equations!' values =#
+    local p = again.prob.p
+    @test !isempty(p.state.invariantValues) && !isempty(getglobal(mod, :INVARIANT_SLOTS))
+    local evaluated = () -> begin
+      local (du, a) = (zeros(length(again.u[end])), fill(NaN, length(p.abuf)))
+      Base.invokelatest(getglobal(mod, :equations!), du, a, again.u[end], p, 1.0,
+                        OMBackend.CodeGeneration.ArrayPreserveDE.NO_CROSSINGS, false)
+      (du, a)
+    end
+    local copied = evaluated()
+    p.state.invariantValues = Float64[]
+    @test isequal(evaluated(), copied)
     #= the start-only functions in StartCode at level 0 (long straight-line code, LLVM's SLP vectorizer) =#
     local start::Module = getglobal(mod, :StartCode)
     @test ccall(:jl_get_module_optlevel, Cint, (Any,), start) == 0
@@ -4099,13 +4111,12 @@ end DivideInLoop;
     @test isapprox(sols[2](3.5; idxs = :y), 1.5; atol = 1e-6)
   end
 
-  @testset "The array code's abstol: states far below 1e-6" begin
-    #= the array code controls the error of its states only: a state of 1e-8 under the solvers' abstol of 1e-6 was
-       free to be 100% off (MSL Fluid's RoomCO2WithControls: the ducts' trace substance 1 to 5% off omc; IMC_DOL's
-       currents before its switch closes). The default is 1e-10; a caller's abstol is taken =#
+  @testset "The array code's abstol: the tolerance times the states' nominal values" begin
+    #= as omc's DASSL: states of 1e-8 are resolved by their nominal value, 1e-8 (without one, under 1e-6, x[2] was
+       1.2e-8 for 2.6e-9); a caller's abstol is taken =#
     local small = Modelica"""
       model SmallStates "x[k] = 1e-8 k exp(-k (t + (1 - cos(20 t)) / 20))"
-        Real x[2](start = {1.0e-8, 2.0e-8}, each fixed = true);
+        Real x[2](start = {1.0e-8, 2.0e-8}, each fixed = true, each nominal = 1.0e-8);
       equation
         for k in 1:2 loop
           der(x[k]) = -k * (1 + sin(20 * time)) * x[k];
@@ -4118,7 +4129,10 @@ end DivideInLoop;
     local sol = OMBackend.simulate(name; tspan = (0.0, 1.0))
     @test sol.retcode == ReturnCode.Success
     @test isapprox(_values(sol, ["x[1]", "x[2]"]), exact; rtol = 0.02)
-    #= 1% at 1e-10 (the states 1e-8); at 1e-6 x[2] was 1.2e-8 for 2.6e-9. A caller's abstol is the solver's =#
+    local AP = OMBackend.CodeGeneration.ArrayPreserveDE
+    @test AP.nominalTolerances([1.0, 1.0e5], 1.0e-8) ≈ [1.0e-8, 1.0e-3]
+    @test AP.nominalTolerances([1.0, 1.0e5], nothing) == AP.nominalTolerances([1.0, 1.0e5], 1.0e-3) ≈ [1.0e-6, 0.1]
+    #= a caller's abstol is the solver's =#
     local loose = OMBackend.simulate(name; tspan = (0.0, 1.0), abstol = 1e-6)
     @test length(loose.t) < length(sol.t)
   end
@@ -5316,6 +5330,34 @@ end DivideInLoop;
     @test _arrayPathTaken(name)
     local sol = OMBackend.simulate(name; tspan = (0.0, 0.9))
     @test _values(sol, ["y", "z"]) ≈ [0.75 * 1100 * 1101 / 2, 0.75 * sum(-2 * i^2 for i in 1:600)] rtol = 1e-12
+  end
+
+  @testset "The start checked at the translate is the first simulation's" begin
+    #= y^3 + y = x, a loop solved by Newton: the translate checks that the model starts (`_arrayStartFailure`) and keeps
+       that start for the first simulation from 0 without overrides; the next ones solve their own, to the same bits =#
+    local AP = OMBackend.CodeGeneration.ArrayPreserveDE
+    local program = Modelica"""
+      model KeptStart
+        parameter Real k = 1;
+        Real x(start = 2, fixed = true);
+        Real y(start = 1);
+      equation
+        der(x) = -k * y;
+        y^3 + y = x;
+      end KeptStart;
+      """
+    local name::String = _translateProgram(program, "KeptStart"; scalarized = false)
+    @test _arrayPathTaken(name)
+    @test AP.KEPT_START[] !== nothing && nameof(AP.KEPT_START[].model) === Symbol(name)
+    #= an override: not taken =#
+    local other = OMBackend.simulate(name; tspan = (0.0, 1.0), parameters = Dict{String, Any}("k" => 2.0))
+    @test AP.KEPT_START[] !== nothing
+    local first = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test AP.KEPT_START[] === nothing
+    local second = OMBackend.simulate(name; tspan = (0.0, 1.0))
+    @test first.t == second.t && first.u == second.u
+    @test _values(first, ["x"]) != _values(other, ["x"])
+    @test _values(first, ["y"])[1]^3 + _values(first, ["y"])[1] ≈ _values(first, ["x"])[1] rtol = 1e-8
   end
 
   @testset "An array of components, each with its own external object" begin

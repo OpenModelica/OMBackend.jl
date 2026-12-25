@@ -282,27 +282,37 @@ function startValues(variables::IR.VariableSet)::Dict{Symbol, IR.Expression}
   return out
 end
 
-"The initial equations' constants (`initialConstants`): values and `pre()` values by name, each in their order."
-const InitialConstants = NamedTuple{(:values, :valueOrder, :pre, :preOrder),
-                                    Tuple{Dict{Symbol, IR.Expression}, Vector{Symbol}, Dict{Symbol, IR.Expression}, Vector{Symbol}}}
+"""
+The initial equations' constants (`initialConstants`): values and `pre()` values by name, each in their order; and the
+`pre()` values that are expressions.
+"""
+const InitialConstants = NamedTuple{(:values, :valueOrder, :pre, :preOrder, :preExpressions),
+                                    Tuple{Dict{Symbol, IR.Expression}, Vector{Symbol}, Dict{Symbol, IR.Expression}, Vector{Symbol},
+                                          Dict{Symbol, IR.Expression}}}
 
 """
     initialConstants(initialEquations, known)
 
 The initial equations that fix a variable or a `pre()` value to a literal or a parameter
 (`pre(y) = pre_y_start`, the MSL Hysteresis and Pre blocks): `values` (name => value) and `pre`
-(name => value for `pre(name) = value`).
+(name => value for `pre(name) = value`); `preExpressions`: name => value for `pre(name) = value` of another value (`pre(b) = x > 0.5`
+of a state x).
 """
 function initialConstants(initialEquations::Vector{IR.Equation}, known::Set{Symbol})::InitialConstants
   local values = Dict{Symbol, IR.Expression}()
   local valueOrder = Symbol[]
   local pre = Dict{Symbol, IR.Expression}()
   local preOrder = Symbol[]
+  local preExpressions = Dict{Symbol, IR.Expression}()
   local isValue = e -> e isa Union{IR.BOOLEAN, IR.INTEGER, IR.REAL, IR.ENUM_LITERAL} || (e isa IR.CREF && e.cref.name in known)
   for eq in initialEquations
     eq isa IR.SCALAR_EQUATION || continue
     for (a, b) in ((eq.lhs, eq.rhs), (eq.rhs, eq.lhs))
-      isValue(b) || continue
+      if !isValue(b)
+        local n = preArgument(a)
+        n === nothing || (preExpressions[n] = b)
+        continue
+      end
       if a isa IR.CREF
         haskey(values, a.cref.name) || push!(valueOrder, a.cref.name)
         values[a.cref.name] = b
@@ -314,7 +324,7 @@ function initialConstants(initialEquations::Vector{IR.Equation}, known::Set{Symb
       end
     end
   end
-  return (values = values, valueOrder = valueOrder, pre = pre, preOrder = preOrder)
+  return (values = values, valueOrder = valueOrder, pre = pre, preOrder = preOrder, preExpressions = preExpressions)
 end
 
 "The name `n` of `pre(n)`, else `nothing`."
@@ -419,6 +429,24 @@ function initialPreValues(starts::Dict{Symbol, IR.Expression}, names::Vector{Sym
     x in fixed || push!(fixed, x)
   end
   return (lookup, fixed)
+end
+
+"""
+The variables `fixed` whose pre() the initial equations fix (`initialPreValues`) with that value as their start: what
+pre() of a discrete variable is before the first event (MLS 8.6). The equation names an alias where the definition's
+pre() is read: MSL's RSFlipFlop, `pre(pre.u) = pre_u_start` with `pre.u = nor.y`; pre(nor.y) was false at the start,
+and the flip-flop started set and stayed so (Clocked LogicalSample's conjunctive clock never ticked). A start with
+fixed = true stays.
+"""
+function initialPreAsStart!(variables::IR.VariableSet, fixed::Vector{Symbol}, values::Dict{Symbol, IR.Expression})::Nothing
+  for n in fixed
+    local v::Union{Nothing, IR.Variable} = get(variables, n, nothing)
+    v === nothing && continue
+    local a::IR.VariableAttributes = v.attributes
+    (a.fixed isa IR.BOOLEAN && a.fixed.value) && continue
+    v.attributes = IR.VariableAttributes(values[n], a.fixed, a.nominal, a.min, a.max, a.unit, a.displayUnit, a.quantity, a.stateSelect)
+  end
+  return nothing
 end
 
 "The names of `restrict` referenced anywhere in `e` (`pre()` included), in order."
@@ -688,6 +716,32 @@ function emitCluster!(out::Vector{IR.Equation}, cluster::Vector{Symbol}, candida
 end
 
 """
+    continuousForm(e, candidates, known) -> Union{Nothing, Expression}
+
+`e` with the discrete variables it reads as their definitions (`candidates`), until it reads parameters and continuous
+variables only (`c` of `c = x > 0.5`); `nothing` where it reads another discrete variable, itself by its definitions, or
+`pre()` and the like.
+"""
+function continuousForm(@nospecialize(e::IR.Expression), candidates::Dict{Symbol, Candidate}, known::Set{Symbol})::Union{Nothing, IR.Expression}
+  local form::IR.Expression = e
+  #= a chain of definitions is no longer than their number: longer, a cycle =#
+  for _ in 0:length(candidates)
+    IR.anyExp((@nospecialize(x::IR.Expression)) -> isBuiltinCallOf(x, (:pre, :edge, :change, :sample, :initial)), form) && return nothing
+    local subst::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
+    for c::IR.ComponentRef in IR.crefsOf(form)
+      haskey(candidates, c.name) && (subst[c.name] = candidates[c.name].rhs)
+    end
+    if isempty(subst)
+      local other::Bool = IR.anyExp((@nospecialize(x::IR.Expression)) -> x isa IR.CREF && isDiscreteType(x.ty) && !(x.cref.name in known), form)
+      return other ? nothing : form
+    end
+    form = inlineSiblings(form, subst)
+    expressionLargerThan(form, MAX_INLINED_CLUSTER) && return nothing
+  end
+  return nothing
+end
+
+"""
     liftDiscreteEquations(equations, known, starts, constants, variables)
 
 The equations with the discrete definitions lifted (`liftDiscreteEquations!`): the others in
@@ -742,6 +796,21 @@ function liftDiscreteEquations(equations::Vector{IR.Equation}, known::Set{Symbol
   local definitionOf = aliasDefinitions(byName, sets)
   readThroughAliases!(byName, definitionOf)
   local (initialLookup, initialPre) = initialPreValues(starts, names, byName, sets, definitionOf, constants)
+  initialPreAsStart!(variables, initialPre, initialLookup)
+  #= an expression of the initial state is no start value (an attribute): in the initial when-equations alone, where the
+     start value was read for it (`b = if pre(b) then ... else ...` started from false) =#
+  if !isempty(constants.preExpressions)
+    initialLookup = copy(initialLookup)
+    initialPre = copy(initialPre)
+    for x in sortedKeys(keys(constants.preExpressions), variables)
+      local d = get(definitionOf, x, x)
+      (d in initialPre || !haskey(byName, d)) && continue
+      local value::Union{Nothing, IR.Expression} = continuousForm(constants.preExpressions[x], byName, known)
+      value === nothing && continue
+      initialLookup[d] = value
+      push!(initialPre, d)
+    end
+  end
   local nameSet = Set{Symbol}(names)
   local adjacent = Dict{Symbol, Vector{Symbol}}(n => Symbol[] for n in names)
   for n in names, r in namesReferenced(byName[n].rhs, nameSet)

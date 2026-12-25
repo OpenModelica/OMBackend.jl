@@ -3219,10 +3219,11 @@ sliceMember(::IR.WHOLE, at::IR.Subscript)::IR.Subscript = at
 
 """
 Of a range of Integer literals its member: `first + (at - 1) * step`, a literal for a literal `at` (`2:3` at 2 is 3,
-at `i` it is `1 + i`). NotHandled for a slice that is no such range (an array of indices).
+at `i` it is `1 + i`), and of an array of evenly spaced Integer literals (`evenIndices`). NotHandled for another slice.
 """
 function sliceMember(s::IR.SLICE, at::IR.Subscript)::IR.Subscript
-  local range::Union{Nothing, StepRange{Int, Int}} = literalRange(foldTree(s.exp))
+  local slice::IR.Expression = foldTree(s.exp)
+  local range::Union{Nothing, StepRange{Int, Int}} = something(literalRange(slice), Some(evenIndices(slice)))
   (range === nothing || !(at isa IR.INDEX)) && throw(NotHandled("an element of a slice that is no range of literals"))
   local k::Union{Nothing, Int} = IR.literalIndex(at)
   k === nothing || return IR.INDEX(IR.INTEGER(range[k]))
@@ -3230,6 +3231,19 @@ function sliceMember(s::IR.SLICE, at::IR.Subscript)::IR.Subscript
   local scaled::IR.Expression =
     step(range) == 1 ? at.exp : IR.BINARY(IR.INTEGER(step(range)), IR.MUL, at.exp, IR.T_INTEGER())
   return IR.INDEX(offset == 0 ? scaled : IR.BINARY(IR.INTEGER(offset), IR.ADD, scaled, IR.T_INTEGER()))
+end
+
+"""
+The array `e` of evenly spaced Integer literals as their range (`{1}` as `1:1`, `{2, 4, 6}` as `2:2:6`); `nothing` for
+another expression. omc writes MSL Media's `X[1:nXi] = Xi` as `X[{1}] = Xi`.
+"""
+function evenIndices(@nospecialize(e::IR.Expression))::Union{Nothing, StepRange{Int, Int}}
+  (e isa IR.ARRAY && !isempty(e.elements) && all((x::IR.Expression) -> x isa IR.INTEGER, e.elements)) || return nothing
+  local values::Vector{Int} = Int[(x::IR.INTEGER).value for x in e.elements]
+  local step::Int = length(values) == 1 ? 1 : values[2] - values[1]
+  step == 0 && return nothing
+  local range::StepRange{Int, Int} = values[1]:step:values[end]
+  return range == values ? range : nothing
 end
 
 """
@@ -3434,11 +3448,13 @@ isContinuousArray(v::IR.Variable)::Bool = v.ty isa IR.T_ARRAY && v.kind isa IR.C
 The element of the array expression `e` at `subscripts` (the iterators of a rolled array equation), distributed over
 element-wise arithmetic (`selectElement`): a whole array variable's element reference (`distributedCref`), an array
 constructor's body at the iterators (`constructorAt`: `{sin(time) * i for i in 1:n}` is `sin(time) * \$i1`),
-another expression subscripted.
+another expression subscripted. A scalar is its own element, as `pickElement`'s (omc's `time = mean.t0` of a
+`Real[3] mean.t0`: MSL PolyphaseTwoLevel_R's "unknown variable time").
 """
 function elementAt(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscript},
                    @nospecialize(element::IR.ModelicaType),
                    variables::IR.VariableSet)::IR.Expression
+  isScalarValue(e) && return e
   return IR.mapExp(selectElement(e, subscripts, element)) do @nospecialize(x::IR.Expression)
     (x isa IR.SUBSCRIPTED && x.subscripts == subscripts) || return x
     if x.exp isa IR.CREF && !IR.hasSubscripts(x.exp.cref)
@@ -3461,8 +3477,8 @@ function elementAt(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscr
       (w !== nothing && w.ty isa IR.T_ARRAY && all(s -> s isa IR.INDEX, own) &&
        length(IR.dimensions(w.ty)) == length(own) + length(rest)) &&
         return IR.CREF(distributedCref(w, vcat(own, rest)), x.ty)
-    elseif x.exp isa IR.ARRAY_CONSTRUCTOR && length(subscripts) == 1
-      local body = constructorAt(x.exp, only(subscripts))
+    elseif x.exp isa IR.ARRAY_CONSTRUCTOR
+      local body::Union{Nothing, IR.Expression} = constructorAt(x.exp, subscripts)
       body === nothing || return body
     end
     return x
@@ -3470,21 +3486,36 @@ function elementAt(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscr
 end
 
 """
-    constructorAt(e, s) -> Union{Nothing, Expression}
-
-The element of an array constructor of one iterator over a literal range (`{f(i) for i in a:b}`) at the subscript `s`
-(an iterator of a rolled equation): its body, the iterator by its value there (`a + s - 1`); `nothing` for another
-constructor.
+Whether `e` is a scalar: by its type, and reading no array (a reference to a variable of an array of components has
+the variable's type, `resistor.resistor.p.i` of `resistor.resistor[3]` is a Real by it).
 """
-function constructorAt(e::IR.ARRAY_CONSTRUCTOR, s::IR.Subscript)::Union{Nothing, IR.Expression}
-  (length(e.iterators) == 1 && s isa IR.INDEX) || return nothing
-  local range = literalRange(e.iterators[1].range)
-  range === nothing && return nothing
-  local value = (first(range) == 1 && step(range) == 1) ? s.exp :
-    IR.BINARY(IR.INTEGER(first(range) - step(range)), IR.ADD, IR.BINARY(IR.INTEGER(step(range)), IR.MUL, s.exp, IR.T_INTEGER()), IR.T_INTEGER())
-  local name = e.iterators[1].name
-  return IR.mapExp((@nospecialize(x::IR.Expression)) ->
-                     (x isa IR.CREF && length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) &&
-                      x.cref.name === name) ? value : x,
-                   e.body)
+isScalarValue(@nospecialize(e::IR.Expression))::Bool =
+  !isArrayValued(e) && IR.typeOf(e) isa IR.ScalarType && !IR.anyExp(x -> x isa IR.CREF && readsWholeDimensions(x.cref), e)
+
+"Whether a part of `cref` is an array by its type with fewer subscripts than dimensions, or with a slice."
+readsWholeDimensions(cref::IR.ComponentRef)::Bool =
+  any(p::IR.CrefPart -> (p.ty isa IR.T_ARRAY && length(p.subscripts) < length(p.ty.dimensions)) ||
+                        any(s::IR.Subscript -> !(s isa IR.INDEX), p.subscripts), cref.parts)
+
+"""
+    constructorAt(e, subscripts) -> Union{Nothing, Expression}
+
+The element of an array constructor over literal ranges (`{f(i) for i in a:b}`) at `subscripts` (the iterators of a
+rolled equation), one per iterator: its body, each iterator by its value there (`a + s - 1`). The last iterator is the
+first dimension (MLS 10.4.1.2): `{c[i, j].y for j in 1:2, i in 1:3}` at `[\$i1, \$i2]` is `c[\$i1, \$i2].y`. `nothing`
+for another constructor.
+"""
+function constructorAt(e::IR.ARRAY_CONSTRUCTOR, subscripts::Vector{IR.Subscript})::Union{Nothing, IR.Expression}
+  length(e.iterators) == length(subscripts) || return nothing
+  local values::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
+  for (iterator::IR.Iterator, s::IR.Subscript) in zip(Iterators.reverse(e.iterators), subscripts)
+    s isa IR.INDEX || return nothing
+    local range::Union{Nothing, StepRange{Int, Int}} = literalRange(iterator.range)
+    range === nothing && return nothing
+    values[iterator.name] = (first(range) == 1 && step(range) == 1) ? s.exp :
+      IR.BINARY(IR.INTEGER(first(range) - step(range)), IR.ADD,
+                IR.BINARY(IR.INTEGER(step(range)), IR.MUL, s.exp, IR.T_INTEGER()), IR.T_INTEGER())
+  end
+  #= not where a constructor or reduction in it binds the name again: `{i * sum(x[i] for i in 1:3) for i in 1:2}` =#
+  return withIteratorExpressions(e.body, values)
 end

@@ -127,6 +127,7 @@ include("arrayInitialBlocks.jl")
 include("arraySharedCalls.jl")
 include("arrayStatementOrder.jl")
 include("arraySubexpressions.jl")
+include("arrayFixedParts.jl")
 include("arrayAliasCopies.jl")
 include("arraySpecializedCalls.jl")
 
@@ -170,7 +171,9 @@ A model whose delay() reads a continuous argument (`continuousDelays`): its hist
 ends, so the steps at most an output interval, as on the scalarized path (`relationStepKwargs`), and not longer than
 the shortest delay time `minDelay` (`MIN_DELAY_TIME`): within a step longer than the delay time the history has no
 point (Buildings CDL MovingAverage, delta = 300 s: steps of 1555 s over a day, its average 35% off). A piecewise
-constant argument needs neither: its jumps are recorded and due again a delay later (delays.jl).
+constant argument needs neither where the delay time is of parameters: its jumps are recorded and due again a delay later
+(delays.jl). With another delay time they come out at a time not known at the jump, where the solver has no stop (MSL
+VariableDelay after a Pulse: the pulse lost), so the steps are limited there too.
 """
 function _stepKwargs(kwargs::Base.Pairs, tspan::Tuple{Real, Real}, nRelations::Int, minDelay::Float64 = Inf,
                      continuousDelays::Bool = false)::NamedTuple
@@ -193,8 +196,9 @@ struct RootLog
   times::Vector{Float64}
   starts::Vector{Int}
   data::Vector{Float64}
+  events::Vector{Bool}   #= whether an entry is of after an event at its time =#
 end
-RootLog() = RootLog(Float64[], Int[], Float64[])
+RootLog() = RootLog(Float64[], Int[], Float64[], Bool[])
 Base.length(log::RootLog) = length(log.times)
 Base.isempty(log::RootLog) = isempty(log.times)
 
@@ -204,6 +208,7 @@ function _truncateRootLog!(log::RootLog, n::Int)::Nothing
   resize!(log.data, log.starts[n + 1] - 1)
   resize!(log.times, n)
   resize!(log.starts, n)
+  resize!(log.events, n)
   return nothing
 end
 
@@ -308,12 +313,32 @@ mutable struct ArrayRuntimeState
   quiet::Bool
   #= `relationsChanged`'s copies of rel, wcond, evv and d, restored after its evaluation (reused at every step) =#
   afterStep::Tuple{Vector{Bool}, Vector{Bool}, Vector{Float64}, Vector{Float64}}
+  #= the algebraic variables with the time-invariant ones' values, once the initialization is over and the parameters
+     are final (`keepInvariants!`); empty before =#
+  invariantValues::Vector{Float64}
+  #= the rejected steps the loops' guesses are put back after (`_rootsAfterRejection!`): the solver's statistics
+     (`nothing`: no loop, or another integrator), the rejections seen, the time of the run's present roots
+     (`_logRoots!`), and the families' roots on another branch, from a rejected step or the event search (`_keepPastRoots!`; a
+     block's: `BlockSolver.past`) =#
+  stats::Union{Nothing, DiffEqBase.SciMLBase.DEStats}
+  rejections::Int
+  rootTime::Float64
+  pastRoots::Vector{Matrix{Float64}}
+  searchTime::Float64   #= of the event search's last evaluation; Inf before a step's first (`_searchFrom!`) =#
+  #= the loops' guesses (as `_takeGuesses!`) at the end `stepEnd` of the solver's step, where the search put some back, and those an
+     event iteration left (`_ownRoots!`); else empty. The largest size of each in the run (`_eachOff`) =#
+  stepRoots::Vector{Float64}
+  stepEnd::Float64
+  eventRoots::Vector{Float64}
+  rootSizes::Vector{Float64}
+  tapes::Vector{Any}   #= the registers of the cold functions' tapes, `TapeScratch`, one set per tape running (`runTape!`) =#
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
                     (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
-                    fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]))
+                    fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]), Float64[],
+                    nothing, 0, NaN, Matrix{Float64}[], Inf, Float64[], NaN, Float64[], Float64[], Any[])
 
 """
     InitialPass(on, x, r)
@@ -339,6 +364,7 @@ function _passBlock!(s::BlockSolver, residual!::R, pass::InitialPass, base::Int,
   for j::Int in eachindex(s.x)
     s.x[j] = pass.x[base + j]
   end
+  (s.solving, s.hasFixed) = (false, false)
   residual!(s.r, s.x, du, a, u, p, t, NO_CROSSINGS, false, fire)
   for j::Int in eachindex(s.r)
     pass.r[base + j] = s.r[j]
@@ -361,6 +387,7 @@ With the kept factors of a linear family's members (`keep`; `loopFamilySolve!`):
 matrix and their pivots (`keptF`, `keptPivots`), whether it has them (`kept`: 1, or 2 after one solve in which they
 did not give the solution; 0 none; -1 after that solve until its Jacobian is kept; -2 after a second one: a matrix
 that moves with the states, not tried again at this discrete state), the discrete state they are for (`held`, as a block's: `_holdDiscretes!`), and the Jacobians computed (`jacobians`).
+`nonlinear`: the family was solved as one that is not linear, so it can have several roots (`_eachOff`).
 """
 struct LoopWork{T}
   x::Vector{T}
@@ -377,6 +404,7 @@ struct LoopWork{T}
   kept::Vector{Int8}
   held::Vector{Float64}
   jacobians::Base.RefValue{Int}
+  nonlinear::Base.RefValue{Bool}
 end
 
 LoopWork{T}(k::Int) where {T} = LoopWork{T}(k, 0, false)
@@ -389,7 +417,7 @@ function LoopWork{T}(k::Int, members::Int, keep::Bool) where {T}
   return LoopWork{T}(zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k), zeros(T, k, k), zeros(T, k, k),
                      zeros(Int, k), keep, Matrix{T}[zeros(T, k, k) for _ in 1:(keep ? members : 0)],
                      Vector{Int}[zeros(Int, k) for _ in 1:(keep ? members : 0)], zeros(Int8, keep ? members : 0),
-                     Float64[], Base.RefValue{Int}(0))
+                     Float64[], Base.RefValue{Int}(0), Base.RefValue{Bool}(false))
 end
 
 """
@@ -707,7 +735,7 @@ families, `LOOPRES!`, a branch per family: this solve is compiled once per model
 algebraic variable in a after), the Jacobian by forward differences; the last solution kept as the next guess in
 `p.loops[f]` (in Float64 solves); residuals or a Jacobian not finite, or a singular Jacobian, make the unknowns NaN
 (the solver rejects the step); a solve that does not converge is made again with damped steps, from the last solution,
-from the start values `start` and from those varied by 0.1 of their size; where none converges, the unknowns NaN too,
+from the start values `start`, from those varied by 0.1 of their size and from the root on another branch kept for it (`pastRoots`); where none converges, the unknowns NaN too,
 or a stalled attempt's last iterate (steps within 1e-5, as `_blockNewton!`). The unknowns' sizes are at least their
 nominal values `nominal` (`SimCode._nominalValue`, per unknown and member), in the differences' steps, the varied
 starts and the convergence test, as omc's max(|x|, nominal) (omc's testsuite DAEModeNominal: x^2 + y^2 = 2 VBase^2
@@ -738,6 +766,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
   local dx::Vector{T} = w.dx; local xs::Vector{T} = w.xs
   local J::Matrix{T} = w.J; local F::Matrix{T} = w.F
   local G::Matrix{Float64} = p.loops[f]
+  linear || (w.nonlinear[] = true)
   #= in Newton's iterations the relations hold their values: no crossing written, none changed =#
   local zHeld::CrossingOut = relations ? NO_CROSSINGS : z
   local modeHeld::Bool = relations ? false : mode
@@ -850,12 +879,16 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
        the last iterate went into the equations as the solution), an exponential's can overflow (a Zener diode's).
        Start values at which the residuals are stationary in an unknown leave no step (omc's testsuite Tearing9,
        x1*x1 - x3 + 2 = 0 from x1 = 0: the Jacobian [0], the least-norm step zero); varied as OpenModelica varies
-       them (nonlinearSolverHybrd.c: x += 0.1 nominal; `blockSolve!` for a block), the positive root =#
+       them (nonlinearSolverHybrd.c: x += 0.1 nominal; `blockSolve!` for a block), the positive root. Then from
+       the root found past the end of the run's solution branch (`_keepPastRoots!`): just past it only
+       that one is left (MSL OpAmps.Multivibrator, its output at 15 V, past 7.499 V: -15 V), and Newton's method from this
+       side cycles between two pieces =#
     local stalled::Bool = false
-    for attempt::Int in 1:4
-      converged && break
+    for attempt::Int in 1:5
+      (converged || (attempt == 5 && (linear || isempty(p.state.pastRoots) || isnan(p.state.pastRoots[f][1, m])))) && break
       for j::Int in 1:k
-        x[j] = attempt <= 2 ? G[j, m] : attempt == 3 ? start[j, m] : start[j, m] + 0.1 * max(nominal[j, m], abs(start[j, m]))
+        x[j] = attempt <= 2 ? G[j, m] : attempt == 3 ? start[j, m] :
+               attempt == 4 ? start[j, m] + 0.1 * max(nominal[j, m], abs(start[j, m])) : p.state.pastRoots[f][j, m]
       end
       #= the steps in a row within 1e-5 of the unknowns' sizes, none a least-squares one =#
       local small::Int = 0
@@ -1094,9 +1127,10 @@ function _restartStep!(integrator)::Nothing
   local before::Float64 = abs(integrator.dtpropose)
   local span::Float64 = abs(integrator.sol.prob.tspan[2] - integrator.sol.prob.tspan[1])
   local cap::Float64 = 1.0e-6 * (isfinite(span) ? span : 1.0)
-  _slowAfterEvent(integrator, before, min(cap, before)) && return nothing
-  _autoDtReset!(integrator)
-  integrator.dtpropose = integrator.tdir * min(abs(integrator.dtpropose), cap, before)
+  if !_slowAfterEvent(integrator, before, min(cap, before))
+    _autoDtReset!(integrator)
+    integrator.dtpropose = integrator.tdir * min(abs(integrator.dtpropose), cap, before)
+  end
   return nothing
 end
 
@@ -1155,12 +1189,29 @@ end
     _logRoots!(p, t)
 
 The loops' roots of the run at time `t` logged (`ArrayRuntimeState.rootLog`): after the initialization and at each
-accepted step. Nothing for a model without algebraic loops.
+accepted step. Nothing for a model without algebraic loops. The largest sizes of the roots (`rootSizes`) go with them, and a root kept
+of another branch (`_keepPastRoots!`) is dropped once the run is on it.
 """
-_logRoots!(p::ArrayModelParameters, t::Real)::Nothing = _logRoots!(p.state.rootLog, p.loops, p.blocks, t)
+function _logRoots!(p::ArrayModelParameters, t::Real, event::Bool = false)::Nothing
+  local s::ArrayRuntimeState = p.state
+  s.rootTime = Float64(t)
+  s.searchTime = Inf
+  local entries::Int = length(s.rootLog)
+  _logRoots!(s.rootLog, p.loops, p.blocks, t, event)
+  isempty(s.rootLog) && return nothing
+  local o::Int = s.rootLog.starts[end] - 1
+  local n::Int = length(s.rootLog.data) - o
+  length(s.rootSizes) == n || fill!(resize!(s.rootSizes, n), 0.0)
+  @inbounds for k::Int in 1:n
+    local size::Float64 = abs(s.rootLog.data[o + k])
+    size > s.rootSizes[k] && (s.rootSizes[k] = size)
+  end
+  (entries > 0 && length(s.rootLog) > entries && _hasPastRoots(p)) && _dropPastRoots!(p, s.rootLog.starts[entries])
+  return nothing
+end
 
 "`_logRoots!` onto `log` from the loop families' guesses `loops` and the blocks' (each `b.y` of `blocks`)."
-function _logRoots!(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real)::Nothing
+function _logRoots!(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real, event::Bool = false)::Nothing
   (isempty(loops) && isempty(blocks)) && return nothing
   local start::Int = length(log.data) + 1
   for G in loops
@@ -1179,6 +1230,7 @@ function _logRoots!(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::Abstra
   end
   push!(log.times, Float64(t))
   push!(log.starts, start)
+  push!(log.events, event)
   return nothing
 end
 
@@ -1190,15 +1242,58 @@ The loop families' guesses for a read of the solution at time `t`: the roots log
 there), with `right` those at the last step at or before `t` (the second of a saved pair); the large blocks'
 guesses set to that entry's too; the current ones where nothing is logged. A read after the run started every loop
 from the run's last roots: at t = 0, after a run that ended on the other side of a quaternion's `Q * Q = 1`, on the
-other root.
+other root. Where a loop's solution branch ends in the step to `t`, from the root the step ended on, and at a time within the step from
+that one last (`_acrossBranchEnd!`): such reads gave the branch before, or NaN.
 """
-_rootsAt(p::ArrayModelParameters, t::Real, right::Bool)::Vector{Matrix{Float64}} = _rootsAt(p.state.rootLog, p.loops, p.blocks, t, right)
+function _rootsAt(p::ArrayModelParameters, t::Real, right::Bool)::Vector{Matrix{Float64}}
+  local log::RootLog = p.state.rootLog
+  local out::Vector{Matrix{Float64}} = _rootsAt(log, p.loops, p.blocks, t, right)
+  isempty(log) || _acrossBranchEnd!(p, out, _rootEntry(log, t, right) + 1, t)
+  return out
+end
+
+"The entry of `log` a read at `t` starts from (`_rootsAt`)."
+_rootEntry(log::RootLog, t::Real, right::Bool)::Int =
+  clamp(right ? searchsortedlast(log.times, Float64(t)) : searchsortedfirst(log.times, Float64(t)) - 1, 1, length(log))
+
+"""
+The guesses `loops` and the blocks' of a read at `t`, where the log's entry `next`, the one after theirs, has a nonlinear loop on
+another branch: that root where the entry is of a step's end at `t`, else kept as the loop's last guess (`pastRoots`, a block's
+`past`). An event's entry is of after it. Nothing where the log has no such entry, during the run.
+"""
+function _acrossBranchEnd!(p::ArrayModelParameters, loops::Vector{Matrix{Float64}}, next::Int, t::Real)::Nothing
+  local s::ArrayRuntimeState = p.state
+  next <= length(s.rootLog) || return nothing
+  empty!(s.pastRoots)
+  local o::Int = s.rootLog.starts[next]
+  local own::Bool = s.rootLog.times[next] == t && !s.rootLog.events[next]
+  for (f::Int, G::Matrix{Float64}) in enumerate(loops)
+    local k::Int = size(G, 1)
+    if p.loopWork[f].nonlinear[]
+      for m::Int in axes(G, 2)
+        local root = @view s.rootLog.data[(o + (m - 1) * k):(o + m * k - 1)]
+        _sameRoot(@view(G[:, m]), root, NO_SIZES, OTHER_ROOT) && continue
+        own && (copyto!(@view(G[:, m]), root); continue)
+        isempty(s.pastRoots) && append!(s.pastRoots, Matrix{Float64}[fill(NaN, size(H)) for H in loops])
+        copyto!(@view(s.pastRoots[f][:, m]), root)
+      end
+    end
+    o += length(G)
+  end
+  for b in p.blocks
+    local n::Int = length(b.y)
+    local rootOfBlock = @view s.rootLog.data[o:(o + n - 1)]
+    empty!(b.past)
+    b.linear || _sameRoot(b.y, rootOfBlock, NO_SIZES, OTHER_ROOT) || copyto!(own ? b.y : resize!(b.past, n), rootOfBlock)
+    o += n
+  end
+  return nothing
+end
 
 "`_rootsAt` from `log`, of the loop families' guesses `loops` (their shapes), the blocks' (`b.y` of `blocks`) set."
 function _rootsAt(log::RootLog, loops::Vector{Matrix{Float64}}, blocks::AbstractVector, t::Real, right::Bool)::Vector{Matrix{Float64}}
   isempty(log) && return map(copy, loops)
-  local at::Int = right ? searchsortedlast(log.times, Float64(t)) : searchsortedfirst(log.times, Float64(t)) - 1
-  local o::Int = log.starts[clamp(at, 1, length(log))]
+  local o::Int = log.starts[_rootEntry(log, t, right)]
   local out::Vector{Matrix{Float64}} = Vector{Matrix{Float64}}(undef, length(loops))
   for (k, G) in enumerate(loops)
     out[k] = copyto!(similar(G), 1, log.data, o, length(G))
@@ -1222,6 +1317,12 @@ left.
 function _solveStart!(integrator::DiffEqBase.DEIntegrator)::Nothing
   local p::ArrayModelParameters = integrator.p
   _restoreStart!(p)
+  p.state.stats = (isempty(p.loops) && isempty(p.blocks)) ? nothing : _solverStats(integrator)
+  p.state.rejections = _rejections(p)
+  p.state.rootTime = Float64(integrator.t)
+  empty!(p.state.pastRoots); empty!(p.state.stepRoots); empty!(p.state.eventRoots); fill!(p.state.rootSizes, 0.0)
+  p.state.searchTime = Inf
+  foreach(b -> empty!(b.past), p.blocks)
   first(p.state.structural) == 0 || _endRun!(integrator, DiffEqBase.SciMLBase.ReturnCode.Success)
   return nothing
 end
@@ -1304,6 +1405,229 @@ end
 
 const _OMBACKEND = parentmodule(parentmodule(@__MODULE__))
 
+"The statistics the integrator counts its rejected steps in; `nothing` for one that has none."
+_solverStats(::DiffEqBase.DEIntegrator)::Nothing = nothing
+_solverStats(integrator::OrdinaryDiffEq.OrdinaryDiffEqCore.ODEIntegrator)::DiffEqBase.SciMLBase.DEStats = integrator.stats
+
+"The steps rejected so far: by the error estimate, and by a BDF method's Newton iteration that failed."
+function _rejections(p::ArrayModelParameters)::Int
+  local s::Union{Nothing, DiffEqBase.SciMLBase.DEStats} = p.state.stats
+  return s === nothing ? 0 : s.nreject + s.nnonlinconvfail
+end
+
+"Whether a step was rejected since the last evaluation of the right-hand side."
+_afterRejection(p::ArrayModelParameters)::Bool = _rejections(p) != p.state.rejections
+_afterRejection(::Any)::Bool = false
+
+"""
+The part of its size a loop unknown moves by between the evaluation the run's roots are from and the one at the same
+time after a rejected step, on one root (`_eachOff`): the loop's solve again, at the same state. Not 1e-3: where two branches cross, the
+other one is near (ModelicaTest RevolutePlanarLoopConstraint, a planar linkage through its stretched position: 5e-4 off, the run went on
+there with steps of 1e-9 s).
+"""
+const SAME_ROOT = 1.0e-6
+
+"""
+The part of its size a loop unknown is from the run's root by on another solution branch (`_keepPastRoots!`). Closer ones are taken for
+the run's own, moved within the step: a pressure of MSL Fluid's tanks by 1 %.
+"""
+const OTHER_ROOT = 0.5
+
+"No sizes of before for `_sameRoot`: the two roots' own."
+const NO_SIZES = Float64[]
+
+"Whether each of a loop's unknowns `x` is within `within` of the size of the largest from `root`: theirs, or in the run so far (`sizes`)."
+function _sameRoot(x::AbstractVector{Float64}, root::AbstractVector{Float64}, sizes::AbstractVector{Float64}, within::Float64)::Bool
+  local size::Float64 = max(maximum(abs, x; init = 0.0), maximum(abs, root; init = 0.0), maximum(sizes; init = 0.0))
+  return all(k::Int -> abs(x[k] - root[k]) <= within * size, eachindex(x, root))
+end
+
+"""
+    _eachOff(visit!, p, within, roots = the run's, o = their first) -> Bool
+
+`visit!(guess, root, f, m)` for each nonlinear loop whose guess is off its root among `roots` (from `o` on, as `_takeGuesses!`; the
+last of `rootLog`, which the run is on) by more than `within` (`_sameRoot`): the member `m` of the family `f`, or the large block `-f`
+(m = 0). Whether there was one. A linear loop has one root.
+"""
+function _eachOff(@nospecialize(visit!::Function), p::ArrayModelParameters, within::Float64,
+                  roots::Vector{Float64} = p.state.rootLog.data,
+                  o::Int = isempty(p.state.rootLog) ? 1 : p.state.rootLog.starts[end])::Bool
+  isempty(roots) && return false
+  local sizes::Vector{Float64} = p.state.rootSizes
+  local (found::Bool, at::Int) = (false, 0)
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
+    local k::Int = size(G, 1)
+    if p.loopWork[f].nonlinear[]
+      for m::Int in axes(G, 2)
+        local of::UnitRange{Int} = (at + (m - 1) * k + 1):(at + m * k)
+        local root = @view roots[of .+ (o - 1)]
+        local guess = @view G[:, m]
+        _sameRoot(guess, root, @view(sizes[of]), within) && continue
+        found = true
+        visit!(guess, root, f, m)
+      end
+    end
+    at += length(G)
+  end
+  for (j::Int, b) in enumerate(p.blocks)
+    local ofBlock::UnitRange{Int} = (at + 1):(at + length(b.y))
+    local rootOfBlock = @view roots[ofBlock .+ (o - 1)]
+    if !b.linear && !_sameRoot(b.y, rootOfBlock, @view(sizes[ofBlock]), within)
+      found = true
+      visit!(b.y, rootOfBlock, -j, 0)
+    end
+    at += length(b.y)
+  end
+  return found
+end
+
+"Whether the nonlinear loops' guesses are on the roots the run is on, within `within` (`_eachOff`)."
+_onRunsRoots(p::ArrayModelParameters, within::Float64 = SAME_ROOT)::Bool = !_eachOff((_, _, _, _) -> nothing, p, within)
+
+"""
+    _keepPastRoots!(p, within = OTHER_ROOT)
+
+The present roots of the nonlinear loops that are on another branch than the run (off its roots by more than `within`), kept for where such a loop finds
+none just past the end of the run's branch (`pastRoots`: NaN for a member without one; `BlockSolver.past`: empty).
+"""
+function _keepPastRoots!(p::ArrayModelParameters, within::Float64 = OTHER_ROOT)::Nothing
+  _eachOff(p, within) do guess, _, f::Int, m::Int
+    if f < 0
+      copyto!(resize!(p.blocks[-f].past, length(guess)), guess)
+      return nothing
+    end
+    local past::Vector{Matrix{Float64}} = p.state.pastRoots
+    isempty(past) && append!(past, Matrix{Float64}[fill(NaN, size(G)) for G in p.loops])
+    copyto!(@view(past[f][:, m]), guess)
+    return nothing
+  end
+  return nothing
+end
+
+"Whether a loop has a root of another branch kept."
+_hasPastRoots(p::ArrayModelParameters)::Bool = !isempty(p.state.pastRoots) || any(b -> !isempty(b.past), p.blocks)
+
+"The loops that have a root of another branch kept: a family and its member, or a large block's number, negative, and 0."
+function _pastRootsOf(p::ArrayModelParameters)::Vector{Tuple{Int, Int}}
+  local out::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[]
+  for (f::Int, past::Matrix{Float64}) in enumerate(p.state.pastRoots), m::Int in axes(past, 2)
+    all(isfinite, @view past[:, m]) && push!(out, (f, m))
+  end
+  for (j::Int, b) in enumerate(p.blocks)
+    isempty(b.past) || push!(out, (-j, 0))
+  end
+  return out
+end
+
+"The guess of the loop `of` (`_pastRootsOf`) onto the root of another branch kept for it."
+_ontoPastRoot!(p::ArrayModelParameters, of::Tuple{Int, Int})::Nothing =
+  (of[1] < 0 ? copyto!(p.blocks[-of[1]].y, p.blocks[-of[1]].past) :
+               copyto!(@view(p.loops[of[1]][:, of[2]]), @view(p.state.pastRoots[of[1]][:, of[2]])); nothing)
+
+"The largest distance of the elements of `x` and `y`."
+_distance(x::AbstractVector{Float64}, y::AbstractVector{Float64})::Float64 =
+  maximum(k::Int -> abs(x[k] - y[k]), eachindex(x, y); init = 0.0)
+
+"""
+    _dropPastRoots!(p, o)
+
+The roots kept of other branches (`_keepPastRoots!`) without those the run is on now: nearer to its present root than half of what they
+were to the one before (from `o` on in the log's data). Left, each crossing after a step in which a loop's unknowns doubled, a loop with
+one root, cost evaluations (`_ontoCrossedBranch!`).
+"""
+function _dropPastRoots!(p::ArrayModelParameters, o::Int)::Nothing
+  local before::Vector{Float64} = p.state.rootLog.data
+  local reached::Function = (now, past, first::Int) ->
+    _distance(now, past) <= 0.5 * _distance(@view(before[first:(first + length(now) - 1)]), past)
+  local left::Bool = false
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
+    local k::Int = size(G, 1)
+    if !isempty(p.state.pastRoots)
+      for m::Int in axes(G, 2)
+        local past = @view p.state.pastRoots[f][:, m]
+        all(isfinite, past) || continue
+        reached(@view(G[:, m]), past, o + (m - 1) * k) ? fill!(past, NaN) : (left = true)
+      end
+    end
+    o += length(G)
+  end
+  left || empty!(p.state.pastRoots)
+  for b in p.blocks
+    (!isempty(b.past) && reached(b.y, b.past, o)) && empty!(b.past)
+    o += length(b.y)
+  end
+  return nothing
+end
+
+"The guesses of the nonlinear loops that are off the run's roots by more than `within` back on them."
+_backToRunsRoots!(p::ArrayModelParameters, within::Float64)::Nothing =
+  (_eachOff((guess, root, _, _) -> (copyto!(guess, root); nothing), p, within); nothing)
+
+"""
+    _searchFrom!(p, t, stepEnd)
+
+Before an evaluation of the event search at `t`, in a step to `stepEnd`: back in time from its last one, a nonlinear loop on another
+branch than the run goes back to the run's root. The search takes the step's end before the points within it. Where a loop had left its
+solution branch by then, it stayed on the other root at every earlier point: the event came up to a step too early, or, the left limit
+on that root too, not at all (a when on the output of a Schmitt trigger that no derivative reads).
+
+The guesses the step ended with are kept at the search's first evaluation (`stepRoots`), for what follows it (`_ownRoots!`).
+"""
+function _searchFrom!(p::ArrayModelParameters, t::Real, stepEnd::Real)::Nothing
+  local s::ArrayRuntimeState = p.state
+  if t < s.searchTime && !(isempty(p.loops) && isempty(p.blocks))
+    if !_onRunsRoots(p, OTHER_ROOT)
+      _keepPastRoots!(p)
+      s.searchTime == Inf && (_takeGuesses!(s.stepRoots, p); s.stepEnd = Float64(stepEnd))
+      _backToRunsRoots!(p, OTHER_ROOT)
+    end
+  end
+  s.searchTime = Float64(t)
+  return nothing
+end
+
+"The loops' guesses, families and then blocks, into `out`."
+function _takeGuesses!(out::Vector{Float64}, p::ArrayModelParameters)::Nothing
+  empty!(out)
+  foreach(G::Matrix{Float64} -> append!(out, G), p.loops)
+  foreach(b -> append!(out, b.y), p.blocks)
+  return nothing
+end
+
+"The nonlinear loops' guesses as `_takeGuesses!` took them."
+function _putGuesses!(p::ArrayModelParameters, taken::Vector{Float64})::Nothing
+  local o::Int = 1
+  for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
+    p.loopWork[f].nonlinear[] && copyto!(G, 1, taken, o, length(G))
+    o += length(G)
+  end
+  for b in p.blocks
+    b.linear || copyto!(b.y, 1, taken, o, length(b.y))
+    o += length(b.y)
+  end
+  return nothing
+end
+
+"""
+    _ownRoots!(p, t)
+
+The nonlinear loops onto the roots they have at `t`, before the first evaluation after the event search or an event there: those the
+step to `t` ended with, where the search put some back on the run's (`stepRoots`), or those the event iteration left where what came
+after it, the solver's stages again and the trial of a first step, moved a loop (`eventRoots`). From the run's root a trigger that had
+changed within the step went back at the next one, and stayed at the end of its branch.
+"""
+function _ownRoots!(p::ArrayModelParameters, t::Real)::Nothing
+  local s::ArrayRuntimeState = p.state
+  if !isempty(s.stepRoots)
+    t == s.stepEnd && _putGuesses!(p, s.stepRoots)
+    empty!(s.stepRoots)
+  end
+  if !isempty(s.eventRoots) && t == s.leftLimit[1]
+    _eachOff((guess, root, _, _) -> (copyto!(guess, root); nothing), p, SAME_ROOT, s.eventRoots, 1)
+  end
+  return nothing
+end
+
 """
     StepRejectingRHS(f)
 
@@ -1319,9 +1643,40 @@ struct StepRejectingRHS{F <: Function} <: Function
   f::F
 end
 
+"""
+    _rootsAfterRejection!(r, du, u, p, t)
+
+The right-hand side of the wrapper `r` (`StepRejectingRHS`) at its first evaluation after a rejected step, from the roots the run is
+on. A stage of the rejected step can have gone past the end of a loop's solution branch, to another root, and the guess stayed
+there: where both roots exist at the step's start, the shorter step went on from the other one. MSL OpAmps.Multivibrator
+flipped at 6.3 to 7.3 V, not at 7.5 V. A Rosenbrock method starts again at the step's start (`rootTime`): evaluated there from the
+present guesses first, and only where that is another root from the run's, so a loop with one root keeps its last digits.
+Just past the end of the branch Newton's method from it finds no solution, and every step was rejected: the other root is kept as
+a guess for that (`_keepPastRoots!`).
+"""
+function _rootsAfterRejection!(r::StepRejectingRHS, du, u, p::ArrayModelParameters, t)::Nothing
+  p.state.rejections = _rejections(p)
+  local solved::Bool = false
+  if t == p.state.rootTime
+    solved = try
+      r.f(du, u, p, t)
+      true
+    catch err
+      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      false
+    end
+    solved && _onRunsRoots(p) && return nothing
+  end
+  #= at the time of the run's roots another root is another branch, however near =#
+  _keepPastRoots!(p, solved ? SAME_ROOT : OTHER_ROOT)
+  _backToRunsRoots!(p, SAME_ROOT)
+  r.f(du, u, p, t)
+  return nothing
+end
+
 function (r::StepRejectingRHS)(du, u, p, t)
   try
-    r.f(du, u, p, t)
+    _afterRejection(p) ? _rootsAfterRejection!(r, du, u, p, t) : r.f(du, u, p, t)
   catch err
     err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
     _OMBACKEND.CodeGeneration.LAST_RHS_ERROR[] = err
@@ -1341,10 +1696,8 @@ form keeps the truncation error of the smaller step's forward difference away.
 const JACOBIAN_STEP = sqrt(eps(Float64))
 
 """
-The absolute tolerance of an array model's solve when the caller gives none. The array code controls the error of its
-states only; a state far below the solvers' default of 1e-6 was free to be off by its own size. MSL Fluid's
-RoomCO2WithControls: the ducts' trace substance 1 to 5% off omc at 1e-6 (Rodas5P, 400 steps for the day), equal
-with 1e-10 (724 steps); IMC_DOL's currents before its switch closes. omc's DASSL at 1e-6 keeps them.
+The absolute tolerance of an exported executable (`OMBackend.Executable`) when none is given: one for all states. A
+simulation takes each state's by its nominal value (`nominalTolerances`).
 """
 const DEFAULT_ABSTOL = 1.0e-10
 
@@ -1457,17 +1810,21 @@ function _constantJacobian(g::Gen, el::InstanceTable, matchRow::Vector{Int}, nee
 end
 
 """
-    _heldAlgebraics(g, el, matchRow) -> Set{String}
+    _heldAlgebraics(g, el, matchRow; discretes = false) -> Set{String}
 
 The algebraic variables whose every element is given by an equation `v = e` (or `e = v`) whose `e` is constant
 between events (`_jcKind` `_JC_CONST`, these variables counted as constant): an if-expression's lifted value
 (`ifEq_tmp = if rel then Goff else 1`, MSL Analog's ideal switches), a coefficient of parameters. To a fixed point:
 one such variable can define the next.
+
+With `discretes` the discrete variables too, each by the same rule where an equation computes it: an Integer that a
+function gives of a continuous value changes without an event (`i = steps(x)`, the order `sort(v)` gives). One that a
+when-equation assigns is held; one that an algorithm assigns is not taken for it.
 """
-function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int})::Set{String}
+function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int}; discretes::Bool = false)::Set{String}
   local nS::Int = g.nStates
-  #= the algebraic unknowns' variable names, by their number after the states =#
-  local nameOf::Vector{String} = fill("", g.nAlg)
+  #= the algebraic (and the discrete) unknowns' variable names, by their number after the states =#
+  local nameOf::Vector{String} = fill("", g.nAlg + (discretes ? length(g.discUnknown) : 0))
   for (name::String, info::VarInfo) in g.vars
     info.kind === :alg || continue
     for k::Int in (info.offset + 1):(info.offset + prod(info.dims; init = 1))
@@ -1475,21 +1832,33 @@ function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int})::Set{
     end
   end
   local held::Set{String} = Set{String}()
+  if discretes
+    for (name::String, info::VarInfo) in g.vars
+      info.kind === :discrete || continue
+      local computed::Bool = false
+      for k::Int in (info.offset + 1):(info.offset + prod(info.dims; init = 1))
+        local id::Int = get(g.discUnknown, k, 0)
+        id == 0 || (nameOf[id - nS] = name; computed = true)
+      end
+      computed || push!(held, name)
+    end
+  end
+  local constant::Function = (x::IR) -> _jcKind(g, x, held) == _JC_CONST && !(discretes && _readsUnheldDiscrete(g, x, held))
   while true
     local defining::Dict{String, Bool} = Dict{String, Bool}()
     for r::Int in eachindex(matchRow)
       local u::Int = matchRow[r] - nS
-      (1 <= u <= g.nAlg) || continue
+      (1 <= u <= length(nameOf)) || continue
       local v::String = nameOf[u]
       (isempty(v) || v in held || get(defining, v, true) == false) && continue
       local ci::Int = el.class[r]
       local ok::Bool = false
       if ci > 0
         local c::EqClass = g.classes[ci]
-        ok = (c.lhs isa Ref && (c.lhs::Ref).name == v && !(c.lhs::Ref).der && _jcKind(g, c.rhs, held) == _JC_CONST &&
-              all(s::IR -> _jcKind(g, s, held) == _JC_CONST, (c.lhs::Ref).subs)) ||
-             (c.rhs isa Ref && (c.rhs::Ref).name == v && !(c.rhs::Ref).der && _jcKind(g, c.lhs, held) == _JC_CONST &&
-              all(s::IR -> _jcKind(g, s, held) == _JC_CONST, (c.rhs::Ref).subs))
+        ok = (c.lhs isa Ref && (c.lhs::Ref).name == v && !(c.lhs::Ref).der && constant(c.rhs) &&
+              all(constant, (c.lhs::Ref).subs)) ||
+             (c.rhs isa Ref && (c.rhs::Ref).name == v && !(c.rhs::Ref).der && constant(c.lhs) &&
+              all(constant, (c.rhs::Ref).subs))
       end
       defining[v] = ok
     end
@@ -1499,6 +1868,17 @@ function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int})::Set{
     end
     added || return held
   end
+end
+
+"""
+Whether `x` reads a discrete variable not in `held` (`_heldAlgebraics` with `discretes`), other than by its pre(), a
+relation or an event-generating function: these hold their values between events.
+"""
+function _readsUnheldDiscrete(g::Gen, x::IR, held::Set{String})::Bool
+  x isa Ref && return (g.vars[x.name].kind === :discrete && !(x.name in held)) || any(s::IR -> _readsUnheldDiscrete(g, s, held), x.subs)
+  x isa Pre && return any(s::IR -> _readsUnheldDiscrete(g, s, held), x.ref.subs)
+  x isa Op && return any(a::IR -> _readsUnheldDiscrete(g, a, held), x.args)
+  return false
 end
 
 """
@@ -1938,6 +2318,95 @@ _finiteAbs(x) = (local v = abs(float(x)); v < 1.0e300 ? v : 0.0)   #= as Float64
 end
 
 """
+    _coldRel(z, p, mode, k, x, y, op)
+
+`_rel` as a call, for the functions of `ColdCode`: compiled once, in the package image. Inlined, each relation cost 1.2 ms of a
+model's compilation (MSL CoupledClutches, 141 in its whens!: 182 ms, as calls 30 ms).
+"""
+@noinline _coldRel(z::CrossingOut, p, mode::Bool, k::Int, x, y, op::F) where {F} = _rel(z, p, mode, k, x, y, op)
+
+"`_timeRel` as a call (`_coldRel`)."
+@noinline _coldTimeRel(z::CrossingOut, p, mode::Bool, k::Int, x, y, op::F) where {F} = _timeRel(z, p, mode, k, x, y, op)
+
+"The code `x` with its relations as calls (`_coldRel`)."
+function _coldRelations(@nospecialize(x::Any))::Any
+  x === _rel && return _coldRel
+  x === _timeRel && return _coldTimeRel
+  x isa Expr || return x
+  return Expr(x.head, Any[_coldRelations(y) for y in x.args]...)
+end
+
+"""
+    _at(v, i), _put!(v, x, i)
+
+`v[i]` and `v[i] = x` without a bounds check, in Julia's memory builtins: `@inbounds v[i]` keeps the check and its branches in Julia's code
+until LLVM, 18 statements for 3.
+"""
+@inline _at(v::Vector{T}, i::Int) where {T} = Core.memoryrefget(Core.memoryrefnew(getfield(v, :ref), i, false), :not_atomic, false)
+@inline _at(v::AbstractVector, i::Int) = @inbounds v[i]
+@inline function _put!(v::Vector{T}, x, i::Int) where {T}
+  Core.memoryrefset!(Core.memoryrefnew(getfield(v, :ref), i, false), convert(T, x)::T, :not_atomic, false)
+  return x
+end
+@inline _put!(v::AbstractVector, x, i::Int) = (@inbounds v[i] = x; x)
+
+"Whether `x` is a buffer of the generated functions: `a`, `u`, `du`, a loop's `res` and `y`, `p.values`, `p.d`, `p.dpre`, `p.aleft`, a block's `FIXED_PARTS`."
+_isBuffer(@nospecialize(x::Any))::Bool = x isa Symbol ? x in (:a, :u, :du, :res, :y, FIXED_PARTS) :
+  x isa Expr && x.head === :. && x.args[1] === :p && x.args[2] isa QuoteNode && (x.args[2]::QuoteNode).value in (:values, :d, :dpre, :aleft)
+
+"Whether `x` is the code of one element of a buffer; a slice `a[4:6]` is not."
+function _isBufferElement(@nospecialize(x::Any))::Bool
+  (x isa Expr && x.head === :ref && length(x.args) == 2 && _isBuffer(x.args[1])) || return false
+  local subscript::Any = x.args[2]
+  return !(subscript === :(:) || (subscript isa Expr && subscript.head === :call && subscript.args[1] === :(:)))
+end
+
+"The code `x` with the reads and assignments of the buffers' elements by `_at` and `_put!`."
+function _directAccess(@nospecialize(x::Any))::Any
+  (x isa Expr && !isempty(x.args)) || return x
+  if _isBufferElement(x.args[1]) && x.head === :(=)
+    local target::Expr = x.args[1]
+    return Expr(:call, _put!, target.args[1], _directAccess(x.args[2]), _directAccess(target.args[2]))
+  elseif x.head in (:(=), :+=, :-=, :*=, :/=, :.=)
+    #= another target (a tuple of elements, an element updated in place) as it is =#
+    return Expr(x.head, x.args[1], _directAccess(x.args[2]))
+  elseif _isBufferElement(x)
+    return Expr(:call, _at, x.args[1], _directAccess(x.args[2]))
+  end
+  return Expr(x.head, Any[_directAccess(y) for y in x.args]...)
+end
+
+"The generated functions over the model's buffers (`_directAccess`); a Modelica function's `a` or `y` is its own."
+const _BUFFER_FUNCTIONS = r"^(RHS!|equations!|crossings!|invariants!|assertRows!|whens!|checkAsserts|assertCrossings!|BLOCK_\d+(_fixed)?!|LOOPRES_\d+!)(_chunk\d+|_compiled)?$"
+
+"""
+    moduleToEvaluate(code) -> Expr
+
+The module code of an array model as it is evaluated: what makes its functions cheaper to compile and says the same. The relations in the
+modules at level 0 (`ColdCode`, `StartCode`) are calls (`_coldRel`), the elements of the buffers read and assigned by `_at` and `_put!`
+(not with `--check-bounds=yes`, which those would not heed). The model's code as kept, dumped and exported has neither.
+"""
+function moduleToEvaluate(code::Expr)::Expr
+  return _evaluatedForm(code, Base.JLOptions().check_bounds != 1)
+end
+
+"Whether the cold functions of a module evaluated now run by their tapes (`withTapes`); the tests compare both."
+const TAPES = Base.RefValue{Bool}(true)
+
+"`moduleToEvaluate` of a part of the code; `direct`: the buffers by `_at` and `_put!`."
+function _evaluatedForm(@nospecialize(x::Any), direct::Bool)::Any
+  x isa Expr || return x
+  if x.head === :module && x.args[2] === :ColdCode && TAPES[]
+    x = withTapes(x)
+  end
+  if x.head === :function
+    return direct && occursin(_BUFFER_FUNCTIONS, String(_functionName(x))) ? Expr(:function, x.args[1], _directAccess(x.args[2])) : x
+  end
+  local form::Expr = Expr(x.head, Any[_evaluatedForm(y, direct) for y in x.args]...)
+  return x.head === :module && x.args[2] in (:ColdCode, :StartCode) ? _coldRelations(form) : form
+end
+
+"""
 The band of a relation's hysteresis, relative to H, where it hovers on its boundary: an event iteration in which it
 switched back and forth and no combination of the relations gave itself back (`_hover!`).
 """
@@ -2046,13 +2515,6 @@ _evInterval(kind::Symbol, v) = kind === :floor ? (v, v + 1) : kind === :ceil ? (
   end
   return v
 end
-
-"""
-The hysteresis H for a solve, as the MTK path (relationRefresh.jl _hysteresis): OpenModelica's
-tolZC = 1e-4 * min(reltol, span / 500).
-"""
-_hysteresis(integrator) = 1.0e-4 * max(min(Float64(first(integrator.opts.reltol)),
-                                           abs(Float64(integrator.sol.prob.tspan[2] - integrator.sol.prob.tspan[1])) / 500), 1.0e-12)
 
 #= true (the default): the array path takes events (relations with OpenModelica's hysteresis,
    when, sample, initial(), event iteration in sweeps), asserts and initialization too. false:
@@ -2430,8 +2892,8 @@ one).
 The subscripts are folded first and in each loop (`_foldIndices`). The runs are taken in the statements' order and in
 one with the statements of a shape next to each other where their dependencies allow (`_groupedOrder`), and the smaller
 code kept: grouping can part a run of a longer period into runs too short to roll. `equations!`, `invariants!` and
-`assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps (`RHS!`, `crossings!`, the torn
-blocks' `BLOCK_k!`) take `tables = false`: only runs whose literals are all affine, as there a table's reads cost more
+`assertRows!` (`ColdCode`) roll with tables. The functions of the solver's steps (`RHS!`, the torn
+blocks' `BLOCK_k!`) and the event search's `crossings!` take `tables = false`: only runs whose literals are all affine, as there a table's reads cost more
 than the code saves; affine loops cost nothing there. `regroup = false`: in the statements' order only (a when-branch's
 body, `_rollWhenBody`).
 """
@@ -2796,6 +3258,42 @@ function _splitStatements(name::Symbol, args::Vector{Symbol}, passed::Vector{Sym
 end
 
 """
+    ParameterPlaces
+
+The array parameters' places in the flat parameter vector `p.values`, by symbol: the offset and the dimensions (column-major).
+"""
+const ParameterPlaces = Dict{Symbol, Tuple{Int, Vector{Int}}}
+
+"""
+    _flatParameters(x, places) -> x
+
+The code `x` with the elements of array parameters at subscripts known in the generated code (`P_R[1, 2 + _k]`) read, or
+assigned, in the flat vector (`p.values[1545 + 6 * _k]`). Through the parameter's local, `reshape(view(p.values, ...), 6, 3)`,
+Julia inferred and inlined five methods per read, a quarter of a function's compilation (MSL EngineV6: RHS!_chunk1 267 ms
+to 198 ms, as fast); and statements that differ in the parameter alone roll into one loop (`_rollRuns`). A parameter's
+subscript that is no affine form of the counters stays a read of the local.
+"""
+function _flatParameters(@nospecialize(x::Any), places::ParameterPlaces)::Any
+  x isa Expr || return x
+  local args::Vector{Any} = Any[_flatParameters(y, places) for y in x.args]
+  (x.head === :ref && args[1] isa Symbol && haskey(places, args[1])) || return Expr(x.head, args...)
+  local (offset::Int, dims::Vector{Int}) = places[args[1]]
+  length(args) == length(dims) + 1 || return Expr(:ref, args...)
+  local place::AffineForm = AffineForm(offset + 1, Pair{Symbol, Int}[])
+  local stride::Int = 1
+  for (k::Int, n::Int) in enumerate(dims)
+    local (affine::Bool, subscript::AffineForm) = _affineForm(args[k + 1])
+    affine || return Expr(:ref, args...)
+    place = _addForm(AffineForm(place.constant - stride, place.terms), subscript, stride)
+    stride *= n
+  end
+  return Expr(:ref, :(p.values), _formCode(place))
+end
+
+"`_flatParameters` of each of `stmts`, in place."
+_flatParameters!(stmts::Vector{Any}, places::ParameterPlaces)::Vector{Any} = map!(x -> _flatParameters(x, places), stmts, stmts)
+
+"""
 Whether `s` declares one of the parameter locals `names` (`local P_x = view(p.values, ...)`); not a declaration of
 several (`local (x, y) = ...`).
 """
@@ -2845,8 +3343,88 @@ function _blocksFunction(n::Int)::Union{Nothing, Expr}
            end)
 end
 
+"""
+    _blockFunctions(k, code, unknowns, paramLocals, parameters, pure, realOutputs, sizes) -> defs
+
+The residual function of the `k`-th large algebraic loop, `BLOCK_k!(res, y, du, a, u, p, t, z, mode, fire)`, of the
+statements `code`, in parts where it is large (`_splitStatements`). What of it does not depend on the loop's unknowns, placed
+at `unknowns`, is a function of its own, `BLOCK_k_fixed!(du, a, u, p, t)`, called by the first evaluation of a solve
+(`_hoistFixed`; `_evaluatesFixed!`).
+"""
+function _blockFunctions(k::Int, code::Vector{Any}, unknowns::Vector{StateRead}, paramLocals::Vector{Any},
+                         parameters::Dict{Symbol, Symbol}, pure::Set{Symbol},
+                         realOutputs::Dict{Symbol, Vector{Bool}}, sizes::Dict{Symbol, Int})::Vector{Expr}
+  local (fixed::Vector{Any}, rest::Vector{Any}, size::Int) =
+    _hoistFixed(_rollRuns(code; tables = false), unknowns, parameters, pure, realOutputs, sizes)
+  local name::Symbol = Symbol("BLOCK_", k, "!")
+  local fixedName::Symbol = Symbol("BLOCK_", k, "_fixed!")
+  local locals::Vector{Any} = isempty(fixed) ? paramLocals : Any[paramLocals; :(local $FIXED_PARTS = p.blocks[$k].fixed)]
+  local (defs::Vector{Expr}, stmts::Vector{Any}) =
+    _splitStatements(name, Symbol[:res, :y, :du, :a, :u, :p, :t, :z, :mode, :fire], Symbol[], locals, _shareSubexpressions(rest);
+                     fired = false, pure)
+  local first::Vector{Any} = Any[]
+  if !isempty(fixed)
+    local (fixedDefs::Vector{Expr}, fixedStmts::Vector{Any}) =
+      _splitStatements(fixedName, Symbol[:du, :a, :u, :p, :t], Symbol[], locals, _shareSubexpressions(fixed); fired = false, pure)
+    append!(defs, fixedDefs)
+    push!(defs, :(function $fixedName(du, a, u, p, t)
+                    $(_usedLocals(locals, Expr(:block, fixedStmts...))...)
+                    @inbounds begin
+                      $(fixedStmts...)
+                    end
+                    return nothing
+                  end))
+    push!(first, :(if $(_evaluatesFixed!)(p.blocks[$k], $size)
+                     $fixedName(du, a, u, p, t)
+                     p.blocks[$k].hasFixed = p.blocks[$k].solving
+                   end))
+  end
+  push!(defs, :(function $name(res, y, du, a, u, p, t, z, mode, fire)
+                  $(first...)
+                  $(_usedLocals(locals, Expr(:block, stmts...))...)
+                  @inbounds begin
+                    $(stmts...)
+                  end
+                  return nothing
+                end))
+  return defs
+end
+
 "The name of a part `_splitStatements` defines (`function name(args...) ... end`)."
 _definedName(def::Expr)::Symbol = def.args[1].args[1]::Symbol
+
+"""
+    keptInvariants!(a, p, ranges) -> Bool
+
+The time-invariant algebraic values of the run (`keepInvariants!`) into `a`, at their places `ranges`; false before the
+initialization is over (the parameters it computes can change them): they are computed then (`invariants!`). They read
+parameters only, and equations! computed them at each saved point, event iteration and step check (MSL MultiBody's
+frames, the media's constants of a Fluid model: more code than its right-hand side).
+"""
+function keptInvariants!(a::AbstractVector, p::ArrayModelParameters, ranges::Vector{UnitRange{Int}})::Bool
+  local kept::Vector{Float64} = p.state.invariantValues
+  isempty(kept) && return false
+  for r::UnitRange{Int} in ranges
+    copyto!(a, first(r), kept, first(r), length(r))
+  end
+  return true
+end
+
+"The sorted places `slots` as ranges."
+function _slotRanges(slots::Vector{Int})::Vector{UnitRange{Int}}
+  local out::Vector{UnitRange{Int}} = UnitRange{Int}[]
+  for k::Int in slots
+    (!isempty(out) && last(out[end]) == k - 1) ? (out[end] = first(out[end]):k) : push!(out, k:k)
+  end
+  return out
+end
+
+"The time-invariant values, computed by the model's `invariants!`, into the right-hand side's buffer and kept for the run."
+function keepInvariants!(@nospecialize(invariants!::Function), p::ArrayModelParameters)::Nothing
+  invariants!(p.abuf, p)
+  p.state.invariantValues = copy(p.abuf)
+  return nothing
+end
 
 """
     importParentNames!(m, own)
@@ -2867,14 +3445,18 @@ end
 
 #= ---------------------------------------------------------------- delay() =#
 
+"Whether events alone change the argument of the delay() call `site` (`held`: `_heldAlgebraics` with `discretes`)."
+_heldArgument(g::Gen, site::DelaySite, held::Set{String})::Bool =
+  _jcKind(g, site.value, held) == _JC_CONST && !_readsUnheldDiscrete(g, site.value, held)
+
 """
-    _delayRecords(g) -> Tuple{Vector{Any}, Int}
+    _delayRecords(g, held) -> Tuple{Vector{Any}, Int}
 
 The code that takes the present values of the delay() calls' arguments and delay times (`Gen.delays`), each call
-over its class's domain, into the run's delay state (`_now`, `_times` at the call's base plus the column), and the
-number of histories. Run after the equations (`delayNow!`): the arguments are read where the equations left them.
+over its class's domain, into the run's delay state (`_now`, `_times` at the call's base plus the column; `_held` for an
+argument that events alone change, `_heldArgument`), and the number of histories. Run after the equations (`delayNow!`): the arguments are read where the equations left them.
 """
-function _delayRecords(g::Gen)::Tuple{Vector{Any}, Int}
+function _delayRecords(g::Gen, held::Set{String})::Tuple{Vector{Any}, Int}
   local body::Vector{Any} = Any[]
   local total::Int = 0
   for site::DelaySite in g.delays
@@ -2883,6 +3465,7 @@ function _delayRecords(g::Gen)::Tuple{Vector{Any}, Int}
       _now[$(site.base) + _col] = Float64($(jl(g, site.value)))
       _times[$(site.base) + _col] = Float64($(jl(g, site.time)))
     end
+    _heldArgument(g, site, held) && push!(record.args, :(_held[$(site.base) + _col] = true))
     push!(body, site.nslots == 0 ? _oneColumn(record) :
                                    _loopCode(site.nslots, site.domain, collect(1:n), record))
     total = site.base + n
@@ -3033,15 +3616,13 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
   for j in _familyAlgorithmOrder(template, blocks[1], el)
     local ai::Int = -template[j][1]
     local alg::AlgClass = g.algs[ai]
-    local algSets::Vector{Any} = Any[:(_col = $C[$j, _m]); Any[:($(Symbol("s", q)) = $(alg.domain)[$q, _col]) for q in 1:alg.nslots]]
-    push!(parts, Expr(:let, Expr(:block, algSets...), _algorithmCode(g, ai, algTables, a0Code)))
+    push!(parts, _familyStatement(_algorithmCode(g, ai, algTables, a0Code), alg.nslots, alg.domain, view(cols, j, :), :($C[$j, _m])))
   end
   for (i, j) in enumerate(unknownPositions)
     local ci::Int = template[j][1]
     local c::EqClass = g.classes[ci]
     g.relBase = relBases[ci]; g.relCount = c.nrel
-    local sets::Vector{Any} = Any[:(_col = $C[$j, _m]); Any[:($(Symbol("s", q)) = $(c.domain)[$q, _col]) for q in 1:c.nslots]]
-    push!(parts, Expr(:let, Expr(:block, sets...), :(_rv[$i] = $(jl(g, c.lhs)) - $(jl(g, c.rhs)))))
+    push!(parts, _familyStatement(:(_rv[$i] = $(jl(g, c.lhs)) - $(jl(g, c.rhs))), c.nslots, c.domain, view(cols, j, :), :($C[$j, _m])))
   end
   local residualBody::Expr = Expr(:block, parts...)
   #= affine in its unknowns (`_affineIn`, by the unknowns' variables): solved by one Jacobian; not with an algorithm
@@ -3064,6 +3645,27 @@ function _loopFamilyCode(g::Gen, f::Int, template::Vector{Tuple{Int, Int}}, bloc
                                            u, p, t, z, mode, fire))
   return (Any[:(const $C = $cols), :(const $I = $ids), :(const $G = $guess), :(const $N = $nominal), :(const $B = $bases)],
           call, residualBody)
+end
+
+"""
+    _familyStatement(code, nslots, domain, cols, column) -> Expr
+
+The statement `code` of a loop family's residuals, over the slots of its class (`domain`) at its column in the member
+`_m` (`cols`: each member's; `column`: its read from the family's table): a slot with one value in all the members, and
+a column, as that value (`_foldSlots`), the others read from their tables. A family of one member has literal
+subscripts only, whose calls `_loopResidualFunction` shares: MSL BranchingDynamicPipes' 21 families of one cell each.
+"""
+function _familyStatement(code::Expr, nslots::Int, domain::Matrix{Int}, cols::AbstractVector{Int}, column::Expr)::Expr
+  local fixed::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  allequal(cols) && (fixed[:_col] = first(cols))
+  local sets::Vector{Any} = Any[]
+  for q::Int in 1:nslots
+    local slot::Symbol = Symbol("s", q)
+    local values::Vector{Int} = domain[q, cols]
+    allequal(values) ? (fixed[slot] = first(values)) : push!(sets, :($slot = $domain[$q, _col]))
+  end
+  haskey(fixed, :_col) || pushfirst!(sets, :(_col = $column))
+  return Expr(:let, Expr(:block, sets...), _foldSlots(code, fixed))
 end
 
 """
@@ -3118,19 +3720,20 @@ function _linear(info::VarInfo, idx::Vector)
 end
 
 """
-    _algebraicCodeLayout!(g, batches, el, matchRow) -> Vector{Int}
+    _algebraicCodeLayout!(g, batches, el, matchRow, invariant) -> Vector{Int}
 
 The algebraic variables' places in the generated code's buffer `a` (`VarInfo.codeOffset`), and the permutation it is
 of their numbering (`slotOf[k]`: the code's place of the `k`-th algebraic element). The variables in the order of the
 statements that give them (`batches`), grouped by the form of those statements (`_irShape`: names and literals left
 out): the statements `_rollRuns` rolls into one loop then assign, and mostly read, consecutive places, an affine
 subscript instead of a table of places (MSL 4.1.0: 5099 such tables in 282 models; numbered in variable order none was
-affine). An array variable keeps its elements together. Only the code reads `codeOffset`; the causal structures keep
-the numbering of `offset` (the unknowns `nStates + k`), so matching and tearing are as before, and the code's
+affine). Variables whose elements are all time-invariant (`invariant`, by row) come first, so that their values are
+one range to copy (`keptInvariants!`); their names into `g.invariants`. An array variable keeps its elements together. Only the code reads
+`codeOffset`; the causal structures keep the numbering of `offset` (the unknowns `nStates + k`), so matching and tearing are as before, and the code's
 structures made from them map an unknown through `slotOf` (`_codeUnknown`).
 """
 function _algebraicCodeLayout!(g::Gen, batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}}, el::InstanceTable,
-                               matchRow::Vector{Int})::Vector{Int}
+                               matchRow::Vector{Int}, invariant::BitVector)::Vector{Int}
   local nS::Int = g.nStates
   #= the algebraic variables by their elements' numbers =#
   local owner::Vector{String} = fill("", g.nAlg)
@@ -3164,8 +3767,21 @@ function _algebraicCodeLayout!(g::Gen, batches::Vector{Tuple{Tuple{Int, Int}, Ve
     (isempty(name) || (!isempty(names) && last(names) == name)) && continue
     push!(names, name)
   end
+  #= the variables with time-invariant elements only first: their values are copied as one range (`keptInvariants!`) =#
+  local fixed::BitVector = falses(length(owner))
+  for r::Int in findall(invariant)
+    fixed[matchRow[r] - nS] = true
+  end
   #= the variables no statement gives (a loop's, a start's) after the others, in their own order =#
-  sort!(names; by = nm::String -> get(rank, nm, (typemax(Int), g.vars[nm].offset)))
+  local keys::Vector{Tuple{Bool, Int, Int}} = Tuple{Bool, Int, Int}[]
+  sizehint!(keys, length(names))
+  for name::String in names
+    local info::VarInfo = g.vars[name]
+    local invariantName::Bool = all(@view fixed[(info.offset + 1):(info.offset + prod(info.dims; init = 1))])
+    invariantName && push!(g.invariants, name)
+    push!(keys, (!invariantName, get(rank, name, (typemax(Int), info.offset))...))
+  end
+  names = names[sortperm(keys)]
   local slotOf::Vector{Int} = zeros(Int, g.nAlg)
   local next::Int = 0
   for nm::String in names
@@ -3983,7 +4599,7 @@ initialization and the code. `keepsArrays`: whether the model keeps arrays an al
 or rolled components of a reduced model).
 """
 function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::Vector{Float64}, d0::Vector{Float64},
-                     a0::Vector{Float64}, aNominal::Vector{Float64}, fixedMask::Vector{Bool}, stateNamesOrdered::Vector{String},
+                     a0::Vector{Float64}, uNominal::Vector{Float64}, aNominal::Vector{Float64}, fixedMask::Vector{Bool}, stateNamesOrdered::Vector{String},
                      algNamesOrdered::Vector{String}, discreteNamesOrdered::Vector{String}; keepsArrays::Bool = true,
                      startRules::Vector{Tuple{Symbol, Int, IR}} = Tuple{Symbol, Int, IR}[],
                      startFixed::Vector{String} = String[], placeholderStarts::Bool = false,
@@ -4020,7 +4636,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local initialSystem::InitialSystem = schedule.initialSystem
   #= the algebraic variables' places in the code (`_algebraicCodeLayout!`), before any code is made; what the code
      takes from the algebraic numbering (starts, names, the unknowns' ids of loops and blocks) in that order =#
-  local slotOf::Vector{Int} = _algebraicCodeLayout!(g, batches, el, matchRow)
+  local slotOf::Vector{Int} = _algebraicCodeLayout!(g, batches, el, matchRow, invariant)
   local a0Code::Vector{Float64} = _inCodeOrder(a0, slotOf)
   local algNamesCode::Vector{String} = _inCodeOrder(algNamesOrdered, slotOf)
   local (initBody::Vector{Any}, _) = _initialResiduals(g)
@@ -4187,6 +4803,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   #= the large blocks, in schedule order: each a residual function (its unknowns placed where the equations read them,
      then its instances' residuals, a loop per class over their columns) and its solver's call (blockSolve!) =#
   local blockBodies::Vector{Expr} = Expr[]
+  local blockUnknowns::Vector{Vector{StateRead}} = Vector{StateRead}[]
   local blockPatterns::Vector{Tuple{Vector{Int}, Vector{Int}}} = Tuple{Vector{Int}, Vector{Int}}[]
   local blockGuesses::Vector{Vector{Float64}} = Vector{Float64}[]
   local blockNominals::Vector{Vector{Float64}} = Vector{Float64}[]
@@ -4196,6 +4813,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local torn::TornBlock = schedule.torn[b]::TornBlock
     local ids::Vector{Int} = torn.tears
     push!(blockPatterns, torn.pattern)
+    push!(blockUnknowns, StateRead[u <= g.nStates ? (:du, u) : (:a, slotOf[u - g.nStates]) for u in ids])
     push!(blockGuesses, Float64[u <= g.nStates ? 0.0 : a0[u - g.nStates] for u in ids])
     push!(blockNominals, Float64[u <= g.nStates ? 1.0 : aNominal[u - g.nStates] for u in ids])
     for (j::Int, u::Int) in enumerate(ids)
@@ -4550,13 +5168,16 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     (buffer === :d && _readsParameterOf(x, free) && !(get(discreteOwner, k, "") in initAssigned)) &&
       push!(freeStartStmts, :(p.d[$k] = Float64($v); p.dpre[$k] = p.d[$k]))
   end
-  local (delayBody::Vector{Any}, nDelays::Int) = _delayRecords(g)
-  #= the delays of continuous arguments, and the shortest of their times the translated parameter values give (not
+  #= the delays of continuous arguments or of a time that is not of parameters (`_stepKwargs`), and the shortest of their times the translated parameter values give (not
      of parameters the initialization or the start computes): the solver's largest step (`_stepKwargs`) =#
   local minDelay::Float64 = Inf
   local continuousDelays::Bool = false
+  #= constant between events through algebraic variables too: MSL Digital's TransportDelay, `xr = Integer(pre(x))` and
+     `delay(xr, delayTime)`; its FlipFlop took a step per delay time, 250000 of 0.001 s =#
+  local held::Set{String} = isempty(g.delays) ? Set{String}() : _heldAlgebraics(g, el, matchRow; discretes = true)
+  local (delayBody::Vector{Any}, nDelays::Int) = _delayRecords(g, held)
   for site::DelaySite in g.delays
-    _continuous(g, site.value) || continue
+    (_heldArgument(g, site, held) && _parametersOnly(g, site.time)) && continue
     continuousDelays = true
     any((r::Ref) -> r.name in g.freeParams || r.name in g.startComputed, SimCode.Domains.accesses!(Ref[], site.time)) &&
       continue
@@ -4657,18 +5278,28 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     push!(initAlgCode, body)
   end
   local paramLocals = Any[]
+  local places::ParameterPlaces = ParameterPlaces()
   for nm in usedParams
     local info = g.vars[nm]
     local (off, len) = layoutOf[nm]
     local sym = g.paramSyms[nm]
     if g.params[nm] isa AbstractArray
       local dims = size(g.params[nm])
+      places[sym] = (off, collect(Int, dims))
       push!(paramLocals, length(dims) == 1 ? :(local $sym = view(p.values, $(off + 1):$(off + len))) :
                                              :(local $sym = reshape(view(p.values, $(off + 1):$(off + len)), $(dims...))))
     else
       push!(paramLocals, :(local $sym = $(_discreteRead(info, :(p.values[$(off + 1)])))))
     end
   end
+  #= the parameters' locals by what they are: an array's view, a Float64 read as it is, a discrete one (`_discreteRead`) =#
+  local parameters::Dict{Symbol, Symbol} = Dict{Symbol, Symbol}(
+    _localName(l) => haskey(places, _localName(l)) ? :array : l.args[1].args[2].head === :ref ? :real : :other for l in paramLocals)
+  for stmts::Vector{Any} in (body, rhsBody, condBody, invariantBody, assertRowBody, whenBody, whenConds, assertBody, crossBody)
+    _flatParameters!(stmts, places)
+  end
+  map!(code::Expr -> _flatParameters(code, places)::Expr, blockBodies, blockBodies)
+  map!(code::Expr -> _flatParameters(code, places)::Expr, values(loopResiduals))
   #= the translated values by symbol: a Dict, not a NamedTuple (one type per model: EngineV6's 202 fields, the code's
      `hash` and the overrides' path compiled for it) =#
   local paramValues::Dict{Symbol, Any} = Dict{Symbol, Any}(g.paramSyms[k] => g.params[k] for k in paramOrder)
@@ -4724,8 +5355,6 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       push!(ruleFunctions, ruleName)
     end
   end
-  local jacProto::Union{Nothing, Expr} = pattern === nothing ? nothing :
-    :(Symbolics.SparseArrays.sparse($(pattern[1]), $(pattern[2]), ones($(length(pattern[1]))), $nStates, $nStates, $(_keepFirst)))
   #= the Jacobian constant between events: kept by `ColoredJacobian` while the values it is fixed by stay =#
   local constantJacobian::Bool = pattern !== nothing && _constantJacobian(g, el, matchRow, needed)
   (constantJacobian && _OMBACKEND.envSwitch("OMBACKEND_ARRAY_TRACE")) && println("[arraycode] Jacobian constant between events")
@@ -4737,7 +5366,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     :freeParameterStarts! => (isempty(freeStartStmts) ? _noEntryFunction : :freeParameterStarts!),
     :sampleSchedule! => :sampleSchedule!, :checkInitialAsserts => :checkInitialAsserts, :invariants! => :invariants!,
     :assertCrossings! => (nCross == 0 ? _noEntryFunction : :assertCrossings!), :rhs! => :RHS!,
-    :jacobianPattern => :jacobianPattern, :overriddenParameters => :overriddenParameters)
+    :jacobianPattern => :jacobianPattern, :overriddenParameters => :PARAMETERS)
   #= the large functions' statements in functions of bounded size (_splitStatements), the calls of the functions not
      called as impure shared in each (`_shareCalls`) =#
   local pure::Set{Symbol} = union(Set{Symbol}(Symbol(nm) for nm::String in keys(g.functions) if !(nm in g.impure)),
@@ -4748,26 +5377,22 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local (rhsDefs::Vector{Expr}, rhsStmts::Vector{Any}) =
     _splitStatements(:RHS!, Symbol[:du, :u, :p, :t], Symbol[:a, :z, :mode, :fire], paramLocals,
                      _shareSubexpressions(_rollRuns(rhsBody; tables = false)); fired = true, pure)
-  #= with the when-conditions (`whenCrossings`) a cold function: in parts of the cold functions' size =#
+  #= the event callback's condition: a cold function, in parts of the cold functions' size =#
   local (condDefs::Vector{Expr}, condStmts::Vector{Any}) =
     _splitStatements(:crossings!, Symbol[:du, :a, :u, :p, :t, :z, :mode], Symbol[:fire], paramLocals,
                      _shareSubexpressions(_rollRuns(condBody; tables = false)); fired = true, pure,
-                     limit = whenCrossings ? COLD_CHUNK_NODES[] : CHUNK_NODES[])
+                     limit = COLD_CHUNK_NODES[])
   local (invDefs::Vector{Expr}, invStmts::Vector{Any}) =
     _splitStatements(:invariants!, Symbol[:a, :p], Symbol[], paramLocals, _shareSubexpressions(_rollRuns(invariantBody));
                      fired = false, pure, limit = COLD_CHUNK_NODES[])
   local (assertRowDefs::Vector{Expr}, assertRowStmts::Vector{Any}) =
     _splitStatements(:assertRows!, Symbol[:du, :a, :u, :p, :t], Symbol[:z, :mode, :fire], paramLocals,
                      _shareSubexpressions(_rollRuns(assertRowBody)); fired = true, pure, limit = COLD_CHUNK_NODES[])
-  local blockSplits::Vector{Tuple{Vector{Expr}, Vector{Any}}} =
-    Tuple{Vector{Expr}, Vector{Any}}[_splitStatements(Symbol("BLOCK_", k, "!"),
-                                                      Symbol[:res, :y, :du, :a, :u, :p, :t, :z, :mode, :fire], Symbol[],
-                                                      paramLocals,
-                                                      _shareSubexpressions(_rollRuns(code.args; tables = false));
-                                                      fired = false, pure)
-                                     for (k, code) in enumerate(blockBodies)]
-  local splitDefs::Vector{Expr} = vcat(rhsDefs, whenCrossings ? Expr[] : condDefs,
-                                       Expr[d for (defs, _) in blockSplits for d in defs])
+  local realOutputs::Dict{Symbol, Vector{Bool}} = Dict{Symbol, Vector{Bool}}(Symbol(f) => v for (f, v) in g.realOutputs)
+  local sizes::Dict{Symbol, Int} = Dict{Symbol, Int}(:a => g.nAlg, :u => g.nStates, :du => g.nStates)
+  local splitDefs::Vector{Expr} =
+    vcat(rhsDefs, Vector{Expr}[_blockFunctions(k, code.args, blockUnknowns[k], paramLocals, parameters, pure, realOutputs, sizes)
+                               for (k, code) in enumerate(blockBodies)]...)
   #= The relations' crossing functions into z (and their values, in mode): only what the relations need, on p.abuf
      (the invariant values from invariants!). A model with when-equations (`whenCrossings`): what its when-conditions
      and discrete values need too, then the when-conditions (into p.wnew, their crossing functions into z), as whens!
@@ -4784,9 +5409,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                  return nothing
                                end)
   #= equations! and invariants! with their parts: the model module's submodule ColdCode =#
-  local coldDefs::Vector{Expr} = vcat(eqDefs, invDefs, assertRowDefs, whenCrossings ? condDefs : Expr[])
-  local coldNames::Vector{Symbol} = vcat(Symbol[:equations!, :invariants!, :assertRows!, :whens!],
-                                         whenCrossings ? Symbol[:crossings!] : Symbol[],
+  local coldDefs::Vector{Expr} = vcat(eqDefs, invDefs, assertRowDefs, condDefs)
+  local coldNames::Vector{Symbol} = vcat(Symbol[:equations!, :invariants!, :assertRows!, :whens!, :crossings!, :checkAsserts, :assertCrossings!],
                                          Symbol[_definedName(d) for d in coldDefs])
   local code = quote
     using DifferentialEquations
@@ -4804,23 +5428,20 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     $([_loopResidualFunction(f, body, paramLocals, pure) for (f, body) in sort!(collect(loopResiduals); by = first)]...)
     $(_loopResidualsFunction(sort!(collect(keys(loopResiduals)))))
     $((erasedResiduals && !isempty(loopResiduals)) ? :(const LOOP_RESIDUAL = $(ErasedLoopResidual)(LOOPRES!)) : nothing)
-    $([:(function $(Symbol("BLOCK_", k, "!"))(res, y, du, a, u, p, t, z, mode, fire)
-           $(paramLocals...)
-           @inbounds begin
-             $(stmts...)
-           end
-           return nothing
-         end) for (k, (_, stmts)) in enumerate(blockSplits)]...)
-    $(_blocksFunction(length(blockSplits)))
+    $(_blocksFunction(length(blockBodies)))
     #= the blocks' residuals of a translate's module: with one type for every model (`ErasedBlocks`) where the blocks
        are small; a large block's own (MSL EngineV6's 13 blocks, one of 4 parts: its first simulate compiled 0.38 s
        longer behind the function pointer) =#
-    $((erasedResiduals && !isempty(blockSplits)) ?
+    $((erasedResiduals && !isempty(blockBodies)) ?
       (sum(_nodeCount, blockBodies; init = 0) < CHUNK_NODES[] ?
          :(const BLOCK_RESIDUALS = $(BlockResidual){$(ErasedBlocks)}[
-             $(BlockResidual)($(ErasedBlocks)(BLOCKS!), k) for k in 1:$(length(blockSplits))]) :
-         :(const BLOCK_RESIDUALS = [$(BlockResidual)(BLOCKS!, k) for k in 1:$(length(blockSplits))])) : nothing)
+             $(BlockResidual)($(ErasedBlocks)(BLOCKS!), k) for k in 1:$(length(blockBodies))]) :
+         :(const BLOCK_RESIDUALS = [$(BlockResidual)(BLOCKS!, k) for k in 1:$(length(blockBodies))])) : nothing)
+    #= the time-invariant algebraic variables' places (`keptInvariants!`) =#
+    const INVARIANT_SLOTS = $(_slotRanges(sort!(Int[slotOf[matchRow[r] - g.nStates] for r in findall(invariant)])))
     const STATE_NAMES = $(stateNamesOrdered)
+    #= the states' nominal values, 1 where none is given: the scales of their absolute tolerances =#
+    const STATE_NOMINALS = $(Float64[x == 0 ? 1.0 : abs(x) for x in uNominal])
     const ALGEBRAIC_NAMES = $(algNamesCode)
     const DISCRETE_NAMES = $(discreteNamesOrdered)
     const STATE_INDEX = $(_nameIndex(stateNamesOrdered))
@@ -4904,102 +5525,12 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= discrete variables equations compute (unknowns kept in the discrete buffer, set by the event iteration) =#
     const N_DISCRETE_UNKNOWNS = $(length(g.discUnknown))
 
-    #= The parameter values (PARAMETER_VALUES) with `overrides` (Modelica names of parameters or of their elements => values),
-       in the rules' dependency order:
-       - one overridden whole takes the given value; an element override is set after its parameter's rule, when that
-         runs, else into its value;
-       - one computed at the start (START_COMPUTED) from its rule, changed for its readers when a dependency changed
-         or an element of it was overridden;
-       - one with a value computed again when a dependency changed, changed when its value differs from the
-         translated one; one whose changed dependencies are all START_OPAQUE keeps its value without a rule (the
-         translation computed it without them);
-       - a structural one (FIXED_PARAMETERS) the overrides change is an error: the code holds its translated value. =#
-    function parameterValues(overrides::AbstractDict = Dict{String, Any}(), time::Float64 = 0.0)
-      local vals = Dict{Symbol, Any}(k => copy(v) for (k, v) in PARAMETER_VALUES)
-      vals[$(QuoteNode(START_TIME_KEY))] = time
-      local whole = Set{Symbol}()
-      local later = Dict{Symbol, Vector{Any}}()
-      for (name, v) in overrides
-        local name_s = string(name)
-        if haskey(PARAMETER_NAMES, name_s)
-          local sym = PARAMETER_NAMES[name_s]
-          vals[sym] = $(_overrideValue)(name_s, vals[sym], v)
-          push!(whole, sym)
-        elseif haskey(PARAMETER_ELEMENTS, name_s)
-          local (sym, t) = PARAMETER_ELEMENTS[name_s]
-          push!(get!(Vector{Any}, later, sym), (t, $(_overrideValue)(name_s, vals[sym][t...], v)))
-        else
-          error(string("array model: no parameter named ", name_s, " (or it is not used by the equations)"))
-        end
-      end
-      for sym in union(whole, keys(later))
-        sym in FIXED_PARAMETERS && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions) or read by a start the code does not compute; translate again"))
-      end
-      local changed = copy(whole)
-      for (sym, deps, rule) in PARAMETER_RULES
-        if !(sym in whole)
-          local atStart = sym in START_COMPUTED
-          local depChanged = any(d -> d in changed, deps)
-          local opaqueOnly = all(d -> !(d in changed) || d in START_OPAQUE, deps)
-          if atStart || (depChanged && !(rule === nothing && opaqueOnly))
-            rule === nothing && error(string("array model: parameter ", sym, " depends on a changed parameter, but its binding cannot be computed here"))
-            #= of the translated value's type (a Real array bound to Integers: {m, n}) =#
-            vals[sym] = convert(typeof(PARAMETER_VALUES[sym]), rule(vals))
-          end
-          (atStart ? depChanged || (sym in START_GIVEN && vals[sym] != PARAMETER_VALUES[sym]) :
-                     vals[sym] != PARAMETER_VALUES[sym]) && push!(changed, sym)
-        end
-        local elems = get(later, sym, nothing)
-        if elems !== nothing
-          for (t, v) in elems
-            vals[sym][t...] = v
-          end
-          push!(changed, sym)
-        end
-        #= the external objects made at each start whose constructors read it last (`startObject!`) =#
-        foreach(k -> startObject!(k, vals), get(START_OBJECTS, sym, ()))
-      end
-      for sym in FIXED_PARAMETERS
-        sym in changed && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions) and changes with the overrides; translate again"))
-      end
-      return vals
-    end
-
-    #= Parameter values (as parameterValues returns them) as the flat vector of PARAMETER_LAYOUT. =#
-    function flatParameters(vals::Dict{Symbol, Any})
-      local pv = Vector{Float64}(undef, $(poff))
-      for (sym, off, len, _) in PARAMETER_LAYOUT
-        local v = vals[sym]
-        if v isa AbstractArray
-          pv[(off + 1):(off + len)] .= Float64.(vec(v))
-        else
-          pv[off + 1] = Float64(v)
-        end
-      end
-      return pv
-    end
-
-    #= The flat parameter vector with the overrides `numeric` (and the parameters computed at the start). =#
-    overriddenParameters(numeric::Dict{String, Any}, time::Float64 = 0.0)::Vector{Float64} =
-      flatParameters(parameterValues(numeric, time))
-
-    #= The external objects made at each start (START_OBJECTS) made again from the parameter values of the problem `p`
-       where they differ from those the objects were made of; whether one was =#
-    const START_OBJECT_LAYOUT = filter(e -> e[1] in START_OBJECT_INPUTS, PARAMETER_LAYOUT)
-    function startObjects!(p)
-      isempty(START_OBJECTS) && return false
-      local vals = Dict{Symbol, Any}()
-      for (sym, off, len, dims) in START_OBJECT_LAYOUT
-        local v = PARAMETER_VALUES[sym]
-        vals[sym] = v isa AbstractArray ? convert(typeof(v), reshape(p.values[(off + 1):(off + len)], dims...)) :
-                                          convert(typeof(v), p.values[off + 1])
-      end
-      local made = false
-      for slots in values(START_OBJECTS), k in slots
-        made |= startObject!(k, vals)
-      end
-      return made
-    end
+    #= The parameters' names, values, layout and rules for the methods common to every model (`ParameterTable`: the values
+       with overrides and at a start, the external objects made at each start) =#
+    const PARAMETERS = $(ParameterTable)(PARAMETER_VALUES, PARAMETER_NAMES, PARAMETER_ELEMENTS, PARAMETER_LAYOUT, FIXED_PARAMETERS,
+                                         PARAMETER_RULES, START_COMPUTED, START_OPAQUE, START_GIVEN, START_OBJECTS, START_OBJECT_INPUTS,
+                                         startObject!)
+    startObjects!(p) = $(startObjectsAgain!)(PARAMETERS, p.values)
 
     #= The when-bodies' calls that read an external object, made again for a read of the solution (`algebraics`) and
        for a second solve (`_restoreStart!`): an MSL table keeps the event interval of its last `getNextTimeEvent`
@@ -5029,46 +5560,13 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         _terminate!(p, message) = (p.state.terminated === nothing && (p.state.terminated = string(message)); nothing)
       end : nothing)
 
-    #= The asserts at (u, t) during a solve: the rows they need first (assertRows!, on p.abuf with its time-invariant
-       values; the algorithms' asserts checked there). =#
-    function checkAsserts(u, p, t)
-      local du = $(_assertDerivatives)(u, p); local a = p.abuf
-      p.checking[1] = true
-      try
-        assertRows!(du, a, u, p, t)
-      finally
-        p.checking[1] = false
-      end
-      $(paramLocals...)
-      @inbounds begin
-        $(assertBody...)
-      end
-      return false
-    end
-
-    $(nCross == 0 ? nothing : quote
-        #= The asserts' relations as crossings (the rows they need at (u, t) first, assertRows!), checked at the step
-           ends: a violation that starts and ends within a step is found where it starts. =#
-        function assertCrossings!(out, u, t, integrator)
-          local p = integrator.p
-          local du = $(_assertDerivatives)(u, p); local a = p.abuf
-          assertRows!(du, a, u, p, t)
-          $(paramLocals...)
-          @inbounds begin
-            $(crossBody...)
-          end
-          return nothing
-        end
-
-      end)
-
     #= The present values of the delay() calls' arguments and delay times at (u, t), into the run's delay state. =#
     function delayNow!(u, p, t)
       #= the event code's buffers (`_eventBuffers`): two vectors per call were 84 KB at 10500 algebraic values =#
       local (du, a) = $(_eventBuffers)(u, p)
       equations!(du, a, u, p, t, $(NO_CROSSINGS), false)
       $(paramLocals...)
-      local _now = p.state.delays.now; local _times = p.state.delays.times
+      local _now = p.state.delays.now; local _times = p.state.delays.times; local _held = p.state.delays.held
       @inbounds begin
         $(delayBody...)
       end
@@ -5085,17 +5583,16 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
 
 
-    #= the relations' crossing functions (`crossingsDef`); a model with when-equations has its in ColdCode.
-       CROSSINGS_ONLY: no when-equations, crossings! is all an evaluation in mode needs too (`relationsChanged`) =#
+
+    #= no when-equations: crossings! is all an evaluation in mode needs too (`relationsChanged`) =#
     const CROSSINGS_ONLY = $(isempty(g.whens))
-    $(whenCrossings ? nothing : crossingsDef)
 
     #= The right-hand side: only what the state derivatives need (relations keep their values; the invariant values
        in p.abuf from invariants!). =#
     function RHS!(du, u, p, t)
       $(paramLocals...)
       local a::AbstractVector = eltype(u) === Float64 ? p.abuf : similar(u, $nAlg)
-      a === p.abuf || invariants!(a, p)
+      a === p.abuf || $(keptInvariants!)(a, p, INVARIANT_SLOTS) || invariants!(a, p)
       local z = $(NO_CROSSINGS); local mode::Bool = false; local fire::Bool = false; local _fired::Bool = false
       @inbounds begin
         $(rhsStmts...)
@@ -5143,10 +5640,9 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     #= equations!, invariants! with their parts and whens! at LLVM level 0: called at the saved points, the events, the
        initialization, once per accepted step (the relations' check, `relationsChanged`; the asserts' rows) and, with
        the kill switch OMBACKEND_WHEN_CONDITION_ROWS off, in the event callback's condition; not in the solver's stages
-       (RHS!, the blocks and a model without when-equations' crossings! are; MSL FullRobot's
-       whens! 0.8 s to compile at the default level). A model with when-equations has its crossings! here too
-       (`whenCrossings`: the event callback's condition; as fast at level 0, compiled in a third of the time). They are
-       most of a large model's code. The module's
+       (RHS! and the blocks are; MSL FullRobot's whens! 0.8 s to compile at the default level), nor the asserts' checks. crossings! too, the event callback's
+       condition: compiled in half the time, and evaluated some ten times a step (MSL EngineV6: 2.8 us instead of 2.3, 0.02 s in its
+       run, 0.2 s less to compile). They are most of a large model's code. The module's
        names so far are imported first (`importParentNames!`). Defined here: after what they call, before CODE. =#
     module ColdCode
       Base.Experimental.@optlevel 0
@@ -5159,7 +5655,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       function equations!(du, a, u, p, t, z, mode::Bool, fire::Bool = false)
         $(paramLocals...)
         local _fired = false
-        invariants!(a, p)
+        $(keptInvariants!)(a, p, INVARIANT_SLOTS) || invariants!(a, p)
         @inbounds begin
           $(eqStmts...)
         end
@@ -5202,10 +5698,44 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         return _fired
       end
 
-      $(whenCrossings ? crossingsDef : nothing)
+      $(crossingsDef)
+
+      #= The asserts at (u, t) during a solve: the rows they need first (assertRows!, on p.abuf with its time-invariant
+         values; the algorithms' asserts checked there). =#
+      function checkAsserts(u, p, t)
+        local du = $(_assertDerivatives)(u, p); local a = p.abuf
+        p.checking[1] = true
+        try
+          assertRows!(du, a, u, p, t)
+        finally
+          p.checking[1] = false
+        end
+        $(paramLocals...)
+        @inbounds begin
+          $(assertBody...)
+        end
+        return false
+      end
+
+      $(nCross == 0 ? nothing : quote
+          #= The asserts' relations as crossings (the rows they need at (u, t) first, assertRows!), checked at the step
+             ends: a violation that starts and ends within a step is found where it starts. =#
+          function assertCrossings!(out, u, t, integrator)
+            local p = integrator.p
+            local du = $(_assertDerivatives)(u, p); local a = p.abuf
+            assertRows!(du, a, u, p, t)
+            $(paramLocals...)
+            @inbounds begin
+              $(crossBody...)
+            end
+            return nothing
+          end
+
+        end)
     end
     using .ColdCode: equations!, invariants!, assertRows!, whens!
-    $(whenCrossings ? :(using .ColdCode: crossings!) : nothing)
+    using .ColdCode: crossings!, checkAsserts
+    $(nCross == 0 ? nothing : :(using .ColdCode: assertCrossings!))
 
     #= Code run once per simulation at LLVM level 0, after the names it reads: not split in parts, and on long
        straight-line code LLVM's SLP vectorizer (default level) takes minutes (a parameterAlgorithms! of 40000
@@ -5319,7 +5849,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                          ASSERTS)
 
     #= The Jacobian's sparsity pattern (`nothing`: dense), a new one per problem. =#
-    jacobianPattern() = $jacProto
+    const jacobianPattern = $(pattern === nothing ? :($(SharedJacobianPattern)()) :
+                                                    :($(SharedJacobianPattern)($(pattern[1]), $(pattern[2]), $nStates)))
 
     #= What the entry functions common to every model read of this one (arrayEntry.jl: the problem's parts, the problem,
        the solve; compiled once, in the package image, not in each model's module): its code, the constants its
@@ -5331,7 +5862,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
         fixedStrings = FIXED_STRINGS, startComputed = !isempty(START_COMPUTED), nRelations = N_RELATIONS, nWhens = N_WHENS,
         nSamples = N_SAMPLES, nDelays = N_DELAYS, nAlg = $(nAlg), nInitLoops = N_INIT_LOOPS, d0 = D0, u0 = U0,
         blockPatterns = BLOCK_PATTERNS, blockColors = BLOCK_COLORS, blockGuesses = BLOCK_GUESSES,
-        blockLinear = BLOCK_LINEAR, blockNominals = BLOCK_NOMINALS, loopGuesses = LOOP_GUESSES),
+        blockLinear = BLOCK_LINEAR, blockNominals = BLOCK_NOMINALS, loopGuesses = LOOP_GUESSES,
+        stateNominals = STATE_NOMINALS),
       startsAtEachStart = $(startsAtEachStart), usesHomotopy = USES_HOMOTOPY, usesInitial = USES_INITIAL,
       usesTerminal = $(usesTerminal), hasParameterAlgorithms = $(!isempty(paramAlgBody)),
       hasInitialAlgorithms = $(!isempty(initAlgBody)), hasFreeStarts = $(!isempty(freeStartStmts)),
@@ -5353,11 +5885,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       return $(entrySpecializedProblem)($(specialized)(ENTRY), (tspan[1], tspan[2]), parameters)
     end
 
-    function simulate(tspan = (0.0, 1.0), solver = OMBackend.defaultSolver(); parameters::AbstractDict = Dict{String, Any}(),
-                      starts::Union{Nothing, AbstractDict{String, Float64}} = nothing, abstol = $(DEFAULT_ABSTOL),
-                      kwargs...)
-      return $(entrySimulate)(ENTRY, tspan, solver, parameters, starts, abstol; kwargs...)
-    end
+    simulate(tspan = (0.0, 1.0), solver = OMBackend.defaultSolver(); kwargs...) = $(simulateEntry)(ENTRY, tspan, solver; kwargs...)
   end
   #= the element copies out of the solver's functions (`_withoutAliasCopies`); the model's functions not scanned =#
   local modelFunctions::Vector{Expr} = Expr[]
@@ -5836,7 +6364,7 @@ function generateArrayPreserveDECode(sc::SimCode.SIM_CODE, modelName::String; ow
   try
     local (functionDefs::Vector{Any}, _) = _functionDefinitions(sc.functions)
     local ds::DomainSystem = domainSystem(sc)
-    return (modelName, _emitModule(ds.g, modelName, functionDefs, ds.u0, ds.d0, ds.a0, ds.aNominal, ds.fixedMask, ds.stateNames,
+    return (modelName, _emitModule(ds.g, modelName, functionDefs, ds.u0, ds.d0, ds.a0, ds.uNominal, ds.aNominal, ds.fixedMask, ds.stateNames,
                                    ds.algebraicNames, ds.discreteNames; keepsArrays = ds.keepsArrays,
                                    startRules = ds.startRules, startFixed = ds.startFixed, placeholderStarts = ds.placeholderStarts,
                                    owner))
@@ -5906,9 +6434,13 @@ function _objectDefinitions(g::Gen, modelName::String, owner::String, ruleOrder:
   push!(defs, :(const START_OBJECTS = $(starts)))
   #= the parameters their constructors read (`startObjects!`) =#
   push!(defs, :(const START_OBJECT_INPUTS = $(inputSyms)))
-  push!(defs, :(function startObject!(k::Int, vals::Dict{Symbol, Any})::Bool $(cases...); return false end))
+  push!(defs, isempty(cases) ? :(const startObject! = $(_noStartObject)) :
+                               :(function startObject!(k::Int, vals::Dict{Symbol, Any})::Bool $(cases...); return false end))
   return defs
 end
+
+"In the place of `startObject!` of a model without external objects made at each start: none made again."
+_noStartObject(::Int, ::Dict{Symbol, Any})::Bool = false
 
 """
 The external object made at each start `object` (`_objectDefinitions`) made again by its constructor's `rule` from
@@ -5989,6 +6521,7 @@ include("arrayAsserts.jl")
 include("arrayInitialization.jl")
 include("arrayEntry.jl")
 include("arrayModes.jl")
+include("arrayColdTape.jl")
 include("mainGeneration.jl")
 
 end #= module ArrayPreserveDE =#

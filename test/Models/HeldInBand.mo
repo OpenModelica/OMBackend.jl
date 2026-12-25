@@ -26,4 +26,16 @@ package HeldInBand
       s = 2*(level - h);
     end if;
   end Port;
+
+  model AtRest
+    "A signal that rests on a relation's boundary, 3e-14 of rounding about it (MSL SimpleTriacCircuit's gate current at
+     0.95*IGT): no event. Both branches integrate to 0.5 at t = 1."
+    Real x(start = 0, fixed = true);
+    Real y(start = 0, fixed = true);
+    Real s "0.3";
+  equation
+    der(x) = 1;
+    s = 100*(sin(x)^2 + cos(x)^2) - 99.7;
+    der(y) = if s > 0.3 then x else 1 - x;
+  end AtRest;
 end HeldInBand;

@@ -372,6 +372,7 @@ function clearCaches!(; models::Bool=true,
                       empty!(CodeGeneration.DAE_REINIT);
                       empty!(Runtime.RECOMPILED_MODES);
                       empty!(ARRAY_MODULES);
+                      CodeGeneration.ArrayPreserveDE.dropStart!();
                       Cache.clear!();
                       push!(cleared, "models"))
   implementations && (empty!(CodeGeneration.MODELICA_FUNCTION_IMPLS); empty!(CodeGeneration.MODELICA_FUNCTION_OWNERS);
@@ -402,6 +403,7 @@ function forgetModel(modelName::String)::Nothing
   IMTKGen.forgetBuild(cname)
   Cache.remove!(cname)
   Runtime.forgetRecompiledModes!(cname)
+  CodeGeneration.ArrayPreserveDE.dropStart!(Symbol(cname))
   for name in unique((modelName, cname))
     delete!(COMPILED_MODELS_MTK, name)
     delete!(COMPILED_MODELS_ARRAY_PRESERVE_DE, name)
@@ -546,7 +548,8 @@ end
 
 The routes of `translate` with the arrays kept, in order, of the model `name` (canonical) that `lower()` lowers to
 OMJLIR (`translate(lower, name; scalarize = false)`, and OMFrontend's flat model through its extension): array index
-reduction (`reducedArrayModel`) and the array code (`generateReducedArrayPreserveDETargetCode`); else
+reduction (`reducedArrayModel`) and the array code (`generateReducedArrayPreserveDETargetCode`); else the array code of the
+model's elements (`elementsArrayTargetCode`), the refusal of its arrays left in ARRAY_PATH_REASONS; else
 (OMBACKEND_SCALARIZED_REDUCED_MODEL on) the reduced model scalarized (`scalarizedReducedModel`); else the model
 scalarized by the backend before the scalar passes (`backendScalarizedModel`, recorded in BACKEND_SCALARIZED_MODELS),
 so that the frontend does not flatten again. `nothing` where none takes the model, the reasons recorded
@@ -575,6 +578,12 @@ function arraysKeptTargetCode(lower::Function, name::String;
     model === nothing || (result = _translateKept(name, model, "array index reduction", "the reduced model"; options...))
     result === nothing || return result
   end
+  #= the array form does not take the model's arrays: the array code of its elements, scalars as arrays of no
+     dimensions (what differs between an array's elements splits none then) =#
+  if arrayForm && ARRAY_PRESERVE_DE_GENERATION[] && isempty(TUNABLE_PARAMETERS[]) && envSwitch("OMBACKEND_BACKEND_SCALARIZATION")
+    result = elementsArrayTargetCode(lower, name; observedFilter)
+    result === nothing || return result
+  end
   #= the array form does not take the model, or what it made does not translate: the kept arrays scalarized by the
      backend before the scalar passes, so the frontend does not flatten again =#
   local scalar::Union{Nothing, OMJLIR.Model} =
@@ -582,6 +591,33 @@ function arraysKeptTargetCode(lower::Function, name::String;
   scalar === nothing && return nothing
   result = _translateKept(name, scalar, "backend scalarization", "the model scalarized by the backend"; options...)
   result === nothing || push!(BACKEND_SCALARIZED_MODELS, name)
+  return result
+end
+
+"""
+    elementsArrayTargetCode(lower, name; observedFilter) -> Union{Nothing, Tuple{String, Expr}}
+
+The array code of the model `name` (canonical) that `lower()` lowers with its arrays kept, made of its arrays' elements
+(`Passes.IndexReduction.scalarizeModel`), for a model whose arrays the array form does not take: MSL
+MixingUnitWithContinuousControl, one element of whose filter is no state. `nothing` where the array form or code does
+not take it either, or its model does not start; the reasons of the arrays kept stand then. Nor for a model without
+arrays, whose elements it is already.
+"""
+function elementsArrayTargetCode(lower::Function, name::String;
+                                 observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing)::Union{Nothing, Tuple{String, Expr}}
+  local reasons::Dict{String, String} = copy(get(ARRAY_PATH_REASONS, name, Dict{String, String}()))
+  local lowerElements::Function = function ()
+    local lowered::OMJLIR.Model = lower()
+    local names::Vector{Symbol} = Symbol[v.name for v in lowered.variables]
+    local elements::OMJLIR.Model = Passes.IndexReduction.scalarizeModel(Passes.elementsOfComponentArrays!(lowered))
+    names == Symbol[v.name for v in elements.variables] &&
+      throw(Passes.IndexReduction.NotHandled("the elements of a model without arrays"))
+    return elements
+  end
+  local reduced::Union{Nothing, OMJLIR.Model} = @BACKEND_PERFLOG "[backendAPI] reducedArrayModel (elements)" reducedArrayModel(lowerElements, name)
+  local result::Union{Nothing, Tuple{String, Expr}} = reduced === nothing ? nothing :
+    generateReducedArrayPreserveDETargetCode(name, reduced; observedFilter, alwaysStart = true)
+  result === nothing && (ARRAY_PATH_REASONS[name] = reasons)
   return result
 end
 
@@ -803,7 +839,7 @@ function backendScalarizedModel(lower::Function, name::String)::Union{Nothing, O
     return nothing
   end
   return _arrayReductionStep(name, decline; route = "the backend's scalarization") do
-    Passes.runPasses!(Passes.IndexReduction.scalarizeModel(lower()))
+    Passes.runPasses!(Passes.IndexReduction.scalarizeModel(Passes.elementsOfComponentArrays!(lower())))
   end
 end
 
@@ -845,7 +881,8 @@ index reduction"), and the caller goes on with the next route.
 (`SimCode.Domains.domainSystem`) as the scalar path does.
 """
 function generateReducedArrayPreserveDETargetCode(name::String, reduced::OMJLIR.Model;
-                                                 observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing)::Union{Nothing, Tuple{String, Expr}}
+                                                 observedFilter::Union{Nothing, Vector{String}, Vector{Regex}} = nothing,
+                                                 alwaysStart::Bool = false)::Union{Nothing, Tuple{String, Expr}}
   local decline::Function = (reason::String) -> begin
     @info "[backendAPI] array code after index reduction not taken for $(name): $(reason)"
     declineArrayPath!(name, "array code after index reduction", reason)
@@ -860,7 +897,7 @@ function generateReducedArrayPreserveDETargetCode(name::String, reduced::OMJLIR.
     return decline(_arrayCodeReason(name, err))
   end
   modelName === nothing && return decline(string(modelCode))
-  return _registeredArrayModel(name, modelCode, decline)
+  return _registeredArrayModel(name, modelCode, decline; alwaysStart)
 end
 
 """
@@ -928,9 +965,9 @@ The array module `modelCode` of the model `name` cached and recorded (`_register
 ARRAY_REDUCED_MODELS), `(name, modelCode)`; declined (`decline`, `nothing`) where it does not start
 (`_arrayStartFailure`).
 """
-function _registeredArrayModel(name::String, modelCode::Expr, decline::Function)::Union{Nothing, Tuple{String, Expr}}
+function _registeredArrayModel(name::String, modelCode::Expr, decline::Function; alwaysStart::Bool = false)::Union{Nothing, Tuple{String, Expr}}
   _registerArrayPreserveDEModule!(name, modelCode)
-  local failure::Union{Nothing, String} = @BACKEND_PERFLOG "[backendAPI] array model's start checked" _arrayStartFailure(name, modelCode)
+  local failure::Union{Nothing, String} = @BACKEND_PERFLOG "[backendAPI] array model's start checked" _arrayStartFailure(name, modelCode; alwaysStart)
   if failure !== nothing
     delete!(ARRAY_PRESERVE_DE_MODELS, name)
     delete!(COMPILED_MODELS_ARRAY_PRESERVE_DE, name)
@@ -1057,7 +1094,7 @@ function recompiledArrayModules(name::String, @nospecialize(frontendModel), elem
 end
 
 """
-    _arrayStartFailure(name, modelCode) -> Union{Nothing, String}
+    _arrayStartFailure(name, modelCode; alwaysStart = false) -> Union{Nothing, String}
 
 Why the array model `name` does not start, `nothing` where it does: a model with an algebraic loop (a large one,
 `ArrayPreserveDE.blockSolve!`, or a family solved by a generated Newton) has its problem built once at the translate, as
@@ -1065,14 +1102,20 @@ the ModelingToolkit routes are taken only where they build (`_translateKept`). I
 the start values, and a kinematic loop's Jacobian is singular there (MSL MultiBody Fourbar1: rank 2 of 12 with the
 rotation matrices at their zero starts): the simulation ended in "the initial system: the algebraic loop ... has no
 solution", with no route left to take. Not while a package image is generated (no module is evaluated then), nor
-for a model without a loop.
+for a model without a loop, unless `alwaysStart` (a model that has another route: `elementsArrayTargetCode`).
 """
-function _arrayStartFailure(name::String, modelCode::Expr)::Union{Nothing, String}
-  (_calls(modelCode, CodeGeneration.ArrayPreserveDE.blockSolve!) || _calls(modelCode, CodeGeneration.ArrayPreserveDE.loopFamilySolve!)) ||
+function _arrayStartFailure(name::String, modelCode::Expr; alwaysStart::Bool = false)::Union{Nothing, String}
+  (alwaysStart || _calls(modelCode, CodeGeneration.ArrayPreserveDE.blockSolve!) || _calls(modelCode, CodeGeneration.ArrayPreserveDE.loopFamilySolve!)) ||
     return nothing
   ccall(:jl_generating_output, Cint, ()) == 1 && return nothing
   try
-    getMTKProblem(name)
+    local mod::Module = _evaluatedModel(name)
+    if Base.invokelatest(isdefined, mod, :ENTRY)
+      #= kept for the first simulation, which starts where most do; from another time it solves its own =#
+      Base.invokelatest(() -> CodeGeneration.ArrayPreserveDE.keepStart!(mod.ENTRY, 0.0))
+    else
+      getMTKProblem(name)
+    end
     return nothing
   catch err
     isFatal(err) && rethrow()
@@ -1220,10 +1263,10 @@ end
 modelWasCompiledAgainArrayPreserveDE(modelName::String)::Bool = COMPILED_MODELS_ARRAY_PRESERVE_DE[modelName][2]
 
 """
-The arrayPreserveDE module of `modelName` evaluated: later calls reuse it until it changes.
+The arrayPreserveDE module of `modelName` evaluated (`moduleToEvaluate`): later calls reuse it until it changes.
 """
 function _evalModelArrayPreserveDE(modelName::String, modelCode::Expr)::Nothing
-  @BACKEND_PERFLOG "[backendAPI] evaluate the arrayPreserveDE module" (@eval $modelCode)
+  @BACKEND_PERFLOG "[backendAPI] evaluate the arrayPreserveDE module" (@eval $(CodeGeneration.ArrayPreserveDE.moduleToEvaluate(modelCode)))
   local (code::Expr, _, h::UInt64) = COMPILED_MODELS_ARRAY_PRESERVE_DE[modelName]
   COMPILED_MODELS_ARRAY_PRESERVE_DE[modelName] = (code, false, h)
   ARRAY_MODULES[modelName] = (_modelModule(Symbol(modelName)), h)
@@ -1300,13 +1343,32 @@ function _simulateArrayPreserveDE(modelName::String, tspan, solver, overwriteCac
     #= the first simulate of a module compiles its functions =#
     return @BACKEND_PERFLOG "[backendAPI] arrayPreserveDE simulate" Base.invokelatest() do
       local mod::Module = getfield(OMBackend, Symbol(modelName))
-      mod.simulate(tspan, solver; kwargs...)
+      #= the method common to every model; a model with modes has its own =#
+      isdefined(mod, :ENTRY) ? CodeGeneration.ArrayPreserveDE.simulateEntry(mod.ENTRY, tspan, solver; kwargs...) : mod.simulate(tspan, solver; kwargs...)
     end
   catch err
     err isa CodeGeneration.ModelicaAssertionError ||
       @error "Interactive evaluation failed" exception_type=typeof(err) model=modelName
     rethrow(err)
   end
+end
+
+"""
+The module of the translated model `modelName` (canonical), evaluated where it is not or was translated again (or with
+`overwriteCache`); the replaced module's build and external objects go with it.
+"""
+function _evaluatedModel(modelName::String; overwriteCache::Bool = false)::Module
+  local arrayModel::Bool = modelName in ARRAY_PRESERVE_DE_MODELS
+  local modelCode::Expr = arrayModel ? getCompiledModelArrayPreserveDE(modelName) : getCompiledModel(modelName)
+  local needsEval::Bool = overwriteCache || !_modelDefined(Symbol(modelName)) ||
+    (arrayModel ? modelWasCompiledAgainArrayPreserveDE(modelName) : modelWasCompiledAgain(modelName))
+  if needsEval
+    arrayModel || IMTKGen.forgetBuild(modelName; keepTunable = true)
+    arrayModel ? _evalModelArrayPreserveDE(modelName, modelCode) : @eval($modelCode)
+  elseif !arrayModel
+    CodeGeneration.registerModelFunctions!(_modelModule(Symbol(modelName)))
+  end
+  return _modelModule(Symbol(modelName))
 end
 
 """
@@ -1332,18 +1394,8 @@ function getMTKProblem(modelName::String;
                        overwriteCache::Bool = false)
   modelName = canonicalName(modelName)
   local arrayModel = modelName in ARRAY_PRESERVE_DE_MODELS
-  local modelCode::Expr = arrayModel ? getCompiledModelArrayPreserveDE(modelName) : getCompiledModel(modelName)
-  local needsEval = overwriteCache || !_modelDefined(Symbol(modelName)) ||
-    (arrayModel ? modelWasCompiledAgainArrayPreserveDE(modelName) : modelWasCompiledAgain(modelName))
-  if needsEval
-    #= the replaced module's build and external objects go with it =#
-    arrayModel || IMTKGen.forgetBuild(modelName; keepTunable = true)
-    arrayModel ? _evalModelArrayPreserveDE(modelName, modelCode) : @eval($modelCode)
-  elseif !arrayModel
-    CodeGeneration.registerModelFunctions!(_modelModule(Symbol(modelName)))
-  end
+  local mod::Module = _evaluatedModel(modelName; overwriteCache)
   Base.invokelatest() do
-    local mod::Module = getfield(OMBackend, Symbol(modelName))
     local modelFn = getfield(mod, Symbol(string(modelName, "Model")))
     local built::Tuple = modelFn(tspan)
     (arrayModel || !isdefined(mod, :problemFromBuild)) && return built
@@ -1404,8 +1456,8 @@ withFixedParameters(f::Function) = Base.ScopedValues.with(f, FIXED_PARAMETERS =>
 
 Whether `simulate(...; parameters)` of the translated `modelName` can set all `names` without a new translation.
 - A model the arrays-kept path translated: every parameter it has, by name or element (`k`, `k[2]`; Modelica's or
-  canonical names), except structural ones (array sizes, subscripts, if-equation conditions) and the parameters their
-  bindings read.
+  canonical names), except structural ones (array sizes, subscripts, if-equation conditions, values in differentiated equations) and the parameters their
+  bindings read. Of a model on the code of its elements (`elementsArrayTargetCode`) the elements only (`k[2]`, not `k`).
 - Another: its cached build ([`MTK_MODE`](@ref)) was compiled with all `names` tunable
   ([`withTunableParameters`](@ref); an array as a whole) and has them as parameters. False without a cached build, or
   after the model was compiled again with other tunable parameters.

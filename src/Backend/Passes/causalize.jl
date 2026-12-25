@@ -443,11 +443,11 @@ model is scalarized after its reduction, `liftIfExpressions!(model, selected)` l
 constructor or a reduction, one that reads its iterator. The
 when-equations (their code generation evaluates them in place), the asserts (checked where they are, not in the
 right-hand side: a Boolean if-expression of a condition lifted as a Real variable was read as a Boolean) and
-algorithms are left.
+algorithms are left. `logical`: a nested Boolean if-expression as logic first (`logicalIfs`).
 """
-function liftIfExpressions!(model::IR.Model)::IR.Model
+function liftIfExpressions!(model::IR.Model; logical::Bool = false)::IR.Model
   for (variables, p) in partitionsWithVariables(model)
-    local lifter = IfExpressionLifter(variables)
+    local lifter = IfExpressionLifter(variables, logical)
     for eq in p.equations
       (eq isa IR.WHEN_EQUATION && eq.kind !== IR.STRUCTURAL_WHEN) && continue
       eq isa IR.ASSERT_EQUATION && continue
@@ -468,9 +468,9 @@ its arrays kept had in for-equations, whose if-expressions on the iterator staye
 function liftIfExpressions!(model::IR.Model, selected::Vector{Int})::IR.Model
   isempty(selected) && return model
   local p::IR.Partition = only(model.continuous)
-  local lifter = IfExpressionLifter(model.variables)
+  local lifter = IfExpressionLifter(model.variables, true)
   for i in selected
-    mapRoots!((@nospecialize(e::IR.Expression)) -> lift(lifter, e, false), p.equations[i])
+    mapRoots!((@nospecialize(e::IR.Expression)) -> lift(lifter, IR.mapChildren(logicalIfs, e), false), p.equations[i])
   end
   append!(p.equations, lifter.equations)
   return model
@@ -507,15 +507,16 @@ struct IfExpressionLifter
   lifted::Dict{Any, IR.CREF}
   equations::Vector{IR.Equation}
   tick::Base.RefValue{Int}
+  logical::Bool   #= nested Boolean if-expressions as logic (`logicalIfs`) =#
 end
 
 "A lifter of `variables`, numbering after the lifted if-expressions they already have (`ifEq_tmp<k>`)."
-function IfExpressionLifter(variables::IR.VariableSet)::IfExpressionLifter
+function IfExpressionLifter(variables::IR.VariableSet, logical::Bool)::IfExpressionLifter
   local next::Int = 0
   while haskey(variables, Symbol("ifEq_tmp", next))
     next += 1
   end
-  return IfExpressionLifter(variables, Dict{Any, IR.CREF}(), IR.Equation[], Ref(next))
+  return IfExpressionLifter(variables, Dict{Any, IR.CREF}(), IR.Equation[], Ref(next), logical)
 end
 
 """
@@ -527,13 +528,13 @@ generated code; LossyGear's `if ideal then ... else for i in 1:4 loop interpolat
 ... then getTable1DValueNoDer(tableID, i, ...) ...`, "unknown variable i".
 """
 function liftRoots!(lifter::IfExpressionLifter, eq::IR.Equation)::Nothing
-  local g::Function = (@nospecialize(e::IR.Expression)) -> lift(lifter, e, false)
+  local g::Function = (@nospecialize(e::IR.Expression)) -> lift(lifter, lifter.logical ? IR.mapChildren(logicalIfs, e) : e, false)
   if eq isa IR.FOR_EQUATION
     ifReadsIterator(eq) && return nothing
     eq.iterator = IR.Iterator(eq.iterator.name, g(eq.iterator.range))
     foreach((@nospecialize(x::IR.Equation)) -> liftRoots!(lifter, x), eq.body)
   elseif eq isa IR.IF_EQUATION
-    eq.branches = IR.EquationBranch[IR.EquationBranch(g(b.condition), b.equations) for b in eq.branches]
+    eq.branches = IR.EquationBranch[IR.EquationBranch(g(lifter.logical ? logicalIfs(b.condition) : b.condition), b.equations) for b in eq.branches]
     for b in eq.branches
       foreach((@nospecialize(x::IR.Equation)) -> liftRoots!(lifter, x), b.equations)
     end
@@ -543,6 +544,27 @@ function liftRoots!(lifter::IfExpressionLifter, eq::IR.Equation)::Nothing
   end
   return nothing
 end
+
+"The most nodes of a Boolean if-expression's condition that `logicalIfs` writes twice."
+const LOGICAL_CONDITION_NODES = 100
+
+"""
+`e` with each Boolean if-expression as `c and a or not c and b`: its lifted variable is a Real, which a condition cannot
+read (`if (if s > 0.4 then false else s > 0.2) then ...`, an algorithm's `if s > 0.4 ... elseif s > 0.2` whose branches
+assign s: "non-boolean (Float64) used in boolean context"). As it is where its condition, which that writes twice, has more
+than `LOGICAL_CONDITION_NODES` nodes: nested in each other's conditions they double at each level. With the arrays kept:
+the scalar code does not evaluate such a condition's relations at all its events.
+"""
+logicalIfs(@nospecialize(e::IR.Expression))::IR.Expression =
+  IR.mapExp(e) do @nospecialize(x::IR.Expression)
+    (x isa IR.IF_EXPRESSION && x.ty isa IR.T_BOOLEAN) || return x
+    x.elseExp isa IR.BOOLEAN && return x.elseExp.value ? orCondition(notCondition(x.condition), x.thenExp) :
+                                                         andCondition(x.condition, x.thenExp)
+    x.thenExp isa IR.BOOLEAN && return x.thenExp.value ? orCondition(x.condition, x.elseExp) :
+                                                         andCondition(notCondition(x.condition), x.elseExp)
+    expressionLargerThan(x.condition, LOGICAL_CONDITION_NODES) && return x
+    return orCondition(andCondition(x.condition, x.thenExp), andCondition(notCondition(x.condition), x.elseExp))
+  end
 
 """
     lift(lifter, e, timeDependentOnly)

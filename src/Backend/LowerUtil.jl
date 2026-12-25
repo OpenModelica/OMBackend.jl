@@ -384,7 +384,7 @@ function inlineDerivative(f::IR.ModelicaFunction, byName::Dict{Symbol, IR.Modeli
     d === nothing && return nothing
     push!(derArgs, d)
   end
-  local derCall = IR.CALL(gd.derivative, IR.Expression[call.arguments..., derArgs...], out.ty, call.attributes)
+  local derCall = IR.CALL(gd.derivative, append!(copy(call.arguments), derArgs), out.ty, call.attributes)
   return IR.ModelicaFunction(Symbol(f.name, "__inlineDer"), vcat(f.inputs, derInputs), IR.FunctionVariable[out],
                              IR.FunctionVariable[], IR.Statement[IR.ASSIGNMENT(stmt.lhs, derCall, stmt.source)], nothing,
                              IR.FunctionDerivative[], f.impure, false, f.source)

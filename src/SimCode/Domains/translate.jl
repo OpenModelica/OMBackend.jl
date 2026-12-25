@@ -1346,6 +1346,13 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     end
     return Op(:arrayval, IR[Lit(Tuple(opDims)); opElements])
   end
+  #= fill(x, n, ...) of a scalar (`if first then fill(u, 2) else ...`, MSL Clocked's FractionalDelay): the array of x =#
+  if e isa SC.CALL && e.kind == SC.CALL_BUILTIN && e.name === :fill && length(e.args) >= 2 && !(_expType(e.args[1]) isa SC.TYPE_ARRAY)
+    local filledDims::Vector{Int} = Int[_structuralInt(g, n, ctx) for n in @view e.args[2:end]]
+    prod(filledDims) <= Passes.MAX_ELEMENT_TERMS || ns("an array argument of $(prod(filledDims)) elements")
+    local value::IR = toIR(g, e.args[1], ctx)
+    return Op(:arrayval, IR[Lit(Tuple(filledDims)); IR[value for _ in 1:prod(filledDims)]])
+  end
   e isa SC.ARRAY_EXP || return toIR(g, e, ctx)
   local dims::Vector{Int} = _knownDims(e.ty, "an array argument of a size not known: $(_str(e))")
   prod(dims) <= Passes.MAX_ELEMENT_TERMS || ns("an array argument of $(prod(dims)) elements")
@@ -1641,7 +1648,8 @@ function _partialApplicationIRx(g::Gen, e::SC.PARTEVALFUNCTION, ctx::Ctx)::IR
     at === nothing || (push!(values, _valueIRx(g, e.args[at], ctx)); bound += 1)
   end
   bound == length(e.args) || ns("a partial application of $(name): bound arguments that are no inputs")
-  return Op(:partial, IR[Lit(Symbol(name)), Lit(free), values...])
+  #= not `IR[head, values...]`: compiled for each combination of the arguments' types =#
+  return Op(:partial, append!(IR[Lit(Symbol(name)), Lit(free)], values))
 end
 
 """
@@ -1663,7 +1671,7 @@ function _allOutputsCallIRx(g::Gen, e::SC.CALL, ctx::Ctx)::IR
   for a in e.args
     _argumentsIRx!(callArgs, g, a, ctx)
   end
-  return Op(:fcall, IR[Lit(Symbol(String(e.name))), callArgs...])
+  return Op(:fcall, append!(IR[Lit(Symbol(String(e.name)))], callArgs))
 end
 
 """
@@ -2473,6 +2481,9 @@ _readsSlot(x::IR)::Bool =
 "What `_iteratorIf` finds: the if-expression and its condition."
 const IteratorIf = Tuple{SC.IFEXP, IR}
 
+"A target of a tuple: the reference, its position in the tuple, and its place in that output (`_elementTargets`)."
+const ElementTarget = Tuple{SC.Exp, Int, Vector{Int}}
+
 """
     _iteratorIf(g, e, iters) -> Union{Nothing, IteratorIf}
 
@@ -2546,7 +2557,7 @@ function _addEquation!(g::Gen, eq::SC.Equation, iterNames::Vector{String}, idom:
     #= of an initial equation whose targets are parameters with fixed = false (MSL Filter's coefficients,
        `(cr, c0, c1) = coefficients.lowPass(...)`): an initial algorithm, its relations no events =#
     local initialTuple::Bool = initial &&
-      all((e::SC.Exp) -> e isa SC.WILD || _isFreeParameter(g, e) || _isEmptyArray(g, e), eq.lhs.elements)
+      all((t::ElementTarget) -> t[1] isa SC.WILD || _isFreeParameter(g, t[1]) || _isEmptyArray(g, t[1]), _elementTargets(eq.lhs))
     local tupleCtx::Ctx = initialTuple ? Ctx(iters, Int[], Base.RefValue(0), true) : Ctx(iters, Int[])
     local tupleCall::IR = toIR(g, eq.rhs, tupleCtx)
     tupleCtx.nsam[] == 0 || ns("sample() in an equation")
@@ -3054,6 +3065,35 @@ function _isEmptyArray(g::Gen, e::SC.Exp)::Bool
   return info !== nothing && any(==(0), info.dims)
 end
 
+"""
+The targets of a tuple with one written as an array of references (`({r[1], r[2]}, y) = f(...)`: a whole array target
+once the arrays are their elements) as those references, each with its place in its output (`Int[]`: the output itself).
+"""
+function _elementTargets(lhs::SC.TUPLE)::Vector{ElementTarget}
+  local out::Vector{ElementTarget} = ElementTarget[]
+  for (i::Int, e::SC.Exp) in enumerate(lhs.elements)
+    _elementTargets!(out, e, i, Int[])
+  end
+  return out
+end
+
+function _elementTargets!(out::Vector{ElementTarget}, @nospecialize(e::SC.Exp), i::Int, at::Vector{Int})::Nothing
+  if !(e isa SC.ARRAY_EXP)
+    push!(out, (e, i, at))
+    return nothing
+  end
+  for (k::Int, x::SC.Exp) in enumerate(e.elements)
+    _elementTargets!(out, x, i, Int[at; k])
+  end
+  return nothing
+end
+
+"The element `subs` of the `i`-th output of a tuple call's result `res`; the output itself for none."
+function _outputElement(res::IR, callType::SC.SType, i::Int, subs::Vector{IR})::IR
+  local output::IR = Op(:index, IR[res, Lit(SC.outputPosition(callType, i))])
+  return isempty(subs) ? output : Op(:index, IR[output; subs])
+end
+
 "A tuple target that is an array (`_arrayTarget`): the variable, its leading subscripts, the dimensions left."
 const ArrayTarget = Tuple{String, Vector{IR}, Vector{Int}}
 
@@ -3109,11 +3149,12 @@ function _tupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.SType, 
   local out::Vector{Stmt} = Stmt[]
   local kinds::Tuple{Vararg{Symbol}} = free ? (:param,) : (:alg, :discrete)
   local res::Slot = Slot(g.tmpSlot -= 1)
-  for (i, e) in enumerate(lhs.elements)
+  for (e::SC.Exp, i::Int, at::Vector{Int}) in _elementTargets(lhs)
     (e isa SC.WILD || _isEmptyArray(g, e)) && continue
     _isReference(e) || ns("tuple target $(_str(e))")
     local fields::Union{Nothing, Vector{String}} = _recordTargetFields(g, e)
     if fields !== nothing
+      isempty(at) || ns("tuple target $(_str(e)): a record of an output array")
       for (k::Int, f::String) in enumerate(fields)
         g.vars[f].kind in kinds || ns("tuple target $(f)")
         push!(out, SAssign(Ref(f, IR[], false), Op(:index, IR[res, Lit(SC.outputPosition(callType, i) + k - 1)])))
@@ -3124,16 +3165,15 @@ function _tupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.SType, 
     if rows !== nothing
       local (name::String, leading::Vector{IR}, rest::Vector{Int}) = rows
       g.vars[name].kind in kinds || ns("tuple target $(_str(e))")
-      local result::IR = Op(:index, IR[res, Lit(SC.outputPosition(callType, i))])
       for t in Iterators.product((1:d for d in rest)...)
         local subs::Vector{IR} = IR[Lit(k) for k in t]
-        push!(out, SAssign(Ref(name, IR[leading; subs], false), Op(:index, IR[result; subs])))
+        push!(out, SAssign(Ref(name, IR[leading; subs], false), _outputElement(res, callType, i, IR[IR[Lit(k) for k in at]; subs])))
       end
       continue
     end
     local target::IR = toIR(g, e, ctx)
     (target isa Ref && g.vars[target.name].kind in kinds) || ns("tuple target $(_str(e))")
-    push!(out, SAssign(target, Op(:index, IR[res, Lit(SC.outputPosition(callType, i))])))
+    push!(out, SAssign(target, _outputElement(res, callType, i, IR[Lit(k) for k in at])))
   end
   isempty(out) || pushfirst!(out, SCall(Op(:setlocal, IR[res, call])))
   return out
@@ -3147,12 +3187,12 @@ then an assignment of each target that is not a wildcard from its output (at its
 function _whenTupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.SType, ctx::Ctx)::Vector{Tuple{Symbol, Ref, IR}}
   local out::Vector{Tuple{Symbol, Ref, IR}} = Tuple{Symbol, Ref, IR}[]
   local res::Slot = Slot(g.tmpSlot -= 1)
-  for (i, e) in enumerate(lhs.elements)
+  for (e::SC.Exp, i::Int, at::Vector{Int}) in _elementTargets(lhs)
     e isa SC.WILD && continue
     _isReference(e) || ns("tuple target $(_str(e))")
-    local output::IR = Op(:index, IR[res, Lit(SC.outputPosition(callType, i))])
     local fields::Union{Nothing, Vector{String}} = _recordTargetFields(g, e)
     if fields !== nothing
+      isempty(at) || ns("tuple target $(_str(e)): a record of an output array")
       for (k::Int, f::String) in enumerate(fields)
         g.vars[f].kind === :discrete || ns("when assigns a non-discrete variable: $(f)")
         push!(out, (:assign, Ref(f, IR[], false), Op(:index, IR[res, Lit(SC.outputPosition(callType, i) + k - 1)])))
@@ -3165,13 +3205,14 @@ function _whenTupleAssignments(g::Gen, lhs::SC.TUPLE, call::IR, callType::SC.STy
       g.vars[name].kind === :discrete || ns("when assigns a non-discrete variable: $(_str(e))")
       for t in Iterators.product((1:d for d in rest)...)
         local subs::Vector{IR} = IR[Lit(k) for k in t]
-        push!(out, (:assign, Ref(name, IR[leading; subs], false), Op(:index, IR[output; subs])))
+        push!(out, (:assign, Ref(name, IR[leading; subs], false),
+                    _outputElement(res, callType, i, IR[IR[Lit(k) for k in at]; subs])))
       end
       continue
     end
     local target::IR = toIR(g, e, ctx)
     (target isa Ref && g.vars[target.name].kind === :discrete) || ns("when assigns a non-discrete variable: $(_str(e))")
-    push!(out, (:assign, target, output))
+    push!(out, (:assign, target, _outputElement(res, callType, i, IR[Lit(k) for k in at])))
   end
   isempty(out) || pushfirst!(out, (:call, Ref("", IR[], false), Op(:setlocal, IR[res, call])))
   return out
@@ -3523,7 +3564,7 @@ function _attributeValues(a::Union{Nothing, SC.Exp}, n::Int, default::Any, what:
 end
 
 """
-    DomainSystem(g, u0, d0, a0, aNominal, fixedMask, stateNames, algebraicNames, discreteNames, keepsArrays, startRules,
+    DomainSystem(g, u0, d0, a0, uNominal, aNominal, fixedMask, stateNames, algebraicNames, discreteNames, keepsArrays, startRules,
                  startFixed, placeholderStarts)
 
 The domain level of the simulation code of a model with its arrays kept (`domainSystem`): its variables and classes
@@ -3541,6 +3582,7 @@ struct DomainSystem
   u0::Vector{Float64}
   d0::Vector{Float64}
   a0::Vector{Float64}
+  uNominal::Vector{Float64}
   aNominal::Vector{Float64}
   fixedMask::Vector{Bool}
   stateNames::Vector{String}
@@ -3678,11 +3720,13 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
                 Set{String}(), Tuple{String, String}[], ObjectSlot[], false, DelaySite[], false,
                 Dict{String, SC.RECORD}(), Tuple{Symbol, String, Symbol}[], Set{String}(), _functionInverses(sc.functions),
                 Dict{String, IR}(), Dict{String, Vector{String}}(), Set{String}(), false, Dict{String, Int}(),
-                Dict{String, Int}(), Dict{String, Int}(), Set{Symbol}())
+                Dict{String, Int}(), Dict{String, Int}(), Set{Symbol}(), Set{String}(),
+                Dict{String, Vector{Bool}}(f.name => Bool[o.ty isa SC.TYPE_REAL && isempty(o.dimensions) for o in f.outputs]
+                                           for f in sc.functions))
   local stateNamesOrdered::Vector{String} = String[]; local algNamesOrdered::Vector{String} = String[]
   local discreteNamesOrdered::Vector{String} = String[]
   local u0::Vector{Float64} = Float64[]; local d0::Vector{Float64} = Float64[]; local a0::Vector{Float64} = Float64[]
-  local aNominal::Vector{Float64} = Float64[]
+  local uNominal::Vector{Float64} = Float64[]; local aNominal::Vector{Float64} = Float64[]
   local fixedMask::Vector{Bool} = Bool[]
   local fixedNonStates::Vector{Tuple{String, Vector{Any}, Vector{Any}}} = Tuple{String, Vector{Any}, Vector{Any}}[]
   #= the variables whose starts read a parameter (their buffer, offset), translated once all variables are known =#
@@ -3777,6 +3821,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
       sv.attributes.startExps === nothing || push!(startOwners, (:u, g.nStates, sv))
       g.nStates += n
       append!(u0, startOrRule())
+      append!(uNominal, Float64[Float64(x) for x in _attributeValues(sv.attributes.nominal, n, 1.0, "nominal", elementNames[1])])
       append!(fixedMask, fixedOf(false))
       append!(stateNamesOrdered, elementNames)
     elseif category === :discrete || (category === :algebraic && vtype in (:int, :bool))
@@ -3816,7 +3861,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
     local dummy::SC.SIMVAR = SC.SIMVAR("\$dummy", nothing, SC.STATE(), SC.NO_ATTRIBUTES, SC.TYPE_REAL())
     g.vars["\$dummy"] = VarInfo(:state, Int[], [0], 0, :real, SimVariable(dummy, String["\$dummy"], nothing))
     g.nStates = 1
-    push!(u0, 0.0); push!(fixedMask, true); push!(stateNamesOrdered, "\$dummy")
+    push!(u0, 0.0); push!(uNominal, 1.0); push!(fixedMask, true); push!(stateNamesOrdered, "\$dummy")
     push!(g.classes, EqClass(Ref("\$dummy", IR[], true), Lit(0.0), 0, Matrix{Int}(undef, 0, 1), 0, "der(\$dummy) = 0"))
   end
   _freeBindings!(g)
@@ -3874,6 +3919,6 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
      (!(nm in g.startComputed) || haskey(g.startBindings, nm))) && _paramValue!(g, nm)
   end
   domainPasses!(g)
-  return DomainSystem(g, u0, d0, a0, aNominal, fixedMask, stateNamesOrdered, algNamesOrdered, discreteNamesOrdered,
+  return DomainSystem(g, u0, d0, a0, uNominal, aNominal, fixedMask, stateNamesOrdered, algNamesOrdered, discreteNamesOrdered,
                       keepsArrays, startRules, sort!(collect(startFixed)), !isempty(placeholders))
 end

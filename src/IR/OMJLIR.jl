@@ -1439,16 +1439,18 @@ struct FunctionVariable <: Node
   binding::Union{Nothing, Expression}
   fieldBindings::Vector{Pair{Symbol, Expression}}
   cref::ComponentRef
-  function FunctionVariable(name::Symbol, ty::ModelicaType, binding::Union{Nothing, Expression},
+  function FunctionVariable(name::Symbol, @nospecialize(ty::ModelicaType), @nospecialize(binding::Union{Nothing, Expression}),
                             fieldBindings::Vector{Pair{Symbol, Expression}}, cref::ComponentRef)
     name === cref.name || error("FunctionVariable $(name): its reference names $(cref.name)")
     return new(name, ty, binding, fieldBindings, cref)
   end
 end
 
-FunctionVariable(name::Symbol, ty::ModelicaType, binding::Union{Nothing, Expression}, fieldBindings::Vector{Pair{Symbol, Expression}}) =
+FunctionVariable(name::Symbol, @nospecialize(ty::ModelicaType), @nospecialize(binding::Union{Nothing, Expression}),
+                 fieldBindings::Vector{Pair{Symbol, Expression}}) =
   FunctionVariable(name, ty, binding, fieldBindings, ComponentRef(name, ty))
-FunctionVariable(cref::ComponentRef, ty::ModelicaType, binding::Union{Nothing, Expression}, fieldBindings::Vector{Pair{Symbol, Expression}}) =
+FunctionVariable(cref::ComponentRef, @nospecialize(ty::ModelicaType), @nospecialize(binding::Union{Nothing, Expression}),
+                 fieldBindings::Vector{Pair{Symbol, Expression}}) =
   FunctionVariable(cref.name, ty, binding, fieldBindings, cref)
 
 """

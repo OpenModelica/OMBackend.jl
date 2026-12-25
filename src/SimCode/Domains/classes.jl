@@ -461,6 +461,11 @@ mutable struct Gen
   objectOfParam::Dict{String, Int}
   stringAt::Dict{String, Int}
   takenParamSyms::Set{Symbol}
+  #= the algebraic variables whose elements are all time-invariant (`_algebraicCodeLayout!`): constant between events, as a
+     parameter =#
+  invariants::Set{String}
+  #= the model's functions with, for each output, whether it is one Real (`_hoistFixed`) =#
+  realOutputs::Dict{String, Vector{Bool}}
 end
 
 "Appends the external object `slot` to `g.objects`, with its indices (`Gen.objectAt`, `Gen.objectOfParam`)."
@@ -1065,12 +1070,14 @@ _isTimeRelation(g::Gen, x::Rel)::Bool =
 _timeEventOperand(g::Gen, x::IR)::Bool = _parametersOnly(g, x) || _eventConstant(g, x)
 
 """
-Whether `x` changes only at events: literals, iterators, parameters, discrete variables, pre() of a variable, and
-their sums, differences, products, quotients and powers (OpenModelica's `isEventConstantExp`).
+Whether `x` changes only at events: literals, iterators, parameters, discrete variables, pre() of a variable,
+time-invariant algebraic variables once they are known (`Gen.invariants`: MSL Pulse's `time < T_start + T_width` with
+`T_width = period * width / 100`, whose falling edge came 1e-10 (1 + |time|) late), and their sums, differences, products, quotients and powers (OpenModelica's `isEventConstantExp`).
 """
 function _eventConstant(g::Gen, x::IR)::Bool
   (x isa Lit || x isa Slot || x isa Pre) && return true
-  x isa Ref && return g.vars[x.name].kind in (:param, :discrete) && !x.der && all(s::IR -> _eventConstant(g, s), x.subs)
+  x isa Ref && return (g.vars[x.name].kind in (:param, :discrete) || x.name in g.invariants) && !x.der &&
+    all(s::IR -> _eventConstant(g, s), x.subs)
   x isa Op && return x.op in (:+, :-, :*, :/, :^) && all(a::IR -> _eventConstant(g, a), x.args)
   return false
 end
@@ -2388,7 +2395,7 @@ more than once through its affine form (`_affineDivisors`, once per name): an ac
 and compared every access's key (a ladder's ground node of 400 rungs, a sum of 403 accesses: 0.89 s, O(n^3)). The
 accesses under one product share their vector: not to be changed.
 """
-function _accessDivisors(g::Gen, lhs::IR, rhs::IR, keys::Vector{String})::Vector{Union{Nothing, Vector{IR}}}
+function _accessDivisors(g::Gen, @nospecialize(lhs::IR), @nospecialize(rhs::IR), keys::Vector{String})::Vector{Union{Nothing, Vector{IR}}}
   local out::Vector{Union{Nothing, Vector{IR}}} = Union{Nothing, Vector{IR}}[]
   sizehint!(out, length(keys))
   local none::Vector{IR} = IR[]
@@ -2479,6 +2486,8 @@ function _nonzeroDivisors(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::B
     any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && return false
     local value = _staticValue(g, d, c.domain, col, false)
     (value isa Real && !iszero(value) && !_roundoffElement(g, d, value)) || return false
+    #= a literal at round-off beside 1 (`ROUNDOFF_LITERAL`): the unknown an iteration variable instead =#
+    (d isa Lit && abs(value) < ROUNDOFF_LITERAL) && return false
   end
   return true
 end
@@ -2488,6 +2497,14 @@ The size of an element of a parameter array, relative to the array's largest, up
 (`_roundoffElement`).
 """
 const ROUNDOFF_ELEMENT = 1.0e-12
+
+"""
+The size of a literal coefficient a torn loop does not divide by: 0 that the frontend's evaluation left at round-off
+(cos(pi/2) of a phase's orientation, `N[2] = Complex(7.5e-17, 1.22)` of MSL FundamentalWave's rotor cage). The loop of
+SMEE_DOL solved `V_m[2].re = 4.8e-17 * i[2]` for `i[2]`: its residual stayed at 2.7e-3 and the run, a Success, ended at
+25.09 A for 26.68 A. A small coefficient with a meaning loses nothing: its unknown is iterated on, not solved for.
+"""
+const ROUNDOFF_LITERAL = 4 * eps(Float64)
 
 """
 Whether the divisor `d` of an explicit solve, of the value `value`, is an element of a parameter array that is
@@ -3303,7 +3320,7 @@ the laminar region, and omc and Dymola take the annotated one). An access read t
 λ = 1 (omc solves the simulation's equations with homotopy() as its actual argument; Buildings' flow resistances,
 `dp = homotopy(basicFlowFunction_m_flow(m_flow, ...), dp_nominal * m_flow / m_flow_nominal)`).
 """
-function _solveFor(lhs::IR, rhs::IR, pos::Int, text::String, inverses::Dict{String, Vector{SC.FunctionInverse}})
+function _solveFor(@nospecialize(lhs::IR), @nospecialize(rhs::IR), pos::Int, text::String, inverses::Dict{String, Vector{SC.FunctionInverse}})
   local acc::Vector{Ref} = accesses!(accesses!(Ref[], lhs), rhs)
   local key::String = irKey(acc[pos])
   #= an access in a reduction kept as one: solved through it written out (its accesses in the same order) =#

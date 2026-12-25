@@ -102,7 +102,7 @@ call's guess; the start values until a solve succeeded), the size of each of its
 before the first) and counters (residual evaluations, Jacobians, failed solves).
 `rankDeficient`: the dense Jacobian was singular and `factors` holds its pseudo-inverse (`_blockJacobian!`).
 `linear`: the residuals are affine in the iteration variables (`_affineIn` of the explicit solutions and residuals).
-`held`: of a linear loop, the discrete state at its last Jacobian (`_holdDiscretes!`), which its kept factors are for.
+`held`: the discrete state at its last Jacobian (`_holdDiscretes!`), which its kept factors are for.
 `nominal`: the iteration variables' nominal values (1 without the attribute), the scale of the differences, the steps
 and the varied starts below 1 in size: as in OpenModelica's solvers, max(nominal, |x|) where the scale was max(1, |x|).
 `start`: the start values (the guess the solver was made with), the last guess where none from the last solution
@@ -110,6 +110,9 @@ converges.
 `floor`: of a linear loop, each unknown's round-off step, of its value (`_measureFloor!`): the steps of its exact
 matrix that stopped contracting, times `FLOOR_MARGIN`; a step within it is converged (`_relativeStep`). Zero until
 measured and after `floorLife` solves with kept factors (`FLOOR_LIFE`), when it is measured again.
+`past`: the last solution on another branch than the run's (`_keepPastRoots!`); empty before there was one.
+`fixed`: the values of the residuals' parts that do not depend on the iteration variables (`_hoistFixed`); `hasFixed`: they are
+those of the present solve (`solving`).
 """
 mutable struct BlockSolver
   const groups::Vector{Vector{Int}}
@@ -138,6 +141,22 @@ mutable struct BlockSolver
   residuals::Int
   jacobians::Int
   failures::Int
+  past::Vector{Float64}
+  const fixed::Vector{Float64}
+  solving::Bool
+  hasFixed::Bool
+end
+
+"""
+    _evaluatesFixed!(s, size) -> Bool
+
+Whether this evaluation of the loop's residuals evaluates their fixed parts, `size` values in `s.fixed` (`BLOCK_k_fixed!`): the first
+one of a solve, and each outside a solve (`_passBlock!`).
+"""
+@inline function _evaluatesFixed!(s::BlockSolver, size::Int)::Bool
+  s.hasFixed && return false
+  length(s.fixed) == size || resize!(s.fixed, size)
+  return true
 end
 
 """
@@ -152,7 +171,7 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
                                      copy(s.dx), copy(s.h), copy(s.held), copy(s.nominal), copy(s.start), copy(s.floor), s.floorLife,
                                      s.solved, copy(s.rsolved),
                                      s.residuals, s.jacobians,
-                                     s.failures)
+                                     s.failures, copy(s.past), copy(s.fixed), false, false)
   dict[s] = c
   return c
 end
@@ -166,7 +185,7 @@ function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vec
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),
-                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, fill(-1.0, n), 0, 0, 0)
+                     Float64[], copy(nominal), copy(guess), zeros(n), 0, false, fill(-1.0, n), 0, 0, 0, Float64[], Float64[], false, false)
 end
 
 "A solve without parameters (the solver's own tests): its residuals read no discrete state (`_holdDiscretes!`)."
@@ -201,7 +220,8 @@ unknowns from them and evaluates its residuals. Newton from the last solution wi
 a Jacobian in every step (also from the start values), then with differences over sqrt(eps) of each unknown's own
 size, over a step of the unknowns' size, with shortened steps, and for a loop never solved from its start values
 varied; the relations keep their values during the solve, then the residuals are evaluated once more at the solution
-with the caller's `z` and `mode` (crossing functions, relation values). Where no solve converges, the unknowns are
+with the caller's `z` and `mode` (crossing functions, relation values). Last, the solution kept on another branch
+(`past`). Where no solve converges, the unknowns are
 NaN (the solver rejects the step; an initialization fails). An iterate whose last Jacobian was singular is no
 solution (`rankDeficient`: its steps were least-norm steps, small where the residuals are not), but where all else
 fails one whose residuals are zero to round-off (`_consistentIterate`: a loop singular in its mode and consistent).
@@ -216,6 +236,7 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
   local args::Tuple{typeof(du), typeof(a), typeof(u), typeof(p), typeof(t), CrossingOut, Bool, Bool} =
     (du, a, u, p, t, NO_CROSSINGS, false, fire)
   local before::Int = s.residuals
+  (s.solving, s.hasFixed) = (true, false)
   s.x .= s.y
   local ok::Bool = s.linear && length(s.groups) <= LINEAR_DIRECT_COLORS && _blockAttempt!(s, residual!, args, :linear)
   if !(ok && !s.rankDeficient)
@@ -276,6 +297,11 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     s.x .= s.y .+ 0.1 .* max.(s.nominal, abs.(s.y))
     ok = _blockAttempt!(s, residual!, args, :damped)
   end
+  if !(ok && !s.rankDeficient) && !isempty(s.past)
+    #= just past the end of a solution branch: the solution found further on (`_keepPastRoots!`) =#
+    s.x .= s.past
+    ok = _blockAttempt!(s, residual!, args, :full)
+  end
   if !(ok && !s.rankDeficient)
     #= a loop singular in its present mode but consistent (MSL OpenTank's ports above the level, both closed:
        `m_flow = 0` from either side, the pressures free up to the pipe's equation): an iterate of least-norm steps
@@ -307,7 +333,10 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     (_noCrossings(z) && !mode) || residual!(s.r, s.x, du, a, u, p, t, z, mode, fire)
   else
     #= of a loop that did not solve at its NaN unknowns, for what the equations after it read; a function's assert
-       there (`x0 < x1` of NaN: MSL Fluid's regFun3 in a pipe's friction) is no other failure than the loop's =#
+       there (`x0 < x1` of NaN: MSL Fluid's regFun3 in a pipe's friction) is no other failure than the loop's. Fixed parts
+       that throw are NaN too: thrown again here, before the unknowns are placed, they left the loop's unknowns at their
+       last values, and the run went on =#
+    s.hasFixed || (fill!(s.fixed, NaN); s.hasFixed = true)
     try
       residual!(s.r, s.x, du, a, u, p, t, z, mode, fire)
     catch err
@@ -315,6 +344,7 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
       fill!(s.r, NaN)
     end
   end
+  (s.solving, s.hasFixed) = (false, false)
   return nothing
 end
 
@@ -480,6 +510,10 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
        mean values off from the first period). Each residual against its own size there, not the largest of all
        (`_withinSolved`) =#
     if iteration == 1 && (step <= 1.0e-5 || (step <= 100.0 && _withinSolved(r, s.rsolved)))
+      #= else on with the fresh Jacobian's step, in s.dx =#
+      fresh || _solvedByFresh!(s, residual!, args, differences) || ((fresh, step) = (true, Inf))
+    end
+    if iteration == 1 && (step <= 1.0e-5 || (step <= 100.0 && _withinSolved(r, s.rsolved)))
       #= a Jacobian of this call evaluated last at its perturbed points (the equations' du and a there): back at the
          iterate =#
       if fresh
@@ -495,7 +529,11 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
     local rate::Float64 = step / previous
     previous = step
     (exact && fresh) && (exactSteps += 1)
-    (step <= 1.0e-5 || (step <= 1.0 && rate > 0.5)) && return all(isfinite, r)
+    if step <= 1.0e-5 || (step <= 1.0 && rate > 0.5)
+      (fresh || _solvedByFresh!(s, residual!, args, differences)) && return all(isfinite, r)
+      (fresh, previous) = (true, Inf)
+      continue
+    end
     step <= 1.0 && continue
     if rate >= 1.0 && fresh && _relativeStep(x, dx, s.nominal) <= 1.0e5
       all(isfinite, r) || return false
@@ -525,6 +563,72 @@ function _blockNewton!(s::BlockSolver, residual!::R, args::Tuple, full::Bool;
   end
   #= the iterations used up while polishing: within 1e-10 =#
   return previous <= 1.0 && all(isfinite, r)
+end
+
+"""
+    _solvedByFresh!(s, residual!, args, differences) -> Bool
+
+Whether the iterate `s.x`, a solution by the size of the step the block's kept factors give, is one: with factors of the
+present discrete state, or residuals no larger than at the solution last accepted; else by the step of a Jacobian there,
+within 1e-8 of the values. An event can replace a row: of OpenIPSL's line fault (2e-16 ohm: a coefficient of 2e15) the
+factors gave a step of 1e-15 for a residual of 4.75 of the row after it, and the fault stayed on until the next Jacobian. A
+singular Jacobian, or residuals that throw beside the iterate, say nothing: the iterate stands. Where it stands the kept
+factors do too, from here on for this discrete state: a loop of several solutions close to each other (MSL
+HeatingNPN_NORGate's transistors, heated by their currents) took another one with the new factors. Not factors with a row
+that hides residuals now (`_hidesResiduals`): a fault cleared where its current is zero has a solution that fits both rows,
+and the old one accepted every iterate after it. Where it does not stand, the new Jacobian is the block's, its step in
+`s.dx`. The last evaluation is at `s.x`.
+"""
+function _solvedByFresh!(s::BlockSolver, residual!::R, args::Tuple, differences::Symbol)::Bool where {R <: Function}
+  (_withinSolved(s.r, s.rsolved) || _sameDiscretes(s, args[4])) && return true
+  local values::Vector{Float64} = copy(s.J.nzval)
+  local factors::Matrix{Float64} = copy(s.factors)
+  local pivots::Vector{_LINALG.BlasInt} = copy(s.pivots)
+  local F::Union{Nothing, _UMFPACK_LU} = s.F
+  s.F = nothing   #= the kept one is not factored again in place =#
+  local regular::Bool = false
+  local evaluated::Bool = true
+  try
+    regular = _blockJacobian!(s, residual!, args; differences) && !s.rankDeficient
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    evaluated = false
+  end
+  residual!(s.r, s.x, args...)
+  s.residuals += 1
+  if regular
+    _blockStep!(s)
+    _relativeStep(s.x, s.dx, s.nominal, s.floor) > 100.0 && return false
+  end
+  if evaluated && _hidesResiduals(s.J, values)
+    #= the new factors; none of a singular Jacobian =#
+    regular || ((s.factored, s.rankDeficient) = (false, false))
+    return true
+  end
+  copyto!(s.J.nzval, values)
+  copyto!(s.factors, factors)
+  copyto!(s.pivots, pivots)
+  s.F = F
+  (s.factored, s.rankDeficient) = (true, false)
+  _holdDiscretes!(s, args[4])
+  return true
+end
+
+"How many times larger than now a row of the kept factors' Jacobian can be for them to be kept (`_hidesResiduals`)."
+const STIFFER_ROW = 1.0e3
+
+"""
+Whether a row of the Jacobian with the values `before` is more than `STIFFER_ROW` times larger than that row of `J`: a step of
+its factors is as much too small for the row's residual.
+"""
+function _hidesResiduals(J::_SPARSE.SparseMatrixCSC{Float64, Int}, before::Vector{Float64})::Bool
+  local now::Vector{Float64} = zeros(size(J, 1))
+  local then::Vector{Float64} = zeros(size(J, 1))
+  for (k::Int, row::Int) in enumerate(J.rowval)
+    now[row] = max(now[row], abs(J.nzval[k]))
+    then[row] = max(then[row], abs(before[k]))
+  end
+  return any(i::Int -> then[i] > STIFFER_ROW * now[i], eachindex(now))
 end
 
 """
@@ -758,7 +862,7 @@ function _blockJacobian!(s::BlockSolver, residual!::R, args::Tuple;
   s.jacobians += 1
   s.factored = false
   s.rankDeficient = false
-  s.linear && _holdDiscretes!(s, args[4])
+  _holdDiscretes!(s, args[4])
   all(isfinite, J.nzval) || return false
   if s.dense
     fill!(s.factors, 0.0)
