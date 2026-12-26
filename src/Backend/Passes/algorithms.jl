@@ -74,14 +74,13 @@ function liftAlgorithms!(variables::IR.VariableSet, partition::IR.Partition, fun
   append!(equations, initialWhensOfAlgorithms(algorithms, variables))
   append!(equations, initialAlgorithmWhens(initialAlgorithms, variables))
   if !isempty(algorithms)
-    local constrained::Constrained = constrainedBy(equations)
     local known = knownNames(variables)
     #= each section's temporaries, shared by its lowerings as when-equations (its symbolic run has its own) =#
     local pools::IdDict{IR.ALGORITHM, Temporaries} = IdDict{IR.ALGORITHM, Temporaries}(alg => Temporaries(variables, false)
                                                                                          for alg in algorithms)
     local (whens::Vector{IR.Equation}, whenLifted::Set{Symbol}) = liftAlgorithmWhens(algorithms, known, pools, realStartValues(variables), functions)
     append!(equations, whens)
-    append!(equations, residualsOfAlgorithms(algorithms, constrained, whenLifted, realStartValues(variables), pools))
+    append!(equations, residualsOfAlgorithms(algorithms, whenLifted, realStartValues(variables), pools))
     append!(equations, assertsOfAlgorithms(algorithms))
   end
   partition.equations = equations
@@ -225,6 +224,14 @@ function splitSelfReading(stmts::Vector{IR.Statement}, temps::Temporaries)::Vect
         continue
       end
       push!(out, s)
+    elseif s isa IR.ASSIGNMENT && s.lhs isa IR.TUPLE && readsBack(tupleElements(s.lhs.elements, s.rhs), s.rhs) === :array
+      #= `(r, state) := random(state)`: the call's outputs into temporaries, then the targets =#
+      local outputs::Vector{ElementWrite} = ElementWrite[]
+      for (target, value) in tupleElements(s.lhs.elements, s.rhs)
+        append!(outputs, ElementWrite[(t, g, scalarizedRead(value, idx, t)) for (t, g, idx) in scalarTargets(target::IR.CREF)])
+      end
+      (isempty(outputs) || any(w -> w[2] !== nothing, outputs)) && unsupported("a tuple assignment to an array of unknown size", s)
+      assignWrites!(out, Symbol[], outputs, s.source, BodyLowering(true, true, "an initial algorithm", temps), true)
     elseif s isa IR.IF_STATEMENT
       push!(out, IR.IF_STATEMENT(IR.StatementBranch[IR.StatementBranch(b.condition, splitSelfReading(b.body, temps)) for b in s.branches],
                                  splitSelfReading(s.elseBody, temps), s.source))
@@ -237,46 +244,6 @@ function splitSelfReading(stmts::Vector{IR.Statement}, temps::Temporaries)::Vect
     end
   end
   return out
-end
-
-"""
-    Constrained(names, arrays)
-
-What the equations constrain, for the residual lifter (`constrainedBy`): the names of the variables they read, and of
-the arrays an element of which they read (`x` of `x[2]`, `c` of `c[1].T`: a reference up to a part with subscripts,
-without them).
-"""
-struct Constrained
-  names::Set{Symbol}
-  arrays::Set{Symbol}
-end
-
-"""
-    constrainedBy(equations) -> Constrained
-
-The variables the equations constrain, for the residual lifter: it lifts an algorithm's
-assignment only of a variable no equation defines. An alias `a = b` between two
-variables (a connection) defines neither (the MSL Digital Set source `y := x`, connected to a
-flip-flop's inputs, left them at 0, an invalid logic value).
-"""
-function constrainedBy(equations::Vector{IR.Equation})::Constrained
-  local names::Set{Symbol} = Set{Symbol}()
-  local arrays::Set{Symbol} = Set{Symbol}()
-  local add::Function = (e::IR.Expression) -> foreach(IR.crefsOf(e)) do c::IR.ComponentRef
-    push!(names, c.name)
-    for (k, p) in enumerate(c.parts)
-      IR.isSubscripted(p) && push!(arrays, IR.ComponentRef(IR.CrefPart[c.parts[1:k - 1]; IR.unsubscriptedPart(p)]).name)
-    end
-  end
-  for eq in equations
-    if eq isa IR.SCALAR_EQUATION
-      (eq.lhs isa IR.CREF && eq.rhs isa IR.CREF) && continue
-      add(eq.lhs); add(eq.rhs)
-    elseif eq isa Union{IR.ARRAY_EQUATION, IR.RECORD_EQUATION}
-      add(eq.lhs); add(eq.rhs)
-    end
-  end
-  return Constrained(names, arrays)
 end
 
 """
@@ -473,7 +440,19 @@ function appendStatement!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, s
        getInterpolationCoefficients(...)): one assignment per target; f runs once per
        target, an impure f is not supported. =#
     (s.rhs isa IR.CALL && s.rhs.attributes.impure) && unsupported("a tuple assignment from an impure function", s.rhs)
-    for (target, element) in tupleAssignElements(s.lhs.elements, s.rhs)
+    local elements::Vector{Tuple{IR.Expression, IR.Expression}} = tupleElements(s.lhs.elements, s.rhs)
+    if lowering.temporaries !== nothing && !lowering.temporaries.symbolic && readsBack(elements, s.rhs) != :last
+      #= f reads what it gives (`(x, n) := f(x, n)`): its outputs into temporaries first =#
+      local writes::Vector{ElementWrite} = ElementWrite[]
+      for (target, element) in elements
+        (lowering.allowContinuous || isDiscreteType(IR.typeOf(target))) || continue
+        elementWrites!(writes, prepare(target, iterValues, lowering), prepare(element, iterValues, lowering), active, lowering) ||
+          return false
+      end
+      assignWrites!(ops, assigned, writes, s.source, lowering, true)
+      return true
+    end
+    for (target, element) in tupleAssignElements(elements, s.rhs)
       emitAssignment!(ops, assigned, target, element, s.source, active, iterValues, lowering) || return false
     end
     return true
@@ -585,9 +564,19 @@ function emitAssignment!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, @n
   (lowering.allowContinuous || isDiscreteType(IR.typeOf(lhs))) || return true
   lhs = prepare(lhs, iterValues, lowering)
   rhs = prepare(rhs, iterValues, lowering)
+  local writes::Vector{ElementWrite} = ElementWrite[]
+  elementWrites!(writes, lhs, rhs, active, lowering) || return false
+  assignWrites!(ops, assigned, writes, source, lowering, readsEarlierTarget(writes))
+  return true
+end
+
+"An element's assignment: the target, its guard (`nothing`: always) and its value."
+const ElementWrite = Tuple{IR.CREF, Union{Nothing, IR.Expression}, IR.Expression}
+
+"The element assignments of `lhs := rhs` under the condition `active` into `writes` (`emitAssignment!`); `false` where there are none."
+function elementWrites!(writes::Vector{ElementWrite}, @nospecialize(lhs::IR.Expression), @nospecialize(rhs::IR.Expression),
+                        @nospecialize(active::Union{Nothing, IR.Expression}), lowering::BodyLowering)::Bool
   lhs isa Union{IR.CREF, IR.ARRAY} || return false
-  local writes::Vector{Tuple{IR.CREF, Union{Nothing, IR.Expression}, IR.Expression}} =
-    Tuple{IR.CREF, Union{Nothing, IR.Expression}, IR.Expression}[]
   if lhs isa IR.CREF && IR.typeOf(lhs) isa IR.T_RECORD && lowering.temporaries !== nothing && !lowering.temporaries.symbolic
     #= in a lowering that runs as a when-equation the variables are its fields (a when's `r := swapR(r)` assigned no
        variable); the symbolic run keeps the record whole (`AlgorithmRun`'s fields, a call's record equation evaluating
@@ -605,9 +594,17 @@ function emitAssignment!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, @n
       push!(writes, (target, c, scalarizedRead(rhs, rhsIndices, target)))
     end
   end
-  #= a value that reads an element the statement assigns before it (`x := {x[2], x[1]}`, `x := A * x`): the right-hand
-     side is evaluated before the assignment (MLS 11.2.1), the values into temporaries first =#
-  if lowering.temporaries !== nothing && readsEarlierTarget(writes)
+  return true
+end
+
+"""
+The element assignments `writes` as statements. `first`: a value reads an element the statement assigns before it (`x :=
+{x[2], x[1]}`, `x := A * x`, `(x, n) := f(x, n)`): the right-hand side is evaluated before the assignment (MLS 11.2.1),
+the values into temporaries first.
+"""
+function assignWrites!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, writes::Vector{ElementWrite}, source::IR.Source,
+                       lowering::BodyLowering, first::Bool)::Nothing
+  if lowering.temporaries !== nothing && first
     for (k, (target, c, value)) in enumerate(writes)
       local tmp::IR.CREF = temporary!(lowering.temporaries, (:value, IR.toString(target.ty), k), target.ty)
       push!(ops, IR.ASSIGNMENT(tmp, value, source))
@@ -619,7 +616,7 @@ function emitAssignment!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, @n
     push!(ops, IR.ASSIGNMENT(target, c === nothing ? value : IR.IF_EXPRESSION(c, value, target, target.ty), source))
     push!(assigned, target.cref.name)
   end
-  return true
+  return nothing
 end
 
 """
@@ -627,7 +624,7 @@ Whether a value of the element assignments `writes` reads an element an assignme
 the array of one whole, through a subscript that is not a literal, or subscripted from outside (`x`, `x[i]`, `x[1]` of
 the arrays kept), or the record of a field whole (`r` of `r.a`: `r := swapR(r)`); not inside `pre()`.
 """
-function readsEarlierTarget(writes::Vector{Tuple{IR.CREF, Union{Nothing, IR.Expression}, IR.Expression}})::Bool
+function readsEarlierTarget(writes::Vector{ElementWrite})::Bool
   local names::Set{Symbol} = Set{Symbol}()
   local bases::Set{Symbol} = Set{Symbol}()
   local earlier::Vector{IR.ComponentRef} = IR.ComponentRef[]
@@ -875,16 +872,45 @@ end
 
 """
     tupleAssignElements(targets, rhs)
+    tupleAssignElements(elements, rhs)
 
-`(a, b, ...) := f(...)` as one assignment per target of its output of `f`, in the order they
+`(a, b, ...) := f(...)` as one assignment per target of its output of `f` (`tupleElements`), in the order they
 run. Each evaluates `f` again after the ones before it assigned their targets, so a target `f`
 reads (outside pre()) goes last and `f` sees its old value in every element: `(s, y) :=
 step(s, u)` gave `y` the step from the new `s`. A second such target, or one assigned element by
-element (an array, a record), cannot be last: not supported. A record output is one
-assignment per field (a generated `f` returns its fields in place).
+element (an array, a record), cannot be last: not supported (`appendStatement!` takes the outputs into temporaries).
 """
-function tupleAssignElements(targets::Vector{IR.Expression}, rhs::IR.Expression)::Vector{Tuple{IR.Expression, IR.Expression}}
+tupleAssignElements(targets::Vector{IR.Expression}, rhs::IR.Expression)::Vector{Tuple{IR.Expression, IR.Expression}} =
+  tupleAssignElements(tupleElements(targets, rhs), rhs)
+
+function tupleAssignElements(elements::Vector{Tuple{IR.Expression, IR.Expression}}, rhs::IR.Expression)::Vector{Tuple{IR.Expression, IR.Expression}}
+  local back::Symbol = readsBack(elements, rhs)
+  back === :last || unsupported("a tuple assignment whose function reads $(back === :array ? "an array or record" : "two") of its targets", rhs)
   local read::Vector{IR.ComponentRef} = crefsReadOutsidePre(rhs)
+  local later::Vector{Bool} = Bool[any(r::IR.ComponentRef -> IR.crefsOverlap(r, target.cref), read) for (target, _) in elements]
+  return vcat(elements[.!later], elements[later])
+end
+
+"""
+How the function of the tuple call `rhs` reads its targets (`tupleElements`): `:last` where one scalar at most, assigned last,
+is read outside pre(); `:array` for an array or a record; `:several`.
+"""
+function readsBack(elements::Vector{Tuple{IR.Expression, IR.Expression}}, rhs::IR.Expression)::Symbol
+  local read::Vector{IR.ComponentRef} = crefsReadOutsidePre(rhs)
+  local n::Int = 0
+  for (target, _) in elements
+    any(r::IR.ComponentRef -> IR.crefsOverlap(r, target.cref), read) || continue
+    IR.typeOf(target) isa Union{IR.T_ARRAY, IR.T_RECORD} && return :array
+    n += 1
+  end
+  return n > 1 ? :several : :last
+end
+
+"""
+The targets of `(a, b, ...) := f(...)`, each with its output of `f`; a record output is one element per field (a generated `f`
+returns its fields in place).
+"""
+function tupleElements(targets::Vector{IR.Expression}, rhs::IR.Expression)::Vector{Tuple{IR.Expression, IR.Expression}}
   local outputTypes = rhs isa IR.CALL && rhs.ty isa IR.T_TUPLE ? rhs.ty.types : nothing
   local elements = Tuple{IR.Expression, IR.Expression}[]
   local pos = 0
@@ -903,21 +929,7 @@ function tupleAssignElements(targets::Vector{IR.Expression}, rhs::IR.Expression)
       target isa IR.WILD || push!(elements, (target, IR.TUPLE_ELEMENT(rhs, pos, IR.typeOf(target))))
     end
   end
-  local plain = Tuple{IR.Expression, IR.Expression}[]
-  local readBack = Tuple{IR.Expression, IR.Expression}[]
-  for element in elements
-    local name = first(element).cref.name
-    if any(r::IR.ComponentRef -> IR.crefsOverlap(r, first(element).cref), read)
-      local ty = IR.typeOf(first(element))
-      (ty isa IR.T_ARRAY || ty isa IR.T_RECORD) &&
-        unsupported("a tuple assignment whose function reads the array or record target $(name)", rhs)
-      push!(readBack, element)
-    else
-      push!(plain, element)
-    end
-  end
-  length(readBack) > 1 && unsupported("a tuple assignment whose function reads two of its targets", rhs)
-  return vcat(plain, readBack)
+  return elements
 end
 
 #= When-equations from regular algorithm sections =#
@@ -1407,7 +1419,7 @@ function liftBodyToWhens!(out::Vector{IR.Equation}, stmts::Vector{IR.Statement},
   if !isempty(runOps) && !isempty(triggers)
     local condition = foldl((a, b) -> IR.LBINARY(a, IR.OR, b), triggers)
     push!(out, IR.WHEN_EQUATION([IR.WhenBranch(IR.Expression[condition], false, false, runOps)],
-                                IR.REGULAR_WHEN, source, IR.DEFAULT_ATTRIBUTES))
+                                IR.SECTION_WHEN, source, IR.DEFAULT_ATTRIBUTES))
   end
   isempty(runOps) && return nothing
   local owned = Set{IR.Expression}(c for w in ownWhens for c in samplesIn(w))
@@ -1583,15 +1595,16 @@ end
 #= Residuals and asserts from regular algorithm sections =#
 
 """
-    residualsOfAlgorithms(algorithms, constrained, whenLifted, realStarts)
+    residualsOfAlgorithms(algorithms, whenLifted, realStarts)
 
 Equations of regular algorithm sections (not of when statements alone): their Real
 assignments run symbolically (`realAssignmentEquations`), and a body of exactly one
 assignment (others have order-sensitive semantics a flat list of residuals does not keep: MSL
-OneWayClutch, most Digital gates) as the residual `v = e` of its discrete target, unless an
-equation constrains `v` or the when lifter assigns it.
+OneWayClutch, most Digital gates) as the residual `v = e` of its discrete target, unless the
+when lifter assigns it. The section is `v`'s one definition also where an equation reads `v` (PNlib's `firingSum := 0`
+of a place without output transitions, `t = pret - pre(firingSum)`: `v` had no equation).
 """
-function residualsOfAlgorithms(algorithms::Vector{IR.ALGORITHM}, constrained::Constrained, whenLifted::Set{Symbol},
+function residualsOfAlgorithms(algorithms::Vector{IR.ALGORITHM}, whenLifted::Set{Symbol},
                                realStarts::Dict{Symbol, IR.Expression}, pools::IdDict{IR.ALGORITHM, Temporaries})::Vector{IR.Equation}
   local out = IR.Equation[]
   for alg in algorithms
@@ -1600,7 +1613,7 @@ function residualsOfAlgorithms(algorithms::Vector{IR.ALGORITHM}, constrained::Co
     count(s -> s isa IR.ASSIGNMENT && !(s.lhs isa IR.TUPLE), alg.statements) == 1 || continue
     for s in alg.statements
       (s isa IR.ASSIGNMENT && !(s.lhs isa IR.TUPLE)) || continue
-      residualsOfAssignment!(out, s, constrained, whenLifted)
+      residualsOfAssignment!(out, s, whenLifted)
     end
   end
   return out
@@ -1611,31 +1624,27 @@ const DYNAMIC = IR.EquationAttributes(IR.EQ_CONTINUOUS, false, nothing, false)
 
 """
 The residuals of `v := e` for a discrete `v`: `v = e`; of an array `v`, one per element
-(`v[k] = e[k]`), each unless an equation constrains it or the when lifter assigns it.
+(`v[k] = e[k]`), each unless the when lifter assigns it.
 """
-function residualsOfAssignment!(out::Vector{IR.Equation}, s::IR.ASSIGNMENT, constrained::Constrained, whenLifted::Set{Symbol})::Nothing
+function residualsOfAssignment!(out::Vector{IR.Equation}, s::IR.ASSIGNMENT, whenLifted::Set{Symbol})::Nothing
   local ty = IR.typeOf(s.lhs)
   isDiscreteType(ty) || return nothing
   local lhs = s.lhs
   if !(ty isa IR.T_ARRAY)
-    lhs isa IR.CREF && (lhs.cref.name in constrained.names || lhs.cref.name in whenLifted) && return nothing
+    lhs isa IR.CREF && lhs.cref.name in whenLifted && return nothing
     push!(out, IR.SCALAR_EQUATION(lhs, s.rhs, ty, s.source, DYNAMIC))
     return nothing
   end
   lhs isa IR.CREF && lhs.cref.name in whenLifted && return nothing
   local n = IR.dimensionSize(ty.dimensions[1])
   if !(lhs isa IR.CREF) || n === nothing || n <= 0
-    #= Unknown shape: not if an equation constrains the variable or one of its elements. =#
-    if lhs isa IR.CREF
-      (lhs.cref.name in constrained.names || lhs.cref.name in constrained.arrays) && return nothing
-    end
     push!(out, IR.SCALAR_EQUATION(lhs, s.rhs, ty, s.source, DYNAMIC))
     return nothing
   end
   local elementTy = IR.elementType(ty)
   for k in 1:n
     local cref::IR.ComponentRef = IR.appendSubscripts(lhs.cref, IR.Subscript[IR.INDEX(IR.INTEGER(k))])
-    (cref.name in constrained.names || cref.name in whenLifted) && continue
+    cref.name in whenLifted && continue
     local rhsK = IR.SUBSCRIPTED(s.rhs, IR.Subscript[IR.INDEX(IR.INTEGER(k))], elementTy)
     push!(out, IR.SCALAR_EQUATION(IR.CREF(cref, elementTy), rhsK, elementTy, s.source, DYNAMIC))
   end
@@ -1950,27 +1959,27 @@ function earlierValues!(temps::Temporaries, stmts::Vector{IR.Statement}, last::L
     any(((k, op),) -> op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty) && readsRealAfter(section, k, op.rhs), enumerate(section.ops))
   local long::Bool = growsLong(section)
   (readInOrder || long) || return nothing
-  section = sectionInOrder(stmts, false, temps, realStarts)::SectionInOrder
-  local lastOf::Dict{Symbol, Int} = Dict{Symbol, Int}(op.lhs.cref.name => k for (k, op) in enumerate(section.ops) if op isa IR.ASSIGNMENT)
+  local running::SectionInOrder = sectionInOrder(stmts, false, temps, realStarts)::SectionInOrder
+  local lastOf::Dict{Symbol, Int} = Dict{Symbol, Int}(op.lhs.cref.name => k for (k, op) in enumerate(running.ops) if op isa IR.ASSIGNMENT)
   local inWhens::Set{Symbol} = Set{Symbol}(keys(assignmentCounts(IR.Statement[s for s in stmts if s isa IR.WHEN_STATEMENT])))
-  local compared::Bool = all(op -> !(op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty)) || readsRealsCompared(op.rhs, lastOf), section.ops) &&
+  local compared::Bool = all(op -> !(op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty)) || readsRealsCompared(op.rhs, lastOf), running.ops) &&
     all(s -> !(s isa IR.WHEN_STATEMENT) || all(b -> all(t -> readsRealsCompared(t, lastOf), b.triggers), s.branches), stmts)
   local found::Vector{Tuple{Int, IR.CREF, IR.Expression}} = Tuple{Int, IR.CREF, IR.Expression}[]
   local next::Int = 1
   try
-    for (k::Int, op::IR.Statement) in enumerate(section.ops)
+    for (k::Int, op::IR.Statement) in enumerate(running.ops)
       op isa IR.ASSIGNMENT || continue
-      local value::Union{Nothing, IR.Expression} = runAssignment!(section.run, op)
+      local value::Union{Nothing, IR.Expression} = runAssignment!(running.run, op)
       local replaced::Bool = k < lastOf[op.lhs.cref.name]
       (op.lhs.ty isa IR.T_REAL && expressionLargerThan(value, EARLIER_VALUE_NODES) &&
-       ((readInOrder && replaced) || (long && readsUntilReplaced(section.ops, k) > (replaced ? 1 : 0))) &&
+       ((readInOrder && replaced) || (long && readsUntilReplaced(running.ops, k) > (replaced ? 1 : 0))) &&
        isNamed(value, temps.variables, inWhens, compared)) || continue
       while haskey(temps.variables, Symbol("\$ALG_VAL_", next))
         next += 1
       end
       local v::IR.CREF = IR.CREF(IR.ComponentRef(Symbol("\$ALG_VAL_", next), op.lhs.ty), op.lhs.ty)
       push!(found, (k, v, value))
-      section.run.values[op.lhs.cref.name] = v
+      running.run.values[op.lhs.cref.name] = v
       next += 1
     end
   catch err

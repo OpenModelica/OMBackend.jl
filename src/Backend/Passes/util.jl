@@ -264,15 +264,20 @@ function subscriptsInBounds(x::IR.CREF)::IR.CREF
   local changed::Bool = false
   local parts::Vector{IR.CrefPart} = IR.CrefPart[]
   for p::IR.CrefPart in x.cref.parts
-    local subs::Vector{IR.Subscript} = p.subscripts
-    if p.ty isa IR.T_ARRAY && any(s -> s isa IR.INDEX && !(s.exp isa IR.INTEGER), subs)
-      local dims::Vector{IR.Dimension} = p.ty.dimensions
-      subs = IR.Subscript[k <= length(dims) ? indexInBounds(s, IR.dimensionSize(dims[k])) : s for (k, s) in enumerate(p.subscripts)]
-      changed |= any(k -> subs[k] !== p.subscripts[k], eachindex(subs))
-    end
+    local subs::Vector{IR.Subscript} = subscriptsInBounds(p.subscripts, p.ty)
+    changed |= subs !== p.subscripts
     push!(parts, IR.CrefPart(p.name, subs, p.ty))
   end
   return changed ? IR.CREF(IR.ComponentRef(parts), x.ty) : x
+end
+
+"The subscripts `subs` of a part of the type `ty`, each index in bounds folded; `subs` itself where none is."
+function subscriptsInBounds(subs::Vector{IR.Subscript}, ty::IR.ModelicaType)::Vector{IR.Subscript}
+  (ty isa IR.T_ARRAY && any(s -> s isa IR.INDEX && !(s.exp isa IR.INTEGER), subs)) || return subs
+  local dims::Vector{IR.Dimension} = ty.dimensions
+  local folded::Vector{IR.Subscript} =
+    IR.Subscript[k <= length(dims) ? indexInBounds(s, IR.dimensionSize(dims[k])) : s for (k, s) in enumerate(subs)]
+  return any(k -> folded[k] !== subs[k], eachindex(subs)) ? folded : subs
 end
 
 "The index `s` as a literal where it folds to an Integer within `1:size`; `s` itself otherwise."

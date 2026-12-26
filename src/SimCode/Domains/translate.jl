@@ -1173,6 +1173,10 @@ function _subscriptedIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
   #= an element of the negation of a Boolean array (`not fire_p`, element by element: MSL PowerConverters' space
      vector PWM): the negation of the element =#
   (base isa SC.LUNARY && base.op == SC.OP_NOT) && return Op(:!, IR[_subscriptedIRx(g, SC.ASUB(base.exp, e.subs), ctx)])
+  #= of a negated array: the element's negation =#
+  (base isa SC.UNARY && base.op == SC.OP_UMINUS) && return Op(:neg, IR[_subscriptedIRx(g, SC.ASUB(base.exp, e.subs), ctx)])
+  base isa SC.LBINARY &&
+    return Op(base.op === SC.OP_AND ? :&& : :||, IR[_subscriptedIRx(g, SC.ASUB(x, e.subs), ctx) for x in (base.exp1, base.exp2)])
   if base isa SC.ARRAY_EXP
     local literal::Union{Nothing, Array} = _literalArray(base)
     literal === nothing || return Op(:index, IR[Lit(literal); subs])
@@ -1298,6 +1302,10 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
      elements =#
   if e isa SC.CALL && e.kind == SC.CALL_BUILTIN && e.name === :cat && length(e.args) >= 2 && e.args[1] isa SC.ICONST &&
      e.args[1].value == 1
+    local first_::SC.Exp = e.args[2]
+    #= of matrices, `cat(1, {-i[2, :], i[1, :]}, fill(0.0, 1, n))` =#
+    (first_ isa SC.ARRAY_EXP && !isempty(first_.elements) &&
+     (_expType(first_.elements[1]) isa SC.TYPE_ARRAY || _isSlice(first_.elements[1]))) && return _rowsConcatenated(g, e, ctx)
     local parts::Vector{IR} = IR[]
     for a::SC.Exp in @view e.args[2:end]
       #= a parameter vector as a whole (`cat(1, {roughnesses[1]}, roughnesses[:], ...)`, MSL Fluid's pipes): its
@@ -1322,6 +1330,8 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
   end
   #= an array by all of each dimension (`v[:]`): the array =#
   (e isa SC.ASUB && all((x::SC.Exp) -> x isa SC.WHOLE_DIMENSION, e.subs)) && return _valueIRx(g, e.exp, ctx)
+  #= a row or a column of a matrix (`i[2, :]`), a block of it: the elements it picks =#
+  (e isa SC.ASUB && length(e.subs) > 1 && any((x::SC.Exp) -> x isa Union{SC.WHOLE_DIMENSION, SC.RANGE}, e.subs)) && return _sliceIRx(g, e, ctx)
   #= a vector's slice by a range of structural bounds (`{Xi_outflow[2, 1]}[1:Medium.nXi]`, the mass fractions a medium
      function of MSL Fluid's pipes takes): the vector of the elements it picks =#
   if e isa SC.ASUB && length(e.subs) == 1 && e.subs[1] isa SC.RANGE
@@ -1329,15 +1339,18 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     local step::Int = range.step === nothing ? 1 : _structuralInt(g, range.step, ctx)
     step == 0 && ns("a slice of step 0: $(_str(e))")
     local picks::StepRange{Int, Int} = _structuralInt(g, range.start, ctx):step:_structuralInt(g, range.stop, ctx)
-    local source::IR = _valueIRx(g, e.exp, ctx)
-    local sourceElements::Vector{IR} =
-      (source isa Op && source.op === :arrayval && length((source.args[1]::Lit).v) == 1) ? source.args[2:end] :
-      (source isa Lit && source.v isa AbstractVector) ? IR[Lit(x) for x in source.v] : ns("a slice of $(_str(e.exp))")
+    local sourceElements::Vector{IR} = _vectorElements(g, e.exp, ctx)
     all(k::Int -> 1 <= k <= length(sourceElements), picks) || ns("a slice outside its vector: $(_str(e))")
     return Op(:arrayval, IR[Lit((length(picks),)); sourceElements[picks]])
   end
   #= an array's sum, difference, negation or scaling (`f(v - w)`): the array of its elements =#
-  if e isa Union{SC.BINARY, SC.UNARY} && _expType(e) isa SC.TYPE_ARRAY
+  if e isa Union{SC.BINARY, SC.UNARY, SC.LBINARY, SC.LUNARY} && (_expType(e) isa SC.TYPE_ARRAY || _isSlice(e))
+    #= of an operand known by its elements only (`-i[2, :]`) =#
+    if e isa SC.UNARY && e.op == SC.OP_UMINUS && !(e.exp isa SC.EXP_CREF)
+      local operand::IR = _valueIRx(g, e.exp, ctx)
+      (operand isa Op && operand.op === :arrayval) &&
+        return Op(:arrayval, IR[operand.args[1]; IR[Op(:neg, IR[x]) for x in @view operand.args[2:end]]])
+    end
     local opDims::Vector{Int} = _knownDims(_expType(e), "an array argument of a size not known: $(_str(e))")
     prod(opDims) <= Passes.MAX_ELEMENT_TERMS || ns("an array argument of $(prod(opDims)) elements")
     local opElements::Vector{IR} = IR[]
@@ -1354,6 +1367,9 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     return Op(:arrayval, IR[Lit(Tuple(filledDims)); IR[value for _ in 1:prod(filledDims)]])
   end
   e isa SC.ARRAY_EXP || return toIR(g, e, ctx)
+  #= of arrays that are no literals (`{-i[2, :], i[1, :]}`, PowerSystems' lines) =#
+  (!isempty(e.elements) && any((x::SC.Exp) -> !(x isa SC.ARRAY_EXP) && (_expType(x) isa SC.TYPE_ARRAY || _isSlice(x)), e.elements)) &&
+    return _stackedIRx(g, e, ctx)
   local dims::Vector{Int} = _knownDims(e.ty, "an array argument of a size not known: $(_str(e))")
   prod(dims) <= Passes.MAX_ELEMENT_TERMS || ns("an array argument of $(prod(dims)) elements")
   local rowMajor::Vector{SC.Exp} = _rowMajorElements(e)
@@ -1367,6 +1383,47 @@ function _valueIRx(g::Gen, e::SC.Exp, ctx::Ctx)::IR
     return Lit(length(dims) == 1 ? constant : reshape(constant, dims...))
   end
   return Op(:arrayval, IR[Lit(Tuple(dims)); elements])
+end
+
+"`cat(1, A1, A2, ...)` of matrices of one number of columns (`Op(:arrayval)`): their rows below each other."
+function _rowsConcatenated(g::Gen, e::SC.CALL, ctx::Ctx)::IR
+  local blocks::Vector{IR} = IR[_valueIRx(g, a, ctx) for a in @view e.args[2:end]]
+  all((b::IR) -> b isa Op && b.op === :arrayval && length((b.args[1]::Lit).v) == 2, blocks) || ns("cat of matrices: $(_str(e))")
+  local dims::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[(b.args[1]::Lit).v for b in blocks]
+  #= one without rows has any number of columns =#
+  local columns::Int = maximum(last, dims)
+  all(d -> d[1] == 0 || d[2] == columns, dims) || ns("cat of matrices of different numbers of columns: $(_str(e))")
+  local elements::Vector{IR} = IR[b.args[1 + (j - 1) * d[1] + i] for j in 1:columns for (b, d) in zip(blocks, dims) for i in 1:d[1]]
+  return Op(:arrayval, IR[Lit((sum(first, dims), columns)); elements])
+end
+
+"Whether `e` is a slice by several subscripts (`i[2, :]`), or its negation."
+_isSlice(e::SC.Exp)::Bool = e isa SC.UNARY ? e.op == SC.OP_UMINUS && _isSlice(e.exp) :
+  e isa SC.ASUB && length(e.subs) > 1 && any((x::SC.Exp) -> x isa Union{SC.WHOLE_DIMENSION, SC.RANGE}, e.subs)
+
+"The array `e`, a slice of a variable by several subscripts, as its elements (column-major, `Op(:arrayval)`)."
+function _sliceIRx(g::Gen, e::SC.ASUB, ctx::Ctx)::IR
+  local variable::Union{Nothing, VarInfo} = e.exp isa SC.EXP_CREF ? get(g.vars, String(e.exp.cref.sym), nothing) : nothing
+  local dims::Vector{Int} = variable !== nothing ? variable.dims : _knownDims(_expType(e.exp), "a slice of an array of a size not known: $(_str(e))")
+  length(dims) == length(e.subs) || ns("a slice by leading subscripts: $(_str(e))")
+  local picks::Vector{Vector{SC.Exp}} = map(e.subs, dims) do s::SC.Exp, n::Int
+    s isa SC.WHOLE_DIMENSION && return SC.Exp[SC.ICONST(k) for k in 1:n]
+    s isa SC.RANGE || return SC.Exp[s]
+    local step::Int = s.step === nothing ? 1 : _structuralInt(g, s.step, ctx)
+    step == 0 && ns("a slice of step 0: $(_str(e))")
+    return SC.Exp[SC.ICONST(k) for k in _structuralInt(g, s.start, ctx):step:_structuralInt(g, s.stop, ctx)]
+  end
+  local kept::Vector{Int} = Int[length(p) for (p, s) in zip(picks, e.subs) if s isa Union{SC.WHOLE_DIMENSION, SC.RANGE}]
+  local elements::Vector{IR} = IR[_subscriptedIRx(g, SC.ASUB(e.exp, SC.Exp[x for x in at]), ctx) for at in vec(collect(Iterators.product(picks...)))]
+  return Op(:arrayval, IR[Lit(Tuple(kept)); elements])
+end
+
+"The array `e` of arrays of one size as its elements (column-major, `Op(:arrayval)`)."
+function _stackedIRx(g::Gen, e::SC.ARRAY_EXP, ctx::Ctx)::IR
+  local rows::Vector{IR} = IR[_valueIRx(g, x, ctx) for x in e.elements]
+  all((x::IR) -> x isa Op && x.op === :arrayval && x.args[1] == rows[1].args[1], rows) || ns("an array of $(_str(e.elements[1]))")
+  local dims::Tuple = (rows[1].args[1]::Lit).v
+  return Op(:arrayval, IR[Lit((length(rows), dims...)); IR[row.args[k] for k in 2:length(rows[1].args) for row in rows]])
 end
 
 "The operators of arrays taken element by element (`_elementIRx`): of two arrays."
@@ -1421,11 +1478,15 @@ end
 
 """
 The element `idx` of an array-valued expression (of a function's argument, `f(v - w)`): of a sum, difference or
-negation of arrays the operation on the elements, of an array and a scalar the element with the scalar; of another (a
+negation of arrays, a logical operation of Boolean ones, the operation on the elements, of an array and a scalar the element with the scalar; of another (a
 variable, a call, a literal) the expression subscripted (`_subscriptedIRx`).
 """
 function _elementIRx(g::Gen, e::SC.Exp, idx::Vector{Int}, ctx::Ctx)::IR
   (e isa SC.UNARY && e.op == SC.OP_UMINUS) && return Op(:neg, IR[_elementIRx(g, e.exp, idx, ctx)])
+  #= of Boolean arrays (PNlib's `decreasingFactor(..., fireIn and not disTransitionIn)`) =#
+  (e isa SC.LUNARY && _expType(e) isa SC.TYPE_ARRAY) && return Op(:!, IR[_elementIRx(g, e.exp, idx, ctx)])
+  (e isa SC.LBINARY && _expType(e) isa SC.TYPE_ARRAY) &&
+    return Op(e.op === SC.OP_AND ? :&& : :||, IR[_elementIRx(g, e.exp1, idx, ctx), _elementIRx(g, e.exp2, idx, ctx)])
   if e isa SC.BINARY
     local array1::Bool = _expType(e.exp1) isa SC.TYPE_ARRAY
     local array2::Bool = _expType(e.exp2) isa SC.TYPE_ARRAY
@@ -1911,8 +1972,43 @@ function _binaryIR(g::Gen, e::SC.BINARY, ctx::Ctx, types::Vector{SC.SType}, pos:
   if types[pos[] += 1] isa SC.TYPE_STRING
     return Op(:string, IR[_operandIR(g, e.exp1, ctx, types, pos), _operandIR(g, e.exp2, ctx, types, pos)])
   end
-  e.op == SC.OP_SCALAR_PRODUCT && ns("a scalar product of $(_str(e))")
+  if e.op == SC.OP_SCALAR_PRODUCT
+    #= past the types of the operations in its operands =#
+    for x::SC.Exp in (e.exp1, e.exp2)
+      x isa SC.BINARY && (pos[] += _binaryCount(x))
+    end
+    return _scalarProductIR(g, e, ctx)
+  end
   return Op(_binaryOp(e.op), IR[_operandIR(g, e.exp1, ctx, types, pos), _operandIR(g, e.exp2, ctx, types, pos)])
+end
+
+"The binary operations `_binaryTypes!` counts in `e`: itself and those nested through binary operations."
+_binaryCount(e::SC.BINARY)::Int =
+  1 + (e.exp1 isa SC.BINARY ? _binaryCount(e.exp1) : 0) + (e.exp2 isa SC.BINARY ? _binaryCount(e.exp2) : 0)
+
+"""
+The scalar product `v * w` of two vectors as the sum of their elements' products, from the left (PowerSystems' sensors:
+`cat(1, {-v[2], v[1]}, fill(0.0, 0)) * i[1:2]`).
+"""
+function _scalarProductIR(g::Gen, e::SC.BINARY, ctx::Ctx)::IR
+  local v::Vector{IR} = _vectorElements(g, e.exp1, ctx)
+  local w::Vector{IR} = _vectorElements(g, e.exp2, ctx)
+  length(v) == length(w) || ns("a scalar product of $(length(v)) and $(length(w)) elements: $(_str(e))")
+  isempty(v) && return Lit(0.0)
+  return foldl((a::IR, b::IR) -> Op(:+, IR[a, b]), IR[Op(:*, IR[a, b]) for (a, b) in zip(v, w)])
+end
+
+"The elements of the vector `e` (`_valueIRx`)."
+function _vectorElements(g::Gen, e::SC.Exp, ctx::Ctx)::Vector{IR}
+  local value::IR = _valueIRx(g, e, ctx)
+  (value isa Op && value.op === :arrayval && length((value.args[1]::Lit).v) == 1) && return value.args[2:end]
+  (value isa Lit && value.v isa AbstractVector) && return IR[Lit(x) for x in value.v]
+  #= a parameter vector as a whole =#
+  if value isa Ref && isempty(value.subs)
+    local info::VarInfo = g.vars[value.name]
+    length(info.dims) == 1 && return IR[Ref(value.name, IR[Lit(k)], false) for k in 1:info.dims[1]]
+  end
+  ns("the elements of the vector $(_str(e))")
 end
 
 "An operand's IR: a binary operation's by `_binaryIR` (its type the next of `types`), another's by `toIR`."
@@ -2079,6 +2175,72 @@ function _initAssigned(g::Gen, assigned::Dict{String, Union{Nothing, Set{Vector{
   local dims::Vector{Int} = g.vars[r.name].dims
   (length(r.subs) == length(dims) && all(x::IR -> x isa Lit, r.subs)) && return Int[(x::Lit).v for x in r.subs] in set
   return length(set) >= prod(dims)
+end
+
+"""
+    _solvedInitialAlgorithms!(g) -> Nothing
+
+The initial algorithms that run after the initial system (not among `_parameterAlgorithms`) and assign parameters with
+fixed = false its equations read, as initial equations, `target = value`, where their statements are assignments in an
+order that equations say as well (`_assignmentEquations`): OpenIPSL's `vf00 := vf0` (an initial algorithm, `vf0` an
+input) with the start `y_start = vf00`, and `(VRMAX0, VRMIN0, KE0) = f(..., Efd0, SE_Efd0)` with `VR0 = Efd0 * (KE0 +
+SE_Efd0)`. One whose results no initial equation reads runs after the system, as before.
+"""
+function _solvedInitialAlgorithms!(g::Gen)::Nothing
+  while !isempty(g.initAlgs) && !isempty(g.initClasses)
+    local early::BitVector = _parameterAlgorithms(g)
+    local read::Set{String} = Set{String}(r.name for c in g.initClasses for r in accesses!(accesses!(Ref[], c.lhs), c.rhs))
+    local changed::Bool = false
+    for k in eachindex(g.initAlgs)
+      early[k] && continue
+      any(t::Ref -> t.name in read, _assignedTargets!(Ref[], g.initAlgs[k].body)) || continue
+      local equations::Vector{EqClass} = _assignmentEquations(g, g.initAlgs[k])
+      isempty(equations) && continue
+      append!(g.initClasses, equations)
+      deleteat!(g.initAlgs, k)
+      changed = true
+      break
+    end
+    changed || return nothing
+  end
+  return nothing
+end
+
+"""
+    _assignmentEquations(g, a) -> Vector{EqClass}
+
+The statements of the initial algorithm `a` as equations: assignments to parameters with fixed = false, each variable's
+elements once, none read before its assignment, or a tuple call's local and its outputs. Empty for another algorithm.
+"""
+function _assignmentEquations(g::Gen, a::AlgClass)::Vector{EqClass}
+  local out::Vector{EqClass} = EqClass[]
+  local targets::Vector{Ref} = Ref[st.target for st in a.body if st isa SAssign]
+  #= a tuple call's local and its value: `Lit(0)` before there is one =#
+  local result::IR = Lit(0)
+  local value::IR = Lit(0)
+  for st::Stmt in a.body
+    if st isa SCall && st.call isa Op && st.call.op === :setlocal
+      (result, value) = (st.call.args[1], st.call.args[2])
+    elseif st isa SAssign && st.target.name in g.freeParams
+      local later::SubArray{Ref} = @view targets[(length(out) + 1):end]
+      local rhs::IR = result isa Lit ? st.value : _withLocal(st.value, result, value)
+      any(r::Ref -> any(t::Ref -> t.name == r.name, later), accesses!(Ref[], rhs)) && return EqClass[]
+      any(c::EqClass -> (c.lhs::Ref).name == st.target.name && _str(c.lhs) == _str(st.target), out) && return EqClass[]
+      push!(out, EqClass(st.target, rhs, a.nslots, a.domain, 0, a.text))
+    else
+      return EqClass[]
+    end
+  end
+  return out
+end
+
+"The expression `x` with the local `name` (`Op(:setlocal, [name, value])`) replaced by `value`."
+function _withLocal(x::IR, name::IR, value::IR)::IR
+  x === name && return value
+  x isa Op && return Op(x.op, IR[_withLocal(y, name, value) for y in x.args])
+  x isa Rel && return Rel(x.op, _withLocal(x.lhs, name, value), _withLocal(x.rhs, name, value), x.id)
+  x isa EvFn && return EvFn(x.kind, _withLocal(x.arg, name, value), x.id)
+  return x
 end
 
 """
@@ -2750,7 +2912,8 @@ function _addWhen!(g::Gen, eq::SC.WHEN_EQUATION, iterNames::Vector{String}, idom
     branch = branch.elsewhenPart
   end
   local cond::IR = length(conds) == 1 ? conds[1] : Op(:elsewhen, conds)
-  push!(g.whens, WhenClass(cond, body, starts, length(iterNames), idom, ctx.nrel[], ctx.nsam[], _str(eq), eq.attr.everyEvent))
+  push!(g.whens, WhenClass(cond, body, starts, length(iterNames), idom, ctx.nrel[], ctx.nsam[], _str(eq), eq.attr.everyEvent,
+                            eq.attr.everyChange))
   return nothing
 end
 
@@ -3667,41 +3830,61 @@ _elementSubscripts(dims::Vector{Int})::Vector{Tuple{Vararg{Int}}} = isempty(dims
 """
     _aliasStarts!(a0, g, placeholders) -> Nothing
 
-The start of a scalar algebraic variable without a start attribute: that of a variable it equals (`x = y`, both
-scalar and algebraic; through a chain of them), as omc gives an alias set the start of a member that has one. The
-loops' and blocks' first guesses come from these starts: Buildings DXSystems WetCoil's `coiCap.TEvaIn` (an input,
-no start) = `wetBul.TWetBul` (start 293), the unknown of the wet bulb's nonlinear equation, took 0 and the solve
-found its other root, 919 K. A start computed at the start (`placeholders`) is not taken.
+The start of an algebraic variable without a start attribute, or of an element of one: that of a variable or element it
+equals (`x = y`, both algebraic; through a chain of them), as omc gives an alias set the start of a member that has
+one. The loops' and blocks' first guesses come from these starts: Buildings DXSystems WetCoil's `coiCap.TEvaIn` (an
+input, no start) = `wetBul.TWetBul` (start 293), the unknown of the wet bulb's nonlinear equation, took 0 and the solve
+found its other root, 919 K; the voltages of OpenIPSL's lines (a component array's) = their buses' (start near 1) took
+0, and a load of constant power has a root there. A start computed at the start (`placeholders`) is not taken.
 """
 function _aliasStarts!(a0::Vector{Float64}, g::Gen, placeholders::Set{String})::Nothing
-  local scalarAlg = (x::IR) -> begin
-    (x isa Ref && !x.der && isempty(x.subs)) || return nothing
-    local info::Union{Nothing, VarInfo} = get(g.vars, x.name, nothing)
-    (info === nothing || info.kind !== :alg || !isempty(info.dims)) && return nothing
-    return info
-  end
-  local hasStart = (info::VarInfo) -> info.var.simVar.attributes.start !== nothing && !(info.var.simVar.name in placeholders)
-  local pairs::Vector{Tuple{VarInfo, VarInfo}} = Tuple{VarInfo, VarInfo}[]
+  local pairs::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[]
+  #= the elements that have a start, own or taken, and those that take none =#
+  local started::Set{Int} = Set{Int}()
+  local closed::Set{Int} = Set{Int}()
   for c in g.classes
-    local l = scalarAlg(c.lhs)
-    local r = scalarAlg(c.rhs)
-    (l === nothing || r === nothing || l === r) && continue
-    push!(pairs, (l, r))
+    (_isAlgebraicRef(g, c.lhs) && _isAlgebraicRef(g, c.rhs)) || continue
+    local sides::NTuple{2, Ref} = (c.lhs, c.rhs)
+    local infos::NTuple{2, VarInfo} = (g.vars[sides[1].name], g.vars[sides[2].name])
+    for col::Int in axes(c.domain, 2)
+      local places::NTuple{2, Int} = map(sides, infos) do x::Ref, info::VarInfo
+        info.offset + _elementOffset(info, Int[_evalInt(g, s, c.domain, col) for s in x.subs], x.name)
+      end
+      places[1] == places[2] && continue
+      push!(pairs, places)
+      for (info::VarInfo, k::Int) in zip(infos, places)
+        info.var.simVar.name in placeholders ? push!(closed, k) :
+          info.var.simVar.attributes.start === nothing || push!(started, k)
+      end
+    end
   end
-  isempty(pairs) && return nothing
-  #= the variables that have a start, own or taken: a chain passes it on, one pass per link =#
-  local started::Set{Int} = Set{Int}(i.offset for (l, r) in pairs for i in (l, r) if hasStart(i))
-  local changed::Bool = true
-  while changed
-    changed = false
-    for (l, r) in pairs, (from, to) in ((l, r), (r, l))
-      (from.offset in started && !(to.offset in started) && !(to.var.simVar.name in placeholders)) || continue
-      a0[to.offset + 1] = a0[from.offset + 1]
-      push!(started, to.offset)
-      changed = true
+  isempty(started) && return nothing
+  #= each element's aliases, in the equations' order; a start goes on from one to the next =#
+  local aliases::Dict{Int, Vector{Int}} = Dict{Int, Vector{Int}}()
+  local queue::Vector{Int} = Int[]
+  for (l::Int, r::Int) in pairs, (from::Int, to::Int) in ((l, r), (r, l))
+    haskey(aliases, from) || (from in started && push!(queue, from))
+    push!(get!(() -> Int[], aliases, from), to)
+  end
+  local next::Int = 1
+  while next <= length(queue)
+    local from::Int = queue[next]
+    next += 1
+    for to::Int in aliases[from]
+      (to in started || to in closed) && continue
+      a0[to + 1] = a0[from + 1]
+      push!(started, to)
+      push!(queue, to)
     end
   end
   return nothing
+end
+
+"Whether `x` refers to a scalar algebraic variable or to one element of an array of them, not to a derivative."
+function _isAlgebraicRef(g::Gen, x::IR)::Bool
+  (x isa Ref && !x.der) || return false
+  local info::Union{Nothing, VarInfo} = get(g.vars, x.name, nothing)
+  return info !== nothing && info.kind === :alg && length(x.subs) == length(info.dims)
 end
 
 """
@@ -3906,6 +4089,7 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
   end
   _addInitialEquations!(g, sc.arrayInitialEquations)
   _startParameters!(g)
+  _solvedInitialAlgorithms!(g)
   _objectStructure!(g)
   #= arrays it keeps: of its own, or (rolled components too) of a model whose index was reduced in array form; the
      components of a model of index 1 are rolled for nothing it keeps (its loops the scalar path's) =#

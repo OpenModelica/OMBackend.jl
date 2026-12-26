@@ -971,10 +971,14 @@ A when-equation's role: a regular one; an initial one the passes made: an initia
 section or an algorithm's `when initial()` body (`INITIAL_SECTION`: the initialization's first
 pass runs them, before the system is solved), the initial arm of a lifted algorithm or discrete
 cluster (`INITIAL_WHEN`); the initialization runs both before the model's own `when initial()`
-equations; OMJL's structural transition (its body changes the model's structure:
+equations; an algorithm section's body on the changes of its inputs, with the arrays kept (`SECTION_WHEN`: it runs at each
+pass of an event's iteration in which one changed, also in two in a row, where a when fires on a rise); OMJL's structural transition (its body changes the model's structure:
 `recompilation`, `agentic_recompilation`).
 """
-@enum WhenKind REGULAR_WHEN INITIAL_WHEN INITIAL_SECTION STRUCTURAL_WHEN
+@enum WhenKind REGULAR_WHEN INITIAL_WHEN INITIAL_SECTION SECTION_WHEN STRUCTURAL_WHEN
+
+"Whether a when-equation of the kind runs during the simulation, the model's structure unchanged."
+isRuntimeWhen(kind::WhenKind)::Bool = kind === REGULAR_WHEN || kind === SECTION_WHEN
 
 """
     WHEN_EQUATION(branches, kind, source, attributes)
@@ -1661,8 +1665,11 @@ _typeOf(::STRING)::ModelicaType = T_STRING()
 _typeOf(e::ENUM_LITERAL)::ModelicaType = e.ty
 _typeOf(::CLOCK)::ModelicaType = T_CLOCK()
 _typeOf(::WILD)::ModelicaType = T_UNKNOWN()
-_typeOf(::LBINARY)::ModelicaType = T_BOOLEAN()
-_typeOf(::LUNARY)::ModelicaType = T_BOOLEAN()
+#= of Boolean arrays, element by element (`fire and active`: omc's, not Modelica's): their type =#
+_typeOf(e::LBINARY)::ModelicaType = _logicalType(typeOf(e.exp1))
+_typeOf(e::LUNARY)::ModelicaType = _logicalType(typeOf(e.exp))
+_logicalType(t::T_ARRAY)::ModelicaType = t
+_logicalType(::ModelicaType)::ModelicaType = T_BOOLEAN()
 _typeOf(::RELATION)::ModelicaType = T_BOOLEAN()
 _typeOf(e::SIZE)::ModelicaType =
   e.dimension === nothing ? T_ARRAY(T_INTEGER(), Dimension[DIM_UNKNOWN()]) : T_INTEGER()
@@ -2700,7 +2707,7 @@ function _print(io::IO, eq::FOR_EQUATION, indent::String)
   print(io, indent, "end for")
 end
 function _print(io::IO, eq::WHEN_EQUATION, indent::String)
-  eq.kind === REGULAR_WHEN || print(io, "/*", eq.kind, "*/ ")
+  isRuntimeWhen(eq.kind) || print(io, "/*", eq.kind, "*/ ")
   _printWhenBranches(io, eq.branches, indent)
   print(io, indent, "end when")
 end

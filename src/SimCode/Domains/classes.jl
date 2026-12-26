@@ -304,6 +304,7 @@ struct WhenClass
   nsample::Int
   text::String
   everyEvent::Bool                       #= run at every pass of every event (SC.EQ_ATTR's everyEvent) =#
+  everyChange::Bool                      #= run while its condition holds, not on its rise (SC.EQ_ATTR's everyChange) =#
 end
 
 #= Statements of an algorithm section. =#
@@ -1347,7 +1348,7 @@ function _numberDelays!(g::Gen)::Int
     for (kind::Symbol, target::Ref, value::IR) in w.body
       push!(body, (kind, target, _numberedDelays!(g, value, w.nslots, w.domain)))
     end
-    g.whens[k] = WhenClass(w.cond, body, w.starts, w.nslots, w.domain, w.nrel, w.nsample, w.text, w.everyEvent)
+    g.whens[k] = WhenClass(w.cond, body, w.starts, w.nslots, w.domain, w.nrel, w.nsample, w.text, w.everyEvent, w.everyChange)
   end
   return isempty(g.delays) ? 0 : g.delays[end].base + size(g.delays[end].domain, 2)
 end
@@ -1543,7 +1544,8 @@ function _eliminateAliases!(g::Gen)::Int
   g.classes = EqClass[get(() -> sub(c), oriented, ci) for (ci, c) in enumerate(g.classes)]
   g.whens = WhenClass[WhenClass(_substituted(w.cond, alias),
                                 Tuple{Symbol, Ref, IR}[(kind, _substitutedTarget(t, alias), _substituted(e, alias)) for (kind, t, e) in w.body],
-                                w.starts, w.nslots, w.domain, w.nrel, w.nsample, w.text, w.everyEvent) for w in g.whens]
+                                w.starts, w.nslots, w.domain, w.nrel, w.nsample, w.text, w.everyEvent,
+                                w.everyChange) for w in g.whens]
   local subAlg::Function = (a::AlgClass) -> AlgClass(Stmt[_substituted(st, alias) for st in a.body], a.nslots, a.domain, a.nrel, a.nwhen, a.text)
   g.algs = AlgClass[subAlg(a) for a in g.algs]
   g.initAlgs = AlgClass[subAlg(a) for a in g.initAlgs]

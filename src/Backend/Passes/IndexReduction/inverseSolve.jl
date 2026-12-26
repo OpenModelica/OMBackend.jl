@@ -65,12 +65,9 @@ function inverseCandidate(eq::IR.SCALAR_EQUATION, functions::Dict{Symbol, IR.Mod
                           discretes::Set{Symbol})::Union{Nothing, InverseCandidate}
   eq.attributes.derivative === nothing || return nothing
   for (side::IR.Expression, other::IR.Expression) in ((eq.rhs, eq.lhs), (eq.lhs, eq.rhs))
-    local actual::IR.Expression = side
-    local simplified::Union{Nothing, IR.Expression} = nothing
-    if side isa IR.CALL && side.name === :homotopy && length(side.arguments) == 2
-      actual = side.arguments[1]
-      simplified = side.arguments[2]
-    end
+    local continued::Bool = side isa IR.CALL && side.name === :homotopy && length(side.arguments) == 2
+    local actual::IR.Expression = continued ? side.arguments[1] : side
+    local simplified::Union{Nothing, IR.Expression} = continued ? side.arguments[2] : nothing
     actual isa IR.CALL || continue
     local f::Union{Nothing, IR.ModelicaFunction} = get(functions, actual.name, nothing)
     (f === nothing || isempty(f.inverses)) && continue

@@ -42,7 +42,8 @@ decomposeComplexEquation), in place: `lhs = rhs` of a record type is one equatio
 an array field an array equation, a record field decomposed in turn. A record equation whose
 right-hand side is a call stays one (the call's result is assigned whole), as one whose left-hand
 side is neither a reference nor a record value. A constant `Complex(re, im)` constructor call is
-the record value (`constantRecord`).
+the record value (`constantRecord`). Those in a for-equation's body and an if-equation's branches:
+`bodyRecordEquations`.
 """
 function decomposeRecordEquations!(model::IR.Model)::IR.Model
   for p in Iterators.flatten((model.continuous, (m.system for m in model.modes)))
@@ -53,7 +54,7 @@ function decomposeRecordEquations!(model::IR.Model)::IR.Model
 end
 
 function decomposeRecordEquations(equations::Vector{IR.Equation})::Vector{IR.Equation}
-  any(eq -> eq isa IR.RECORD_EQUATION || eq isa IR.FOR_EQUATION || isRecordArrayEquation(eq), equations) ||
+  any(eq -> eq isa Union{IR.RECORD_EQUATION, IR.FOR_EQUATION, IR.IF_EQUATION} || isRecordArrayEquation(eq), equations) ||
     return equations
   local out = IR.Equation[]
   for eq in equations
@@ -76,6 +77,10 @@ function decomposeRecordEquations(equations::Vector{IR.Equation})::Vector{IR.Equ
         continue
       end
       push!(out, IR.FOR_EQUATION(eq.iterator, bodyRecordEquations(eq.body), eq.source, eq.attributes))
+      continue
+    elseif eq isa IR.IF_EQUATION
+      #= its branches as a for-equation's body: nothing splits a record equation in them later =#
+      append!(out, bodyRecordEquations(IR.Equation[eq]))
       continue
     elseif eq isa IR.ARRAY_EQUATION
       local paired::Union{Nothing, Vector{IR.Equation}} = pairedElementEquations(eq)
@@ -136,21 +141,42 @@ end
 """
     bindRecordParameters!(model, initial) -> Vector{Equation}
 
-The initial for-equations that are a Complex parameter array's binding as omc writes it with the arrays kept
+The initial equations that are a Complex parameter's binding as omc writes it with the arrays kept, made that binding
+again; the other initial equations are returned. Of a parameter, `Z = Complex(R, X)`, `Z.re` and `Z.im` with fixed =
+false (OpenIPSL's machines: starts from a chain of such parameters); of a parameter array a for-equation
 (`unrolledElementBindings`: `for i in 1:n loop c[i].N = {a, b}; end for`, the parts `c.N.re` and `c.N.im` parameters
-with fixed = false) made the bindings of the parts' arrays, `c.N.re = {a.re, b.re}`, fixed again; the other initial
-equations are returned. Where the values are of Complex operations (`complexParts`) of parameters the translation
+with fixed = false), the parts' arrays bound, `c.N.re = {a.re, b.re}`. Where the values are of Complex operations (`complexParts`) of parameters the translation
 knows (none with fixed = false). omc scalarizing writes the same bindings (`N.im = 0.0`). With the values known the
 translation sees the elements that are zero: MSL FundamentalWave's converter, `N[1].im` at the orientation 0, by
 which the flux's derivative is not solved (as an initial equation's unknown the divisor was 0 at the start: the
 derivative NaN, the solver's DtNaN).
 """
 function bindRecordParameters!(model::IR.Model, initial::Vector{IR.Equation})::Vector{IR.Equation}
-  any(eq -> eq isa IR.FOR_EQUATION, initial) || return initial
-  return IR.Equation[eq for eq in initial if !(eq isa IR.FOR_EQUATION && boundRecordParameter!(model, eq))]
+  any(eq -> eq isa Union{IR.FOR_EQUATION, IR.RECORD_EQUATION}, initial) || return initial
+  local left::Vector{IR.Equation} = initial
+  #= one may read another that a later equation binds: until none is bound =#
+  while true
+    local kept::Vector{IR.Equation} = IR.Equation[eq for eq in left if !boundRecordParameter!(model, eq)]
+    length(kept) == length(left) && return kept
+    left = kept
+  end
 end
 
-"Whether the initial for-equation `eq` was made the bindings of a Complex parameter array's parts (`bindRecordParameters!`)."
+"Whether the initial equation `eq` was made the bindings of a Complex parameter's, or parameter array's, parts (`bindRecordParameters!`)."
+boundRecordParameter!(::IR.Model, ::IR.Equation)::Bool = false
+
+function boundRecordParameter!(model::IR.Model, eq::IR.RECORD_EQUATION)::Bool
+  local lhs::IR.Expression = eq.lhs
+  (lhs isa IR.CREF && isComplexType(lhs.ty)) || return false
+  local fields::Vector{IR.Variable} = freeComplexParts(model, lhs.cref)
+  (length(fields) == 2 && all(v::IR.Variable -> v.ty isa IR.T_REAL, fields)) || return false
+  local value::Union{Nothing, NTuple{2, IR.Expression}} = complexParts(constantRecord(eq.rhs))
+  value === nothing && return false
+  all(part::IR.Expression -> isOfKnownParameters(model, part), value) || return false
+  foreach(bindParameter!, fields, value)
+  return true
+end
+
 function boundRecordParameter!(model::IR.Model, eq::IR.FOR_EQUATION)::Bool
   local elements::Union{Nothing, Vector{IR.Equation}} = unrolledElementBindings(eq)
   elements === nothing && return false
@@ -167,38 +193,61 @@ function boundRecordParameter!(model::IR.Model, eq::IR.FOR_EQUATION)::Bool
     (whole === nothing || whole.name === array.name) || return false
     whole = array
     local value::Union{Nothing, NTuple{2, IR.Expression}} = complexParts(constantRecord(element.rhs))
-    value === nothing && return false
-    for part in value
-      #= of parameters the translation knows =#
-      IR.anyExp(part) do x::IR.Expression
-        x isa IR.CREF || return false
-        local v::Union{Nothing, IR.Variable} = get(model.variables, x.cref.name, nothing)
-        (v === nothing && IR.hasSubscripts(x.cref)) && (v = get(model.variables, IR.withoutSubscripts(x.cref).name, nothing))
-        return v === nothing || !(v.kind isa IR.PARAMETER)
-      end && return false
-      IndexReduction.readsFreeParameter(part, model.variables, Set{Symbol}()) && return false
-    end
+    (value !== nothing && all(part::IR.Expression -> isOfKnownParameters(model, part), value)) || return false
     push!(parts, value)
   end
   whole === nothing && return false
-  local fields::Vector{IR.Variable} = IR.Variable[]
-  for field in (:re, :im)
-    local name::Symbol = IR.ComponentRef(IR.CrefPart[whole.parts..., IR.CrefPart(field, IR.Subscript[], IR.T_REAL())]).name
-    local v::Union{Nothing, IR.Variable} = get(model.variables, name, nothing)
-    (v !== nothing && v.kind isa IR.PARAMETER && v.binding === nothing) || return false
-    local fixed::Union{Nothing, IR.Expression} = v.attributes.fixed
-    (fixed isa IR.BOOLEAN && !fixed.value) || return false
+  local fields::Vector{IR.Variable} = freeComplexParts(model, whole)
+  length(fields) == 2 || return false
+  for v in fields
     local ty::IR.ModelicaType = v.ty
     (ty isa IR.T_ARRAY && length(ty.dimensions) == 1 && IR.dimensionSize(ty.dimensions[1]) == n) || return false
-    push!(fields, v)
   end
   for (j, v) in enumerate(fields)
-    v.binding = IR.ARRAY(IR.Expression[parts[k][j] for k in 1:n], v.ty::IR.T_ARRAY)
-    local a::IR.VariableAttributes = v.attributes
-    v.attributes = IR.VariableAttributes(a.start, nothing, a.nominal, a.min, a.max, a.unit, a.displayUnit, a.quantity,
-                                         a.stateSelect)
+    bindParameter!(v, IR.ARRAY(IR.Expression[parts[k][j] for k in 1:n], v.ty::IR.T_ARRAY))
   end
   return true
+end
+
+"The parameters `c.re` and `c.im`, both without a binding and with fixed = false; none where one is another variable."
+function freeComplexParts(model::IR.Model, c::IR.ComponentRef)::Vector{IR.Variable}
+  local fields::Vector{IR.Variable} = IR.Variable[]
+  for field in (:re, :im)
+    local name::Symbol = IR.ComponentRef(IR.CrefPart[c.parts..., IR.CrefPart(field, IR.Subscript[], IR.T_REAL())]).name
+    local v::Union{Nothing, IR.Variable} = get(model.variables, name, nothing)
+    (v !== nothing && v.kind isa IR.PARAMETER && v.binding === nothing) || return IR.Variable[]
+    local fixed::Union{Nothing, IR.Expression} = v.attributes.fixed
+    (fixed isa IR.BOOLEAN && !fixed.value) || return IR.Variable[]
+    push!(fields, v)
+  end
+  return fields
+end
+
+"Whether `value` reads parameters the translation knows and nothing else: none with fixed = false, also in their bindings."
+function isOfKnownParameters(model::IR.Model, value::IR.Expression)::Bool
+  local other::Bool = IR.anyExp(value) do x::IR.Expression
+    x isa IR.CREF || return false
+    return !all(v::Union{Nothing, IR.Variable} -> v !== nothing && v.kind isa IR.PARAMETER, referencedVariables(model, x))
+  end
+  return !other && !IndexReduction.readsFreeParameter(value, model.variables, Set{Symbol}())
+end
+
+"The variables of the reference `x`: its own, a component array's for an element of it, or a Complex one's two parts."
+function referencedVariables(model::IR.Model, x::IR.CREF)::Vector{Union{Nothing, IR.Variable}}
+  local v::Union{Nothing, IR.Variable} = get(model.variables, x.cref.name, nothing)
+  (v === nothing && IR.hasSubscripts(x.cref)) && (v = get(model.variables, IR.withoutSubscripts(x.cref).name, nothing))
+  (v === nothing && isComplexType(x.ty)) || return Union{Nothing, IR.Variable}[v]
+  local parts::NTuple{2, IR.Expression} = complexParts(x)::NTuple{2, IR.Expression}
+  return Union{Nothing, IR.Variable}[get(model.variables, (part::IR.CREF).cref.name, nothing) for part in parts]
+end
+
+"The parameter `v` bound to `value`, fixed."
+function bindParameter!(v::IR.Variable, value::IR.Expression)::Nothing
+  v.binding = value
+  local a::IR.VariableAttributes = v.attributes
+  v.attributes = IR.VariableAttributes(a.start, nothing, a.nominal, a.min, a.max, a.unit, a.displayUnit, a.quantity,
+                                       a.stateSelect)
+  return nothing
 end
 
 """
@@ -382,8 +431,8 @@ complexOperation(name::Symbol)::String = String(last(split(String(name), r"[._]"
 """
     lowerComplexProjections!(model) -> Model
 
-The Real projections of Complex values in the equations of `model`'s continuous partitions as arithmetic on the
-parts (`complexProjection`), for a model with its arrays kept: the array code has no Complex values, and a
+The Real projections of Complex values in the equations of `model`'s continuous partitions, and in its variables'
+bindings and starts, as arithmetic on the parts (`complexProjection`), for a model with its arrays kept: the array code has no Complex values, and a
 projection's argument is a reference to a record (`abs_V_m = Modelica.ComplexMath.'abs'(V_m)`: "unknown variable
 converter_s[1].V_m"). The scalarized model's are lowered on its simulation code
 (`SimCode.lowerComplexOperatorRecords`).
@@ -392,6 +441,14 @@ function lowerComplexProjections!(model::IR.Model)::IR.Model
   for p in model.continuous
     foreach(eq -> mapRoots!(withComplexProjections, eq), p.equations)
     foreach(eq -> mapRoots!(withComplexProjections, eq), p.initialEquations)
+  end
+  for v::IR.Variable in model.variables
+    v.binding === nothing || (v.binding = withComplexProjections(v.binding))
+    local a::IR.VariableAttributes = v.attributes
+    a.start === nothing && continue
+    local start::IR.Expression = withComplexProjections(a.start)
+    start === a.start || (v.attributes = IR.VariableAttributes(start, a.fixed, a.nominal, a.min, a.max, a.unit,
+                                                               a.displayUnit, a.quantity, a.stateSelect))
   end
   return model
 end
@@ -457,8 +514,8 @@ realBinary(l::IR.Expression, op::IR.Op, r::IR.Expression)::IR.Expression = IR.BI
     complexParts(e) -> Union{Nothing, Tuple{Expression, Expression}}
 
 The real and imaginary parts of the Complex value `e`: of a reference its fields, of a record value its elements, of
-an if-expression those of its branches, of an operator record's call (`fromReal`, `conj`, negation, `+`, `-`, `*`,
-`/`, `exp`) Real arithmetic on its operands' parts, as SimCode's `complexParts` writes them for the scalarized
+an if-expression those of its branches, of an operator record's call (`fromReal`, `fromPolar`, `conj`, negation, `+`,
+`-`, `*`, `/`, `exp`) Real arithmetic on its operands' parts, as SimCode's `complexParts` writes them for the scalarized
 model; `nothing` for another expression (a function's Complex result).
 """
 function complexParts(e::IR.Expression)::Union{Nothing, NTuple{2, IR.Expression}}
@@ -485,6 +542,12 @@ function complexParts(e::IR.Expression)::Union{Nothing, NTuple{2, IR.Expression}
   (op == "fromReal" && 1 <= n <= 2) && return (e.arguments[1], n == 2 ? e.arguments[2] : IR.REAL(0.0))
   #= the record's constructor, `Complex(re, im)` =#
   (e.name === :Complex && n == 2) && return (e.arguments[1], e.arguments[2])
+  if op == "fromPolar" && n == 2
+    #= of the length and the angle: Real arguments =#
+    local (len::IR.Expression, phi::IR.Expression) = (e.arguments[1], e.arguments[2])
+    return (realBinary(len, IR.MUL, IR.CALL(:cos, IR.Expression[phi], real, IR.BUILTIN_CALL)),
+            realBinary(len, IR.MUL, IR.CALL(:sin, IR.Expression[phi], real, IR.BUILTIN_CALL)))
+  end
   (1 <= n <= 2) || return nothing
   local x::Union{Nothing, NTuple{2, IR.Expression}} = complexParts(e.arguments[1])
   x === nothing && return nothing

@@ -281,20 +281,19 @@ end
 
 "The names that the statement `s` assigns (`x = ...`, in its blocks)."
 function _assignedNames(s::Expr)::Set{Symbol}
-  local names = Set{Symbol}()
-  local visit!(@nospecialize(x::Any))::Nothing = begin
-    x isa Expr || return nothing
-    if x.head === :(=) && x.args[1] isa Symbol
-      push!(names, x.args[1]::Symbol)
-    elseif x.head === :block
-      foreach(visit!, x.args)
-    end
-    return nothing
-  end
-  visit!(s)
-  return names
+  return _assignedInBlocks!(Set{Symbol}(), s)
 end
 
+"The names that `x` assigns, into `names` (`_assignedNames`)."
+function _assignedInBlocks!(names::Set{Symbol}, @nospecialize(x::Any))::Set{Symbol}
+  x isa Expr || return names
+  if x.head === :(=) && x.args[1] isa Symbol
+    push!(names, x.args[1]::Symbol)
+  elseif x.head === :block
+    foreach(a::Any -> _assignedInBlocks!(names, a), x.args)
+  end
+  return names
+end
 
 """
   createStringParameterAssignments(simCode) -> Vector{Expr}

@@ -1522,13 +1522,21 @@ end
 """
 Boolean discretes read back from the state are 0/1 numbers: read by `boolValue` before `not`.
 """
-expToJuliaExpAlg(e::SC.LUNARY)::Expr = :($(CodeGeneration.opKindToJuliaOperator(e.op))(OMBackend.CodeGeneration.boolValue($(expToJuliaExpAlg(e.exp)))))
+function expToJuliaExpAlg(e::SC.LUNARY)::Expr
+  SC.typeOf(e) isa SC.TYPE_ARRAY && return :(Array(.!$(_booleans(e.exp))))
+  return :($(CodeGeneration.opKindToJuliaOperator(e.op))(OMBackend.CodeGeneration.boolValue($(expToJuliaExpAlg(e.exp)))))
+end
+
+"The Boolean array `e` of a logical operation element by element (`a and not b`: omc's, not Modelica's)."
+_booleans(e::SC.Exp)::Expr = :(OMBackend.CodeGeneration.boolValue.($(expToJuliaExpAlg(e))))
 
 """
 `||` and `&&` are special forms, `Expr(:||, ...)`; their operands read by `boolValue` (Boolean
 discretes read back from the state are 0/1 numbers: a bare `&&` threw a TypeError).
 """
 function expToJuliaExpAlg(e::SC.LBINARY)::Expr
+  SC.typeOf(e) isa SC.TYPE_ARRAY &&
+    return e.op === SC.OP_AND ? :(Array($(_booleans(e.exp1)) .& $(_booleans(e.exp2)))) : :(Array($(_booleans(e.exp1)) .| $(_booleans(e.exp2))))
   local (lhs, rhs) = (expToJuliaExpAlg(e.exp1), expToJuliaExpAlg(e.exp2))
   e.op === SC.OP_OR && return Expr(:||, :(OMBackend.CodeGeneration.boolValue($(lhs))), :(OMBackend.CodeGeneration.boolValue($(rhs))))
   e.op === SC.OP_AND && return Expr(:&&, :(OMBackend.CodeGeneration.boolValue($(lhs))), :(OMBackend.CodeGeneration.boolValue($(rhs))))

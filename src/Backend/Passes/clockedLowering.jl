@@ -638,13 +638,19 @@ backend had them); `hold(y)` in the continuous system `y`. The model itself with
 whose condition is true from the start ticks there (`startedVariable`), for the array code; the scalar code's
 callbacks do not fire at the start, and take a condition of one relation as it is.
 """
-function lowerClockedPartitions!(model::IR.Model; startTicks::Bool = false)::IR.Model
-  isempty(model.clocked) && return model
-  if any(p::IR.Partition -> needsExplicitForm(p, model.variables), model.clocked)
-    #= an inverse model on a solver clock: its index reduced, its arrays as their elements =#
-    model = IndexReduction.scalarizeModel(model)
-    map!(p::IR.Partition -> needsExplicitForm(p, model.variables) ? explicitPartition!(model, p) : p, model.clocked, model.clocked)
-  end
+lowerClockedPartitions!(model::IR.Model; startTicks::Bool = false)::IR.Model =
+  isempty(model.clocked) ? model : lowerPartitions!(withExplicitPartitions(model), startTicks)
+
+"`model` with each inverse model on a solver clock in its explicit form: its index reduced, its arrays as their elements."
+function withExplicitPartitions(model::IR.Model)::IR.Model
+  any(p::IR.Partition -> needsExplicitForm(p, model.variables), model.clocked) || return model
+  local elements::IR.Model = IndexReduction.scalarizeModel(model)
+  map!(p::IR.Partition -> needsExplicitForm(p, elements.variables) ? explicitPartition!(elements, p) : p, elements.clocked, elements.clocked)
+  return elements
+end
+
+"The clocked partitions of `model`, each explicit, as when-equations (`lowerClockedPartitions!`)."
+function lowerPartitions!(model::IR.Model, startTicks::Bool)::IR.Model
   local system = model.continuous[1]
   foreach(eq -> IR.mapEquation!(withoutHold, eq), system.equations)
   foreach(eq -> IR.mapEquation!(withoutHold, eq), system.initialEquations)

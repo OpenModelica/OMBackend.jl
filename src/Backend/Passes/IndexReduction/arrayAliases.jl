@@ -98,8 +98,9 @@ function arrayAliasPairs(view::Scalarized, blocked::Set{Symbol})::Dict{Tuple{Sym
     local (A::Symbol, ia::Vector{Int}) = haskey(E.array, a[1]) ? (E.array[a[1]][1], elementIndexOf(E, a[1])) : (a[1], Int[])
     local (B::Symbol, ib::Vector{Int}) = haskey(E.array, a[2]) ? (E.array[a[2]][1], elementIndexOf(E, a[2])) : (a[2], Int[])
     (ia == ib && A != B && !(A in blocked) && !(B in blocked)) || continue
-    local pair::ArrayPair = get!(() -> ArrayPair(a[3], false, Set{Vector{Int}}(), Int[]), pairs, A < B ? (A, B) : (B, A))
-    pair.negated == a[3] || (pair.conflicting = true)
+    local negated::Bool = a[3]
+    local pair::ArrayPair = get!(() -> ArrayPair(negated, false, Set{Vector{Int}}(), Int[]), pairs, A < B ? (A, B) : (B, A))
+    pair.negated == negated || (pair.conflicting = true)
     push!(pair.indices, ia)
     push!(pair.equations, j)
   end

@@ -50,6 +50,7 @@ const IR = OMJLIR
 include("util.jl")
 include("records.jl")
 include("algorithms.jl")
+include("algorithmFunctions.jl")
 include("equations.jl")
 include("discrete.jl")
 include("clocks.jl")
@@ -125,6 +126,9 @@ before `expandEquations`, which splits the others), its for-equations' if-equati
 the values taking each branch (`IndexReduction.splitStaticIfs!`): what the array form of index reduction takes.
 """
 function runPassesKeepingArrays!(model::IR.Model)::IR.Model
+  #= a Complex parameter's binding, an initial equation from omc: a binding again, before the next asks which are not =#
+  local main::IR.Partition = model.continuous[1]
+  main.initialEquations = bindRecordParameters!(model, main.initialEquations)
   #= a parameter bound to one with fixed = false: computed by the initialization too =#
   model = freeDependentParameters!(model)
   for (name, pass) in PIPELINE
@@ -138,7 +142,7 @@ function runPassesKeepingArrays!(model::IR.Model)::IR.Model
        OpenModelica: the array code's flows are computed from the states =#
     name == "removeSmooth" && (model = streamsWithoutEvents!(streamsOfKnownDirection!(model)))
     model = pass === lowerClockedPartitions! ? lowerClockedPartitions!(model; startTicks = true) :
-            pass === liftAlgorithms! ? liftAlgorithms!(model; starts = true) :
+            pass === liftAlgorithms! ? liftAlgorithms!(whenPulsesAsEquations!(whenBodiesAsFunctions!(model)); starts = true) :
             pass === liftIfExpressions! ? liftIfExpressions!(model; logical = true) : pass(model)
   end
   #= the array form has Real values only: what is left of Complex ones is their projections =#

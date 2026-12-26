@@ -363,12 +363,13 @@ structural changes), as `WHEN_EQUATION`; an initial one as `INITIAL_WHEN_EQUATIO
 """
 function arrayEquation(names::Names, eq::IR.WHEN_EQUATION)::Equation
   local stmts::Union{Nothing, WHEN_STMTS} = nothing
-  local regular::Bool = eq.kind == IR.REGULAR_WHEN || eq.kind == IR.STRUCTURAL_WHEN
+  local regular::Bool = IR.isRuntimeWhen(eq.kind) || eq.kind == IR.STRUCTURAL_WHEN
   for b in Iterators.reverse(eq.branches)
     stmts = WHEN_STMTS(arrayWhenCondition(names, b; atEvents = regular), arrayStatements(names, b.body), stmts)
   end
   regular &&
-    return WHEN_EQUATION(stmts::WHEN_STMTS, simSource(eq.source), EQ_ATTR(false, false, eq.attributes.kind === IR.EQ_DISCRETE))
+    return WHEN_EQUATION(stmts::WHEN_STMTS, simSource(eq.source), EQ_ATTR(false, false, eq.attributes.kind === IR.EQ_DISCRETE,
+                                                                       eq.kind === IR.SECTION_WHEN))
   eq.kind in (IR.INITIAL_WHEN, IR.INITIAL_SECTION) &&
     return INITIAL_WHEN_EQUATION(stmts::WHEN_STMTS, simSource(eq.source), EQ_ATTR_DEFAULT)
   unsupported("a when-equation of kind $(eq.kind)", IR.toString(eq))

@@ -4367,6 +4367,11 @@ module's evaluation 7.4 s at N = 250).
 """
 _orAll(xs::Vector)::Any = length(xs) > WIDE_WHEN_CONDITION ? :(any(($(xs...),))) : foldl((x, y) -> :($x || $y), xs)
 
+"The discrete values the statements `stmts` of a when's body assign (`p.d[k] = ...`), each set to its pre() value."
+_restored(stmts::Vector)::Vector{Any} =
+  unique!(Any[:($(st.args[1]) = p.dpre[$(st.args[1].args[2])]) for st in stmts
+              if st isa Expr && st.head === :(=) && st.args[1] isa Expr && st.args[1].head === :ref && st.args[1].args[1] == :(p.d)])
+
 "Whether a when-condition element in `lo:hi` rose: true now (`p.wnew`), false at the sweep's start (`p.wcond`)."
 _rose(p::ArrayModelParameters, lo::Int, hi::Int)::Bool = any(k -> p.wnew[k] && !p.wcond[k], lo:hi)
 
@@ -4433,19 +4438,16 @@ class's columns and its boundary instances (`der(T[i])` for 2:N-1, then N and 1)
 of 1000 columns, an indirect read and write each, not vectorized: the right-hand side 389 ns; as one range 191 ns.
 """
 function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Expr, independent::Bool = false)
-  local M::Matrix{Int} = vcat(domain[:, cols], reshape(cols, 1, :))
-  local m = size(M, 2)
+  local given::Matrix{Int} = vcat(domain[:, cols], reshape(cols, 1, :))
+  local m = size(given, 2)
   local syms = [[Symbol("s", k) for k in 1:nslots]; :_col]
   local rows = nslots + 1
   if m == 1
-    return Expr(:let, Expr(:block), _foldSlots(body, Dict{Symbol, Int}(syms[k] => M[k, 1] for k in 1:rows)))
+    return Expr(:let, Expr(:block), _foldSlots(body, Dict{Symbol, Int}(syms[k] => given[k, 1] for k in 1:rows)))
   end
   local read::Set{Symbol} = _symbolsIn!(Set{Symbol}(), body)
   local readRows::Vector{Int} = Int[k for k in 1:rows if syms[k] in read]
-  if independent && !_affineRows(M, readRows)
-    local sorted::Matrix{Int} = M[:, sortperm(collect(eachcol(M[readRows, :])))]
-    _affineRows(sorted, readRows) && (M = sorted)
-  end
+  local M::Matrix{Int} = independent ? _affineOrder(given, readRows) : given
   if _affineRows(M, readRows)
     local a = M[:, 1]
     local b = M[:, 2] .- M[:, 1]
@@ -4459,6 +4461,13 @@ function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Ex
   end
   local sets = [:(local $(syms[k]) = $M[$k, _c]) for k in readRows]
   return _withNoUnroll(:(for _c in 1:$m; $(sets...); $body; end))
+end
+
+"The columns of `M` in the order in which its rows `rowsOf` are affine (`_affineRows`); `M` where they are, or no order makes them so."
+function _affineOrder(M::Matrix{Int}, rowsOf::Vector{Int})::Matrix{Int}
+  _affineRows(M, rowsOf) && return M
+  local sorted::Matrix{Int} = M[:, sortperm(collect(eachcol(M[rowsOf, :])))]
+  return _affineRows(sorted, rowsOf) ? sorted : M
 end
 
 "Whether the rows `rowsOf` of `M` are affine in the column: `M[k, j] == M[k, 1] + (M[k, 2] - M[k, 1]) * (j - 1)`."
@@ -5045,7 +5054,8 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     for bc in branchConds
       local n = length(_condElements(bc))
       #= the first element that rose, in the elements' order (`any` stops there as `||` does) =#
-      push!(rises, n > WIDE_WHEN_CONDITION ? :($(_rose)(p, $(ks[pos]), $(ks[pos + n - 1]))) :
+      push!(rises, w.everyChange ? _orAll(Any[:(p.wnew[$k]) for k in ks[pos:(pos + n - 1)]]) :
+                   n > WIDE_WHEN_CONDITION ? :($(_rose)(p, $(ks[pos]), $(ks[pos + n - 1]))) :
                    foldl((x, y) -> :($x || $y), [:(p.wnew[$k] && !p.wcond[$k]) for k in ks[pos:(pos + n - 1)]]))
       pos += n
     end
@@ -5055,7 +5065,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
             :(p.state.objectAt = length(p.state.objectLog))]
       local memoLocals::Vector{Any} = Any[:(local $(m) = nothing) for m in sort!(unique(values(memosOf[b])))]
       local blk = Expr(:block, logged..., memoLocals..., _rollWhenBody(stmtsOf[b])..., :(_fired = true),
-                       (!(wi in influencers) ? Any[] : length(ks) > WIDE_WHEN_CONDITION ?
+                       (!(wi in influencers || w.everyChange) ? Any[] : length(ks) > WIDE_WHEN_CONDITION ?
                           Any[:(for _wk in ($(ks[1])):($(ks[end])); p.state.whenFired[_wk] = true; end)] :
                           Any[:(p.state.whenFired[$k] = true) for k in ks])...)
       #= a lifted cluster of discrete equations (`everyEvent`): wherever the discrete equations run in event mode, at
@@ -5068,7 +5078,13 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       local guard = w.everyEvent ? :(mode || p.state.forced) :
                     hold === nothing ? :(fire && ($(rises[b]))) :
                     :(fire && ($(rises[b])) && !($hold && (p.state.deferred = true)))
-      inst = inst === nothing ? Expr(:if, guard, blk) : Expr(b == 1 ? :if : :elseif, guard, blk, inst)
+      #= an algorithm section's (`everyChange`) that ran in an earlier pass of the settle, its inputs back at their
+         pre() now (one true in a pass only, before what it reads had settled): its targets back too =#
+      (w.everyChange && inst === nothing) &&
+        (inst = Expr(b == 1 ? :if : :elseif, :(fire && !$(_orAll(rises)) && $(_orAll(Any[:(p.state.whenFired[$k]) for k in ks]))),
+                     Expr(:block, _restored(stmtsOf[b])..., Any[:(p.state.whenFired[$k] = false) for k in ks]...)))
+      inst = inst === nothing ? Expr(:if, guard, blk) :
+        Expr(b == 1 ? :if : :elseif, guard, blk, b == 1 && inst.head === :if ? Expr(:elseif, inst.args...) : inst)
     end
     push!(whenConds, w.nslots == 0 ? _rolledColumn(cond) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), cond))
     push!(whenBody, w.nslots == 0 ? _oneColumn(inst) : _loopCode(w.nslots, w.domain, collect(1:size(w.domain, 2)), inst))

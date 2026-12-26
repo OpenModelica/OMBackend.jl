@@ -922,12 +922,19 @@ function readsFreeParameter(e::IR.Expression, variables::IR.VariableSet, seen::S
     local v::Union{Nothing, IR.Variable} = get(variables, x.cref.name, nothing)
     #= an element of an array parameter: the array's =#
     (v === nothing && !isempty(IR.subscripts(x.cref))) && (v = get(variables, IR.upToFirstSubscripted(x.cref).name, nothing))
+    #= a whole record: its fields' =#
+    (v === nothing && x.ty isa IR.T_RECORD) &&
+      return any(f -> readsFreeParameter(fieldReference(x, f), variables, seen), (x.ty::IR.T_RECORD).fields)
     (v === nothing || !(v.kind isa IR.PARAMETER)) && return false
     local fixed::Union{Nothing, IR.Expression} = v.attributes.fixed
     (fixed !== nothing && !(fixed isa IR.BOOLEAN && fixed.value)) && return true
     return v.binding !== nothing && readsFreeParameter(v.binding, variables, seen)
   end
 end
+
+"The reference to the field `f` of the record `x`."
+fieldReference(x::IR.CREF, f)::IR.CREF =
+  IR.CREF(IR.ComponentRef(IR.CrefPart[x.cref.parts..., IR.CrefPart(f.name, IR.Subscript[], f.ty)]), f.ty)
 
 """
     DerivativeSolution(resolved, equationOf, through, solved)

@@ -530,22 +530,24 @@ end
 #= Equations =#
 
 """
-    EQ_ATTR(differentiated, alsoInitial, everyEvent = false)
+    EQ_ATTR(differentiated, alsoInitial, everyEvent = false, everyChange = false)
 
 `differentiated`: the equation is the derivative of another (index reduction). `alsoInitial`:
 a when-equation's runtime arm whose condition had `initial()` too. `everyEvent`: a when-equation
 of discrete equations (a lifted cluster, OMJLIR's `EQ_DISCRETE`) that the array code runs
 where it runs the discrete equations in event mode, at every pass of every event and of the
 start's iteration, its conditions the events' sources (OpenModelica's discrete equations: held
-between events, pre() the initial values after the initialization).
+between events, pre() the initial values after the initialization). `everyChange`: a when-equation that runs while its
+condition holds, not when it rises: an algorithm section's on `change()` of its inputs (OMJLIR's `SECTION_WHEN`).
 """
 struct EQ_ATTR <: Node
   differentiated::Bool
   alsoInitial::Bool
   everyEvent::Bool
+  everyChange::Bool
 end
 
-EQ_ATTR(differentiated::Bool, alsoInitial::Bool) = EQ_ATTR(differentiated, alsoInitial, false)
+EQ_ATTR(differentiated::Bool, alsoInitial::Bool, everyEvent::Bool = false) = EQ_ATTR(differentiated, alsoInitial, everyEvent, false)
 
 const EQ_ATTR_DEFAULT = EQ_ATTR(false, false)
 

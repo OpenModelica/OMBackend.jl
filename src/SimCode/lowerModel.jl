@@ -275,7 +275,7 @@ function classifyEquations(equations::Vector{IR.Equation})::ClassifiedEquations
     if eq isa IR.SCALAR_EQUATION
       push!(c.residuals, eq)
     elseif eq isa IR.WHEN_EQUATION
-      push!(eq.kind === IR.REGULAR_WHEN ? c.whens : eq.kind in (IR.INITIAL_WHEN, IR.INITIAL_SECTION) ? c.initialWhens : c.structural, eq)
+      push!(IR.isRuntimeWhen(eq.kind) ? c.whens : eq.kind in (IR.INITIAL_WHEN, IR.INITIAL_SECTION) ? c.initialWhens : c.structural, eq)
     elseif eq isa IR.IF_EQUATION
       push!(c.ifs, residualOrder(eq))
     elseif eq isa IR.ASSERT_EQUATION

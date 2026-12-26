@@ -516,6 +516,8 @@ import .ExampleModels
     include("fixedPartsTests.jl")
     #= power networks: Complex equations in branches, starts, a stiff row replaced at an event =#
     include("networkModelTests.jl")
+    #= algorithm sections at each pass of an event's iteration =#
+    include("sectionPassesTests.jl")
 
     #= ── 20q. sample() in a discrete cluster; an initial section after the initialization ── =#
     include("sampleClusterTests.jl")

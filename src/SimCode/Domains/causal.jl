@@ -500,12 +500,14 @@ function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, pro
   end
   deps === nothing && ns("initialization of a model with a large dependency pattern")
   local free::Set{String} = _initialFreeParams(g)
-  #= candidate free states per initial equation instance =#
+  #= candidate free states per initial equation instance, and those whose derivatives it reads =#
   local rows::Vector{Vector{Int}} = Vector{Int}[]
+  local derived::Vector{Set{Int}} = Set{Int}[]
   for c in g.initClasses
     local acc::Vector{Ref} = accesses!(accesses!(Ref[], c.lhs), c.rhs)
     for j in 1:size(c.domain, 2)
       local cand::Set{Int} = Set{Int}()
+      local own::Set{Int} = Set{Int}()
       for r in acc
         local info::VarInfo = g.vars[r.name]
         if info.kind === :param
@@ -527,20 +529,38 @@ function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, pro
           local u::Int = info.kind === :alg ? g.nStates + off : off
           union!(cand, deps[producer[u]])
           foreach(key -> push!(cand, freeUnknown(key)), freeDeps[producer[u]])
-          r.der && push!(cand, off)
+          r.der && (push!(cand, off); push!(own, off))
+          #= the derivative as an algebraic variable, `\$DER.x` =#
+          local state::Union{Nothing, VarInfo} = startswith(r.name, "\$DER.") ? get(g.vars, chopprefix(r.name, "\$DER."), nothing) : nothing
+          (state !== nothing && state.kind === :state && state.dims == info.dims) &&
+            push!(own, state.offset + _elementOffset(state, idx, r.name) + 1)
         end
       end
       push!(rows, sort!([k for k in cand if k > g.nStates || !fixedMask[k]]))
+      push!(derived, own)
     end
   end
-  #= matching rows -> free states (augmenting paths) =#
+  local matchRow::Vector{Int} = _matchedRows(rows)
+  #= fewer equations than free states: which states keep their starts is the matching's choice. `der(x) = 0` is solved for `x`,
+     as OpenModelica does (OpenIPSL's machines: for the rotor's angle, the first state, the whole network was turned) =#
+  local chosen::Set{Int} = Set{Int}(matchRow)
+  if any(k::Int -> !(k in chosen), Iterators.flatten(rows)) && any(!isempty, derived)
+    for (row, own) in zip(rows, derived)
+      sort!(row; by = k::Int -> (!(k in own), k))
+    end
+    matchRow = _matchedRows(rows)
+  end
+  return InitialMatching(matchRow, length(rows), freeCols)
+end
+
+"A maximum matching of the rows, each to one of its candidates, the first ones first (augmenting paths); 0 for none."
+function _matchedRows(rows::Vector{Vector{Int}})::Vector{Int}
   local matchCol::Dict{Int, Int} = Dict{Int, Int}()
   local matchRow::Vector{Int} = zeros(Int, length(rows))
   for r0 in eachindex(rows)
-    local visited::Set{Int} = Set{Int}()
-    _augment!(rows, matchCol, matchRow, visited, r0)
+    _augment!(rows, matchCol, matchRow, Set{Int}(), r0)
   end
-  return InitialMatching(matchRow, length(rows), freeCols)
+  return matchRow
 end
 
 "An augmenting path from the row `r` (`_initialMatching`): `r` matched, the rows on the path rematched."
