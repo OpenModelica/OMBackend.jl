@@ -17,6 +17,29 @@ const EXPORT_PROGRAM = OMFrontend.OpenModelicaParser.Modelica"""
     end when;
   end ExportModel;"""
 
+#= Array constructors in a function, one and two iterators: the last iterator the first dimension:
+   x(1) = (1 + 2^2) / 2 + m[3, 2] = 2.5 + 23. =#
+const EXPORT_CONSTRUCTOR_PROGRAM = OMFrontend.OpenModelicaParser.Modelica"""
+  package ExportConstructor
+    function squares
+      input Real u;
+      output Real y[2];
+    protected
+      Real m[3, 2];
+    algorithm
+      y := {i * i * u for i in 1:2};
+      m := {10 * i + j for i in 1:2, j in 1:3};
+      y[1] := y[1] + m[3, 2];
+    end squares;
+    model M
+      Real x(start = 0, fixed = true);
+      Real s[2];
+    equation
+      s = squares(time);
+      der(x) = s[1] + s[2];
+    end M;
+  end ExportConstructor;"""
+
 #= Two structural modes (OMBackend's variable structure systems): x' = -x until 0.5, then x' = {1, 2}. =#
 const EXPORT_VSS_PROGRAM = OMFrontend.OpenModelicaParser.Modelica"""
   model ExportVSS
@@ -136,6 +159,16 @@ end
   @test throughOMBackend(m)
   @test sol.retcode == expected.retcode
   @test sol.t[end] == expected.t[end]
+  @test sol.u[end] ≈ expected.u[end] rtol = 1e-8
+end
+
+@testset "exportModel: array constructors in a function ($route)" for (route::String, scalarize::Bool) in
+    (("array code", false), ("ModelingToolkit", true))
+  local name::String = exportTranslate("ExportConstructor.M", OMFrontend.translateToSCode(EXPORT_CONSTRUCTOR_PROGRAM);
+                                       scalarize = scalarize)
+  local (expected, sol, _) = exportRoundTrip(name)
+  @test OMBackend.variableValues(expected, "x")[end] ≈ 25.5 rtol = 1e-6
+  @test sol.retcode == ReturnCode.Success
   @test sol.u[end] ≈ expected.u[end] rtol = 1e-8
 end
 
