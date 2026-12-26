@@ -219,7 +219,9 @@ something else:
 - a `QuoteNode` of a value other than a symbol as `\$(QuoteNode(...))`, an interpolation outside a quote: the value
   itself (it prints as the code that makes it), or a quote of an expression;
 - the `catch` or `finally` part of a `try` only when it is a block (`stripBeginBlocks` unblocks a part of one
-  statement): the part as a block.
+  statement): the part as a block;
+- a comprehension without a generator (`Expr(:comprehension, body, iterators...)`, a Modelica array constructor's) as
+  `\$(Expr(...))`: with its generator.
 Without `comments`, the line numbers go: the places in OMBackend's source that generated the code (`#= <file>:<line> =#`).
 `code` (the model's cached code) is not changed.
 """
@@ -243,6 +245,8 @@ function _sourceNode(e::Any, lines::Bool)::Any
                           for (i::Int, a::Any) in enumerate(e.args)]...)
   elseif e == CodeGeneration.ArrayPreserveDE._noUnroll()
     return _NO_UNROLL_SOURCE
+  elseif e.head === :comprehension && length(e.args) > 1
+    return Expr(:comprehension, Expr(:generator, e.args...))
   elseif lines
     return e
   elseif e.head === :macrocall && length(e.args) >= 2 && e.args[2] isa LineNumberNode
