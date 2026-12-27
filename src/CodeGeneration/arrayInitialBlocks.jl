@@ -180,6 +180,9 @@ function _differenceColumn!(J::AbstractMatrix, k::Int, rows::Vector{Int}, rp::Ve
   return nothing
 end
 
+"The relative distance within which `scaledTrustRegionSolve` keeps the first of two solutions."
+const SAME_SOLUTION = 1.0e-9
+
 "How many times `scaledTrustRegionSolve` solves again with other scales (`_stepScale`)."
 const INITIAL_RESCALINGS = 3
 
@@ -198,6 +201,10 @@ reads two of (`ColumnGroups`), not once per unknown.
 World2: `y = y_start` blocks, a step past a state's start put a table's input at 1 + 1e-7, outside its [0, 1], and its
 assert stopped the initialization). Not a residual within the tolerance unscaled: a row of small Jacobian entries is
 not solved there (MSL SMEE_LoadDump: its relations at the start then did not settle).
+
+A solution found with raised scales (`_stepScale`) is solved once more with its own: a quadratic residual has slope 0 at
+a zero start, the Newton step there is 1e8, and with that scale a residual of 0.006 was within the tolerance
+(PowerSystems' DC machine: a steady-state start that was not steady).
 """
 function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{Float64},
                                 scale::Vector{Float64}, steps::Int = INITIAL_SOLVE_STEPS,
@@ -226,7 +233,14 @@ function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{F
   rescalings == 0 && return (false, sol.u .* scale, sol.retcode)
   local stepped::Vector{Float64} = _stepScale(residual!, z0, r0, scale, columns)
   stepped == scale && return (false, sol.u .* scale, sol.retcode)
-  return scaledTrustRegionSolve(residual!, z0, stepped, steps, reads, rescalings - 1)
+  local (ok::Bool, z::Vector{Float64}, retcode) = scaledTrustRegionSolve(residual!, z0, stepped, steps, reads, rescalings - 1)
+  ok || return (false, z, retcode)
+  #= the step's scales are those of a Newton step, not of the solution, and the tolerance is relative to them: solved from
+     there with the solution's own, taken where it moves =#
+  local own::Vector{Float64} = max.(scale, abs.(z))
+  local (okOwn::Bool, zOwn::Vector{Float64}, retcodeOwn) = scaledTrustRegionSolve(residual!, z, own, steps, reads, 0)
+  okOwn && all(k::Int -> abs(zOwn[k] - z[k]) <= SAME_SOLUTION * own[k], eachindex(z)) && return (true, z, retcode)
+  return (okOwn, zOwn, retcodeOwn)
 end
 
 """

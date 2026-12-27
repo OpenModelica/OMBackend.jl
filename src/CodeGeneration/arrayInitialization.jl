@@ -89,7 +89,8 @@ The initial state: the free states (and fixed = false parameters, into p.values)
 solved for them with the unknowns of the loops the initial equations reach (`InitialSystem`, from `guesses`; the loops'
 residuals rows of the solve), as OpenModelica's initial system; the loops solved again in the equations at the solution,
 from it. MLS 8.6, as the MTK path: the relations at the guess, a solve with them, then at the solution again, until they
-settle (a branch the solved state selects); relations that cycle (no consistent branch) keep the first solution. The
+settle (a branch the solved state selects); relations that cycle change one at a time (`_oneRelationAtATime!`), and keep
+the first solution where that finds no consistent branch. The
 solve sorted into blocks as OpenModelica's initial system (arrayInitialBlocks.jl), each solved scaled in a trust region;
 Newton where that fails, then a steady-state start as the end of a transient (`pseudoTransientSolve`). No solution: refused as the MTK path refuses it (OpenModelica fails there too).
 """
@@ -127,6 +128,17 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     derivatives[] = duz
     return nothing
   end
+  #= the relations and their crossing functions at `w` itself, the loops' unknowns among it: not at the loops' own solutions =#
+  local relationsAt!::Function = function (w::Vector{Float64}, out::CrossingOut, mode::Bool)
+    p.pass.x .= view(w, (nR + 1):length(w))
+    p.pass.on = true
+    try
+      c.equations!(du, a, setUnknowns!(u, w), p, t, out, mode)
+    finally
+      p.pass.on = false
+    end
+    return nothing
+  end
   #= those of the square system: without the redundant ones =#
   local residual::Function = function (res::AbstractVector, z::AbstractVector, _)
     isempty(c.initRedundant) && return everyResidual(res, z)
@@ -140,13 +152,26 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
   local scale::Vector{Float64} = map(x::Float64 -> x == 0 ? 1.0 : abs(x), z)
   local whole::Function = (res::AbstractVector, w::AbstractVector) -> residual(res, w, nothing)
   local first::Union{Nothing, Vector{Float64}} = nothing
+  #= the relations and event functions' values `first` was solved with =#
+  local firstWith::Tuple{Vector{Bool}, Vector{Float64}} = (Bool[], Float64[])
   local seen::Vector{Tuple{Vector{Bool}, Vector{Float64}}} = Tuple{Vector{Bool}, Vector{Float64}}[]
   local steps::Int = p.homotopy[1] < 1 ? CONTINUATION_SOLVE_STEPS : INITIAL_SOLVE_STEPS
   for _ in 1:20
     c.equations!(du, a, setUnknowns!(u, z), p, t, NO_CROSSINGS, true)
     local rel0::Vector{Bool} = copy(p.rel); local e0::Vector{Float64} = copy(p.evv)
     if (rel0, e0) in seen
-      c.equations!(du, a, setUnknowns!(u, first), p, t, NO_CROSSINGS, true)
+      #= a step of homotopy()'s continuation: its first solution =#
+      local (consistent::Bool, zOne::Vector{Float64}) = p.homotopy[1] < 1 ? (false, first) :
+        _consistentRelations!(p, first, firstWith, (w::Vector{Float64}) -> sortedInitialSolve(whole, w, scale, c.initReads, steps),
+                              relationsAt!)
+      if consistent && !isempty(c.initRedundant)
+        c.equations!(du, a, setUnknowns!(u, zOne), p, t, NO_CROSSINGS, true)
+        local rowsOne::Vector{Float64} = zeros(c.nInit)
+        c.initialResiduals!(rowsOne, du, a, u, p, t)
+        consistent = all(r::Int -> abs(rowsOne[r]) <= REDUNDANT_RESIDUAL, c.initRedundant)
+      end
+      consistent || (p.rel .= rel0; p.evv .= e0)
+      c.equations!(du, a, setUnknowns!(u, consistent ? zOne : first), p, t, NO_CROSSINGS, true)
       return u
     end
     push!(seen, (rel0, e0))
@@ -169,7 +194,7 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
         z = end_
       end
     end
-    first === nothing && (first = copy(z))
+    first === nothing && ((first, firstWith) = (copy(z), (rel0, e0)))
     c.equations!(du, a, setUnknowns!(u, z), p, t, NO_CROSSINGS, true)
     (p.rel == rel0 && p.evv == e0) || continue
     #= the redundant equations at the settled relations, and at the end of homotopy()'s continuation =#
@@ -186,10 +211,93 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     c.equations!(du, a, setUnknowns!(u, held ? zAll : z), p, t, NO_CROSSINGS, true)
     (!held || (p.rel == rel0 && p.evv == e0)) && return u
     z = zAll
-    first = copy(z)
+    (first, firstWith) = (copy(z), (rel0, e0))
   end
   c.equations!(du, a, setUnknowns!(u, first), p, t, NO_CROSSINGS, true)
   return u
+end
+
+"The most solves of one `_oneRelationAtATime!`."
+const RELATION_PIVOTS = 100
+
+"""
+    _consistentRelations!(p, first, with, solve, relations!) -> (consistent, z)
+
+A consistent branch of the initial system from its solution `first` of the relations and event functions' values `with`,
+where all relations taken at each solution cycle: one at a time (`_oneRelationAtATime!`), the relations of branches not
+taken false, then true. `false`: none found, or a trial point outside a function's domain (`_RHS_STEP_ERRORS`); the
+guesses in `p` are then as before.
+"""
+function _consistentRelations!(p::ArrayModelParameters, first::Vector{Float64}, with::Tuple{Vector{Bool}, Vector{Float64}},
+                               @nospecialize(solve::Function), @nospecialize(relations!::Function))::Tuple{Bool, Vector{Float64}}
+  local guesses::SolveGuesses = SolveGuesses(p)
+  for unread::Bool in (false, true)
+    p.rel .= with[1]
+    p.evv .= with[2]
+    try
+      local (consistent::Bool, z::Vector{Float64}) = _oneRelationAtATime!(p, first, unread, solve, relations!)
+      consistent && return (true, z)
+    catch err
+      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    end
+    _restoreGuesses!(p, guesses)
+  end
+  return (false, first)
+end
+
+"""
+    _oneRelationAtATime!(p, z, unread, solve, relations!) -> (consistent, z)
+
+From the solution `z` of the relations in `p`, the first relation that does not hold at it changed before the next solve
+(`solve(z)`), until all hold. That is Murty's least-index pivoting, which ends at the consistent branch of ideal switches
+with resistances (a P-matrix), where changing all of them at once can cycle: the diodes of PowerSystems' three-phase
+rectifier in its steady state. `relations!(z, out, mode)`: the equations at `z`, the crossing functions into `out`, with
+`mode` the relations into `p`.
+
+Relations with the same crossing function that do not hold change together: one condition, stated once for the voltage and
+once for the current of a diode. A relation in a branch not taken is `unread`: with the value it had last, a diode goes
+from one end of its characteristic to the other, past the piece between them, which is the one with `false` for
+`if s > V ... elseif s < -V ... else` and with `true` for `if s > V ... elseif s >= -V ... else`. Event functions' values
+are taken all at once. `false`: no consistent branch in `RELATION_PIVOTS` solves, relations solved with before (one at
+equality, on either side of it by the round-off of the solves: OpenIPSL's GGOV1), or no solution found for a branch.
+"""
+function _oneRelationAtATime!(p::ArrayModelParameters, z::Vector{Float64}, unread::Bool, @nospecialize(solve::Function),
+                              @nospecialize(relations!::Function))::Tuple{Bool, Vector{Float64}}
+  local n::Int = length(p.rel)
+  local isRelation::BitVector = p.code.relationSlot
+  local (held::Vector{Bool}, values::Vector{Float64}) = (copy(p.rel), copy(p.evv))
+  local crossing::Vector{Float64} = zeros(n)
+  #= the relations the equations have evaluated: the others are the when-equations' =#
+  local reached::Vector{Bool} = fill(false, n)
+  local solved::Vector{Tuple{Vector{Bool}, Vector{Float64}}} = Tuple{Vector{Bool}, Vector{Float64}}[]
+  for _ in 1:RELATION_PIVOTS
+    relations!(z, CrossingOut(fill!(crossing, NaN)), false)
+    for i::Int in 1:n
+      isRelation[i] || continue
+      reached[i] |= !isnan(crossing[i])
+      reached[i] && isnan(crossing[i]) && (held[i] = p.rel[i] = unread)
+    end
+    relations!(z, NO_CROSSINGS, true)
+    local fails::Vector{Bool} = Bool[isRelation[i] && (held[i] ? crossing[i] > 0 : crossing[i] < 0) for i in 1:n]
+    local k::Union{Nothing, Int} = findfirst(fails)
+    if k === nothing
+      p.rel == held && p.evv == values && return (true, z)
+      #= an event function's value, or a relation at equality =#
+      copyto!(held, p.rel)
+    else
+      for i::Int in k:n
+        fails[i] && abs(crossing[i]) == abs(crossing[k]) && (held[i] = !held[i])
+      end
+    end
+    copyto!(values, p.evv)
+    (held, values) in solved && return (false, z)
+    push!(solved, (copy(held), copy(values)))
+    p.rel .= held
+    local (ok::Bool, next::Vector{Float64}, _) = solve(z)
+    ok || return (false, z)
+    z = next
+  end
+  return (false, z)
 end
 
 """
