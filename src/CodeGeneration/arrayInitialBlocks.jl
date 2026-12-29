@@ -193,7 +193,7 @@ const INITIAL_RESCALINGS = 3
 The solution of `residual!(res, z) = 0` from `z0`, as OpenModelica scales its nonlinear systems: each unknown by
 `scale` (its start's magnitude, 1 for a zero start), so the finite differences step relative to it (MSL
 LightningImpulse: T10 ~ 4e-7 and tau ~ 1e-5 beside eta ~ 1), each residual by its largest Jacobian entry at the guess;
-solved in a trust region of at most `steps` steps (OpenModelica's hybrid dogleg): undamped Newton ran to LightningImpulse's degenerate root
+solved in a trust region, in rounds of at most `steps` steps while the residual shrinks (OpenModelica's hybrid dogleg): undamped Newton ran to LightningImpulse's degenerate root
 (tau1 = tau2, eta = 0). `reads` (`RowReads`): the differences evaluate the system once per group of unknowns no row
 reads two of (`ColumnGroups`), not once per unknown.
 
@@ -224,9 +224,19 @@ function scaledTrustRegionSolve(@nospecialize(residual!::Function), z0::Vector{F
   rows .= map(r -> (r > 0 && isfinite(r)) ? 1 / r : 1.0, rows)
   local scaled::_ScaledResidual = _ScaledResidual(residual!, scale, rows)
   local f = NonlinearSolve.NonlinearFunction{true}(scaled; jac = _ScaledJacobian(scaled, columns, length(z0)))
-  local prob = NonlinearSolve.NonlinearProblem(f, z0 ./ scale)
-  local sol = NonlinearSolve.solve(prob, NonlinearSolve.TrustRegion(autodiff = ADTypes.AutoFiniteDiff());
-                                   abstol = INITIAL_SOLVE_ABSTOL, reltol = 1e-10, maxiters = steps)
+  local solveFrom::Function = (w::Vector{Float64}) ->
+    NonlinearSolve.solve(NonlinearSolve.NonlinearProblem(f, w), NonlinearSolve.TrustRegion(autodiff = ADTypes.AutoFiniteDiff());
+                         abstol = INITIAL_SOLVE_ABSTOL, reltol = 1e-10, maxiters = steps)
+  local sol = solveFrom(z0 ./ scale)
+  #= out of steps on its way (`CONTINUATION_SOLVE_STEPS`): on from there, while each round shrinks the residual =#
+  local taken::Int = steps
+  local size::Float64 = maximum(abs, rows .* r0)
+  while sol.retcode === NonlinearSolve.SciMLBase.ReturnCode.MaxIters && taken + steps <= INITIAL_SOLVE_STEPS &&
+        maximum(abs, sol.resid) <= ROUND_PROGRESS * size
+    size = maximum(abs, sol.resid)
+    sol = solveFrom(collect(sol.u))
+    taken += steps
+  end
   NonlinearSolve.SciMLBase.successful_retcode(sol) && return (true, sol.u .* scale, sol.retcode)
   #= a start gives no magnitude where it is 0: the scales again from a Newton step, the solve once more. The step's
      differences move with the scales, so the next ones differ by rounding at least: a limit, not until they are equal =#
@@ -396,12 +406,16 @@ const INITIAL_SOLVE_ABSTOL = 1e-10
 const INITIAL_SOLVE_STEPS = 1000
 
 """
-The most steps of one initial solve in the continuation of homotopy() (`homotopyStart!`, λ < 1). A step of the
+The steps of a round of one initial solve in the continuation of homotopy() (`homotopyStart!`, λ < 1). A step of the
 continuation that has no solution is given up and the initialization starts from the start values, so a solve that does
 not converge costs its time only: MSL BranchingDynamicPipes (194 unknowns, λ = 0) took 1000 steps twice, 29 s of the
-translate's 37 and again of the simulation. The solves that converge there take 16 steps at most (MSL 4.1.0, 11 models).
+translate's 37 and again of the simulation. The solves that converge there take 16 steps at most (MSL 4.1.0, 11 models);
+DeltaRobot's Scenario1 takes a second round.
 """
 const CONTINUATION_SOLVE_STEPS = 100
+
+"The residual after a round of steps, of that before it, with which `scaledTrustRegionSolve` goes on for another round."
+const ROUND_PROGRESS = 0.5
 
 """
     _ErasedResidual(residual!)
