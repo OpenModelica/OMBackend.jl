@@ -615,6 +615,9 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
   if entered
     _enterMode!(u0, p, starts)
   else
+    #= the start values and guesses, before any solve =#
+    local uOrigin::AbstractVector = copy(u0)
+    local origin::SolveGuesses = SolveGuesses(p)
     e.usesHomotopy && (u0 = homotopyStart!(u0, p, t0))
     local uStart::AbstractVector = clusters ? copy(u0) : u0
     local preStart::Vector{Float64} = p.dpre[cp]
@@ -649,8 +652,10 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
       local dpreAlg0::Vector{Float64} = p.dpre[cp]
       local (dAlg0::Vector{Float64}, vAlg0::Vector{Float64}, uAlg0::AbstractVector) = (copy(p.d), copy(p.values), copy(u0))
       code.initialAlgorithms!(u0, p, t0)
-      #= The initial algorithms changed a value the solve read: solve again with their values and run them again. If
-         that fails, keep the first solution. =#
+      #= The initial algorithms changed a value the solve read: solve again with their values and run them again, from
+         the start values: the solutions before are those of other values, and a loop of several solutions stayed at one
+         (Buildings' weather data, read at a time its initial equation had not set yet: a wet bulb temperature of 3740 K,
+         then 913 K, where its start value 293 K leads to 285 K). If that fails, keep the first solution. =#
       if length(code.initRows) > 0 && !(isequal(p.d, dAlg0) && isequal(p.values, vAlg0) && isequal(u0, uAlg0))
         local (uFirst::AbstractVector, dFirst::Vector{Float64}, vFirst::Vector{Float64}, preFirst::Vector{Float64}) =
           (copy(u0), copy(p.d), copy(p.values), p.dpre[cp])
@@ -658,6 +663,10 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
           (SolveGuesses(p), copy(p.rel), copy(p.evv))
         try
           p.dpre[cp] = dpreAlg0
+          _restoreGuesses!(p, origin)
+          u0 = copy(u0)
+          u0[code.initUnknowns] .= view(uOrigin, code.initUnknowns)
+          e.usesHomotopy && (u0 = homotopyStart!(u0, p, t0))
           u0 = initialize(u0, p, t0)
           isempty(code.initRedundant) || checkRedundantInitial(u0, p, t0)
           p.dpre[cp] = dpreAlg0

@@ -3960,7 +3960,16 @@ function domainSystem(sc::SC.SIM_CODE)::DomainSystem
       if all(free)
         SC.bindingOf(sv.varKind) === nothing || ns("parameter $(nm) with fixed = false and a binding")
         push!(g.freeParams, nm)
-        local starts::Vector{Float64} = startOf()
+        #= a guess that does not evaluate at the translation, as one bound to a free parameter through an external object
+           has (`Passes.freeDependentParameters!`: the binding is the guess; `t_min = getTimeTableTmin(tableID) * timeScale`,
+           the table's constructor taking `startTime = t0`, t0 free: Buildings' CDL TimeTable): the default, its initial
+           equation gives the value =#
+        local starts::Vector{Float64} = try
+          startOf()
+        catch err
+          err isa NotSupported || rethrow(err)
+          fill(defaultStart, n)
+        end
         value = isempty(dims) ? starts[1] :
           length(dims) == 1 ? starts : permutedims(reshape(starts, reverse(dims)...), length(dims):-1:1)
       elseif vtype !== :other

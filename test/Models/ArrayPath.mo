@@ -2997,6 +2997,22 @@ package ArrayPath
     der(z) = tmax;
   end TableDrive;
 
+  model TableDriveFreeStart "a parameter bound to one with fixed = false through an external object (Buildings' CDL TimeTable: tab.t_min = getTimeTableTmin(tab.tableID), the table's startTime = t0): x[i] = i t^2, z = t"
+    parameter Real data[2, 2] = [0, 0; 1, 2];
+    parameter Real t0(fixed = false);
+    parameter TimeTable tableID = TimeTable("NoName", "NoName", data, t0, {2}, 1, 2, 0.0, 3, false, ",", 0);
+    parameter Real tmax = timeTableTmax(tableID);
+    Real x[2](each start = 0, each fixed = true);
+    Real z(start = 0, fixed = true);
+  initial equation
+    t0 = time;
+  equation
+    for i in 1:2 loop
+      der(x[i]) = i * timeTableValue(tableID, 1, time, 1e60, 1e60);
+    end for;
+    der(z) = tmax;
+  end TableDriveFreeStart;
+
   model TableDriveVariable "an external object declared without parameter (Buildings' Plotters plt, FileWriter filWri): x[i] = i t^2"
     parameter Real data[2, 2] = [0, 0; 1, 2];
     TimeTable tableID = TimeTable("NoName", "NoName", data, 0.0, {2}, 1, 2, 0.0, 3, false, ",", 0);
