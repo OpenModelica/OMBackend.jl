@@ -35,6 +35,18 @@ _eipParameters(sc::OMBackend.SimCode.SIM_CODE)::Vector{String} =
   @test isapprox(z, 196606.0; rtol = 1e-9)
 end
 
+#= Each parameter is bound to the next one, so a pass over them resolves one: 16 passes (10 were the limit).
+   Parameters bound to each other have no value: refused. =#
+@testset "A chain of parameter bindings in the reverse order" begin
+  local Sym = OMBackend.CodeGeneration.ModelingToolkit.Symbolics
+  local ps::Vector{Sym.Num} = Sym.Num[Sym.variable(Symbol("chain", k)) for k in 0:16]
+  local bindings::Vector{Pair{Sym.Num, Sym.Num}} = Pair{Sym.Num, Sym.Num}[ps[k + 1] => 2.0 + 2 * ps[k] for k in 16:-1:1]
+  push!(bindings, ps[1] => Sym.Num(1.0))
+  @test OMBackend.CodeGeneration._resolveParamValues(bindings)["chain16"] == 196606.0
+  local cycle::Vector{Pair{Sym.Num, Sym.Num}} = Pair{Sym.Num, Sym.Num}[ps[1] => 1.0 + ps[2], ps[2] => 2 * ps[1]]
+  @test_throws OMBackend.UnsupportedLowering OMBackend.CodeGeneration._resolveParamValues(cycle)
+end
+
 #= The rule's other half on the simulation code (no translation: a variable subscript reaches SimCode only where the
    lowering keeps it): an array read by a subscript that reads a variable keeps its elements, its other parameters are
    folded. =#

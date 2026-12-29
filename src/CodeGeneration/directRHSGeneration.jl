@@ -2683,8 +2683,9 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
     nameToNumeric[kStr] = fval
   end
 
-  # Iteratively resolve symbolic parameters
-  for iteration in 1:10
+  #= Each pass resolves a parameter at least, or is the last: a chain of bindings in the reverse order takes one pass
+     per parameter. =#
+  for iteration in 1:length(symbolicByKey)
     local newlyResolved = 0
     local remaining = Vector{Tuple{Any, Any, String}}()
     for (uk, uv, kStr) in symbolicByKey
@@ -2737,13 +2738,10 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
             newlyResolved += 1
             continue
           end
-          # Last resort: try Symbolics.value on the substituted result
-          local numVal = try
-            Float64(Symbolics.value(resolved2))
-          catch _e
-            OMBackend._fallback(_e, :_resolveParamValues_4)
-            nothing
-          end
+          # Last resort: Symbolics.value of the substituted result (a term with a name left has no number: not
+          # tried, as a throw for each such binding and pass costs more than the substitution)
+          local value2 = Symbolics.value(resolved2)
+          local numVal::Union{Nothing, Float64} = value2 isa Real && !(value2 isa Symbolics.Num) ? Float64(value2) : nothing
           if numVal !== nothing && isfinite(numVal)
             numericByStr[kStr] = numVal
             nameToNumeric[kStr] = numVal
