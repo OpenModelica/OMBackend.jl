@@ -354,13 +354,14 @@ mutable struct InitialPass
 end
 
 """
-    _passBlock!(s, residual!, pass, base, du, a, u, p, t, fire)
+    _passBlock!(s, residual!, pass, base, du, a, u, p, t, z, mode, fire)
 
 A large algebraic loop in the initial solve (`InitialPass`): its iteration variables from the solve's unknowns at
-`base`, its residuals to the solve's rows there; the relations hold their values.
+`base`, its residuals to the solve's rows there; the relations hold their values. With `mode` its relations at these
+unknowns, their crossing functions to `z`.
 """
 function _passBlock!(s::BlockSolver, residual!::R, pass::InitialPass, base::Int, du::AbstractVector, a::AbstractVector,
-                     u::AbstractVector, p, t::Real, fire::Bool)::Nothing where {R <: Function}
+                     u::AbstractVector, p, t::Real, z::CrossingOut, mode::Bool, fire::Bool)::Nothing where {R <: Function}
   for j::Int in eachindex(s.x)
     s.x[j] = pass.x[base + j]
   end
@@ -369,6 +370,7 @@ function _passBlock!(s::BlockSolver, residual!::R, pass::InitialPass, base::Int,
   for j::Int in eachindex(s.r)
     pass.r[base + j] = s.r[j]
   end
+  _noCrossings(z) && !mode || residual!(s.r, s.x, du, a, u, p, t, z, mode, fire)
   return nothing
 end
 
@@ -787,6 +789,8 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
       for j::Int in 1:k
         p.pass.r[b + j] = r[j]
       end
+      #= the relations at these unknowns (`initialize`'s `relationsAt!`) =#
+      relations && !(_noCrossings(z) && !mode) && residual!(f, r2, du, a, u, p, t, z, mode, fire, m)
       continue
     end
     local converged::Bool = false
@@ -4889,7 +4893,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     local base::Int = initialSystem.blockBase[b]
     if base >= 0
       foreach(j::Int -> (initPlaces[base + j] = (-kb, j, 0)), eachindex(ids))
-      call = :(p.pass.on ? $(_passBlock!)(p.blocks[$kb], $(copy(residual)), p.pass, $base, du, a, u, p, t, fire) : $call)
+      call = :(p.pass.on ? $(_passBlock!)(p.blocks[$kb], $(copy(residual)), p.pass, $base, du, a, u, p, t, z, mode, fire) : $call)
     end
     push!(body, call)
     needed[rs[1]] || (loopsOutsideRhs[] = true)

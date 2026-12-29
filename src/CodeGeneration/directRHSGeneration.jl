@@ -1142,7 +1142,7 @@ function _symbolicInitializationResiduals(reducedSystem, states, params, iv, mm;
      equations) expands to millions of terms as a tree; Julia never finishes
      lowering such a function. =#
   local gFunc = try
-    local fExpr = Symbolics.build_function(exprs, states, params, iv; expression = Val{true}, cse = true)
+    local fExpr = _buildFunctionCode(exprs, states, params, iv)
     _exprToRTGFunction(_sinkBranchAssignments!(fExpr[1]))
   catch e
     OMBackend._fallback(e, :_symbolicInitializationResiduals_2, impact = :result)
@@ -1216,7 +1216,7 @@ function _initialParameterAssignments(reducedSystem, states, params, iv; assigna
   end
   isempty(keep) && return nothing
   local pFunc = try
-    local fExpr = Symbolics.build_function(exprs[keep], states, params, iv; expression = Val{true}, cse = true)
+    local fExpr = _buildFunctionCode(exprs[keep], states, params, iv)
     _exprToRTGFunction(_sinkBranchAssignments!(fExpr[1]))
   catch e
     OMBackend._fallback(e, :_initialParameterAssignments_2, impact = :result)
@@ -1369,7 +1369,7 @@ function _observedDerivativeTargets(reducedSystem, states, params, iv;
     local Jw = _dagSparseJacobian(exprs, vcat(collect(states), [iv]))
     local (I, J, _) = Symbolics.SparseArrays.findnz(Jw)
     local nzSym = collect(Symbolics.SparseArrays.nonzeros(Jw))
-    local fExpr = Symbolics.build_function(nzSym, states, params, iv; expression = Val{true}, cse = true)
+    local fExpr = _buildFunctionCode(nzSym, states, params, iv)
     return (_exprToRTGFunction(_sinkBranchAssignments!(_demoteWideNumericLiterals!(fExpr[2]))), I, J, length(states), tgts)
   catch e
     OMBackend._fallback(e, :_observedDerivativeTargets, impact = :result)
@@ -1437,7 +1437,7 @@ function _explicitTimeDerivative(exprs, states, params, iv)
     local Jt = _dagSparseJacobian(exprs, vcat(collect(states), [iv]); columns = BitSet((n + 1,)))
     Symbolics.SparseArrays.nnz(Jt) == 0 && return _zeroTimeDerivative
     local col = Any[Jt[i, n + 1] for i in 1:length(exprs)]
-    local fExpr = Symbolics.build_function(col, states, params, iv; expression = Val{true}, cse = true)
+    local fExpr = _buildFunctionCode(col, states, params, iv)
     return _exprToRTGFunction(_sinkBranchAssignments!(_demoteWideNumericLiterals!(fExpr[2])))
   catch e
     OMBackend._fallback(e, :_explicitTimeDerivative)
@@ -1762,8 +1762,7 @@ much faster through LLVM.
 function _buildRHSExpression(rhs_list, states, params, iv)
   # Try with CSE first for better compilation performance
   try
-    local result = Symbolics.build_function(rhs_list, states, params, iv;
-                                             expression=Val{true}, cse=true)
+    local result = _buildFunctionCode(rhs_list, states, params, iv)
     @debug "DirectRHS: generated RHS function with CSE"
     return _hoistExtractorCalls!(_sinkBranchAssignments!(_demoteWideNumericLiterals!(result[2])))  # in-place form
   catch e
@@ -1883,7 +1882,7 @@ its whole result (`_hoistExtractorCalls!`).
 """
 function _nonzeroExpression(nz::AbstractVector, states::AbstractVector, params::AbstractVector,
                             iv::SymbolicUtils.BasicSymbolic)::Expr
-  local result::Tuple{Expr, Expr} = Symbolics.build_function(nz, states, params, iv; expression = Val{true}, cse = true)
+  local result::Tuple{Expr, Expr} = _buildFunctionCode(nz, states, params, iv)
   return _hoistExtractorCalls!(_hoistCallPartials!(_sinkBranchAssignments!(_demoteWideNumericLiterals!(result[2]))))
 end
 
@@ -2135,6 +2134,18 @@ function _demoteWideNumericLiterals!(ex::Expr)
   end
   return ex
 end
+
+"""
+`Symbolics.build_function`'s code of the vector `exprs` with CSE: out of place and in place. A `postprocess_fbody` of
+our own keeps Symbolics 7.56.4 and later from its fast emitter: that one assigns `local ##cse#k` and reads both
+branches' values in each branch of an `ifelse` (widen_float), so `_sinkBranchAssignments!`, `_hoistCallPartials!` and
+`_hoistExtractorCalls!` found nothing to move, and a function in the branch not taken was called.
+"""
+_buildFunctionCode(exprs::AbstractVector, states, params, iv)::Tuple{Expr, Expr} =
+  Symbolics.build_function(exprs, states, params, iv; expression = Val{true}, cse = true, postprocess_fbody = _unchangedBody)
+
+"The body of the generated function as it is (`_buildFunctionCode`; not `identity`, by which Symbolics takes its fast emitter)."
+_unchangedBody(body) = body
 
 """
     _sinkBranchAssignments!(ex) -> ex
@@ -2683,8 +2694,9 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
     nameToNumeric[kStr] = fval
   end
 
-  # Iteratively resolve symbolic parameters
-  for iteration in 1:10
+  #= Each pass resolves a parameter at least, or is the last: a chain of bindings in the reverse order takes one pass
+     per parameter. =#
+  for iteration in 1:length(symbolicByKey)
     local newlyResolved = 0
     local remaining = Vector{Tuple{Any, Any, String}}()
     for (uk, uv, kStr) in symbolicByKey
@@ -2737,13 +2749,10 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
             newlyResolved += 1
             continue
           end
-          # Last resort: try Symbolics.value on the substituted result
-          local numVal = try
-            Float64(Symbolics.value(resolved2))
-          catch _e
-            OMBackend._fallback(_e, :_resolveParamValues_4)
-            nothing
-          end
+          # Last resort: Symbolics.value of the substituted result (a term with a name left has no number: not
+          # tried, as a throw for each such binding and pass costs more than the substitution)
+          local value2 = Symbolics.value(resolved2)
+          local numVal::Union{Nothing, Float64} = value2 isa Real && !(value2 isa Symbolics.Num) ? Float64(value2) : nothing
           if numVal !== nothing && isfinite(numVal)
             numericByStr[kStr] = numVal
             nameToNumeric[kStr] = numVal
