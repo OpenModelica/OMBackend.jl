@@ -19,7 +19,7 @@ import OMBackend
   local f2 = CG._getOrCreateFlatElemFunc(:omjlHoistFlat, (2,), 7, shapes)
   local t1 = CG.getOrCreateTupleElemFunc(:omjlHoistTuple, 2, (1,), 2)
   local t2 = CG.getOrCreateTupleElemFunc(:omjlHoistTuple, 1, (2,), 2)
-  #= as build_function writes it with CSE: each extractor call an assignment's right-hand side =#
+  #= as the generated code has it (_statements): each extractor call an assignment's right-hand side =#
   local code() = :((out, u) -> begin
     c1 = $p1(u[1], u[2]); c2 = $p2(u[1], u[2]); c3 = $p1(u[2], u[1])
     c4 = $f1(u[1], 1.0, 2.0, 3.0, 4.0, 5.0, 6.0); c5 = $f2(u[1], 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)

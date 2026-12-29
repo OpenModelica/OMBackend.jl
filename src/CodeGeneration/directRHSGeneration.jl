@@ -37,8 +37,8 @@
   Direct RHS Generation for OMJL
 
   Bypasses MTK's ODEProblem constructor by extracting the RHS function
-  directly from the reduced system's symbolic equations. Uses
-  Symbolics.build_function with CSE to generate compact index-based code
+  directly from the reduced system's symbolic equations. Its code is
+  compact and index-based, each call computed once (`_statements`),
   wrapped in a RuntimeGeneratedFunction for world-age safety.
 
   This avoids the expensive LLVM compilation of deeply nested symbolic
@@ -137,7 +137,7 @@ const DAE_REINIT = IdDict{Any, Function}()
 Build an ODEProblem by extracting the RHS function directly from the reduced MTK
 system's symbolic equations, bypassing MTK's ODEProblem constructor.
 
-Uses `Symbolics.build_function` with CSE to generate compact index-based code,
+The code is compact and index-based, each call computed once (`_statements`),
 wrapped in a `RuntimeGeneratedFunction` for world-age safety.
 
 Returns an `ODEProblem` ready for `solve()`. `callbacks` is not specialized on: its type holds the generated
@@ -1142,8 +1142,7 @@ function _symbolicInitializationResiduals(reducedSystem, states, params, iv, mm;
      equations) expands to millions of terms as a tree; Julia never finishes
      lowering such a function. =#
   local gFunc = try
-    local fExpr = _buildFunctionCode(exprs, states, params, iv)
-    _exprToRTGFunction(_sinkBranchAssignments!(fExpr[1]))
+    _exprToRTGFunction(_vectorFunctionCode(exprs, states, params, iv))
   catch e
     OMBackend._fallback(e, :_symbolicInitializationResiduals_2, impact = :result)
     @debug "DirectRHS: could not build symbolic initialization residuals" exception = e
@@ -1216,8 +1215,7 @@ function _initialParameterAssignments(reducedSystem, states, params, iv; assigna
   end
   isempty(keep) && return nothing
   local pFunc = try
-    local fExpr = _buildFunctionCode(exprs[keep], states, params, iv)
-    _exprToRTGFunction(_sinkBranchAssignments!(fExpr[1]))
+    _exprToRTGFunction(_vectorFunctionCode(exprs[keep], states, params, iv))
   catch e
     OMBackend._fallback(e, :_initialParameterAssignments_2, impact = :result)
     @debug "DirectRHS: could not build the initial parameter assignments" exception = e
@@ -1369,8 +1367,7 @@ function _observedDerivativeTargets(reducedSystem, states, params, iv;
     local Jw = _dagSparseJacobian(exprs, vcat(collect(states), [iv]))
     local (I, J, _) = Symbolics.SparseArrays.findnz(Jw)
     local nzSym = collect(Symbolics.SparseArrays.nonzeros(Jw))
-    local fExpr = _buildFunctionCode(nzSym, states, params, iv)
-    return (_exprToRTGFunction(_sinkBranchAssignments!(_demoteWideNumericLiterals!(fExpr[2]))), I, J, length(states), tgts)
+    return (_exprToRTGFunction(_inPlaceFunctionCode(nzSym, states, params, iv)), I, J, length(states), tgts)
   catch e
     OMBackend._fallback(e, :_observedDerivativeTargets, impact = :result)
     @warn "DirectRHS: derivative initial equations on observed variables not differentiated; left out" exception = e
@@ -1437,8 +1434,7 @@ function _explicitTimeDerivative(exprs, states, params, iv)
     local Jt = _dagSparseJacobian(exprs, vcat(collect(states), [iv]); columns = BitSet((n + 1,)))
     Symbolics.SparseArrays.nnz(Jt) == 0 && return _zeroTimeDerivative
     local col = Any[Jt[i, n + 1] for i in 1:length(exprs)]
-    local fExpr = _buildFunctionCode(col, states, params, iv)
-    return _exprToRTGFunction(_sinkBranchAssignments!(_demoteWideNumericLiterals!(fExpr[2])))
+    return _exprToRTGFunction(_inPlaceFunctionCode(col, states, params, iv))
   catch e
     OMBackend._fallback(e, :_explicitTimeDerivative)
     @debug "DirectRHS: explicit time derivative not symbolic; a finite difference instead" exception = e
@@ -1754,7 +1750,7 @@ end
 """
     _buildRHSExpression(rhs_list, states, params, iv)
 
-Build the in-place RHS function expression using `Symbolics.build_function`.
+Build the in-place RHS function expression (`_inPlaceFunctionCode`).
 Applies CSE (Common Subexpression Elimination) when available to decompose
 deeply nested expressions into flat sequential assignments, which compile
 much faster through LLVM.
@@ -1762,9 +1758,7 @@ much faster through LLVM.
 function _buildRHSExpression(rhs_list, states, params, iv)
   # Try with CSE first for better compilation performance
   try
-    local result = _buildFunctionCode(rhs_list, states, params, iv)
-    @debug "DirectRHS: generated RHS function with CSE"
-    return _hoistExtractorCalls!(_sinkBranchAssignments!(_demoteWideNumericLiterals!(result[2])))  # in-place form
+    return _hoistExtractorCalls!(_inPlaceFunctionCode(rhs_list, states, params, iv))
   catch e
     OMBackend._fallback(e, :_buildRHSExpression)
     @warn "DirectRHS: CSE failed, using direct generation" exception=(e, catch_backtrace())
@@ -1876,14 +1870,13 @@ function _nonzeroFunctions(nz::AbstractVector, states::AbstractVector, params::A
 end
 
 """
-The in-place generated code of the values `nz` (build_function with CSE): the branches' assignments in their branches,
+The in-place generated code of the values `nz` (`_inPlaceFunctionCode`): the branches' assignments in their branches,
 the numeric partials of a call's element extractors grouped (`_hoistCallPartials!`), its extractor calls one call of
 its whole result (`_hoistExtractorCalls!`).
 """
 function _nonzeroExpression(nz::AbstractVector, states::AbstractVector, params::AbstractVector,
                             iv::SymbolicUtils.BasicSymbolic)::Expr
-  local result::Tuple{Expr, Expr} = _buildFunctionCode(nz, states, params, iv)
-  return _hoistExtractorCalls!(_hoistCallPartials!(_sinkBranchAssignments!(_demoteWideNumericLiterals!(result[2]))))
+  return _hoistExtractorCalls!(_hoistCallPartials!(_inPlaceFunctionCode(nz, states, params, iv)))
 end
 
 """
@@ -2135,26 +2128,78 @@ function _demoteWideNumericLiterals!(ex::Expr)
   return ex
 end
 
-"""
-`Symbolics.build_function`'s code of the vector `exprs` with CSE: out of place and in place. A `postprocess_fbody` of
-our own keeps Symbolics 7.56.4 and later from its fast emitter: that one assigns `local ##cse#k` and reads both
-branches' values in each branch of an `ifelse` (widen_float), so `_sinkBranchAssignments!`, `_hoistCallPartials!` and
-`_hoistExtractorCalls!` found nothing to move, and a function in the branch not taken was called.
-"""
-_buildFunctionCode(exprs::AbstractVector, states, params, iv)::Tuple{Expr, Expr} =
-  Symbolics.build_function(exprs, states, params, iv; expression = Val{true}, cse = true, postprocess_fbody = _unchangedBody)
+#= The names in the code `_statements` makes: the calls' temporaries (the prefix and a number), the arguments. =#
+const _TEMPORARY_PREFIX::String = "##call#"
+const _STATES_ARGUMENT::Symbol = Symbol("##u")
+const _PARAMETERS_ARGUMENT::Symbol = Symbol("##p")
+const _TIME_ARGUMENT::Symbol = Symbol("##t")
+const _OUT_ARGUMENT::Symbol = Symbol("##out")
 
-"The body of the generated function as it is (`_buildFunctionCode`; not `identity`, by which Symbolics takes its fast emitter)."
-_unchangedBody(body) = body
+"""
+The code of the vector `exprs` as statements of our own: a temporary assigned per call (equal calls share one), each
+after those it reads, and the values of `exprs`. SymbolicUtils numbers the calls (`Code.cse`) and writes the code of
+each (`Code.toexpr`, both exported); the statements and their names are made here, so what rewrites them
+(`_sinkBranchAssignments!`, `_hoistCallPartials!`, `_hoistExtractorCalls!`) does not depend on the form of
+`Symbolics.build_function`'s code (Symbolics 7.56.4 changed it: a function in the branch not taken was called).
+"""
+function _statements(exprs::AbstractVector, states::AbstractVector, params::AbstractVector, iv::SymbolicUtils.BasicSymbolic)::Tuple{Vector{Any}, Vector{Any}}
+  local bound = SymbolicUtils.Code.cse(Any[Symbolics.unwrap(e) for e in exprs])
+  local state = SymbolicUtils.Code.LazyState()
+  local rewrites::Dict{Any, Any} = state.rewrites
+  rewrites[:nanmath] = true
+  rewrites[iv] = _TIME_ARGUMENT
+  for (i, s) in enumerate(states)
+    rewrites[Symbolics.unwrap(s)] = Expr(:ref, _STATES_ARGUMENT, i)
+  end
+  for (i, p) in enumerate(params)
+    rewrites[Symbolics.unwrap(p)] = Expr(:ref, _PARAMETERS_ARGUMENT, i)
+  end
+  local statements::Vector{Any} = Any[]
+  #= no call in them: cse returns the values alone =#
+  bound isa SymbolicUtils.Code.Let || return (statements, Any[SymbolicUtils.Code.toexpr(v, state) for v in bound])
+  sizehint!(statements, length(bound.pairs))
+  for (k, assignment) in enumerate(bound.pairs)
+    local name::Symbol = Symbol(_TEMPORARY_PREFIX, k)
+    push!(statements, Expr(:(=), name, SymbolicUtils.Code.toexpr(assignment.rhs, state)))
+    rewrites[assignment.lhs] = name
+  end
+  return (statements, Any[SymbolicUtils.Code.toexpr(v, state) for v in bound.body])
+end
+
+"The function of `arguments` whose body is `statements`, without bounds checks."
+_functionCode(arguments::Vector{Any}, statements::Vector{Any})::Expr =
+  Expr(:function, Expr(:tuple, arguments...),
+       Expr(:block, Expr(:macrocall, Symbol("@inbounds"), LineNumberNode(0), Expr(:block, statements...))))
+
+"The code of `(u, p, t) -> values of exprs` (`_statements`), the branches' assignments in their branches."
+function _vectorFunctionCode(exprs::AbstractVector, states::AbstractVector, params::AbstractVector, iv::SymbolicUtils.BasicSymbolic)::Expr
+  local (statements::Vector{Any}, results::Vector{Any}) = _statements(exprs, states, params, iv)
+  push!(statements, Expr(:vect, results...))
+  return _sinkBranchAssignments!(_functionCode(Any[_STATES_ARGUMENT, _PARAMETERS_ARGUMENT, _TIME_ARGUMENT], statements))
+end
+
+"""
+The code of `(out, u, p, t)` that writes the values of `exprs` to `out` (`_statements`), the branches' assignments in
+their branches.
+"""
+function _inPlaceFunctionCode(exprs::AbstractVector, states::AbstractVector, params::AbstractVector, iv::SymbolicUtils.BasicSymbolic)::Expr
+  local (statements::Vector{Any}, results::Vector{Any}) = _statements(exprs, states, params, iv)
+  for (i, v) in enumerate(results)
+    push!(statements, Expr(:(=), Expr(:ref, _OUT_ARGUMENT, i), v))
+  end
+  push!(statements, _OUT_ARGUMENT)
+  return _sinkBranchAssignments!(_demoteWideNumericLiterals!(
+    _functionCode(Any[_OUT_ARGUMENT, _STATES_ARGUMENT, _PARAMETERS_ARGUMENT, _TIME_ARGUMENT], statements)))
+end
 
 """
     _sinkBranchAssignments!(ex) -> ex
 
-`build_function`'s code with CSE assigns every subterm before the `if` that selects an `ifelse`'s
+The code (`_statements`) assigns every call before the `if` that selects an `ifelse`'s
 branch, so the branch not taken was evaluated too: a Modelica function there that fails for that
 branch's values failed the call (MSL PsychrometricData: `if x < 5e-6 then 200 else
 Medium.saturationTemperature(ps_phi[i])` at ps_phi = 0; MLS 3.6.5 evaluates the chosen branch only).
-In place, in each block: a CSE temporary that only one branch reads, directly or through the
+In place, in each block: a temporary that only one branch reads, directly or through the
 temporaries moved there, is assigned in the innermost branch that holds all its reads.
 """
 function _sinkBranchAssignments!(ex::Expr)::Expr
@@ -2168,14 +2213,11 @@ function _sinkBranchAssignments!(ex::Expr)::Expr
   return ex
 end
 
-"""
-The CSE temporary a statement assigns, or `nothing`: `##cse_binding#k` (SymbolicUtils 4.57.3 and later: CSE's
-bindings) or `##cse#k` (before; the fast emitter's numbered locals).
-"""
+"The temporary of a call (`_statements`) that a statement assigns, or `nothing`."
 function _assignedTemporary(@nospecialize(st))::Union{Nothing, Symbol}
   (st isa Expr && st.head === :(=) && length(st.args) == 2 && st.args[1] isa Symbol) || return nothing
   local name::String = String(st.args[1]::Symbol)
-  return (startswith(name, "##cse_binding#") || startswith(name, "##cse#")) ? st.args[1] : nothing
+  return startswith(name, _TEMPORARY_PREFIX) ? st.args[1] : nothing
 end
 
 "The two-branch `if` a temporary's statement assigns, or `nothing` (an `elseif` chain is not split)."
@@ -2270,7 +2312,7 @@ _branchStatements(@nospecialize(b))::Vector{Any} = b isa Expr && b.head === :blo
 """
     _exprToRTGFunction(f_expr)
 
-Convert a function expression (from `Symbolics.build_function`) to a
+Convert a function expression (`_inPlaceFunctionCode`, `Symbolics.build_function`) to a
 `RuntimeGeneratedFunction` for world-age safety. This allows the generated
 RHS function to be called from any world age, avoiding the world-age
 issues that would occur with a plain `eval`.

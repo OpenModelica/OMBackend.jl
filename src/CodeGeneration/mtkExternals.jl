@@ -837,7 +837,7 @@ of their function's whole result (ExtractorWhole) before the first, each field r
 extractor is one call per field read, each through the call memo with all the function's arguments
 (MSL Spice3 Nor: 20 calls of 162 arguments for its 4 MOSFETs; the right-hand side took 21 µs with
 every call a memo hit, the MOSFET evaluations about 1.3 µs of it). In place, in each block of `ex`,
-for an extractor call that is an assignment's right-hand side (build_function's code with CSE).
+for an extractor call that is an assignment's right-hand side (`_statements`).
 """
 function _hoistExtractorCalls!(ex::Expr)::Expr
   isempty(EXTRACTOR_INFO) && return ex
@@ -932,7 +932,7 @@ equal arguments as one WholePartials call before the first, by the arguments the
 from it (_pickPartial). A partial per extractor and argument was two calls of the function with all its arguments:
 MSL Spice3BenchmarkFourBitBinaryAdder's Jacobian had 5146 for 270 calls of the transistor functions (105 and 35
 arguments), 782k Expr nodes; of its nonzeros 1001:2000, 186k nodes compiled in 15.5 s and ran in 7.6 ms, 63k and
-0.73 ms with the partials grouped. In place, in each block of `ex` (build_function's code with CSE), as
+0.73 ms with the partials grouped. In place, in each block of `ex` (`_statements`), as
 _hoistExtractorCalls!.
 """
 function _hoistCallPartials!(ex::Expr)::Expr

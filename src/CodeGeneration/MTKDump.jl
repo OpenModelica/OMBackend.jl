@@ -268,9 +268,9 @@ end
     dumpRHSExpression(rhs_list, f_ip_expr)
 
 Emit `backend/mtk/rhsExpression.log`: the symbolic RHS list plus the actual
-`Symbolics.build_function` body that becomes the integrator's RGF. Bare-base-
-name references to subscripted state arrays would appear here if Symbolics'
-`build_function` ever stripped the `[i]_field` part of a `var"..."` symbol.
+body that becomes the integrator's RGF (`_inPlaceFunctionCode`). Bare-base-
+name references to subscripted state arrays would appear here if the code
+generation ever stripped the `[i]_field` part of a `var"..."` symbol.
 """
 function dumpRHSExpression(@nospecialize(rhs_list), @nospecialize(f_ip_expr))
   @BACKEND_LOGGING begin
@@ -284,7 +284,7 @@ function dumpRHSExpression(@nospecialize(rhs_list), @nospecialize(f_ip_expr))
         println(io, "---------------------------------------------")
         for (i, r) in enumerate(rhs_list); println(io, "  [$i] $r"); end
         println(io)
-        println(io, "build_function expression (in-place form):")
+        println(io, "generated function (in-place form):")
         println(io, "---------------------------------------------")
         println(io, f_ip_expr)
       end

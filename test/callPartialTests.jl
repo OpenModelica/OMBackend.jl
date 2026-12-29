@@ -100,3 +100,24 @@ end
     delete!(CG.CALL_RGFS, f)
   end
 end
+
+#= The code is ours (_statements); SymbolicUtils' cse and toexpr give the calls and each one's code. Its values are those of
+   Symbolics.build_function's, whose form changed with Symbolics 7.56.4; NaN, not an error, for the root of a negative
+   number. =#
+@testset "The generated code's values are build_function's" begin
+  local CG = OMBackend.CodeGeneration
+  local S = CG.Symbolics
+  local (x, y, k) = (S.variable(:x), S.variable(:y), S.variable(:k))
+  local z::S.Num = S.variable(:z, 1)
+  local iv = S.unwrap(S.variable(:t))
+  local exprs::Vector{Any} = Any[x * y + sin(x * y), sqrt(x - 2), ifelse(x < y, k / (x + y), z^3), z, 0.0, 3, S.wrap(iv) * k - x^2 * y / 3]
+  local (states::Vector{S.Num}, params::Vector{S.Num}) = (S.Num[x, y, z], S.Num[k])
+  local (u::Vector{Float64}, p::Vector{Float64}) = ([0.3, 1.5, -0.7], [2.5])
+  local expected::Vector{Float64} = Base.invokelatest(eval(S.build_function(exprs, states, params, iv; expression = Val{true}, cse = true)[1]), u, p, 0.25)
+  @test isnan(expected[2])
+  @test isequal(CG._exprToRTGFunction(CG._vectorFunctionCode(exprs, states, params, iv))(u, p, 0.25), expected)
+  local out::Vector{Float64} = zeros(length(exprs))
+  CG._exprToRTGFunction(CG._inPlaceFunctionCode(exprs, states, params, iv))(out, u, p, 0.25)
+  @test isequal(out, expected)
+  @test isempty(CG._exprToRTGFunction(CG._vectorFunctionCode(Any[], states, params, iv))(u, p, 0.25))
+end

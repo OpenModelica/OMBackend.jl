@@ -96,7 +96,7 @@ formatText(text::String; kwargs...)::String = FORMAT_TEXT[](text; kwargs...)
 """
 Toggle direct RHS generation, bypassing MTK's ODEProblem constructor.
 When enabled, the RHS function is built directly from symbolic equations
-using Symbolics.build_function with CSE, resulting in much faster
+with each call computed once, resulting in much faster
 compilation for large models.
 
 Toggle with: `OMBackend.DIRECT_RHS_GENERATION[] = false` to disable.
