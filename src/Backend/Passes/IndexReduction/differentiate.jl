@@ -538,6 +538,37 @@ function derivativeFunctionCall(call::IR.CALL, seeds::Seeds)::Union{Nothing, IR.
 end
 
 """
+    secondDerivativeCall(call, f, seeds) -> Union{Nothing, Expression}
+
+The derivative of a call of the derivative function `f` by its annotation of order 2 (MLS 12.7.1): the function it
+names, of `f`'s arguments and the derivatives of its derivative inputs. It holds where these are the derivatives of
+the inputs (`getDerTable1DValue(id, col, u, der(u))`, the derivative of `getTable1DValue` by time); where the seeds
+read none of the leading inputs, `f` is linear in the others (`derivativeFunctionCall`). `nothing` elsewhere. MSL's
+tables differentiated twice: 64 models of ModelicaTest's tables left the array route.
+"""
+function secondDerivativeCall(call::IR.CALL, f::IR.ModelicaFunction, seeds::Seeds)::Union{Nothing, IR.Expression}
+  local annotation::IR.FunctionDerivative = f.derivatives[findfirst(d -> d.order == 2, f.derivatives)::Int]
+  for g::IR.ModelicaFunction in values(seeds.functions)
+    local k::Union{Nothing, Int} = findfirst(d -> d.order == 1 && d.derivative === call.name, g.derivatives)
+    k === nothing && continue
+    local n::Int = length(g.inputs)
+    local differentiated::Vector{Int} =
+      Int[i for i in 1:n if !(i in g.derivatives[k].excludedInputs) && containsReal(g.inputs[i].ty)]
+    length(call.arguments) == n + length(differentiated) || return nothing
+    any((@nospecialize(a::IR.Expression)) -> readsSeeded(a, seeds), @view call.arguments[1:n]) ||
+      return derivativeFunctionCall(call, seeds)
+    local arguments::Vector{IR.Expression} = copy(call.arguments)
+    for (j::Int, i::Int) in enumerate(differentiated)
+      local derivative::IR.Expression = call.arguments[n + j]
+      foldTree(differentiate(call.arguments[i], seeds)) == foldTree(derivative) || return nothing
+      push!(arguments, differentiate(derivative, seeds))
+    end
+    return IR.CALL(annotation.derivative, arguments, call.ty, call.attributes)
+  end
+  return nothing
+end
+
+"""
     readsSeeded(e, seeds) -> Bool
 
 Whether `e` reads a variable the seeds differentiate: a reference they give a derivative (an array's element by the
@@ -566,8 +597,8 @@ end
 
 The derivative of a call of a user function: by its derivative annotation of order 1 (MLS
 12.7.1: the inputs, then the derivatives of those that contain a Real, `containsReal`, and the
-annotation does not exclude), else by
-its body where that runs symbolically into one expression (`inlineBody`: assignments and
+annotation does not exclude), of a derivative function by its annotation of order 2
+(`secondDerivativeCall`), else by its body where that runs symbolically into one expression (`inlineBody`: assignments and
 if-statements, the inputs substituted), else NotHandled (so is a recursive call within its own
 body, `seeds.active`).
 """
@@ -587,6 +618,10 @@ function functionDerivative(call::IR.CALL, seeds::Seeds)::IR.Expression
   end
   local linear = seeds.derivativeCalls ? derivativeFunctionCall(call, seeds) : nothing
   linear === nothing || return linear
+  if any(d -> d.order == 2, f.derivatives)
+    local second::Union{Nothing, IR.Expression} = secondDerivativeCall(call, f, seeds)
+    second === nothing || return second
+  end
   call.name in seeds.active && throw(NotHandled("the derivative of $(call.name): a recursive function without derivative annotation"))
   local body = inlineBody(f, call)
   body === nothing && throw(NotHandled("the derivative of $(call.name): no derivative annotation, and a body that does not run into one expression"))

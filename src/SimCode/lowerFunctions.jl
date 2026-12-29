@@ -64,7 +64,8 @@ function simFunction(f::FlattenedFunction)::ModelicaFunction
   local fn = f.fn
   local names = functionNames(fn)
   local variables = vs -> FunctionVariable[simFunctionVariable(names, v) for v in vs]
-  local d = isempty(fn.derivatives) ? nothing : first(fn.derivatives)
+  local k::Union{Nothing, Int} = findfirst(x -> x.order == 1, fn.derivatives)
+  local d = k === nothing ? nothing : fn.derivatives[k]
   local derivative = d === nothing ? nothing : FunctionDerivative(String(codeName(d.derivative)), d.excludedInputs, f.nInputs, d.zeroInputs)
   local name = String(codeName(fn.name))
   #= the inverses' arguments are the inputs by position: not of a function whose record inputs became their fields =#

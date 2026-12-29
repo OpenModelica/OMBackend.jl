@@ -776,18 +776,18 @@ lowerFunctions(functions::FunctionList)::Vector{IR.ModelicaFunction} =
     lowerFunction(fn)
 
 A function in OMJLIR: its variables, its algorithm or its external clause, its derivative
-annotations of order 1 (the inputs zeroDerivative or noDerivative exclude by position, and the zeroDerivative ones
-apart), its prefixes.
+annotations of order 1 and 2 (the inputs zeroDerivative or noDerivative exclude by position, and the zeroDerivative
+ones apart), its prefixes.
 """
 function lowerFunction(fn::F.MODELICA_FUNCTION)::IR.ModelicaFunction
   local external = F.isExternal(fn) ? lowerExternal(fn) : nothing
   local body = external === nothing ? lowerStatements(F.getBody(fn)) : IR.Statement[]
   local derivatives = IR.FunctionDerivative[]
   for d in fn.derivatives
-    (isvariant(d.order, F.INTEGER_EXPRESSION) && d.order.value == 1) || continue
+    (isvariant(d.order, F.INTEGER_EXPRESSION) && d.order.value in (1, 2)) || continue
     local fns = F.getCachedFuncs(d.derivativeFn)
     isempty(fns) && continue
-    push!(derivatives, IR.FunctionDerivative(pathName(F.name(first(fns))), 1, Int[c[1] for c in d.conditions],
+    push!(derivatives, IR.FunctionDerivative(pathName(F.name(first(fns))), Int(d.order.value), Int[c[1] for c in d.conditions],
                                              Int[c[1] for c in d.conditions if c[3] == F.DERIVATIVE_CONDITION_ZERO_DERIVATIVE]))
   end
   local inline::Bool = fn.attributes.inline in (F.EARLY_INLINE, F.NORM_INLINE)
