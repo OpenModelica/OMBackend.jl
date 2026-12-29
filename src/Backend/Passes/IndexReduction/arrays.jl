@@ -3454,7 +3454,7 @@ another expression subscripted. A scalar is its own element, as `pickElement`'s 
 function elementAt(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscript},
                    @nospecialize(element::IR.ModelicaType),
                    variables::IR.VariableSet)::IR.Expression
-  isScalarValue(e) && return e
+  isScalarValue(e) && return componentElement(e, subscripts, variables)
   return IR.mapExp(selectElement(e, subscripts, element)) do @nospecialize(x::IR.Expression)
     (x isa IR.SUBSCRIPTED && x.subscripts == subscripts) || return x
     if x.exp isa IR.CREF && !IR.hasSubscripts(x.exp.cref)
@@ -3483,6 +3483,43 @@ function elementAt(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscr
     end
     return x
   end
+end
+
+"""
+The scalar `e` of one component of an array of components at `subscripts`: each reference to a variable of the array
+that its type and its parts' types name as one component's (`missingComponentDimensions`; OMFrontend's
+`revolute.fixed.phi0 = revolute.fixed.flange.phi` of `revolute[2]`, Real by type) with the first of `subscripts` in
+those dimensions; `e` itself where it has none (`time`). Left as it was, the for-equation read the arrays whole.
+"""
+componentElement(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Subscript}, variables::IR.VariableSet)::IR.Expression =
+  IR.mapExp(e) do @nospecialize(x::IR.Expression)
+    x isa IR.CREF || return x
+    local missing::Int = missingComponentDimensions(x, variables)
+    0 < missing <= length(subscripts) || return x
+    local v::Union{Nothing, IR.Variable} = get(variables, IR.hasSubscripts(x.cref) ? unsubscriptedName(x.cref) : x.cref.name, nothing)
+    v === nothing && return x
+    local named::Union{Nothing, IR.ComponentRef} = withComponentSubscripts(x.cref, v.cref, subscripts[1:missing])
+    return named === nothing ? x : IR.CREF(named, x.ty)
+  end
+
+"""
+`cref` with `subscripts` in the dimensions of its parts before the last that it does not subscript, in order, by the
+types of the parts of the variable's reference `own` (`j.c[1].phi` of `j[2].c[2].phi` at i: `j[i].c[1].phi`);
+`nothing` where these dimensions are not as many as `subscripts`.
+"""
+function withComponentSubscripts(cref::IR.ComponentRef, own::IR.ComponentRef,
+                                 subscripts::Vector{IR.Subscript})::Union{Nothing, IR.ComponentRef}
+  length(cref.parts) == length(own.parts) || return nothing
+  local parts::Vector{IR.CrefPart} = copy(cref.parts)
+  local next::Int = 0
+  for k::Int in 1:(length(parts) - 1)
+    local n::Int = length(IR.dimensions(own.parts[k].ty))
+    (n > 0 && isempty(parts[k].subscripts)) || continue
+    next + n <= length(subscripts) || return nothing
+    parts[k] = IR.CrefPart(parts[k].name, subscripts[(next + 1):(next + n)], own.parts[k].ty)
+    next += n
+  end
+  return next == length(subscripts) ? IR.ComponentRef(parts) : nothing
 end
 
 """

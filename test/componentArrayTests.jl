@@ -157,3 +157,30 @@ import OMFrontend
     @test occursin("2", IR.toString(arguments[2].elements[3])) && occursin("3", IR.toString(arguments[2].elements[3]))
   end
 end
+
+#= OMFrontend's equation of a component of an array, `j.fixed.phi0 = j.fixed.phi`, whose references are Real by type (the
+   variables are Real[2]): a for-equation over the components, each element's, not of the arrays whole. ScalableTestSuite's
+   FlexibleBeamModelica and StringModelica (`revolute[N]`) were refused by 2.3.3. =#
+@testset "an equation of every component of an array" begin
+  local scode = OMFrontend.translateToSCode(OMFrontend.parseFile(joinpath(@__DIR__, "Models", "ComponentArrays.mo")))
+  local (fm, cache) = OMFrontend.instantiateSCodeToFM("ComponentArrays.Joints", scode; scalarize = false)
+  local lowered = () -> OMBackend.lowerFlatModel(fm; functions = OMFrontend.cacheToFunctionList(cache))
+  local equations = string.(OMBackend.Passes.runPassesKeepingArrays!(lowered()).continuous[1].equations)
+  @test any(eq -> occursin("j[\$i1].fixed.phi = j[\$i1].fixed.phi0;", eq), equations)
+  #= an element of a part it subscripts itself (`j.c[1].phi` of `j[2].c[2].phi`): the other part's dimension =#
+  local IR = OMBackend.OMJLIR
+  local of2 = IR.T_ARRAY(IR.T_REAL(), IR.Dimension[IR.DIM_SIZE(2)])
+  local part = (n, at, ty) -> IR.CrefPart(n, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in at], ty)
+  local own = IR.ComponentRef(IR.CrefPart[part(:j, Int[], of2), part(:c, Int[], of2), part(:phi, Int[], IR.T_REAL())])
+  local read = IR.ComponentRef(IR.CrefPart[part(:j, Int[], IR.T_REAL()), part(:c, [1], of2), part(:phi, Int[], IR.T_REAL())])
+  local at = IR.Subscript[IR.INDEX(IR.INTEGER(2))]
+  local named = OMBackend.Passes.IndexReduction.withComponentSubscripts(read, own, at)
+  @test IR.toString(IR.CREF(named, IR.T_REAL())) == "j[2].c[1].phi"
+  @test OMBackend.Passes.IndexReduction.withComponentSubscripts(read, own, IR.Subscript[at; at]) === nothing
+  OMBackend.forgetModel("ComponentArrays.Joints")
+  @test OMBackend.translate(lowered, "ComponentArrays.Joints"; scalarize = false) !== nothing
+  local name = OMBackend.canonicalName("ComponentArrays.Joints")
+  @test name in OMBackend.ARRAY_PRESERVE_DE_MODELS && !haskey(OMBackend.ARRAY_PATH_REASONS, name)
+  local sol = OMBackend.simulate(name; tspan = (0.0, 1.0), reltol = 1.0e-8, abstol = 1.0e-8)
+  @test isapprox([OMBackend.variableValues(sol, "j[$(k)].rel")[end] for k in 1:2], cos.([1.0, 2.0]); rtol = 1.0e-5)
+end
