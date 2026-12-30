@@ -288,6 +288,7 @@ mutable struct ArrayRuntimeState
   probe::Bool
   violated::Bool
   pending::Tuple{Float64, Vector{Float64}}
+  assertCrossed::Tuple{Float64, Vector{Int8}}   #= the last crossing of the asserts' relations: its time, the relations (`AssertCrossings`) =#
   terminated::Union{Nothing, String}
   stepStart::Tuple{Vector{Float64}, Vector{Float64}, Vector{Bool}, Vector{Float64}}
   strings::Vector{String}
@@ -335,7 +336,7 @@ mutable struct ArrayRuntimeState
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
-                    (NaN, Float64[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
+                    (NaN, Float64[]), (NaN, Int8[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
                     fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]), Float64[],
                     nothing, 0, NaN, Matrix{Float64}[], Inf, Float64[], NaN, Float64[], Float64[], Any[])
@@ -1371,7 +1372,7 @@ function _restoreStart!(p::ArrayModelParameters)::Nothing
   _truncateRootLog!(p.state.rootLog, s.nRootLog)
   fill!(p.sampleActive, false)
   p.state.terminal = false
-  p.state.pending = (NaN, Float64[]); p.state.leftLimit = (NaN, Float64[]); p.state.terminated = nothing
+  p.state.pending = (NaN, Float64[]); p.state.assertCrossed = (NaN, Int8[]); p.state.leftLimit = (NaN, Float64[]); p.state.terminated = nothing
   p.state.structural = s.structural
   empty!(p.state.whenMemo)
   return nothing

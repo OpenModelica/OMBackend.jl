@@ -190,9 +190,32 @@ function _assertPending!(integrator::DiffEqBase.DEIntegrator)::Nothing
   return nothing
 end
 
+"""
+    AssertCrossings(f)
+
+The condition of the asserts' crossings, the entry's function `f` (`assertCrossings!`), without the relations that crossed
+at the start of the step: their crossing (`affectAssertCrossing!`) is decided in it, and one that hovers on its boundary by
+the round-off of a loop's solution ended every step one ulp after the last (ModelicaTest TestInitialization: the flow
+through a pipe with a pressure drop of 1e-4 Pa at 1e5 Pa, 100000 steps at t = 0.0565).
+"""
+struct AssertCrossings{F} <: Function
+  f::F
+end
+
+function (c::AssertCrossings)(out::AbstractVector, u::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegrator)::Nothing
+  c.f(out, u, t, integrator)
+  local (at::Float64, crossed::Vector{Int8}) = integrator.p.state.assertCrossed
+  integrator.tprev == at || return nothing
+  for k::Int in eachindex(crossed)
+    crossed[k] == 0 || (out[k] = one(eltype(out)))
+  end
+  return nothing
+end
+
 "A crossing of the asserts' relations: pending (`_assertPending!`), decided at the next check."
-function affectAssertCrossing!(integrator::DiffEqBase.DEIntegrator, ::AbstractVector{Int8})::Nothing
+function affectAssertCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVector{Int8})::Nothing
   _ownRoots!(integrator.p, integrator.t)
+  integrator.p.state.assertCrossed = (Float64(integrator.t), Vector{Int8}(events))
   _assertPending!(integrator)
   isnan(integrator.p.state.pending[1]) && (integrator.p.state.pending = (Float64(integrator.t), copy(integrator.u)))
   DiffEqBase.derivative_discontinuity!(integrator, false)

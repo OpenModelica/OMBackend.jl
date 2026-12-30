@@ -305,6 +305,12 @@ const _ARRAY_ROUTE_FORMS = OMFrontend.OpenModelicaParser.Modelica"""
   end Forms;
 """
 
+"An integrator at a step from `tprev`, for `AssertCrossings`."
+struct _StepAt{P} <: OMBackend.CodeGeneration.DiffEqBase.SciMLBase.DEIntegrator{Nothing, true, Vector{Float64}, Float64}
+  tprev::Float64
+  p::P
+end
+
 "The model `Forms.<model>` on the array route, its values of `names` at `stop`."
 function _formValues(model::String, names::Vector{String}, stop::Float64)::Vector{Float64}
   local name::String = _translateProgram(_ARRAY_ROUTE_FORMS, "Forms.$(model)"; scalarized = false)
@@ -355,6 +361,18 @@ end
   @testset "A loop whose residual does not read its unknown at the start value" begin
     @test _formValues("Port", ["m[1]", "m[2]"], 0.7) ≈ [-sqrt(0.3), 0.0] rtol = 1e-8
     @test _formValues("Port", ["m[1]", "m[2]"], 1.0) ≈ [-sqrt(0.6), -sqrt(0.3)] rtol = 1e-8
+  end
+  #= the relation of an assert that crossed at the end of the last step is not searched in the next one: one that hovers
+     on its boundary by a loop's round-off ended every step an ulp after the last (ModelicaTest TestInitialization) =#
+  @testset "An assert's relation that crossed at the step's start" begin
+    local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
+    local crossings = AG.AssertCrossings((out, u, t, integrator) -> (out .= -1.0; nothing))
+    local out::Vector{Float64} = zeros(3)
+    local state = (; assertCrossed = (0.5, Int8[0, 1, -1]))
+    crossings(out, Float64[], 0.6, _StepAt(0.5, (; state)))
+    @test out == [-1.0, 1.0, 1.0]
+    crossings(out, Float64[], 0.7, _StepAt(0.6, (; state)))
+    @test out == [-1.0, -1.0, -1.0]
   end
   @testset "StateSelect.always" begin
     @test _formValues("Always", ["r[1]", "r[2]", "s"], 0.5) ≈ [cos(0.5), sin(0.5), 1.0] rtol = 1e-7

@@ -537,7 +537,7 @@ end
 "`_assertStart!` of a model whose asserts have crossings: none pending."
 function _assertCrossingsStart!(c::DiffEqBase.SciMLBase.DECallback, u::AbstractVector, t::Real,
                                 integrator::DiffEqBase.DEIntegrator)::Nothing
-  integrator.p.state.pending = (NaN, Float64[])
+  integrator.p.state.pending = (NaN, Float64[]); integrator.p.state.assertCrossed = (NaN, Int8[])
   return _assertStart!(c, u, t, integrator)
 end
 
@@ -722,8 +722,8 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
       push!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_assertStep), _noAffect!; initialize = _assertCrossingsStart!,
                                             finalize = _assertEnd!, save_positions = (false, false)))
       #= the sign at the step ends only (no points within a step: an equations! each); the condition's type is the
-         field's, `NotAnEvent{Function}` in a translate's module: one callback type for every model =#
-      push!(cbs, SciMLBase.VectorContinuousCallback(NotAnEvent{fieldtype(F, :assertCrossings!)}(fs.assertCrossings!), affectAssertCrossing!,
+         field's, `AssertCrossings{Function}` in a translate's module: one callback type for every model =#
+      push!(cbs, SciMLBase.VectorContinuousCallback(NotAnEvent(AssertCrossings{fieldtype(F, :assertCrossings!)}(fs.assertCrossings!)), affectAssertCrossing!,
                                                     e.nAssertCrossings; rootfind = SciMLBase.RightRootFind,
                                                     interp_points = 0, save_positions = (false, false)))
     end
