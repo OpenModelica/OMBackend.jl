@@ -282,6 +282,44 @@ const _ARRAY_ROUTE_FORMS = OMFrontend.OpenModelicaParser.Modelica"""
       end for;
     end Port;
 
+    model TwoVolumes "of one pressure, both steady at the start, the temperature given"
+      Real p1(start = 1), p2(start = 1), m(start = 0), T(start = 1);
+    initial equation
+      der(p1) = 0;
+      der(p2) = 0;
+      T = 3;
+    equation
+      p1 = p2;
+      der(p1) = 6 - m;
+      2 * der(p2) = m - T * p2;
+      der(T) = 0.1 * (3 - T);
+    end TwoVolumes;
+
+    function scaledOne "a C function of a name another model has too"
+      input Real u;
+      output Real y;
+      external "C" y = omjlTestScale(u) annotation(Include = "double omjlTestScale(double u) { return 2 * u; }");
+    end scaledOne;
+
+    function scaledTwo
+      input Real u[:];
+      output Real y;
+      external "C" y = omjlTestScale(u, size(u, 1))
+        annotation(Include = "double omjlTestScale(const double* u, int n) { return 3 * u[n - 1]; }");
+    end scaledTwo;
+
+    model FirstC
+      Real x(start = 0, fixed = true);
+    equation
+      der(x) = scaledOne(1.0);
+    end FirstC;
+
+    model SecondC
+      Real x(start = 0, fixed = true);
+    equation
+      der(x) = scaledTwo({0.0, 1.0});
+    end SecondC;
+
     model Always "polar coordinates of a mass whose position and velocity are the states"
       Real r[2](start = {1, 0}, each fixed = true, each stateSelect = StateSelect.always);
       Real v[2](start = {0, 1}, each fixed = true, each stateSelect = StateSelect.always);
@@ -373,6 +411,26 @@ end
     @test out == [-1.0, 1.0, 1.0]
     crossings(out, Float64[], 0.7, _StepAt(0.6, (; state)))
     @test out == [-1.0, -1.0, -1.0]
+  end
+  @testset "Initial equations of one derivative" begin
+    @test _formValues("TwoVolumes", ["p1", "p2", "T", "m"], 1.0) ≈ [2.0, 2.0, 3.0, 6.0] rtol = 1e-8
+  end
+  @testset "External C functions of the model" begin
+    @test _formValues("FirstC", ["x"], 1.0) ≈ [2.0] rtol = 1e-8
+    @test _formValues("SecondC", ["x"], 1.0) ≈ [3.0] rtol = 1e-8
+    #= a table by the model's own usertab, stored by rows and by columns =#
+    local AC::Module = OMBackend.CodeGeneration.AlgorithmicCodeGeneration
+    local library::String = AC._includeLibrary(raw"""annotation(Include = "
+      static double rows[] = {0, 1, 2, 3, 4, 5};
+      int usertab(char* name, int kind, int dim[], int* colWise, double** table) {
+        *table = rows; *colWise = name[0] == 'c'; dim[0] = 3; dim[1] = 2;
+        return kind != 1;
+      }")""")
+    local made(kind) = AC.UsertabConstructor((args...) -> args, library, Cint(kind))
+    @test made(1)("NoName", "rows", zeros(0, 2), 0, 2, 7) == ("NoName", "NoName", [0.0 1.0; 2.0 3.0; 4.0 5.0], 3, 2, 7)
+    @test made(1)("NoName", "columns", zeros(0, 2), 0, 2) == ("NoName", "NoName", [0.0 2.0 4.0; 1.0 3.0 5.0], 2, 3)
+    @test made(1)("data.txt", "rows", zeros(0, 2), 0, 2) == ("data.txt", "rows", zeros(0, 2), 0, 2)
+    @test_throws ErrorException made(2)("NoName", "rows", zeros(0, 2), 0, 2)
   end
   @testset "StateSelect.always" begin
     @test _formValues("Always", ["r[1]", "r[2]", "s"], 0.5) ≈ [cos(0.5), sin(0.5), 1.0] rtol = 1e-7

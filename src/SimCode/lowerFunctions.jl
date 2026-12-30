@@ -52,7 +52,39 @@ The functions in the simulation code, in their order (an inlined function's deri
 OMJLIR's, `withInlineDerivatives`).
 """
 simFunctions(functions::Vector{IR.ModelicaFunction})::Vector{ModelicaFunction} =
-  ModelicaFunction[simFunction(flattenRecordParameters(f)) for f in functions]
+  _withUsertab(ModelicaFunction[simFunction(flattenRecordParameters(f)) for f in functions])
+
+"In the annotation of a table's constructor, before that of the external function whose C code defines `usertab` (`_withUsertab`)."
+const USERTAB_MARK = "\nusertab from: "
+
+"""
+    _withUsertab(functions) -> functions
+
+The constructors of MSL's tables (`ModelicaStandardTables_CombiTable1D_init3`) with the annotation of the model's external
+function whose Include defines the C function `usertab` (its source file or its text names it), after `USERTAB_MARK`:
+the C code of the tables calls it for a table given by its name only (ModelicaTest's CombiTable1Ds.Test25_usertab). The
+functions as they are in a model without one.
+"""
+function _withUsertab(functions::Vector{ModelicaFunction})::Vector{ModelicaFunction}
+  local source::Union{Nothing, Int} =
+    findfirst((f::ModelicaFunction) -> f isa EXTERNAL_MODELICA_FUNCTION && occursin(r"\bInclude\b.*\busertab\b"s, f.external.annotation), functions)
+  source === nothing && return functions
+  local own::String = functions[source].external.annotation
+  return ModelicaFunction[_isTableConstructor(f) ? _withAnnotation(f, string(f.external.annotation, USERTAB_MARK, own)) : f
+                          for f in functions]
+end
+
+"Whether `f` calls a constructor of MSL's tables."
+_isTableConstructor(::ModelicaFunction)::Bool = false
+_isTableConstructor(f::EXTERNAL_MODELICA_FUNCTION)::Bool =
+  occursin(r"^ModelicaStandardTables_Combi(TimeTable|Table1D|Table2D)_init\d*$", f.external.name)
+
+"The external function `f` with the annotation `annotation`."
+function _withAnnotation(f::EXTERNAL_MODELICA_FUNCTION, annotation::String)::EXTERNAL_MODELICA_FUNCTION
+  local x::ExternalCall = f.external
+  return EXTERNAL_MODELICA_FUNCTION(f.name, f.inputs, f.outputs, f.locals,
+                                    ExternalCall(x.name, x.language, x.arguments, x.output, annotation), f.derivative, f.inverses)
+end
 
 """
     simFunction(f)

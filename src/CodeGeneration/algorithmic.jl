@@ -625,10 +625,11 @@ The body of an external C function: ccall-mutable buffers for every output, the 
 element type, the protected locals the call passes (MSL realFFT_raw's work array); the Refs dereferenced in the return.
 """
 function _externalCBody(func::SC.EXTERNAL_MODELICA_FUNCTION)::Expr
-  ensureExternalC!(func)
   local cArguments = _externalArgumentNames(func.external)
+  local external::Expr = _externalCallExpr(func.external)
+  (external.head === :(=) ? external.args[2] : external).args[1] = ensureExternalC!(func)
   return Expr(:block, generateExternalInputConversions(func.inputs)..., generateExternalOutputAllocations(func.outputs, cArguments)...,
-              generateLocals(func.locals)..., namespaceifyExternalFunction(_externalCallExpr(func.external)),
+              generateLocals(func.locals)..., _usertabCall(func, namespaceifyExternalFunction(external)),
               generateExternalReturnExpr(func.outputs, cArguments))
 end
 
