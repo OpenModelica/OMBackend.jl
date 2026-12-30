@@ -892,6 +892,46 @@ function tupleAssignElements(elements::Vector{Tuple{IR.Expression, IR.Expression
 end
 
 """
+    splitTupleEquations!(model, names = Symbol[]) -> Model
+
+Each equation `(a, b, ...) = f(...)` that shares a variable with another one, or whose `f` is one of `names`, as an
+equation per output (`tupleElements`): each such equation computes its outputs, an algorithm to the array code, and the shared variable is
+known (Fluid.Dissipation's `(_, _, Re, Nu[k], _) = kc_flatTube(con_k, var_k)` for k = 1, 2, `Re` given: the mass flow in
+`var_k` is the unknown).
+"""
+function splitTupleEquations!(model::IR.Model, names::Vector{Symbol} = Symbol[])::IR.Model
+  local isTuple::Function = (eq::IR.Equation) -> eq isa IR.SCALAR_EQUATION && eq.lhs isa IR.TUPLE && eq.rhs isa IR.CALL
+  for p::IR.Partition in model.continuous
+    local count::Dict{Symbol, Int} = Dict{Symbol, Int}()
+    for eq::IR.Equation in p.equations
+      isTuple(eq) || continue
+      foreach(x -> x isa IR.CREF && (count[x.cref.name] = get(count, x.cref.name, 0) + 1), (eq.lhs::IR.TUPLE).elements)
+    end
+    isempty(names) && !any(>(1), values(count)) && continue
+    local equations::Vector{IR.Equation} = IR.Equation[]
+    for eq::IR.Equation in p.equations
+      if isTuple(eq) && (eq.rhs.name in names || any(x -> x isa IR.CREF && count[x.cref.name] > 1, (eq.lhs::IR.TUPLE).elements))
+        local targets::IR.TUPLE = eq.lhs
+        #= an Integer or a Boolean output stays the call's (`(yi, iNew) = interpolate(x, y, xi)`): in an equation of
+           its own it is a discrete expression, computed at events only =#
+        local held::Function = (x::IR.Expression) -> x isa IR.CREF && !(IR.elementType(IR.typeOf(x)) isa Union{IR.T_REAL, IR.T_RECORD})
+        any(held, targets.elements) &&
+          push!(equations, IR.SCALAR_EQUATION(IR.TUPLE(IR.Expression[held(x) ? x : IR.WILD() for x in targets.elements], targets.ty),
+                                              eq.rhs, eq.ty, eq.source, eq.attributes))
+        for (target::IR.Expression, output::IR.Expression) in
+            tupleElements(IR.Expression[held(x) ? IR.WILD() : x for x in targets.elements], eq.rhs)
+          push!(equations, IR.SCALAR_EQUATION(target, output, IR.typeOf(target), eq.source, eq.attributes))
+        end
+      else
+        push!(equations, eq)
+      end
+    end
+    p.equations = equations
+  end
+  return model
+end
+
+"""
 How the function of the tuple call `rhs` reads its targets (`tupleElements`): `:last` where one scalar at most, assigned last,
 is read outside pre(); `:array` for an array or a record; `:several`.
 """

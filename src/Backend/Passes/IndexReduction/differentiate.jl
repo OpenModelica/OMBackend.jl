@@ -624,7 +624,7 @@ function functionDerivative(call::IR.CALL, seeds::Seeds)::IR.Expression
   end
   call.name in seeds.active && throw(NotHandled("the derivative of $(call.name): a recursive function without derivative annotation"))
   local body = inlineBody(f, call)
-  body === nothing && throw(NotHandled("the derivative of $(call.name): no derivative annotation, and a body that does not run into one expression"))
+  body === nothing && throw(NotHandled("the derivative of $(call.name): no derivative annotation, and a body that does not run into one expression", call.name))
   push!(seeds.active, call.name)
   try
     return differentiate(body, seeds)
@@ -641,6 +641,9 @@ The derivative of a continuous equation as a new equation (its source; attribute
 conditions kept). Throws NotHandled for an algorithm and the other kinds.
 """
 function differentiateEquation(eq::IR.SCALAR_EQUATION, seeds::Seeds)::IR.Equation
+  #= the outputs of a function of several: its derivative by output (`withAlgorithmDerivatives!`) =#
+  eq.lhs isa IR.TUPLE && eq.rhs isa IR.CALL && !eq.rhs.attributes.builtin &&
+    throw(NotHandled("the derivative of a TUPLE", eq.rhs.name))
   return IR.SCALAR_EQUATION(differentiate(eq.lhs, seeds), differentiate(eq.rhs, seeds), eq.ty, eq.source,
                             IR.EquationAttributes(eq.attributes.kind, true, nothing, false))
 end

@@ -39,18 +39,23 @@
 """
     NotHandled(reason)
     NotHandled(reason, arrays, equations)
+    NotHandled(reason, underived)
 
 What index reduction does not handle (yet): the model is left to the MTK path. With arrays kept, the arrays whose
 elements a plan treats differently and the for-equations (by index in the partition) whose iterations it
-differentiates differently: the array form takes the plan once those are split (`splitArrays!`).
+differentiates differently: the array form takes the plan once those are split (`splitArrays!`). `underived`: the function whose derivative is missing,
+which may have one from its algorithm (`withAlgorithmDerivatives!`).
 """
 struct NotHandled <: Exception
   reason::String
   arrays::Vector{Symbol}
   equations::Vector{Int}
+  underived::Union{Nothing, Symbol}
 end
 
-NotHandled(reason::String) = NotHandled(reason, Symbol[], Int[])
+NotHandled(reason::String) = NotHandled(reason, Symbol[], Int[], nothing)
+NotHandled(reason::String, arrays::Vector{Symbol}, equations::Vector{Int}) = NotHandled(reason, arrays, equations, nothing)
+NotHandled(reason::String, underived::Symbol) = NotHandled(reason, Symbol[], Int[], underived)
 
 "Whether `e` names arrays or for-equations whose splitting would let the array form take the plan (slicing)."
 needsSplit(e::NotHandled)::Bool = !(isempty(e.arrays) && isempty(e.equations))

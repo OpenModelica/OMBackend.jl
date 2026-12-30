@@ -131,6 +131,7 @@ function runPassesKeepingArrays!(model::IR.Model)::IR.Model
   main.initialEquations = bindRecordParameters!(model, main.initialEquations)
   #= a parameter bound to one with fixed = false: computed by the initialization too =#
   model = freeDependentParameters!(model)
+  model = splitTupleEquations!(model)
   for (name, pass) in PIPELINE
     #= every parameter of the array code can be overridden (its parameterValues): a binding that references another
        parameter keeps the reference, as a tunable one's does (an override of the referenced one reached nothing) =#
