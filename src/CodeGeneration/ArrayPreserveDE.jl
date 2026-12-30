@@ -995,6 +995,15 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
     #= no attempt converged: NaN, the step rejected, as OpenModelica rejects a step at which a nonlinear system is not
        solved. The first attempt's last iterate went into the solution (omc's testsuite Tearing19 from t = 0.714:
        residuals up to 0.97, retcode Success; x + y = 1, x*y = time past t = 1/4) =#
+    if !converged && !stalled && all(j::Int -> G[j, m] == start[j, m], 1:k)
+      #= an error of the equations at the start values, which the first attempt caught: the loop's failure, thrown as it was
+         (a homotopy() continuation that fails so is given up, `homotopyStart!`) =#
+      for j::Int in 1:k
+        x[j] = G[j, m]
+      end
+      _setLoopUnknowns!(du, a, x, ids, m, nS)
+      residual!(f, r, du, a, u, p, t, zHeld, modeHeld, fire, m)
+    end
     if !converged
       stalled ? copyto!(x, xs) : fill!(x, NaN)
       converged = stalled
