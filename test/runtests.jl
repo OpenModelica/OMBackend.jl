@@ -633,6 +633,9 @@ import .ExampleModels
     include("componentArrayTests.jl")
     include("secondDerivativeTests.jl")
 
+    #= ── 20z5. Forms that left the arrays-kept route ── =#
+    include("arrayRouteFormsTests.jl")
+
     #= ── 21. The backend reads the frontend's flat model only ──────── =#
     @testset "No DAE in the backend" begin
       #= The frontend's DAE, the previous backend's BDAE and its SimulationCode are gone: the

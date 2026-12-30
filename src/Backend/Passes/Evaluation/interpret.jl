@@ -765,6 +765,13 @@ function builtinValue(e::IR.CALL, run::Interpretation)::Union{Nothing, FlatValue
     local S = arrays[1]
     return fromArray(Float64[i <= j ? S[i, j] : S[j, i] for i in axes(S, 1), j in axes(S, 2)])
   end
+  #= `[e]` of a vector e, the matrix of one column (MSL Frames.planarRotation) =#
+  if n === :promote && length(args) == 2 && scalars[2] !== nothing && isinteger(scalars[2])
+    local rank::Int = Int(scalars[2])
+    local P::Union{Nothing, Array{Float64}} = scalars[1] === nothing ? arrays[1] : fill(scalars[1])
+    (P === nothing || ndims(P) > rank) && return nothing
+    return fromArray(reshape(P, size(P)..., ntuple(_ -> 1, rank - ndims(P))...))
+  end
   if n === :matrix && length(args) == 1
     scalars[1] === nothing || return fromArray(fill(scalars[1], 1, 1))
     local M = arrays[1]

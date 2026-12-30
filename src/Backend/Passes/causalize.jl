@@ -181,6 +181,11 @@ function resolveIntegerVariables!(variables::IR.VariableSet, partition::IR.Parti
     (v.name in assigned || base in assigned) && continue
     (v.name in defined || base in defined) || continue
     v.kind = IR.PARAMETER()
+    #= its value is known: a `fixed = false` of the variable (Media's `medium.phase(start = 1, fixed = false)`) would
+       make the parameter an unknown of the initialization =#
+    local a::IR.VariableAttributes = v.attributes
+    a.fixed === nothing ||
+      (v.attributes = IR.VariableAttributes(a.start, nothing, a.nominal, a.min, a.max, a.unit, a.displayUnit, a.quantity, a.stateSelect))
     v.ty isa Union{IR.T_INTEGER, IR.T_ENUMERATION} && (v.binding = get(values, v.name, IR.INTEGER(0)))
   end
   partition.equations = partition.equations[keep]

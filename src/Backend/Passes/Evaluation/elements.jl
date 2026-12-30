@@ -161,6 +161,12 @@ function selectElement(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Su
       return selectElement(e.elements[k], subscripts[2:end], ty)
     end
   end
+  #= an element of a range of Reals (`T = 0:0.01:0.5`, MSL MultiBody's color maps) =#
+  if e isa IR.RANGE && ty isa IR.T_REAL && length(subscripts) == 1 && subscripts[1] isa IR.INDEX
+    local offset::IR.Expression = k === nothing ?
+      IR.BINARY(IR.CAST(subscripts[1].exp, IR.T_REAL()), IR.SUB, IR.REAL(1.0), IR.T_REAL()) : IR.REAL(k - 1.0)
+    return plus(e.start, times(offset, something(e.step, IR.REAL(1.0))))
+  end
   #= pre(x)[k] is pre(x[k]), of any element type (a Boolean array's initial `pre(u) = {false, false}`) =#
   (IR.isBuiltinCall(e, :pre) && length(e.arguments) == 1) &&
     return IR.CALL(:pre, IR.Expression[selectElement(e.arguments[1], subscripts, ty)], ty, e.attributes)

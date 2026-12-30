@@ -387,7 +387,9 @@ computed once in `start`: a start given to `body.r_0` only, the Jacobian reading
 force's `r_rel_0`, MSL MultiBody's SpringDamperSystem), then at a generic point (a special
 start, all currents 0, makes entries vanish): first one that keeps those relations
 (`propagatedValues`, computed once in `generic`), then `genericValues`, else structurally,
-those pivots first.
+those pivots first. The derivative of a StateSelect.always variable that one point gives (the other
+entries zero there: MSL MultiBody SpringDamperParallel's point mass on a universal joint, whose rotation
+matrices have no declared start) is no pivot kept: the next points are tried for a choice without one.
 """
 function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, partition::IR.Partition,
                        differentiated::Dict{Int, Vector{IR.Equation}}, variables::IR.VariableSet,
@@ -404,7 +406,8 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
   local undifferentiated::Base.RefValue{Bool} = Base.RefValue{Bool}(false)
   local atStart = numericChoice(s, rows, order, classes, partition, differentiated, functions, values; partial = true,
                                 undifferentiated)
-  (atStart !== nothing && length(atStart) == length(rows)) && return atStart
+  local always::Function = (c::Int) -> (classes[c] ÷ 2) % 10 == Int(IR.ALWAYS)
+  (atStart !== nothing && length(atStart) == length(rows) && !any(always, atStart)) && return atStart
   #= an entry that differentiation does not give (a derivative function's call by its argument: NotHandled) is
      missing at every point: no numeric choice, and the points below are not made for it (the carried start values
      and the generic point of a pipe of 1280 volumes with IF97: 2.5 ms and 3.3 MB a volume, each choice `nothing`).
@@ -419,16 +422,16 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
      values carried through the explicit relations (a variable without a start that an equation gives from those
      with one); a special start (all currents 0) is singular there too: then at a generic point that keeps the
      relations (`propagatedValues`), else at one that does not =#
-  local forced = something(atStart, Int[])
+  local forced::Vector{Int} = atStart === nothing ? Int[] : filter(!always, atStart)
   start[] === nothing &&
     (start[] = propagatedValues(s, partition, differentiated, functions, values, natural; generic = false))
   local carried = numericChoice(s, rows, order, classes, partition, differentiated, functions, something(start[]);
                                 forced)
-  carried === nothing || return carried
+  (carried === nothing || any(always, carried)) || return carried
   generic[] === nothing && (generic[] = propagatedValues(s, partition, differentiated, functions, values, natural))
   for point in (something(generic[]), genericValues(values))
     local numeric = numericChoice(s, rows, order, classes, partition, differentiated, functions, point; forced)
-    numeric === nothing || return numeric
+    (numeric === nothing || any(always, numeric)) || return numeric
   end
   order = let isForced = Set{Int}(forced); vcat(forced, filter(c -> !(c in isForced), order)) end
   return structuralChoice(s, rows, order)

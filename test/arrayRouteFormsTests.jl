@@ -1,0 +1,229 @@
+#= Forms that sent a model from the array route to the scalarized one, whose build costs 10 to 15 s in a new process
+   (ModelicaTest 4.1.0: 19 models). Each model against its analytic values. =#
+using Test
+import OMBackend
+import OMFrontend
+
+const _ARRAY_ROUTE_FORMS = OMFrontend.OpenModelicaParser.Modelica"""
+  package Forms
+    function power "u^n, without a derivative annotation: a loop, an early return, an if"
+      input Real u;
+      input Integer n;
+      output Real y;
+    protected
+      Real factor;
+    algorithm
+      if n == 0 then
+        y := 1;
+        return;
+      end if;
+      factor := if u < 0 then -u else u;
+      y := 1;
+      for i in 1:n loop
+        y := y * factor;
+      end for;
+      if u < 0 and mod(n, 2) == 1 then
+        y := -y;
+      end if;
+      annotation(smoothOrder = 5);
+    end power;
+
+    model Derivatives "of a function's algorithm, once and twice"
+      Real y = power(sin(time) - 0.2, 3);
+      Real dy = der(y);
+      Real ddy = der(dy);
+      Real x(start = 0, fixed = true);
+    equation
+      der(x) = 1;
+    end Derivatives;
+
+    function lookup "Linear interpolation: the value and the interval"
+      input Real x[:];
+      input Real y[size(x, 1)];
+      input Real u;
+      output Real v;
+      output Integer i;
+    algorithm
+      i := 1;
+      while i < size(x, 1) - 1 and u >= x[i + 1] loop
+        i := i + 1;
+      end while;
+      v := y[i] + (y[i + 1] - y[i]) * (u - x[i]) / (x[i + 1] - x[i]);
+      annotation(smoothOrder = 1);
+    end lookup;
+
+    model TupleDerivative "of a function of two outputs, one an Integer"
+      Real v;
+      Integer i;
+      Real dv = der(v);
+      Real x(start = 0, fixed = true);
+    equation
+      (v, i) = lookup({0, 1, 3}, {0, 1, 9}, 2 * time);
+      der(x) = 1;
+    end TupleDerivative;
+
+    function both
+      input Real u;
+      output Real a;
+      output Real b;
+    algorithm
+      a := u + 1;
+      b := 0;
+      for i in 1:2 loop
+        b := b + u;
+      end for;
+    end both;
+
+    model SharedOutput "one unknown from the first output of either call"
+      Real a = 3 + time;
+      Real u[2];
+      Real b[2];
+      Real x(start = 0, fixed = true);
+    equation
+      (a, b[1]) = both(u[1]);
+      (a, b[2]) = both(u[2]);
+      der(x) = b[1] - b[2] + 1;
+    end SharedOutput;
+
+    function double "without an expression to run into"
+      input Real u;
+      output Real y;
+    algorithm
+      y := 0;
+      for i in 1:2 loop
+        y := y + u;
+      end for;
+    end double;
+
+    model RangeElement "a variable array bound to a range of Reals"
+      Real T[5] = 0:0.25:1;
+      Real r[5];
+      Real x(start = 0, fixed = true);
+    equation
+      for k in 1:5 loop
+        r[k] = double(T[k]) + time;
+      end for;
+      der(x) = r[2] + r[3];
+    end RangeElement;
+
+    function planar
+      input Real e[3];
+      input Real angle;
+      output Real T[3, 3];
+    algorithm
+      T := [e] * transpose([e]) + (identity(3) - [e] * transpose([e])) * cos(angle) - skew(e) * sin(angle);
+    end planar;
+
+    function column "through a statement, so that it does not run into one expression"
+      input Real angle;
+      output Real c[3];
+    protected
+      Real T[3, 3];
+    algorithm
+      T := planar({0, 0, 1}, angle);
+      for i in 1:3 loop
+        c[i] := T[i, 1];
+      end for;
+    end column;
+
+    model ParameterValue "a parameter whose function promotes a vector to a matrix"
+      parameter Real c[3] = column(0.3);
+      Real x[3](start = c, each fixed = true);
+    equation
+      der(x) = c;
+    end ParameterValue;
+
+    model Divisor "a loop whose unknown is a divisor, 0 at the start"
+      parameter Real A = 1e-4;
+      Real V = 5 * time;
+      Real B, G, R, Phi, mu, N;
+      Real x(start = 0, fixed = true);
+    equation
+      Phi = B * A;
+      V = Phi * R;
+      R = 1 / G;
+      mu = 1 + (499 + 24000 * N) / (1 + 9.38 * N + N ^ 9.6);
+      N = abs(B / 0.7);
+      G = 1.25663706212e-6 * mu * A / 0.01;
+      der(x) = B;
+    end Divisor;
+
+    function friction "asserts at a density of 0"
+      input Real dp;
+      input Real rho;
+      input Real mu;
+      output Real m;
+    algorithm
+      assert(rho > 0 and mu > 0, "friction: rho = " + String(rho));
+      m := dp * rho / mu * 1e-6;
+    end friction;
+
+    model Domain "a loop whose function asserts at the start values"
+      Real rho, mu, dp;
+      Real x(start = 0, fixed = true);
+    equation
+      rho = 1000 + 1e-3 * dp;
+      mu = 1e-3 * sqrt(1 + 1e-6 * dp ^ 2) * (rho / 1000) ^ 2;
+      friction(dp, rho, mu) = 1 + time;
+      der(x) = dp;
+    end Domain;
+
+    model Always "polar coordinates of a mass whose position and velocity are the states"
+      Real r[2](start = {1, 0}, each fixed = true, each stateSelect = StateSelect.always);
+      Real v[2](start = {0, 1}, each fixed = true, each stateSelect = StateSelect.always);
+      Real T[2, 2], phi, s, w, sd;
+    equation
+      T = {{cos(phi), -sin(phi)}, {sin(phi), cos(phi)}};
+      r = T * {s, 0};
+      w = der(phi);
+      sd = der(s);
+      der(r) = v;
+      der(v) = -r;
+    end Always;
+
+    model FixedPhase "an Integer variable of fixed = false that a constant gives"
+      Integer phase(start = 1, fixed = false);
+      Real x(start = 0, fixed = true);
+    equation
+      phase = 1;
+      der(x) = if phase == 1 then 1 else 2;
+    end FixedPhase;
+  end Forms;
+"""
+
+"The model `Forms.<model>` on the array route, its values of `names` at `stop`."
+function _formValues(model::String, names::Vector{String}, stop::Float64)::Vector{Float64}
+  local name::String = _translateProgram(_ARRAY_ROUTE_FORMS, "Forms.$(model)"; scalarized = false)
+  @test _arrayPathTaken(name)
+  return _values(OMBackend.simulate(name; tspan = (0.0, stop), reltol = 1e-9, abstol = 1e-9), names)
+end
+
+@testset "Forms the array route takes" begin
+  @testset "Derivatives of a function's algorithm" begin
+    for t::Float64 in (0.1, 0.7)   #= u < 0 and u > 0 =#
+      local (s::Float64, c::Float64) = (sin(t) - 0.2, cos(t))
+      @test _formValues("Derivatives", ["y", "dy", "ddy"], t) ≈ [s^3, 3 * s^2 * c, 6 * s * c^2 - 3 * s^2 * sin(t)] rtol = 1e-9
+    end
+    @test _formValues("TupleDerivative", ["v", "i", "dv"], 0.3) ≈ [0.6, 1.0, 2.0] rtol = 1e-9
+    @test _formValues("TupleDerivative", ["v", "i", "dv"], 1.0) ≈ [5.0, 2.0, 8.0] rtol = 1e-9
+  end
+  @testset "Two calls that share an output" begin
+    @test _formValues("SharedOutput", ["u[1]", "u[2]", "b[1]", "b[2]", "x"], 0.5) ≈ [2.5, 2.5, 5.0, 5.0, 0.5] rtol = 1e-8
+  end
+  @testset "Parameters and constants" begin
+    @test _formValues("RangeElement", ["T[2]", "r[2]", "r[5]"], 0.5) ≈ [0.25, 1.0, 2.5]
+    @test _formValues("ParameterValue", ["x[1]", "x[2]", "x[3]"], 1.0) ≈ 2 .* [cos(0.3), -sin(0.3), 0.0] atol = 1e-8
+    @test _formValues("FixedPhase", ["phase", "x"], 1.0) ≈ [1.0, 1.0] rtol = 1e-8
+  end
+  @testset "Loops from start values outside their domain" begin
+    local (B::Float64, R::Float64, V::Float64) = Tuple(_formValues("Divisor", ["B", "R", "V"], 1.0))
+    local N::Float64 = B / 0.7
+    @test V ≈ 5.0 && B * 1e-4 * R ≈ V
+    @test R ≈ 0.01 / (1.25663706212e-6 * 1e-4 * (1 + (499 + 24000 * N) / (1 + 9.38 * N + N^9.6))) rtol = 1e-7
+    local (rho::Float64, mu::Float64, dp::Float64) = Tuple(_formValues("Domain", ["rho", "mu", "dp"], 1.0))
+    @test rho ≈ 1000 + 1e-3 * dp && mu ≈ 1e-3 * sqrt(1 + 1e-6 * dp^2) * (rho / 1000)^2 && dp * rho / mu * 1e-6 ≈ 2.0
+  end
+  @testset "StateSelect.always" begin
+    @test _formValues("Always", ["r[1]", "r[2]", "s"], 0.5) ≈ [cos(0.5), sin(0.5), 1.0] rtol = 1e-7
+  end
+end

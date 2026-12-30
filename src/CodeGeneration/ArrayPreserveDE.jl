@@ -704,11 +704,11 @@ end
     _loopResidual!(residual!, guarded, f, r, du, a, u, p, t, z, mode, fire, m) -> Nothing
 
 The residuals of the loop family `f`'s member `m` into `r` (`loopFamilySolve!`). `guarded` (the attempts after the
-first): an error of the equations at the point (a domain error, `log` of a negative number; a function's assert:
+first, and the first from the start values): an error of the equations at the point (a domain error, `log` of a negative number; a function's assert:
 `_RHS_STEP_ERRORS`) makes the residuals NaN, so the point is rejected as one where they are not finite: a damped
 step shortened, an attempt failed. OpenModelica rejects such trial points too (omc's testsuite Tearing19, run with
 `-lv=-LOG_ASSERT`: `log(x0 + ... + x5 + time^2)`, from the varied start values a damped step's sum below zero). The
-first attempt, in every right-hand side, has no handler.
+first attempt from a solution, in every right-hand side, has no handler.
 """
 function _loopResidual!(residual!::R, guarded::Bool, f::Int, r::AbstractVector, du::AbstractVector, a::AbstractVector,
                         u::AbstractVector, p::ArrayModelParameters, t::Real, z::CrossingOut, mode::Bool, fire::Bool,
@@ -894,17 +894,20 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
         x[j] = attempt <= 2 ? G[j, m] : attempt == 3 ? start[j, m] :
                attempt == 4 ? start[j, m] + 0.1 * max(nominal[j, m], abs(start[j, m])) : p.state.pastRoots[f][j, m]
       end
+      #= from the start values too, of a member not solved yet (its last solution they): a density that starts at 0 in a
+         pipe's friction, whose regFun3 asserts (MSL Fluid's laminar flow, ModelicaTest TestMixingVolumesPressureStates) =#
+      local guarded::Bool = attempt > 1 || all(j::Int -> G[j, m] == start[j, m], 1:k)
       #= the steps in a row within 1e-5 of the unknowns' sizes, none a least-squares one =#
       local small::Int = 0
       for _ in 1:50
         _setLoopUnknowns!(du, a, x, ids, m, nS)
-        _loopResidual!(residual!, attempt > 1, f, r, du, a, u, p, t, zHeld, modeHeld, fire, m)
+        _loopResidual!(residual!, guarded, f, r, du, a, u, p, t, zHeld, modeHeld, fire, m)
         for j::Int in 1:k
           local xj::T = x[j]
           local h::T = 1.4901161193847656e-8 * max(convert(T, nominal[j, m]), abs(xj))
           x[j] = xj + h
           _setLoopUnknowns!(du, a, x, ids, m, nS)
-          _loopResidual!(residual!, attempt > 1, f, r2, du, a, u, p, t, zHeld, modeHeld, fire, m)
+          _loopResidual!(residual!, guarded, f, r2, du, a, u, p, t, zHeld, modeHeld, fire, m)
           for i::Int in 1:k
             J[i, j] = (r2[i] - r[i]) / h
           end
