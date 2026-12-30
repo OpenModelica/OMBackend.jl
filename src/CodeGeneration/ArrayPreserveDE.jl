@@ -288,7 +288,7 @@ mutable struct ArrayRuntimeState
   probe::Bool
   violated::Bool
   pending::Tuple{Float64, Vector{Float64}}
-  assertCrossed::Tuple{Float64, Vector{Int8}}   #= the last crossing of the asserts' relations: its time, the relations (`AssertCrossings`) =#
+  assertCrossed::Tuple{Vector{Float64}, Vector{Int8}}   #= per relation of the asserts its last crossing: the time, the sign after it (`AssertCrossings`) =#
   terminated::Union{Nothing, String}
   stepStart::Tuple{Vector{Float64}, Vector{Float64}, Vector{Bool}, Vector{Float64}}
   strings::Vector{String}
@@ -336,7 +336,7 @@ mutable struct ArrayRuntimeState
 end
 ArrayRuntimeState(nSamples::Int, strings::Vector{String}, nDelays::Int = 0, nWhens::Int = 0) =
   ArrayRuntimeState(zeros(nSamples), zeros(nSamples), Float64[], Dict{Tuple{Int, Int, Int}, Any}(), Set{Any}(), false, false,
-                    (NaN, Float64[]), (NaN, Int8[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
+                    (NaN, Float64[]), (Float64[], Int8[]), nothing, (Float64[], Float64[], Bool[], Float64[]), strings, (NaN, Float64[]),
                     nothing, RootLog(), false, DelayState(nDelays), false, Tuple{Float64, Int, Int}[], 0, (0, 0.0), false,
                     fill(false, nWhens), false, false, (Bool[], Bool[], Float64[], Float64[]), Float64[],
                     nothing, 0, NaN, Matrix{Float64}[], Inf, Float64[], NaN, Float64[], Float64[], Any[])
@@ -739,7 +739,7 @@ algebraic variable in a after), the Jacobian by forward differences; the last so
 `p.loops[f]` (in Float64 solves); residuals or a Jacobian not finite, or a singular Jacobian, make the unknowns NaN
 (the solver rejects the step); a solve that does not converge is made again with damped steps, from the last solution,
 from the start values `start`, from those varied by 0.1 of their size, from the root on another branch kept for it (`pastRoots`) and,
-where the Jacobian was singular from the start values, from those varied to the other side; where none converges, the unknowns NaN too,
+of a member not solved yet whose Jacobian is singular at the start values, from those varied to the other side; where none converges, the unknowns NaN too,
 or a stalled attempt's last iterate (steps within 1e-5, as `_blockNewton!`). The unknowns' sizes are at least their
 nominal values `nominal` (`SimCode._nominalValue`, per unknown and member), in the differences' steps, the varied
 starts and the convergence test, as omc's max(|x|, nominal) (omc's testsuite DAEModeNominal: x^2 + y^2 = 2 VBase^2
@@ -890,7 +890,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
        that one is left (MSL OpAmps.Multivibrator, its output at 15 V, past 7.499 V: -15 V), and Newton's method from this
        side cycles between two pieces =#
     local stalled::Bool = false
-    #= whether an attempt from the start values met a singular Jacobian =#
+    #= whether the Jacobian is singular at the start values of a member not solved yet =#
     local flat::Bool = false
     for attempt::Int in 1:6
       converged && break
@@ -898,7 +898,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
       #= the start values varied to the other side: residuals that do not read the unknown on this one (a tank's port,
          `if m_flow < 0 then m_flow^2 / (2 * d * A^2) else 0`, m_flow = 0 at the start, once the level reaches it: MSL
          Fluid's TankWithTopPorts) =#
-      (attempt == 6 && (linear || !flat)) && break
+      (attempt == 6 && (!flat || stalled)) && break
       for j::Int in 1:k
         x[j] = attempt <= 2 ? G[j, m] : attempt == 3 ? start[j, m] : attempt == 5 ? p.state.pastRoots[f][j, m] :
                start[j, m] + (attempt == 4 ? 0.1 : -0.1) * max(nominal[j, m], abs(start[j, m]))
@@ -908,7 +908,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
       local guarded::Bool = attempt > 1 || all(j::Int -> G[j, m] == start[j, m], 1:k)
       #= the steps in a row within 1e-5 of the unknowns' sizes, none a least-squares one =#
       local small::Int = 0
-      for _ in 1:50
+      for iteration::Int in 1:50
         _setLoopUnknowns!(du, a, x, ids, m, nS)
         _loopResidual!(residual!, guarded, f, r, du, a, u, p, t, zHeld, modeHeld, fire, m)
         for j::Int in 1:k
@@ -937,7 +937,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
              starts, MSL's resistor with a heat port): the least-squares step of the smallest norm =#
           copyto!(dx, _LINALG.pinv(J; rtol = RANK_TOLERANCE) * r)
           leastSquares = true
-          (attempt == 3 || attempt == 4) && (flat = true)
+          (attempt == 3 && iteration == 1 && !linear) && (flat = all(j::Int -> G[j, m] == start[j, m], 1:k))
         else
           converged ? copyto!(x, xs) : fill!(x, NaN)
           break
@@ -1381,7 +1381,7 @@ function _restoreStart!(p::ArrayModelParameters)::Nothing
   _truncateRootLog!(p.state.rootLog, s.nRootLog)
   fill!(p.sampleActive, false)
   p.state.terminal = false
-  p.state.pending = (NaN, Float64[]); p.state.assertCrossed = (NaN, Int8[]); p.state.leftLimit = (NaN, Float64[]); p.state.terminated = nothing
+  p.state.pending = (NaN, Float64[]); p.state.assertCrossed = (Float64[], Int8[]); p.state.leftLimit = (NaN, Float64[]); p.state.terminated = nothing
   p.state.structural = s.structural
   empty!(p.state.whenMemo)
   return nothing
@@ -6133,6 +6133,10 @@ function _searchCombinations!(du::AbstractVector, a::AbstractVector, u::Abstract
           break
         end
       end
+    catch err
+      #= a combination at which a loop's equations throw is no solution, as one that leaves it NaN =#
+      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      stable = false
     finally
       p.state.forced = false
     end

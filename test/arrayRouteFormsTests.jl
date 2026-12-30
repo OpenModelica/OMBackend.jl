@@ -343,9 +343,10 @@ const _ARRAY_ROUTE_FORMS = OMFrontend.OpenModelicaParser.Modelica"""
   end Forms;
 """
 
-"An integrator at a step from `tprev`, for `AssertCrossings`."
+"An integrator at a step from `tprev` to `t`, for `AssertCrossings`."
 struct _StepAt{P} <: OMBackend.CodeGeneration.DiffEqBase.SciMLBase.DEIntegrator{Nothing, true, Vector{Float64}, Float64}
   tprev::Float64
+  t::Float64
   p::P
 end
 
@@ -400,17 +401,26 @@ end
     @test _formValues("Port", ["m[1]", "m[2]"], 0.7) ≈ [-sqrt(0.3), 0.0] rtol = 1e-8
     @test _formValues("Port", ["m[1]", "m[2]"], 1.0) ≈ [-sqrt(0.6), -sqrt(0.3)] rtol = 1e-8
   end
-  #= the relation of an assert that crossed at the end of the last step is not searched in the next one: one that hovers
-     on its boundary by a loop's round-off ended every step an ulp after the last (ModelicaTest TestInitialization) =#
+  #= the relation of an assert that crossed at the end of the last step starts the next one with the sign after its crossing:
+     one that hovers on its boundary by a loop's round-off ended every step an ulp after the last (ModelicaTest
+     TestInitialization); a crossing back within the step is still one =#
   @testset "An assert's relation that crossed at the step's start" begin
     local AG::Module = OMBackend.CodeGeneration.ArrayPreserveDE
     local crossings = AG.AssertCrossings((out, u, t, integrator) -> (out .= -1.0; nothing))
     local out::Vector{Float64} = zeros(3)
-    local state = (; assertCrossed = (0.5, Int8[0, 1, -1]))
-    crossings(out, Float64[], 0.6, _StepAt(0.5, (; state)))
+    local state = (; assertCrossed = ([-Inf, 0.5, 0.5 - 1e-12], Int8[0, 1, 1]))
+    crossings(out, Float64[], 0.5, _StepAt(0.5, 0.6, (; state)))
     @test out == [-1.0, 1.0, 1.0]
-    crossings(out, Float64[], 0.7, _StepAt(0.6, (; state)))
+    crossings(out, Float64[], 0.6, _StepAt(0.5, 0.6, (; state)))
     @test out == [-1.0, -1.0, -1.0]
+    crossings(out, Float64[], 0.6, _StepAt(0.6, 0.7, (; state)))
+    @test out == [-1.0, -1.0, -1.0]
+  end
+  @testset "Redundant initial equations" begin
+    local holds::Function = OMBackend.CodeGeneration.ArrayPreserveDE._redundantHolds
+    @test holds(1.0e-6, [1.0e-6], [1.0e5]) && holds(1.0e-6, [0.0], [0.0])
+    @test holds(5.0e-6, [5.0e-6], [1.0e5]) && !holds(5.0e-6, [1.0], [1.0e5])
+    @test !holds(0.5, [0.5, 0.0], [1.0e6, 0.5])   #= v = 0 for v = 0.5 = der(s) at s = 1e6 =#
   end
   @testset "Initial equations of one derivative" begin
     @test _formValues("TwoVolumes", ["p1", "p2", "T", "m"], 1.0) ≈ [2.0, 2.0, 3.0, 6.0] rtol = 1e-8

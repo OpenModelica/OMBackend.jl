@@ -348,12 +348,12 @@ const REDUNDANT_RESIDUAL = 1.0e-6
 
 """
 Whether a redundant initial equation of residual `r` holds at the state `u` of derivatives `du`: within `REDUNDANT_RESIDUAL`,
-of the state's size where it is `der(x) = 0` (its residual the derivative of a state: a pressure of 1e5 Pa that changes by
-1e-6 Pa/s, the round-off of the flows into its volume, is steady).
+or where it is `der(x) = 0` (its residual the derivative of a state) within 1e-10 of the state's size a second, the tolerance
+of the initial solve: a pressure of 1e5 Pa that changes by 1e-6 Pa/s, the round-off of the flows into its volume, is steady.
 """
 function _redundantHolds(r::Float64, du::AbstractVector, u::AbstractVector)::Bool
   abs(r) <= REDUNDANT_RESIDUAL && return true
-  return any(k::Int -> abs(du[k]) == abs(r) && abs(r) <= REDUNDANT_RESIDUAL * abs(u[k]), eachindex(du))
+  return any(k::Int -> abs(du[k]) == abs(r) && abs(r) <= INITIAL_SOLVE_ABSTOL * abs(u[k]), eachindex(du))
 end
 
 """

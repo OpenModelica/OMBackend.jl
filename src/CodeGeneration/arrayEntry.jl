@@ -537,7 +537,7 @@ end
 "`_assertStart!` of a model whose asserts have crossings: none pending."
 function _assertCrossingsStart!(c::DiffEqBase.SciMLBase.DECallback, u::AbstractVector, t::Real,
                                 integrator::DiffEqBase.DEIntegrator)::Nothing
-  integrator.p.state.pending = (NaN, Float64[]); integrator.p.state.assertCrossed = (NaN, Int8[])
+  integrator.p.state.pending = (NaN, Float64[]); integrator.p.state.assertCrossed = (Float64[], Int8[])
   return _assertStart!(c, u, t, integrator)
 end
 

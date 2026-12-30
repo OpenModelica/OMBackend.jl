@@ -34,12 +34,13 @@
 */ =#
 
 """
-    InitialMatching(matchRow, nRows, freeColumns)
+    InitialMatching(matchRow, nRows, freeColumns, steady)
 
 The causal level of the initialization (`causalSchedule!`): each instance of the initial equations (by class in their
 order, then by column) matched to an unknown it reaches (a state element that is not fixed, directly or through the
 algebraic unknowns it depends on, or a free parameter's element: unknown `nStates + k` the `k`-th of `freeColumns`), the
-instances' number, the free parameter elements (name, column-major index). Free states no initial equation reaches
+instances' number, the free parameter elements (name, column-major index), the states whose derivative an instance reads
+(`der(x) = 0` is solved for `x` where it can be). Free states no initial equation reaches
 keep their start values (as omc). An instance no unknown is left for has 0: an initial equation beyond the free
 states (two inductors in series, each with `i = 0`: one current is a state), out of the square system and checked
 at the solution (as omc removes a redundant consistent initial equation).
@@ -48,6 +49,7 @@ struct InitialMatching
   matchRow::Vector{Int}
   nRows::Int
   freeColumns::Vector{Tuple{String, Int}}
+  steady::Set{Int}
 end
 
 """
@@ -498,7 +500,7 @@ for a model whose dependencies were not computed (a large pattern).
 """
 function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, producer::Vector{Int},
                           fixedMask::Vector{Bool}, freeDeps::Vector{Set{Tuple{String, Int}}})::InitialMatching
-  isempty(g.initClasses) && return InitialMatching(Int[], 0, Tuple{String, Int}[])
+  isempty(g.initClasses) && return InitialMatching(Int[], 0, Tuple{String, Int}[], Set{Int}())
   #= a free parameter element (name, column-major index) is unknown g.nStates + k =#
   local freeCols::Vector{Tuple{String, Int}} = Tuple{String, Int}[]
   local freeCol::Dict{Tuple{String, Int}, Int} = Dict{Tuple{String, Int}, Int}()
@@ -558,7 +560,7 @@ function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, pro
     end
     matchRow = _matchedRows(rows)
   end
-  return InitialMatching(matchRow, length(rows), freeCols)
+  return InitialMatching(matchRow, length(rows), freeCols, union(Set{Int}(), derived...))
 end
 
 "The free states and free parameters the initial equations of `m` are matched to, in their order."
@@ -573,7 +575,8 @@ _structurallyRegular(reads::Vector{Vector{Int}})::Bool = all(!=(0), _matchedRows
 
 The initial equations matched in the system with the unknowns and the residuals of the algebraic loops they reach
 (`systemOf(matching, rows, columns)`: that system of all instances and all free states and parameters): the loops' residuals
-all matched, then as many instances as have an unknown left. `initial` itself where that is no better. `_initialMatching`
+all matched, then as many instances as have an unknown left, the states of `der(x) = 0` before others. `initial` itself where
+a residual has no unknown of its own. `_initialMatching`
 takes what a loop's unknown depends on for what an equation that reads it can be solved for, each of them anew: `der(p) = 0`
 of two volumes with one pressure are the same equation, `\$DER.p` of a loop, and both were in the square system, an equation
 for a temperature out of it (MSL Fluid IncompressibleFluidNetwork with water: 22 derivatives of 10 pressures; its initial
@@ -584,16 +587,16 @@ function _matchedThroughLoops(initial::InitialMatching, fixedMask::Vector{Bool},
   local columns::Vector{Int} = vcat(Int[k for k in 1:nStates if !fixedMask[k]], nStates .+ eachindex(initial.freeColumns))
   local every::InitialSystem = systemOf(initial, trues(initial.nRows), columns)
   every.reads === nothing && return initial
-  #= the loops' residuals first, each to a loop's unknown where it can be =#
+  #= the loops' residuals first, each to a loop's unknown where it can be, then to a state of `der(x) = 0` =#
   local nLoop::Int = every.nLoop
   local order::Vector{Int} = vcat((initial.nRows + 1):length(every.reads), 1:initial.nRows)
-  local match::Vector{Int} = _matchedRows(Vector{Int}[sort(every.reads[i]; by = c::Int -> (c <= length(columns), c)) for i in order])
+  local match::Vector{Int} = _matchedRows(Vector{Int}[sort(every.reads[i]; by = c::Int -> c > length(columns) ? (0, c) : (columns[c] in initial.steady ? 1 : 2, c)) for i in order])
   any(==(0), @view match[1:nLoop]) && return initial
   local ofRow::Vector{Int} = match[(nLoop + 1):end]
   #= the instances matched to a loop's unknown get the free unknowns the loops' residuals are matched to =#
   local left::Vector{Int} = Int[columns[c] for c in @view(match[1:nLoop]) if c <= length(columns)]
   local matchRow::Vector{Int} = Int[c == 0 ? 0 : c <= length(columns) ? columns[c] : popfirst!(left) for c in ofRow]
-  return InitialMatching(matchRow, initial.nRows, initial.freeColumns)
+  return InitialMatching(matchRow, initial.nRows, initial.freeColumns, initial.steady)
 end
 
 "A maximum matching of the rows, each to one of its candidates, the first ones first (augmenting paths); 0 for none."
