@@ -168,7 +168,7 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
         c.equations!(du, a, setUnknowns!(u, zOne), p, t, NO_CROSSINGS, true)
         local rowsOne::Vector{Float64} = zeros(c.nInit)
         c.initialResiduals!(rowsOne, du, a, u, p, t)
-        consistent = all(r::Int -> abs(rowsOne[r]) <= REDUNDANT_RESIDUAL, c.initRedundant)
+        consistent = all(r::Int -> _redundantHolds(rowsOne[r], du, u), c.initRedundant)
       end
       consistent || (p.rel .= rel0; p.evv .= e0)
       c.equations!(du, a, setUnknowns!(u, consistent ? zOne : first), p, t, NO_CROSSINGS, true)
@@ -201,7 +201,7 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     (isempty(c.initRedundant) || p.homotopy[1] < 1) && return u
     local rows::Vector{Float64} = zeros(c.nInit)
     c.initialResiduals!(rows, du, a, u, p, t)
-    all(r::Int -> abs(rows[r]) <= REDUNDANT_RESIDUAL, c.initRedundant) && return u
+    all(r::Int -> _redundantHolds(rows[r], du, u), c.initRedundant) && return u
     #= the square system's rows are chosen by what they read; where a redundant equation does not hold at its solution, all
        the equations: with the currents of MSL ThreePhaseTransformerWithRectifier 0, the fixed field strengths of its three
        cores are one condition, and their flux densities' equations were left out =#
@@ -304,32 +304,57 @@ end
     _steadyRows(residual!, derivatives, z, scale, unknowns, nRows) -> Vector{SteadyRow}
 
 The rows `der(x) = 0` of a steady-state start among the first `nRows` of the initial system `residual!`, by their values
-at a generic point near `z`: a row that is, to the bit, the derivative of a state among the `unknowns` (`derivatives`:
-the state derivatives at `residual!`'s last evaluation). Which of two states with the same derivative a row is taken for
-changes the steps of `pseudoTransientSolve`, not what it solves in the end.
+at two generic points near `z`: a row that is, to the bit, the derivative of a state among the `unknowns` (`derivatives`:
+the state derivatives at `residual!`'s last evaluation) at both, each state for one row at most. Which of two states with
+the same derivative a row is taken for changes the steps of `pseudoTransientSolve`, not what it solves in the end; one
+state for several rows left the others no derivative (a network of pipes, volumes of one mass balance each: 21 rows for
+10 states, no step solved).
 """
 function _steadyRows(@nospecialize(residual!::Function), derivatives::Base.RefValue{Union{Nothing, AbstractVector}},
                      z::Vector{Float64}, scale::Vector{Float64}, unknowns::Vector{Int}, nRows::Int)::Vector{SteadyRow}
   local rows::Vector{SteadyRow} = SteadyRow[]
   isempty(unknowns) && return rows
-  local at::Vector{Float64} = Float64[z[k] + 1.0e-3 * scale[k] * (1.1 + sin(k)) for k in eachindex(z)]
-  local r::Vector{Float64} = similar(z)
-  try
-    residual!(r, at)
-  catch err
-    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
-    return rows
+  local residuals::Vector{Vector{Float64}} = Vector{Float64}[]
+  local slopes::Vector{Vector{Float64}} = Vector{Float64}[]
+  for phase::Float64 in (0.0, 1.0)
+    local at::Vector{Float64} = Float64[z[k] + 1.0e-3 * scale[k] * (1.1 + sin(k + phase * k^2)) for k in eachindex(z)]
+    local r::Vector{Float64} = similar(z)
+    try
+      residual!(r, at)
+    catch err
+      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      break
+    end
+    push!(residuals, r)
+    push!(slopes, derivatives[][unknowns])
   end
-  local dx::Vector{Float64} = derivatives[][unknowns]
+  isempty(residuals) && return rows
+  local free::BitVector = trues(length(unknowns))
   for i::Int in 1:nRows
-    local k::Union{Nothing, Int} = r[i] == 0 ? nothing : findfirst(d::Float64 -> abs(d) == abs(r[i]), dx)
-    k === nothing || push!(rows, SteadyRow(i, k, sign(r[i] * dx[k])))
+    residuals[1][i] == 0 && continue
+    local k::Int = 0
+    for c::Int in eachindex(unknowns)
+      (free[c] && all(p::Int -> abs(slopes[p][c]) == abs(residuals[p][i]), eachindex(residuals))) && (k = c; break)
+    end
+    k == 0 && continue
+    free[k] = false
+    push!(rows, SteadyRow(i, k, sign(residuals[1][i] * slopes[1][k])))
   end
   return rows
 end
 
 "The largest residual of a redundant initial equation that holds."
 const REDUNDANT_RESIDUAL = 1.0e-6
+
+"""
+Whether a redundant initial equation of residual `r` holds at the state `u` of derivatives `du`: within `REDUNDANT_RESIDUAL`,
+of the state's size where it is `der(x) = 0` (its residual the derivative of a state: a pressure of 1e5 Pa that changes by
+1e-6 Pa/s, the round-off of the flows into its volume, is steady).
+"""
+function _redundantHolds(r::Float64, du::AbstractVector, u::AbstractVector)::Bool
+  abs(r) <= REDUNDANT_RESIDUAL && return true
+  return any(k::Int -> abs(du[k]) == abs(r) && abs(r) <= REDUNDANT_RESIDUAL * abs(u[k]), eachindex(du))
+end
 
 """
     checkRedundantInitial(u, p, t)
@@ -344,7 +369,7 @@ function checkRedundantInitial(u::AbstractVector, p::ArrayModelParameters, t::Re
   local res::Vector{Float64} = zeros(c.nInit)
   c.initialResiduals!(res, du, a, u, p, t)
   for (k::Int, r::Int) in enumerate(c.initRedundant)
-    abs(res[r]) <= REDUNDANT_RESIDUAL ||
+    _redundantHolds(res[r], du, u) ||
       _OMBACKEND.unsupported("fixed start values or initial equations that the initialization cannot hold",
                              string("the initialization is over-determined: ", c.initRedundantTexts[k],
                                     " (residual ", res[r], ")"))

@@ -252,8 +252,16 @@ function causalSchedule!(g::Gen; keepsArrays::Bool, full::Bool, fixedMask::Vecto
       ns("sample() in an equation not solved explicitly: $(g.classes[ci].text)")
     end
   end
-  local initialSystem::InitialSystem =
-    _initialSystem(g, el, matchRow, batches, producer, loops, large, torn, solutions, initial)
+  local systemOf::Function = (m::InitialMatching, rows::BitVector, columns::Vector{Int}) ->
+    _initialSystem(g, el, matchRow, batches, producer, loops, large, torn, solutions, m, rows, columns)
+  local initialSystem::InitialSystem = systemOf(initial, initial.matchRow .!= 0, _matchedColumns(initial))
+  if !_structurallyRegular(initialSystem.reads)
+    local throughLoops::InitialMatching = _matchedThroughLoops(initial, fixedMask, systemOf)
+    if throughLoops !== initial
+      initial = throughLoops
+      initialSystem = systemOf(initial, initial.matchRow .!= 0, _matchedColumns(initial))
+    end
+  end
   return Schedule(el, nU, matchRow, batches, pos, producer, loops, hasArrays, large, deps, pattern, solutions, torn,
                   initial, initialSystem, needed, relNeeded, invariant)
 end
@@ -553,6 +561,41 @@ function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, pro
   return InitialMatching(matchRow, length(rows), freeCols)
 end
 
+"The free states and free parameters the initial equations of `m` are matched to, in their order."
+_matchedColumns(m::InitialMatching)::Vector{Int} = Int[k for k in m.matchRow if k != 0]
+
+"Whether each row of the initial system has an unknown of its own among those it reads (`true` where they are not known)."
+_structurallyRegular(::Nothing)::Bool = true
+_structurallyRegular(reads::Vector{Vector{Int}})::Bool = all(!=(0), _matchedRows(reads))
+
+"""
+    _matchedThroughLoops(initial, fixedMask, systemOf) -> InitialMatching
+
+The initial equations matched in the system with the unknowns and the residuals of the algebraic loops they reach
+(`systemOf(matching, rows, columns)`: that system of all instances and all free states and parameters): the loops' residuals
+all matched, then as many instances as have an unknown left. `initial` itself where that is no better. `_initialMatching`
+takes what a loop's unknown depends on for what an equation that reads it can be solved for, each of them anew: `der(p) = 0`
+of two volumes with one pressure are the same equation, `\$DER.p` of a loop, and both were in the square system, an equation
+for a temperature out of it (MSL Fluid IncompressibleFluidNetwork with water: 22 derivatives of 10 pressures; its initial
+system had the rank 73 of 85).
+"""
+function _matchedThroughLoops(initial::InitialMatching, fixedMask::Vector{Bool}, @nospecialize(systemOf::Function))::InitialMatching
+  local nStates::Int = length(fixedMask)
+  local columns::Vector{Int} = vcat(Int[k for k in 1:nStates if !fixedMask[k]], nStates .+ eachindex(initial.freeColumns))
+  local every::InitialSystem = systemOf(initial, trues(initial.nRows), columns)
+  every.reads === nothing && return initial
+  #= the loops' residuals first, each to a loop's unknown where it can be =#
+  local nLoop::Int = every.nLoop
+  local order::Vector{Int} = vcat((initial.nRows + 1):length(every.reads), 1:initial.nRows)
+  local match::Vector{Int} = _matchedRows(Vector{Int}[sort(every.reads[i]; by = c::Int -> (c <= length(columns), c)) for i in order])
+  any(==(0), @view match[1:nLoop]) && return initial
+  local ofRow::Vector{Int} = match[(nLoop + 1):end]
+  #= the instances matched to a loop's unknown get the free unknowns the loops' residuals are matched to =#
+  local left::Vector{Int} = Int[columns[c] for c in @view(match[1:nLoop]) if c <= length(columns)]
+  local matchRow::Vector{Int} = Int[c == 0 ? 0 : c <= length(columns) ? columns[c] : popfirst!(left) for c in ofRow]
+  return InitialMatching(matchRow, initial.nRows, initial.freeColumns)
+end
+
 "A maximum matching of the rows, each to one of its candidates, the first ones first (augmenting paths); 0 for none."
 function _matchedRows(rows::Vector{Vector{Int}})::Vector{Int}
   local matchCol::Dict{Int, Int} = Dict{Int, Int}()
@@ -620,19 +663,20 @@ _blockIterates(block::Vector{Int}, ::Nothing, el::InstanceTable, matchRow::Vecto
 _blockIterates(::Vector{Int}, torn::TornBlock, ::InstanceTable, ::Vector{Int})::Vector{Int} = torn.tears
 
 """
-    _initialSystem(g, el, matchRow, batches, producer, loops, large, torn, solutions, initial) -> InitialSystem
+    _initialSystem(g, el, matchRow, batches, producer, loops, large, torn, solutions, initial, included, columns) -> InitialSystem
 
 The initial system with the algebraic loops the initial equations reach (`InitialSystem`): those loop blocks (a large
 block by its iteration variables and residuals, `TornBlock`; a family member by its equations, `_blockIterates`) and
 the instances solved alone, in schedule order; each row's reads in the solve's unknowns, an unknown solved explicitly
 read through what its row reads (a large block's non-iteration unknowns, a family member's algorithm's outputs,
-through all the block reads). Empty for a model without initial equations.
+through all the block reads). `included`: the initial equations' instances that are its rows, `columns` the free states and
+free parameters (numbered as `InitialMatching`'s) that are its unknowns. Empty for a model without initial equations.
 """
 function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
                         batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}}, producer::Vector{Int}, loops::LoopBlocks,
                         large::BitVector, torn::Vector{Union{Nothing, TornBlock}},
                         solutions::Dict{Tuple{Int, Int}, Union{Nothing, Tuple{Ref, IR}}},
-                        initial::InitialMatching)::InitialSystem
+                        initial::InitialMatching, included::BitVector, columns::Vector{Int})::InitialSystem
   local N::Int = length(el.class)
   local nSA::Int = g.nStates + g.nAlg
   local blockBase::Vector{Int} = fill(-1, length(loops.blocks))
@@ -645,7 +689,7 @@ function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
   local i::Int = 0
   for c::EqClass in g.initClasses, j::Int in 1:size(c.domain, 2)
     i += 1
-    initial.matchRow[i] == 0 || push!(initReads, _initialReads(g, c, j, free))
+    included[i] && push!(initReads, _initialReads(g, c, j, free))
   end
   #= the instances solved implicitly alone: nonlinear in their unknown, or reading it through two references =#
   local implicit::BitVector = falses(N)
@@ -679,10 +723,10 @@ function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
   local stateCol::Dict{Int, Int} = Dict{Int, Int}()
   local paramCol::Dict{Tuple{String, Int}, Int} = Dict{Tuple{String, Int}, Int}()
   local nz::Int = 0
-  for k::Int in initial.matchRow
-    0 < k <= g.nStates && (stateCol[k] = (nz += 1))
+  for k::Int in columns
+    k <= g.nStates && (stateCol[k] = (nz += 1))
   end
-  for k::Int in initial.matchRow
+  for k::Int in columns
     k > g.nStates && (paramCol[initial.freeColumns[k - g.nStates]] = (nz += 1))
   end
   local loopCol::Dict{Int, Int} = Dict{Int, Int}()
