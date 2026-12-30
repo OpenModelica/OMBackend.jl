@@ -61,7 +61,7 @@ function algorithmDerivative(f::IR.ModelicaFunction, functions::Dict{Symbol, IR.
   while any(v::IR.FunctionVariable -> Symbol(v.name, suffix) in names, variables)
     suffix *= "2"
   end
-  local seeds::Seeds = Seeds(ArrayVariables((n::Symbol) -> get(derivatives, n, nothing)), 0.0, functions, Symbol[f.name])
+  local seeds::Seeds = Seeds(ArrayVariables((n::Symbol) -> get(derivatives, n, nothing)), 0.0, functions, Symbol[f.name], false, true)
   local derivativeVariable::Function = (v::IR.FunctionVariable, binding::Union{Nothing, IR.Expression}) ->
     IR.FunctionVariable(Symbol(v.name, suffix), v.ty, binding, Pair{Symbol, IR.Expression}[])
   local bindingDerivative::Function = (v::IR.FunctionVariable) ->
@@ -115,6 +115,11 @@ function statementDerivatives(statements::Vector{IR.Statement}, derivatives::Dic
       otherwise === nothing && return nothing
       push!(out, IR.IF_STATEMENT(branches, otherwise, s.source))
     elseif s isa Union{IR.FOR_STATEMENT, IR.WHILE_STATEMENT}
+      #= an iterator over Reals (`for r in x`) would need a derivative of its own; one that hides a Real variable reads as it =#
+      if s isa IR.FOR_STATEMENT &&
+         (IR.elementType(IR.typeOf(s.iterator.range)) isa IR.T_REAL || haskey(derivatives, s.iterator.name))
+        return nothing
+      end
       local body::Union{Nothing, Vector{IR.Statement}} = inner(s.body)
       body === nothing && return nothing
       push!(out, s isa IR.FOR_STATEMENT ? IR.FOR_STATEMENT(s.iterator, body, s.source) :
@@ -132,22 +137,38 @@ end
     withAlgorithmDerivatives!(model, names) -> Model
 
 `model` with the derivatives of the functions `names` (`algorithmDerivative`), each named by the function's annotation
-of order 1; the equations `(a, b) = f(...)` of one of them as an equation per output (`splitTupleEquations!`), whose
-Real ones have a derivative. A function that calls another of them after it. NotHandled where one has none.
+of order 1, a called function's that one needs made before it; a function that has an annotation of its own keeps it (its
+tuple equations are split only, `splitTupleEquations!`). NotHandled where one has none.
 """
 function withAlgorithmDerivatives!(model::IR.Model, names::Vector{Symbol})::IR.Model
-  for name::Symbol in names
-    local k::Union{Nothing, Int} = findfirst(f -> f.name === name, model.functions)
-    k === nothing && throw(NotHandled("the derivative of $(name) (a function not in the model)"))
-    local f::IR.ModelicaFunction = model.functions[k]
-    local byName::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(g.name => g for g in model.functions)
-    local derivative::Union{Nothing, IR.ModelicaFunction} = algorithmDerivative(f, byName)
-    derivative === nothing &&
-      throw(NotHandled("the derivative of $(name): no derivative annotation, and a body without a derivative"))
-    model.functions[k] = IR.ModelicaFunction(f.name, f.inputs, f.outputs, f.locals, f.body, f.external,
-                                             IR.FunctionDerivative[IR.FunctionDerivative(derivative.name, 1, Int[])], f.impure,
-                                             f.inline, f.source, f.inverses)
-    push!(model.functions, derivative)
-  end
+  foreach((name::Symbol) -> addAlgorithmDerivative!(model, name, Symbol[]), names)
   return model
+end
+
+"The derivative of the function `name` added to `model` (`withAlgorithmDerivatives!`); `active`: the functions that wait for it."
+function addAlgorithmDerivative!(model::IR.Model, name::Symbol, active::Vector{Symbol})::Nothing
+  local k::Union{Nothing, Int} = findfirst((f::IR.ModelicaFunction) -> f.name === name, model.functions)
+  k === nothing && throw(NotHandled("the derivative of $(name) (a function not in the model)"))
+  local f::IR.ModelicaFunction = model.functions[k]
+  any((d::IR.FunctionDerivative) -> d.order == 1, f.derivatives) && return nothing
+  push!(active, name)
+  local derivative::Union{Nothing, IR.ModelicaFunction} = nothing
+  while true
+    local byName::Dict{Symbol, IR.ModelicaFunction} = Dict{Symbol, IR.ModelicaFunction}(g.name => g for g in model.functions)
+    try
+      derivative = algorithmDerivative(f, byName)
+      break
+    catch err
+      (err isa NotHandled && err.underived !== nothing && !(err.underived in active)) || rethrow()
+      addAlgorithmDerivative!(model, err.underived, active)
+    end
+  end
+  pop!(active)
+  derivative === nothing &&
+    throw(NotHandled("the derivative of $(name): no derivative annotation, and a body without a derivative"))
+  model.functions[k] = IR.ModelicaFunction(f.name, f.inputs, f.outputs, f.locals, f.body, f.external,
+                                           IR.FunctionDerivative[f.derivatives; IR.FunctionDerivative(derivative.name, 1, Int[])],
+                                           f.impure, f.inline, f.source, f.inverses)
+  push!(model.functions, derivative)
+  return nothing
 end

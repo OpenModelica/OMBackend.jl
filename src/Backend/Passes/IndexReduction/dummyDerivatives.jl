@@ -408,6 +408,9 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
                                 undifferentiated)
   local always::Function = (c::Int) -> (classes[c] ÷ 2) % 10 == Int(IR.ALWAYS)
   (atStart !== nothing && length(atStart) == length(rows) && !any(always, atStart)) && return atStart
+  #= a choice that needs an always variable's derivative: returned where no point gives another (`dummyDerivatives`
+     refuses it), not a structural one whose Jacobian is singular =#
+  local refused::Union{Nothing, Vector{Int}} = (atStart !== nothing && length(atStart) == length(rows)) ? atStart : nothing
   #= an entry that differentiation does not give (a derivative function's call by its argument: NotHandled) is
      missing at every point: no numeric choice, and the points below are not made for it (the carried start values
      and the generic point of a pipe of 1280 volumes with IF97: 2.5 ms and 3.3 MB a volume, each choice `nothing`).
@@ -428,11 +431,14 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
   local carried = numericChoice(s, rows, order, classes, partition, differentiated, functions, something(start[]);
                                 forced)
   (carried === nothing || any(always, carried)) || return carried
+  refused === nothing && (refused = carried)
   generic[] === nothing && (generic[] = propagatedValues(s, partition, differentiated, functions, values, natural))
   for point in (something(generic[]), genericValues(values))
     local numeric = numericChoice(s, rows, order, classes, partition, differentiated, functions, point; forced)
     (numeric === nothing || any(always, numeric)) || return numeric
+    refused === nothing && (refused = numeric)
   end
+  refused === nothing || return refused
   order = let isForced = Set{Int}(forced); vcat(forced, filter(c -> !(c in isForced), order)) end
   return structuralChoice(s, rows, order)
 end

@@ -750,7 +750,7 @@ function reducedArrayModel(lower::Function, name::String)::Union{Nothing, OMJLIR
   end
   return _arrayReductionStep(name, decline) do
     #= the functions index reduction differentiates that have no derivative: once more with theirs from their
-       algorithms, the called ones first (`Passes.IndexReduction.withAlgorithmDerivatives!`) =#
+       algorithms (`Passes.IndexReduction.withAlgorithmDerivatives!`), a derivative's own after it =#
     local underived::Vector{Symbol} = Symbol[]
     while true
       try
@@ -762,9 +762,7 @@ function reducedArrayModel(lower::Function, name::String)::Union{Nothing, OMJLIR
       catch err
         (err isa Passes.IndexReduction.NotHandled && err.underived !== nothing && !(err.underived in underived)) || rethrow()
         @debug "[index reduction] $(name): the derivative of $(err.underived) from its algorithm"
-        #= the derivative of a derivative (a second one) after the function that gives it =#
-        any(n::Symbol -> Symbol(n, "__der") === err.underived, underived) ? push!(underived, err.underived) :
-          pushfirst!(underived, err.underived)
+        push!(underived, err.underived)
       end
     end
   end

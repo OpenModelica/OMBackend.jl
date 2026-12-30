@@ -62,7 +62,9 @@ derivative 0), `time` the derivative of `time` (1 for d/dt, 0 for a partial deri
 functions whose bodies are being differentiated (a recursive call is not inlined again);
 `derivativeCalls`: a call of a derivative function differentiated by its linearity in its
 derivative inputs (`derivativeFunctionCall`; solving for derivative unknowns only, not the choice
-of states, whose Jacobian it would give entries it cannot tell from 0).
+of states, whose Jacobian it would give entries it cannot tell from 0); `inFunction`: the statements of a function's
+algorithm, whose variables have a derivative that can be 0 at run time only (`algorithmDerivative`): the rules of powers
+and square roots keep to their domain then (`powerDerivative`).
 """
 struct Seeds{V <: Union{Function, ArrayVariables}}
   variable::V
@@ -70,14 +72,15 @@ struct Seeds{V <: Union{Function, ArrayVariables}}
   functions::Dict{Symbol, IR.ModelicaFunction}
   active::Vector{Symbol}
   derivativeCalls::Bool
+  inFunction::Bool
   #= two types of seeds, not one per closure: the differentiation's methods compile once for all callers' functions
      (`Seeds{Function}`) and once for an arrays-kept model's (`Seeds{ArrayVariables}`), into the package image. Typed
      by the closure, EngineV6 compiled `derivativeOf` again for two closures no workload had (0.2 s). =#
   Seeds(variable::Function, time::Float64, functions::Dict{Symbol, IR.ModelicaFunction}, active::Vector{Symbol} = Symbol[],
-        derivativeCalls::Bool = false) = new{Function}(variable, time, functions, active, derivativeCalls)
+        derivativeCalls::Bool = false) = new{Function}(variable, time, functions, active, derivativeCalls, false)
   Seeds(variable::ArrayVariables, time::Float64, functions::Dict{Symbol, IR.ModelicaFunction},
-        active::Vector{Symbol} = Symbol[], derivativeCalls::Bool = false) =
-    new{ArrayVariables}(variable, time, functions, active, derivativeCalls)
+        active::Vector{Symbol} = Symbol[], derivativeCalls::Bool = false, inFunction::Bool = false) =
+    new{ArrayVariables}(variable, time, functions, active, derivativeCalls, inFunction)
 end
 
 "The derivative `seeds` give the variable `name` (`nothing`: none, its derivative 0 or found otherwise)."
@@ -300,10 +303,34 @@ function derivativeOf(e::IR.BINARY, seeds::Seeds)::IR.Expression
   end
   if op === IR.POW && !(e.ty isa IR.T_ARRAY)
     #= a^b: b * a^(b - 1) * da where b is constant, else a^b * (db * log(a) + b * da / a) =#
+    seeds.inFunction && return powerDerivative(e, da, db)
     isZero(db) && return times(times(b, power(a, minus(b, ONE))), da)
     return times(e, plus(times(db, builtin(:log, a)), divide(times(b, da), a)))
   end
   throw(NotHandled("the derivative of the operator $(op)"))
+end
+
+"""
+    powerDerivative(e, da, db) -> Expression
+
+The derivative of the power `e` (`a^b`) in a function's algorithm, `b * a^(b - 1) * da + a^b * log(a) * db`, each term 0
+outside its domain where its factor is 0: an exponent that is an input of the function, 2 in the call, has the derivative
+0 at run time only, and `log(a)` is not defined at a < 0; the power b - 1 is infinite at a = 0 for b < 1 (`c * u^(k - 1)`
+of a polynomial's term k = 1).
+"""
+function powerDerivative(e::IR.BINARY, da::IR.Expression, db::IR.Expression)::IR.Expression
+  local (a::IR.Expression, b::IR.Expression) = (e.exp1, e.exp2)
+  local compare::Function = (x::IR.Expression, op::IR.Op, y::IR.Expression) -> IR.RELATION(x, op, y, 0)
+  local both::Function = (p::IR.Expression, q::IR.Expression) -> IR.LBINARY(p, IR.AND, q)
+  local byBase::IR.Expression = times(times(b, power(a, minus(b, ONE))), da)
+  if !isZero(da) && !(b isa Union{IR.REAL, IR.INTEGER} && b.value >= 1)
+    local outside::IR.Expression = both(compare(b, IR.LESS, ONE), both(compare(a, IR.EQUAL, ZERO), compare(da, IR.EQUAL, ZERO)))
+    byBase = ifThenElse(IR.LBINARY(compare(b, IR.EQUAL, ZERO), IR.OR, outside), ZERO, byBase, IR.T_REAL())
+  end
+  isZero(db) && return byBase
+  local byExponent::IR.Expression =
+    ifThenElse(both(compare(a, IR.LESSEQ, ZERO), compare(db, IR.EQUAL, ZERO)), ZERO, times(e, times(db, builtin(:log, a))), IR.T_REAL())
+  return plus(byBase, byExponent)
 end
 
 "Additive operators: the derivative of `a op b` is `da op db`."
@@ -438,7 +465,13 @@ function derivativeOf(e::IR.CALL, seeds::Seeds)::IR.Expression
   n === :exp && return times(e, da())
   n === :log && return divide(da(), a)
   n === :log10 && return divide(da(), times(a, real(log(10.0))))
-  n === :sqrt && return divide(da(), times(real(2.0), e))
+  if n === :sqrt
+    local dx::IR.Expression = da()
+    local slope::IR.Expression = divide(dx, times(real(2.0), e))
+    (seeds.inFunction && !isZero(dx)) || return slope
+    return ifThenElse(IR.LBINARY(IR.RELATION(a, IR.EQUAL, ZERO, 0), IR.AND, IR.RELATION(dx, IR.EQUAL, ZERO, 0)),
+                      ZERO, slope, IR.T_REAL())
+  end
   n === :abs && return times(builtin(:noEvent, builtin(:sign, a)), da())
   n in (:sign, :integer, :floor, :ceil, :div, :pre, :previous, :edge, :change, :initial, :terminal, :sample) && return ZERO
   n === :noEvent && return builtin(:noEvent, da())
@@ -618,7 +651,8 @@ function functionDerivative(call::IR.CALL, seeds::Seeds)::IR.Expression
   end
   local linear = seeds.derivativeCalls ? derivativeFunctionCall(call, seeds) : nothing
   linear === nothing || return linear
-  if any(d -> d.order == 2, f.derivatives)
+  #= not in the choice of states (partial derivatives), as `derivativeCalls` =#
+  if (seeds.time != 0 || seeds.derivativeCalls || seeds.inFunction) && any(d -> d.order == 2, f.derivatives)
     local second::Union{Nothing, IR.Expression} = secondDerivativeCall(call, f, seeds)
     second === nothing || return second
   end

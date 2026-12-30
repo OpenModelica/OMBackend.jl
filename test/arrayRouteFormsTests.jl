@@ -52,6 +52,103 @@ const _ARRAY_ROUTE_FORMS = OMFrontend.OpenModelicaParser.Modelica"""
       annotation(smoothOrder = 1);
     end lookup;
 
+    function polynomial "sum(c[k] * u^(k - 1)), and u^a of a Real exponent, sqrt(b) of a constant"
+      input Real c[:];
+      input Real u;
+      input Real a;
+      input Real b;
+      output Real y;
+    algorithm
+      y := 0;
+      for k in 1:size(c, 1) loop
+        y := y + c[k] * u ^ (k - 1) + sqrt(b);
+      end for;
+      for i in 1:1 loop
+        y := y + u ^ a;
+      end for;
+    end polynomial;
+
+    model Powers "at a base of 0 and below"
+      Real y = polynomial({1, 2, 3}, time - 0.5, 2.0, 0.0);
+      Real dy = der(y);
+      Real ddy = der(dy);
+      Real x(start = 0, fixed = true);
+    equation
+      der(x) = 1;
+    end Powers;
+
+    function powerSum "calls power, which has no derivative either"
+      input Real u;
+      output Real y;
+    algorithm
+      y := 0;
+      for i in 1:2 loop
+        y := y + power(u, i);
+      end for;
+    end powerSum;
+
+    model Nested "the called function's derivative asked for first"
+      Real z = power(time, 2);
+      Real dz = der(z);
+      Real y = powerSum(time);
+      Real dy = der(y);
+      Real ddy = der(dy);
+      Real x(start = 0, fixed = true);
+    equation
+      der(x) = 1;
+    end Nested;
+
+    function pair "two outputs, with a derivative annotation"
+      input Real u;
+      output Real a;
+      output Real b;
+    algorithm
+      a := 0;
+      b := 0;
+      for i in 1:2 loop
+        a := a + u;
+        b := b + u ^ 2;
+      end for;
+      annotation(derivative = pairDerivative);
+    end pair;
+
+    function pairDerivative "1 added to a's, to tell it from one of the algorithm"
+      input Real u;
+      input Real du;
+      output Real da;
+      output Real db;
+    algorithm
+      da := 2 * du + 1;
+      db := 4 * u * du;
+      for i in 1:2 loop
+        db := db + 0;
+      end for;
+    end pairDerivative;
+
+    model AnnotatedPair
+      Real a, b;
+      Real da = der(a);
+      Real db = der(b);
+      Real x(start = 0, fixed = true);
+    equation
+      (a, b) = pair(time);
+      der(x) = 1;
+    end AnnotatedPair;
+
+    function overElements "a loop over the elements of a Real vector: no derivative by its algorithm"
+      input Real v[:];
+      output Real y;
+    algorithm
+      y := 0;
+      for r in v loop
+        y := y + r;
+      end for;
+    end overElements;
+
+    model OverElements
+      Real y = overElements({time, 2 * time});
+    end OverElements;
+
     model TupleDerivative "of a function of two outputs, one an Integer"
       Real v;
       Integer i;
@@ -206,6 +303,21 @@ end
     end
     @test _formValues("TupleDerivative", ["v", "i", "dv"], 0.3) ≈ [0.6, 1.0, 2.0] rtol = 1e-9
     @test _formValues("TupleDerivative", ["v", "i", "dv"], 1.0) ≈ [5.0, 2.0, 8.0] rtol = 1e-9
+  end
+  @testset "Rules in a function's algorithm" begin
+    for u::Float64 in (-0.3, 0.0, 0.2)
+      @test _formValues("Powers", ["y", "dy", "ddy"], u + 0.5) ≈ [1 + 2u + 4u^2, 2 + 8u, 8.0] rtol = 1e-9
+    end
+    @test _formValues("Nested", ["z", "dz", "y", "dy", "ddy"], 0.4) ≈ [0.16, 0.8, 0.56, 1.8, 2.0] rtol = 1e-9
+    @test _formValues("AnnotatedPair", ["a", "b", "da", "db"], 0.4) ≈ [0.8, 0.32, 3.0, 1.6] rtol = 1e-9
+    #= no derivative, not one of 0 =#
+    local (fm, cache) = OMFrontend.instantiateSCodeToFM("Forms.OverElements", OMFrontend.translateToSCode(_ARRAY_ROUTE_FORMS);
+                                                        scalarize = false)
+    local lowered = Base.get_extension(OMBackend, :OMBackendOMFrontendExt).lowerFlatModel(fm;
+                                                                                          functions = OMFrontend.cacheToFunctionList(cache))
+    local byName = Dict(f.name => f for f in lowered.functions)
+    local f = only(f for f in lowered.functions if endswith(String(f.name), "overElements"))
+    @test OMBackend.Passes.IndexReduction.algorithmDerivative(f, byName) === nothing
   end
   @testset "Two calls that share an output" begin
     @test _formValues("SharedOutput", ["u[1]", "u[2]", "b[1]", "b[2]", "x"], 0.5) ≈ [2.5, 2.5, 5.0, 5.0, 0.5] rtol = 1e-8
