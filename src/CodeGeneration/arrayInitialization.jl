@@ -168,7 +168,7 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
         c.equations!(du, a, setUnknowns!(u, zOne), p, t, NO_CROSSINGS, true)
         local rowsOne::Vector{Float64} = zeros(c.nInit)
         c.initialResiduals!(rowsOne, du, a, u, p, t)
-        consistent = all(r::Int -> _redundantHolds(rowsOne[r], du, u), c.initRedundant)
+        consistent = _redundantHold(rowsOne, c, du, u)
       end
       consistent || (p.rel .= rel0; p.evv .= e0)
       c.equations!(du, a, setUnknowns!(u, consistent ? zOne : first), p, t, NO_CROSSINGS, true)
@@ -201,7 +201,7 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     (isempty(c.initRedundant) || p.homotopy[1] < 1) && return u
     local rows::Vector{Float64} = zeros(c.nInit)
     c.initialResiduals!(rows, du, a, u, p, t)
-    all(r::Int -> _redundantHolds(rows[r], du, u), c.initRedundant) && return u
+    _redundantHold(rows, c, du, u) && return u
     #= the square system's rows are chosen by what they read; where a redundant equation does not hold at its solution, all
        the equations: with the currents of MSL ThreePhaseTransformerWithRectifier 0, the fixed field strengths of its three
        cores are one condition, and their flux densities' equations were left out =#
@@ -346,15 +346,22 @@ end
 "The largest residual of a redundant initial equation that holds."
 const REDUNDANT_RESIDUAL = 1.0e-6
 
+"The size of a state's derivative, of the state's, a second, that is steady (`_redundantHolds`)."
+const STEADY_RATE = 1.0e-8
+
 """
 Whether a redundant initial equation of residual `r` holds at the state `u` of derivatives `du`: within `REDUNDANT_RESIDUAL`,
-or where it is `der(x) = 0` (its residual the derivative of a state) within 1e-10 of the state's size a second, the tolerance
-of the initial solve: a pressure of 1e5 Pa that changes by 1e-6 Pa/s, the round-off of the flows into its volume, is steady.
+or where it is `der(x) = 0` (`steady`) within `STEADY_RATE` of the state's size: a pressure of 2e5 Pa that changes by 3e-5 Pa/s,
+the round-off of the flows into its volume, is steady.
 """
-function _redundantHolds(r::Float64, du::AbstractVector, u::AbstractVector)::Bool
+function _redundantHolds(r::Float64, steady::Bool, du::AbstractVector, u::AbstractVector)::Bool
   abs(r) <= REDUNDANT_RESIDUAL && return true
-  return any(k::Int -> abs(du[k]) == abs(r) && abs(r) <= INITIAL_SOLVE_ABSTOL * abs(u[k]), eachindex(du))
+  return steady && any(k::Int -> abs(du[k]) == abs(r) && abs(r) <= STEADY_RATE * abs(u[k]), eachindex(du))
 end
+
+"Whether every redundant initial equation of `c` holds (`_redundantHolds`), `rows` the initial equations' residuals."
+_redundantHold(rows::Vector{Float64}, c::ArrayModelCode, du::AbstractVector, u::AbstractVector)::Bool =
+  all(k::Int -> _redundantHolds(rows[c.initRedundant[k]], c.initRedundantSteady[k], du, u), eachindex(c.initRedundant))
 
 """
     checkRedundantInitial(u, p, t)
@@ -369,7 +376,7 @@ function checkRedundantInitial(u::AbstractVector, p::ArrayModelParameters, t::Re
   local res::Vector{Float64} = zeros(c.nInit)
   c.initialResiduals!(res, du, a, u, p, t)
   for (k::Int, r::Int) in enumerate(c.initRedundant)
-    _redundantHolds(res[r], du, u) ||
+    _redundantHolds(res[r], c.initRedundantSteady[k], du, u) ||
       _OMBACKEND.unsupported("fixed start values or initial equations that the initialization cannot hold",
                              string("the initialization is over-determined: ", c.initRedundantTexts[k],
                                     " (residual ", res[r], ")"))

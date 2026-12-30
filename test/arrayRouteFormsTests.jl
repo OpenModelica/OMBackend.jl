@@ -418,9 +418,9 @@ end
   end
   @testset "Redundant initial equations" begin
     local holds::Function = OMBackend.CodeGeneration.ArrayPreserveDE._redundantHolds
-    @test holds(1.0e-6, [1.0e-6], [1.0e5]) && holds(1.0e-6, [0.0], [0.0])
-    @test holds(5.0e-6, [5.0e-6], [1.0e5]) && !holds(5.0e-6, [1.0], [1.0e5])
-    @test !holds(0.5, [0.5, 0.0], [1.0e6, 0.5])   #= v = 0 for v = 0.5 = der(s) at s = 1e6 =#
+    @test holds(1.0e-6, false, [0.0], [0.0])
+    @test holds(5.0e-5, true, [5.0e-5], [1.0e5]) && !holds(5.0e-5, true, [1.0], [1.0e5])
+    @test !holds(5.0e-5, false, [5.0e-5], [1.0e5]) && !holds(0.5, true, [0.5], [1.0e6])
   end
   @testset "Initial equations of one derivative" begin
     @test _formValues("TwoVolumes", ["p1", "p2", "T", "m"], 1.0) ≈ [2.0, 2.0, 3.0, 6.0] rtol = 1e-8

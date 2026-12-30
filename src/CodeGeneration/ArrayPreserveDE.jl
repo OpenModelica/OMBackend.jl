@@ -542,6 +542,7 @@ struct ArrayModelCode{EQ <: Function, WH <: Function, CR <: Function, DN <: Func
   initRows::Vector{Int}
   initRedundant::Vector{Int}
   initRedundantTexts::Vector{String}
+  initRedundantSteady::Vector{Bool}   #= whether each is `der(x) = 0` =#
   initLoopPlaces::Vector{Tuple{Int, Int, Int}}
   initReads::Union{Nothing, Vector{Vector{Int}}}
   #= the discrete variables of the lifted clusters (initialClusters!) =#
@@ -3501,6 +3502,10 @@ end
 
 #= ---------------------------------------------------------------- initialization =#
 
+"Whether `x = value` is `der(x) = 0` (the derivative of a state, or of another variable by its name, `\$DER.x`)."
+_isSteady(x::IR, value::IR)::Bool =
+  x isa Ref && (x.der || startswith(x.name, "\$DER.")) && value isa Lit && value.v isa Real && iszero(value.v)
+
 """
     _initialResiduals(g) -> Tuple{Vector{Any}, Int}
 
@@ -5296,6 +5301,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local initRedundant::Vector{Int} = findall(==(0), initUnknowns)
   local initTexts::Vector{String} = String[c.text for c in g.initClasses for _ in 1:size(c.domain, 2)]
   local redundantTexts::Vector{String} = String[first(initTexts[r], 120) for r in initRedundant]
+  local initSteady::Vector{Bool} = Bool[_isSteady(c.lhs, c.rhs) || _isSteady(c.rhs, c.lhs) for c in g.initClasses for _ in 1:size(c.domain, 2)]
   #= the scalar parameters the initial algorithms computed, from their locals to p.values =#
   local initAlgWriteBack = Any[:(p.values[$(layoutOf[nm][1] + 1)] = $(g.paramSyms[nm]))
                                for nm in sort!(collect(initAlgOuts))
@@ -5540,6 +5546,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     const INIT_ROWS = $(initRows)
     const INIT_REDUNDANT = $(initRedundant)
     const INIT_REDUNDANT_TEXTS = $(redundantTexts)
+    const INIT_REDUNDANT_STEADY = $(initSteady[initRedundant])
     #= the loops the initial solve holds (`InitialSystem`): their unknowns' number and guesses' places, and per row of
        the solve the unknowns it reads (`nothing`: from finite differences) =#
     const N_INIT_LOOPS = $(initialSystem.nLoop)
@@ -5887,7 +5894,7 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
                                          $(!isempty(g.structuralChanges)), $(nCross > 0), $(loopsOutsideRhs[]), N_DELAYS,
                                          N_SAMPLES, RELATION_SLOT,
                                          TIME_SLOT, RELATION_INSTANCE, INIT_UNKNOWNS, INIT_PARAMS, N_INIT, INIT_ROWS,
-                                         INIT_REDUNDANT, INIT_REDUNDANT_TEXTS, INIT_LOOP_PLACES, INIT_READS, $(clusterPre),
+                                         INIT_REDUNDANT, INIT_REDUNDANT_TEXTS, INIT_REDUNDANT_STEADY, INIT_LOOP_PLACES, INIT_READS, $(clusterPre),
                                          ASSERTS)
 
     #= The Jacobian's sparsity pattern (`nothing`: dense), a new one per problem. =#
