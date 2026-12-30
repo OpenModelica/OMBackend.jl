@@ -159,14 +159,24 @@ MultiBody's hundreds of internals).
 """
 function filterAliasObservations(simCode::SIM_CODE)::SIM_CODE
   isempty(simCode.aliasMap) && return simCode
-  local ht = simCode.stringToSimVarHT
-  local isElement::Function = (name::String) -> elementArray(simCode, name) !== nothing
-  local keep = if simCode.observedFilter === nothing
-    e::AliasEntry -> !isElement(e.eliminatedName) && haskey(ht, e.representativeName)
-  else
-    local patterns = Regex[Regex(p) for p in simCode.observedFilter]
-    e::AliasEntry -> haskey(ht, e.representativeName) && any(p -> occursin(p, codeName(simCode, e.eliminatedName)), patterns)
+  local observed::Union{Nothing, Vector{String}} = simCode.observedFilter
+  observed === nothing &&
+    return update(simCode; aliasMap = filter(e::AliasEntry -> isVisibleAlias(simCode, e), simCode.aliasMap))
+  local patterns::Vector{Regex} = Regex[Regex(p) for p in observed]
+  return update(simCode; aliasMap = filter(e::AliasEntry -> matchesObservedFilter(simCode, patterns, e), simCode.aliasMap))
+end
+
+"Whether the alias `e` is observed without a filter: its variable no array's element, its representative still a variable."
+isVisibleAlias(simCode::SIM_CODE, e::AliasEntry)::Bool =
+  elementArray(simCode, e.eliminatedName) === nothing && haskey(simCode.stringToSimVarHT, e.representativeName)
+
+"Whether the alias `e` is observed by the filter's `patterns`: its representative still a variable, one in its code name."
+function matchesObservedFilter(simCode::SIM_CODE, patterns::Vector{Regex}, e::AliasEntry)::Bool
+  haskey(simCode.stringToSimVarHT, e.representativeName) || return false
+  local name::String = codeName(simCode, e.eliminatedName)
+  for p::Regex in patterns
+    occursin(p, name) && return true
   end
-  return update(simCode; aliasMap = filter(keep, simCode.aliasMap))
+  return false
 end
 

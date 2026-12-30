@@ -109,7 +109,8 @@ function tryEvalCondition(c::Exp)::Union{Bool, Nothing}
   return nothing
 end
 
-tryEvalCondition(c::Exp, simCode::SIM_CODE)::Union{Bool, Nothing} = tryEvalCondition(c, simCode, OrderedSet{String}())
+tryEvalCondition(c::Exp, simCode::SIM_CODE)::Union{Bool, Nothing} =
+  c isa BCONST ? c.value : tryEvalCondition(c, simCode, OrderedSet{String}())
 
 function tryEvalCondition(c::Exp, simCode::SIM_CODE, seen::OrderedSet{String})::Union{Bool, Nothing}
   c isa BCONST && return c.value
@@ -174,7 +175,12 @@ function tryEvalNumeric(e::Exp)::Union{Float64, Nothing}
   return nothing
 end
 
-tryEvalNumeric(@nospecialize(e::Exp), simCode::SIM_CODE)::Union{Float64, Nothing} = tryEvalNumeric(e, simCode, OrderedSet{String}())
+function tryEvalNumeric(@nospecialize(e::Exp), simCode::SIM_CODE)::Union{Float64, Nothing}
+  #= a literal reads no parameter: no set of those being evaluated for it =#
+  e isa RCONST && return e.value
+  e isa ICONST && return Float64(e.value)
+  return tryEvalNumeric(e, simCode, OrderedSet{String}())
+end
 
 function tryEvalNumeric(@nospecialize(e::Exp), simCode::SIM_CODE, seen::OrderedSet{String})::Union{Float64, Nothing}
   e isa RCONST && return e.value
@@ -225,7 +231,7 @@ parameter's binding, noEvent(), Integer(), a cast, a condition, an if-expression
 else `tryEvalNumeric`'s); `nothing` if it does not evaluate. `seen`: the parameters being
 evaluated (a cycle does not evaluate).
 """
-tryEvalScalar(e::Exp, simCode::SIM_CODE) = tryEvalScalar(e, simCode, OrderedSet{String}())
+tryEvalScalar(e::Exp, simCode::SIM_CODE) = e isa ValueLiteral ? e.value : tryEvalScalar(e, simCode, OrderedSet{String}())
 
 function tryEvalScalar(@nospecialize(e::Exp), simCode::SIM_CODE, seen::OrderedSet{String})
   e isa ValueLiteral && return e.value

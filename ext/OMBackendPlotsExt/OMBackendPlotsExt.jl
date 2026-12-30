@@ -17,7 +17,7 @@ import OMBackend.Runtime
 function OMBackend.plot(sol::Runtime.OMSolution)
   local nsolution = sol.diffEqSol
   local t = nsolution.t
-  local rescols = collect(eachcol(transpose(hcat(nsolution.u...))))
+  local rescols = collect(eachcol(transpose(reduce(hcat, nsolution.u))))
   labels = permutedims(sol.idxToName.vals)
   Plots.plot(t, rescols; labels=labels)
 end

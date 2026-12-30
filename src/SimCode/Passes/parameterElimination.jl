@@ -129,10 +129,7 @@ function dataStructureArrayElements!(names::OrderedSet{String}, simCode::SIM_COD
   for (_, (_, v)) in ht
     (v.varKind isa DATA_STRUCTURE && v.varKind.bindExp isa CALL) || continue
     crefNames!(names, v.varKind.bindExp; dynamic)
-    for read::Read in crefReads!(Read[], v.varKind.bindExp)
-      local c::SimCref = read.cref
-      (c.ref !== nothing && isempty(c.subs) && !isElementCref(c.ref)) && push!(wholes, c.ref.name)
-    end
+    wholeArrayReads!(wholes, v.varKind.bindExp)
   end
   isempty(wholes) && return names
   for k::String in keys(ht)
@@ -173,13 +170,13 @@ function elementName(e::Exp)::Union{Nothing, String}
   e isa EXP_CREF && return crefName(e.cref)
   local index::Vector{Int} = Int[]
   while e isa ASUB
-    local outer::Vector{Int} = Int[]
-    for s in e.subs
+    local outer::Vector{Int} = Vector{Int}(undef, length(e.subs))
+    for (k, s) in enumerate(e.subs)
       local i::Union{Nothing, Int} = s isa ICONST ? s.value : (s isa RCONST && isinteger(s.value)) ? Int(s.value) : nothing
       i === nothing && return nothing
-      push!(outer, i)
+      outer[k] = i
     end
-    index = Int[outer; index]
+    index = isempty(index) ? outer : Int[outer; index]
     e = e.exp
   end
   return (e isa EXP_CREF && !isempty(index)) ? elementKey(e.cref, index) : nothing
@@ -246,11 +243,12 @@ function sliceValues(e::ASUB, values::OrderedDict{String, ParameterValue})::Unio
   local range::Exp = substituteValues(e.subs[1], values)
   _isLiteralRange(range) || return nothing
   local elementTy::SType = scalarType(typeOf(e.exp))
-  local elements = Exp[]
-  for i in _literalIndices(range::RANGE)
+  local indices::StepRange{Int, Int} = _literalIndices(range::RANGE)
+  local elements = Vector{Exp}(undef, length(indices))
+  for (k, i) in enumerate(indices)
     local v = get(values, elementKey(e.exp.cref, Int[i]), nothing)
     v === nothing && return nothing
-    push!(elements, literalOf(v, elementTy))
+    elements[k] = literalOf(v, elementTy)
   end
   return ARRAY_EXP(TYPE_ARRAY(elementTy, Int[length(elements)]), false, elements)
 end
@@ -266,6 +264,8 @@ function arrayElementValues!(values::OrderedDict{String, ParameterValue}, name::
                              kept::OrderedSet{String}, index::Vector{Int} = Int[])::Nothing
   binding isa ARRAY_EXP || return nothing
   local array::SimCref = SimCref(Symbol(name), Int[], last(simCode.stringToSimVarHT[name]).ref)
+  #= the parameters being evaluated: empty again after each evaluation (`withParameterBinding`) =#
+  local seen::OrderedSet{String} = OrderedSet{String}()
   for (i, x) in enumerate(binding.elements)
     local at::Vector{Int} = Int[index; i]
     local elementName_::String = elementKey(array, at)
@@ -274,10 +274,11 @@ function arrayElementValues!(values::OrderedDict{String, ParameterValue}, name::
       arrayElementValues!(values, name, x, simCode, kept, at)
       continue
     end
-    local v = something(enumerationValue(x, simCode, OrderedSet{String}()), Some(tryEvalNumeric(x, simCode)))
+    local v::Union{Nothing, ParameterValue} = enumerationValue(x, simCode, seen)
+    v === nothing && (v = tryEvalNumeric(x, simCode, seen))
     if v === nothing
-      local ref = elementName(x)
-      (ref !== nothing && haskey(values, ref)) && (v = values[ref])
+      local ref::Union{Nothing, String} = elementName(x)
+      ref === nothing || (v = get(values, ref, nothing))
     end
     v === nothing || (values[elementName_] = v)
   end
@@ -334,10 +335,12 @@ function eliminateConstantParameters(simCode::SIM_CODE)::SIM_CODE
     foreach(k -> isTunableParameter(codeName(simCode, k)) && push!(kept, k), keys(ht))
   end
   local values = OrderedDict{String, ParameterValue}()
+  #= the parameters being evaluated: empty again after each evaluation (`withParameterBinding`) =#
+  local seen::OrderedSet{String} = OrderedSet{String}()
   for (name, (_, v)) in ht
     (name in kept || !isScalarParameter(v) || v.varKind.bindExp === nothing) && continue
-    local x = v.elementType isa TYPE_ENUM ? enumerationValue(v.varKind.bindExp, simCode, OrderedSet{String}()) :
-      tryEvalNumeric(v.varKind.bindExp, simCode)
+    local x::Union{Nothing, ParameterValue} = v.elementType isa TYPE_ENUM ?
+      enumerationValue(v.varKind.bindExp, simCode, seen) : tryEvalNumeric(v.varKind.bindExp, simCode, seen)
     x === nothing || (values[name] = x)
   end
   #= the array parameters' elements, to a fixed point (an element may read another's) =#
@@ -433,12 +436,12 @@ function dropObservationOnlyVariables(simCode::SIM_CODE)::SIM_CODE
   functionBodyNames!(untouchable, simCode.functions)
   local residuals = simCode.residualEquations
   local reads = OrderedSet{String}[crefNames!(OrderedSet{String}(), eq.exp) for eq in residuals]
-  local readers = Dict{String, Int}()
   local readBy = Dict{String, Vector{Int}}()
   for (i, names) in enumerate(reads), n in names
-    readers[n] = get(readers, n, 0) + 1
-    push!(get!(readBy, n, Int[]), i)
+    push!(get!(Vector{Int}, readBy, n), i)
   end
+  #= `reads[i]` holds a name once: a name's readers are as many as the residuals that read it =#
+  local readers = Dict{String, Int}(n => length(equations) for (n, equations) in readBy)
   local dropped = OrderedSet{String}()
   local droppedEquations = Set{Int}()
   local progressed = true
@@ -448,11 +451,17 @@ function dropObservationOnlyVariables(simCode::SIM_CODE)::SIM_CODE
       (name in dropped || name in untouchable || !droppable(v)) && continue
       local n = get(readers, name, 0)
       n <= 1 || continue
-      local defining = n == 1 ? findfirst(i -> !(i in droppedEquations), get(readBy, name, Int[])) : nothing
-      if defining !== nothing
-        local i = readBy[name][defining]
-        foreach(m -> readers[m] -= 1, reads[i])
-        push!(droppedEquations, i)
+      if n == 1
+        #= a name with a reader is in `readBy` =#
+        local readIn::Vector{Int} = readBy[name]
+        local defining::Union{Nothing, Int} = findfirst(!in(droppedEquations), readIn)
+        if defining !== nothing
+          local i::Int = readIn[defining]
+          for m in reads[i]
+            readers[m] -= 1
+          end
+          push!(droppedEquations, i)
+        end
       end
       push!(dropped, name)
       progressed = true

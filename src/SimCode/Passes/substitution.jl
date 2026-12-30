@@ -93,12 +93,12 @@ end
 
 function substituted(e::ASUB, rs::Replacements)::Union{Nothing, Exp}
   e.exp isa EXP_CREF || return nothing
-  local base = crefName(e.exp.cref)
   if all(s -> s isa ICONST, e.subs)
-    local r = get(rs, elementKey(e.exp.cref, Int[(s::ICONST).value for s in e.subs]), nothing)
-    r === nothing || return replacementExp(r)
+    local element::Union{Nothing, Replacement} =
+      get(rs, elementKey(e.exp.cref, Int[(s::ICONST).value for s in e.subs]), nothing)
+    element === nothing || return replacementExp(element)
   end
-  local r = get(rs, base, nothing)
+  local r::Union{Nothing, Replacement} = get(rs, crefName(e.exp.cref), nothing)
   r === nothing && return elementsSubstituted(e, rs)
   return negatedIf(ASUB(r.ref, Exp[substitute(s, rs) for s in e.subs]), r.negated)
 end

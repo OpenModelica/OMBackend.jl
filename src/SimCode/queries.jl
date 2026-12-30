@@ -60,7 +60,7 @@ isArrayParameter(v::SIMVAR)::Bool = v.varKind isa PARAMETER && isArray(v)
 "An algebraic array variable."
 isArrayAlgebraic(v::SIMVAR)::Bool = v.varKind isa ALG_VARIABLE && isArray(v)
 "A scalar parameter with a binding."
-hasBindingExp(v::SIMVAR)::Bool = isScalarParameter(v) && v.varKind.bindExp !== nothing
+hasBindingExp(v::SIMVAR)::Bool = isScalarParameter(v) && (v.varKind::PARAMETER).bindExp !== nothing
 
 """
     outputPosition(ty, k) -> Int
@@ -71,7 +71,7 @@ one target per output (the array route's tuple equations, `Domains._tupleAssignm
 a record target's fields in place already (`expandRecordArguments`) and number their targets by position.
 """
 outputPosition(ty::SType, k::Int)::Int =
-  ty isa TYPE_TUPLE ? 1 + sum((t isa TYPE_COMPLEX && t.isRecord ? length(t.fieldNames) : 1 for t in ty.types[1:k - 1]); init = 0) : k
+  ty isa TYPE_TUPLE ? 1 + sum((t isa TYPE_COMPLEX && t.isRecord ? length(t.fieldNames) : 1 for t in @view(ty.types[1:k - 1])); init = 0) : k
 
 """
     irCategory(v) -> Symbol
@@ -109,7 +109,7 @@ isOwnArray(v::SIMVAR)::Bool =
 isUnknownVarKind(k::SimVarType)::Bool = k isa Union{STATE, STATE_DERIVATIVE, ALG_VARIABLE, DISCRETE}
 
 "The binding of a variable category that has one (a parameter's, a data structure's, a String's)."
-bindingOf(k::SimVarType)::Union{Nothing, Exp} = hasproperty(k, :bindExp) ? k.bindExp : nothing
+bindingOf(k::SimVarType)::Union{Nothing, Exp} = k isa BoundVarType ? k.bindExp : nothing
 
 "A variable category with its binding replaced by `b` (of one that has a binding)."
 withBinding(::PARAMETER, b::Union{Nothing, Exp})::SimVarType = PARAMETER(b)
@@ -157,26 +157,32 @@ For each reference of a record type in the equations, the names of its fields' v
 are variables, those): the code generation flattens a record reference into its fields, which must stay.
 """
 function complexFieldNames!(names::OrderedSet{String}, equations::AbstractVector{<:Equation}, simCode::SIM_CODE)::OrderedSet{String}
-  local ht::HT = simCode.stringToSimVarHT
-  local fieldKey::Function = (x::EXP_CREF, f::String) -> x.cref.ref === nothing ? nothing : keyOf(simCode, fieldCref(x.cref.ref, f))
-  local visit::Function = (x::Exp) -> begin
-    x isa EXP_CREF || return
-    if x.ty isa TYPE_COMPLEX
-      for f in x.ty.fieldNames
-        local n::Union{Nothing, String} = fieldKey(x, f)
-        (n !== nothing && haskey(ht, n)) && push!(names, n)
-      end
-    else
-      local (re::Union{Nothing, String}, im::Union{Nothing, String}) = (fieldKey(x, "re"), fieldKey(x, "im"))
-      (re !== nothing && im !== nothing && haskey(ht, re) && haskey(ht, im)) && push!(names, re, im)
-    end
-  end
-  for eq in equations
-    for e in equationExps(eq)
-      foreachExp(visit, e)
-    end
+  local visit = (@nospecialize(x::Exp)) -> (x isa EXP_CREF && fieldVariableNames!(names, x, simCode); nothing)
+  for eq in equations, e in equationExps(eq)
+    foreachExp(visit, e)
   end
   return names
+end
+
+"The names of the variables of the reference `x`'s fields, pushed onto `names` (`complexFieldNames!`)."
+function fieldVariableNames!(names::OrderedSet{String}, x::EXP_CREF, simCode::SIM_CODE)::Nothing
+  local ref::Union{Nothing, IR.ComponentRef} = x.cref.ref
+  ref === nothing && return nothing
+  local ht::HT = simCode.stringToSimVarHT
+  local ty::SType = x.ty
+  if ty isa TYPE_COMPLEX
+    for f::String in ty.fieldNames
+      local n::Union{Nothing, String} = keyOf(simCode, fieldCref(ref, f))
+      (n !== nothing && haskey(ht, n)) && push!(names, n)
+    end
+    return nothing
+  end
+  #= both parts or none: the second one's reference is made only where the first is a variable =#
+  local realPart::Union{Nothing, String} = keyOf(simCode, fieldCref(ref, "re"))
+  (realPart !== nothing && haskey(ht, realPart)) || return nothing
+  local imaginaryPart::Union{Nothing, String} = keyOf(simCode, fieldCref(ref, "im"))
+  (imaginaryPart !== nothing && haskey(ht, imaginaryPart)) && push!(names, realPart, imaginaryPart)
+  return nothing
 end
 
 """
@@ -255,13 +261,22 @@ dynamics.
 """
 function derivedStateCrefs(simCode::SIM_CODE)::OrderedSet{SimCref}
   local derived::OrderedSet{SimCref} = OrderedSet{SimCref}()
-  local visit::Function = (e::Exp) -> foreachExp(e) do x::Exp
-    x isa DER && push!(derived, x.cref)
-    (isBuiltin(x, :der) && first(x.args) isa EXP_CREF) && push!(derived, first(x.args).cref)
-  end
-  foreachEquationExp((_::Tuple{Symbol, Int}, @nospecialize(e::Exp)) -> visit(e), simCode; eliminated = true,
-                     statement = (_::Tuple{Symbol, Int}, s::Statement) -> (s isa REINIT && push!(derived, s.stateVar); nothing))
+  local visit = (@nospecialize(x::Exp)) -> pushDerivedState!(derived, x)
+  foreachEquationExp((_::Tuple{Symbol, Int}, @nospecialize(e::Exp)) -> foreachExp(visit, e), simCode; eliminated = true,
+                     statement = (_::Tuple{Symbol, Int}, s::Statement) ->
+                       (s isa REINIT && push!(derived, s.stateVar); nothing))
   return derived
+end
+
+"The reference under der() where `x` is one (`DER`, a call of `der` of a reference), pushed onto `derived`."
+function pushDerivedState!(derived::OrderedSet{SimCref}, @nospecialize(x::Exp))::Nothing
+  if x isa DER
+    push!(derived, x.cref)
+  elseif isBuiltin(x, :der)
+    local operand::Exp = first((x::CALL).args)
+    operand isa EXP_CREF && push!(derived, operand.cref)
+  end
+  return nothing
 end
 
 """

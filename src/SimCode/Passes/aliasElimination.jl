@@ -128,25 +128,27 @@ crossed).
 function aliasComponents(pairs::Vector{AliasEquation})::Vector{Tuple{Vector{Tuple{String, Bool}}, Vector{Int}}}
   local adjacent = OrderedDict{String, Vector{Tuple{String, Bool, Int}}}()
   for (k, p) in enumerate(pairs)
-    push!(get!(adjacent, p.first, Tuple{String, Bool, Int}[]), (p.second, p.negated, k))
-    push!(get!(adjacent, p.second, Tuple{String, Bool, Int}[]), (p.first, p.negated, k))
+    push!(get!(() -> Tuple{String, Bool, Int}[], adjacent, p.first), (p.second, p.negated, k))
+    push!(get!(() -> Tuple{String, Bool, Int}[], adjacent, p.second), (p.first, p.negated, k))
   end
   local negationOf = Dict{String, Bool}()
-  local crossed = Set{Int}()
+  local crossed::BitVector = falses(length(pairs))
   local components = Tuple{Vector{Tuple{String, Bool}}, Vector{Int}}[]
   for start in keys(adjacent)
     haskey(negationOf, start) && continue
-    local (members, equations) = (Tuple{String, Bool}[], Int[])
-    local queue = [(start, false)]
+    #= the members are the search's queue too: those from `next` on are still to visit =#
+    local (members, equations) = (Tuple{String, Bool}[(start, false)], Int[])
+    local next::Int = 1
     negationOf[start] = false
-    while !isempty(queue)
-      local (node, negated) = popfirst!(queue)
-      push!(members, (node, negated))
+    while next <= length(members)
+      local (node, negated) = members[next]
+      next += 1
       for (neighbor, edgeNegated, k) in adjacent[node]
-        k in crossed || (push!(crossed, k); push!(equations, pairs[k].equation))
+        crossed[k] || (crossed[k] = true; push!(equations, pairs[k].equation))
         haskey(negationOf, neighbor) && continue
-        negationOf[neighbor] = xor(negated, edgeNegated)
-        push!(queue, (neighbor, negationOf[neighbor]))
+        local neighborNegated::Bool = xor(negated, edgeNegated)
+        negationOf[neighbor] = neighborNegated
+        push!(members, (neighbor, neighborNegated))
       end
     end
     push!(components, (members, equations))
@@ -159,20 +161,30 @@ The root of `x` in the signed union-find forest `parent` and x's sign relative t
 relative to its parent; paths compressed).
 """
 function findRoot!(parent::Dict{String, String}, parity::Dict{String, Bool}, x::String)::Tuple{String, Bool}
-  haskey(parent, x) || (parent[x] = x; parity[x] = false)
-  local path = String[]
-  local node = x
-  while parent[node] != node
-    push!(path, node)
-    node = parent[node]
+  local root::String = x
+  local sign::Bool = false
+  local above::String = get!(parent, x, x)
+  if above == x
+    parity[x] = false
+    return (x, false)
   end
-  local sign = false
-  for n in Iterators.reverse(path)
-    sign = xor(sign, parity[n])
-    parity[n] = sign
-    parent[n] = node
+  while above != root
+    sign = xor(sign, parity[root])
+    root = above
+    above = parent[root]
   end
-  return (node, isempty(path) ? false : parity[x])
+  #= the path compressed: each node's sign relative to the root is that of the rest of the path =#
+  local node::String = x
+  local rest::Bool = sign
+  while node != root
+    above = parent[node]
+    local own::Bool = parity[node]
+    parent[node] = root
+    parity[node] = rest
+    rest = xor(rest, own)
+    node = above
+  end
+  return (root, sign)
 end
 
 """
@@ -223,8 +235,7 @@ function eliminateAliasVariables(simCode::SIM_CODE)::SIM_CODE
     refs[n2] = b
   end
   isempty(pairs) && return simCode
-  local namesOf = Dict{Int, Tuple{String, String}}(p.equation => (p.first, p.second) for p in pairs)
-  local negatedOf = Dict{Int, Bool}(p.equation => p.negated for p in pairs)
+  local pairOf = Dict{Int, AliasEquation}(p.equation => p for p in pairs)
   local replacements = Replacements()
   local representativeOf = Dict{String, String}()
   local entries = AliasEntry[]
@@ -237,12 +248,13 @@ function eliminateAliasVariables(simCode::SIM_CODE)::SIM_CODE
       priority > bestPriority && ((best, bestPriority, bestNegated) = (name, priority, negated))
     end
     local representative = last(ht[best])
+    local bestRef::EXP_CREF = refs[best]
     for (name, negated) in members
       name == best && continue
       local v = last(ht[name])
       (name in irreducible && !(representative.varKind isa STATE && v.varKind isa STATE)) && continue
       local n = xor(negated, bestNegated)
-      replacements[name] = Replacement(refs[best], n, false)
+      replacements[name] = Replacement(bestRef, n, false)
       representativeOf[name] = best
       push!(entries, AliasEntry(name, best, n))
       mergedAttributes[best] = mergeAliasAttributes(get(mergedAttributes, best, representative.attributes),
@@ -256,9 +268,10 @@ function eliminateAliasVariables(simCode::SIM_CODE)::SIM_CODE
     local negationOf = Dict{String, Bool}(members)
     local contradictionKept = false
     for i in equations
-      local (n1, n2) = namesOf[i]
+      local p::AliasEquation = pairOf[i]
+      local (n1, n2) = (p.first, p.second)
       local (r1, r2) = (get(representativeOf, n1, n1), get(representativeOf, n2, n2))
-      local (joined, contradicts) = join!(parent, parity, r1, r2, xor(negatedOf[i], negationOf[n1], negationOf[n2]))
+      local (joined, contradicts) = join!(parent, parity, r1, r2, xor(p.negated, negationOf[n1], negationOf[n2]))
       joined && continue
       if contradicts && !contradictionKept
         contradictionKept = true
@@ -291,11 +304,7 @@ function eliminateAliasVariables(simCode::SIM_CODE)::SIM_CODE
   local eliminated = String[n for n in keys(replacements) if !(n in stillRead)]
   local derivatives::Dict{String, String} = derivativeKeys(ht)
   foreach(n -> deleteEliminated!(newHT, ht, derivatives, n, representativeOf[n]), eliminated)
-  for (name, attributes) in mergedAttributes
-    haskey(newHT, name) || continue
-    local (index, v) = newHT[name]
-    attributes == v.attributes || (newHT[name] = (index, withAttributes(v, attributes)))
-  end
+  setMergedAttributes!(newHT, mergedAttributes)
   local (observedVariables, observedEquations) = observationPairs(eliminated, pairs, removed, residuals, replacements, refs)
   local aliasMap = withAliases(simCode.aliasMap, filter(e -> !(e.eliminatedName in stillRead), entries))
   local eliminatedSet = Set{String}(eliminated)
@@ -320,6 +329,17 @@ function deleteEliminated!(newHT::HT, ht::HT, derivatives::Dict{String, String},
   return nothing
 end
 
+"The representatives' merged attributes (`mergeAliasAttributes`) set in `newHT`; one it does not have is skipped."
+function setMergedAttributes!(newHT::HT, mergedAttributes::OrderedDict{String, SimVarAttributes})::Nothing
+  for (name, attributes) in mergedAttributes
+    local entry::Union{Nothing, Tuple{Int, SIMVAR}} = get(newHT, name, nothing)
+    entry === nothing && continue
+    local (index, v) = entry
+    attributes == v.attributes || (newHT[name] = (index, withAttributes(v, attributes)))
+  end
+  return nothing
+end
+
 """
     withAliases(aliasMap, entries)
 
@@ -331,19 +351,22 @@ the second alias elimination eliminates for the stray load's phi).
 """
 function withAliases(aliasMap::Vector{AliasEntry}, entries::Vector{AliasEntry})::Vector{AliasEntry}
   local entryOf = Dict{String, AliasEntry}(e.eliminatedName => e for e in entries)
-  local out = AliasEntry[]
+  local out = Vector{AliasEntry}(undef, length(aliasMap) + length(entries))
+  local n::Int = 0
   local known = Set{String}()
   for e in aliasMap
     local r = get(entryOf, e.representativeName, nothing)
-    push!(out, r === nothing ? e : AliasEntry(e.eliminatedName, r.representativeName, xor(e.negated, r.negated)))
+    n += 1
+    out[n] = r === nothing ? e : AliasEntry(e.eliminatedName, r.representativeName, xor(e.negated, r.negated))
     push!(known, e.eliminatedName)
   end
   for e in entries
     e.eliminatedName in known && continue
-    push!(out, e)
+    n += 1
+    out[n] = e
     push!(known, e.eliminatedName)
   end
-  return out
+  return resize!(out, n)
 end
 
 """
@@ -366,7 +389,11 @@ function observationPairs(eliminated::Vector{String}, pairs::Vector{AliasEquatio
   end
   local equationOf = Dict{String, Int}()
   local variableOf = Dict{Int, String}()
-  foreach(n -> augment!(n, Set{Int}(), incidence, variableOf, equationOf), eliminated)
+  #= by residual: the number of the variable whose search reached it last =#
+  local seen::Vector{Int} = zeros(Int, length(residuals))
+  for (k, n) in enumerate(eliminated)
+    augment!(n, k, seen, incidence, variableOf, equationOf)
+  end
   local variables = String[n for n in eliminated if haskey(equationOf, n)]
   local equations = RESIDUAL_EQUATION[residuals[equationOf[n]] for n in variables]
   for n in eliminated
@@ -379,18 +406,22 @@ function observationPairs(eliminated::Vector{String}, pairs::Vector{AliasEquatio
 end
 
 """
-    augment!(name, seen, incidence, variableOf, equationOf)
+    augment!(name, search, seen, incidence, variableOf, equationOf)
 
 Whether an augmenting path from the variable `name` pairs it with an equation of `incidence`
-(one not in `seen`; `incidence`: the equations by variable), re-pairing the variables on the path. A scan of all the
+(one the search number `search` has not reached: `seen`, by equation the last search that did; `incidence`: the
+equations by variable), re-pairing the variables on the path. A scan of all the
 equations per step was quadratic (MSL EngineV6's known values: 6822 eliminated, 0.1 s).
 """
-function augment!(name::String, seen::Set{Int}, incidence::Dict{String, Vector{AliasEquation}}, variableOf::Dict{Int, String},
-                  equationOf::Dict{String, Int})::Bool
-  for p in get(incidence, name, AliasEquation[])
-    p.equation in seen && continue
-    push!(seen, p.equation)
-    if !haskey(variableOf, p.equation) || augment!(variableOf[p.equation], seen, incidence, variableOf, equationOf)
+function augment!(name::String, search::Int, seen::Vector{Int}, incidence::Dict{String, Vector{AliasEquation}},
+                  variableOf::Dict{Int, String}, equationOf::Dict{String, Int})::Bool
+  local equations::Union{Nothing, Vector{AliasEquation}} = get(incidence, name, nothing)
+  equations === nothing && return false
+  for p in equations
+    seen[p.equation] == search && continue
+    seen[p.equation] = search
+    local paired::Union{Nothing, String} = get(variableOf, p.equation, nothing)
+    if paired === nothing || augment!(paired, search, seen, incidence, variableOf, equationOf)
       variableOf[p.equation] = name
       equationOf[name] = p.equation
       return true
@@ -525,7 +556,7 @@ function eliminateRHSEquivalentEquations(simCode::SIM_CODE)::SIM_CODE
     local d = definitionOf(eq.exp, ht)
     d === nothing && continue
     local (v, x, negated) = d
-    push!(get!(groups, x, Tuple{EXP_CREF, Int, Bool}[]), (v, i, negated))
+    push!(get!(() -> Tuple{EXP_CREF, Int, Bool}[], groups, x), (v, i, negated))
   end
   local replacements = Replacements()
   local entries = AliasEntry[]
@@ -572,11 +603,7 @@ function eliminateRHSEquivalentEquations(simCode::SIM_CODE)::SIM_CODE
   local newHT = copy(ht)
   local derivatives::Dict{String, String} = derivativeKeys(ht)
   foreach(e -> deleteEliminated!(newHT, ht, derivatives, e.eliminatedName, e.representativeName), entries)
-  for (name, attributes) in mergedAttributes
-    haskey(newHT, name) || continue
-    local (index, v) = newHT[name]
-    attributes == v.attributes || (newHT[name] = (index, withAttributes(v, attributes)))
-  end
+  setMergedAttributes!(newHT, mergedAttributes)
   local eliminatedSet = Set{String}(eliminated)
   return update(simCode;
                 residualEquations = RESIDUAL_EQUATION[substitute(eq, replacements) for (i, eq) in enumerate(residuals) if !(i in removed)],

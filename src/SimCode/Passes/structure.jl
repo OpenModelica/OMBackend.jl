@@ -47,7 +47,8 @@ function augmentMatching!(i::Int, incidence::Vector{OrderedSet{String}}, columnO
   for c in incidence[i]
     c in seen && continue
     push!(seen, c)
-    if !haskey(rowOf, c) || augmentMatching!(rowOf[c], incidence, columnOf, rowOf, seen)
+    local owner::Int = get(rowOf, c, 0)
+    if owner == 0 || augmentMatching!(owner, incidence, columnOf, rowOf, seen)
       rowOf[c] = i
       columnOf[i] = c
       return true
@@ -83,7 +84,10 @@ function cyclicNames(deps::OrderedDict{String, OrderedSet{String}})::OrderedSet{
   end
   local cyclic = OrderedSet{String}()
   for c in GraphAlgorithms.stronglyConnectedComponents(g)
-    length(c) > 1 && foreach(k -> push!(cyclic, names[k]), c)
+    length(c) > 1 || continue
+    for k in c
+      push!(cyclic, names[k])
+    end
   end
   return cyclic
 end

@@ -93,12 +93,14 @@ function lowerArraySystem(model::IR.Model; shared::Union{Nothing, Passes.IndexRe
   for v in vars
     local key::String = simName(names, v.cref)
     ht[key] = indexed[key]
-    haskey(derivativeKey, key) && haskey(indexed, derivativeKey[key]) && (ht[derivativeKey[key]] = indexed[derivativeKey[key]])
+    local derivative::Union{Nothing, String} = get(derivativeKey, key, nothing)
+    derivative === nothing && continue
+    local entry::Union{Nothing, Tuple{Int, SIMVAR}} = get(indexed, derivative, nothing)
+    entry === nothing || (ht[derivative] = entry)
   end
-  local lowered::Function = (eq::IR.Equation) ->
-    arrayEquation(names, IR.mapEquation!((x::IR.Expression) -> elementReference(x, variables), IR.copyEquation(eq)))
-  local equations::Vector{Equation} = Equation[lowered(eq) for eq in partition.equations]
-  local initialEquations::Vector{Equation} = Equation[lowered(eq) for eq in partition.initialEquations]
+  local equations::Vector{Equation} = Equation[lowerArrayEquation(names, variables, eq) for eq in partition.equations]
+  local initialEquations::Vector{Equation} =
+    Equation[lowerArrayEquation(names, variables, eq) for eq in partition.initialEquations]
   local functions::Vector{ModelicaFunction} = try
     simFunctions(model.functions)
   catch err
@@ -146,6 +148,12 @@ function _nominalValue(value::Union{Nothing, Float64})::Float64
   return abs(value)
 end
 
+"The attributes of the element `name` in the element view `view`; none given where it has no variable there."
+function elementAttributes(view::IR.VariableSet, name::Symbol)::IR.VariableAttributes
+  local v::Union{Nothing, IR.Variable} = get(view, name, nothing)
+  return v === nothing ? IR.NO_ATTRIBUTES : v.attributes
+end
+
 """
     elementValues(variables, E, functions) -> Dict{Symbol, ElementValues}
 
@@ -165,26 +173,30 @@ function elementValues(variables::IR.VariableSet, E::Passes.IndexReduction.Eleme
       Int[something(IR.dimensionSize(d), -1) for d in (v.ty::IR.T_ARRAY).dimensions] : Int[]
     any((d::Int) -> d < 0, dims) && continue
     local known::Bool = v.kind isa Union{IR.PARAMETER, IR.CONSTANT}
-    local names::Vector{Symbol} = haskey(E.elements, v.name) ? E.elements[v.name] :
+    local elements::Union{Nothing, Vector{Symbol}} = get(E.elements, v.name, nothing)
+    local names::Vector{Symbol} = elements !== nothing ? elements :
       (!isempty(dims) && known) ? Symbol[Passes.IndexReduction.modelElementCref(v, index).name for index in Passes.rowMajor(dims)] :
       Symbol[v.name]
-    local attribute::Function = (x::Symbol, f::Symbol) -> begin
-      local ev::Union{Nothing, IR.Variable} = get(view, x, nothing)
-      ev === nothing ? nothing : getfield(ev.attributes, f)
+    local attributes::Vector{IR.VariableAttributes} = IR.VariableAttributes[elementAttributes(view, x) for x in names]
+    local startGiven::Bool = any((a::IR.VariableAttributes) -> a.start !== nothing, attributes)
+    local starts::Vector{Union{Nothing, Float64}} =
+      Union{Nothing, Float64}[a.start === nothing ? 0.0 : Passes.Evaluation.evaluate(a.start, values) for a in attributes]
+    #= the starts that read a parameter as written too (of an unknown): an override of it reaches them (the array code);
+       the references to elements of array variables as the variables subscripted (`c[2].s` of a rolled component's
+       `c.s`) =#
+    local startExps::Union{Nothing, Vector{IR.Expression}} = nothing
+    if startGiven && !known
+      local written::Vector{IR.Expression} =
+        IR.Expression[a.start === nothing ? IR.REAL(0.0) : withElementReferences(a.start, variables) for a in attributes]
+      any((s::IR.Expression) -> IR.anyExp((y::IR.Expression) -> y isa IR.CREF, s), written) && (startExps = written)
     end
-    local startOf::Function = (s::Union{Nothing, IR.Expression}) -> s === nothing ? 0.0 : Passes.Evaluation.evaluate(s, values)
-    local startGiven::Bool = any((x::Symbol) -> attribute(x, :start) !== nothing, names)
-    local starts::Vector{Union{Nothing, Float64}} = Union{Nothing, Float64}[startOf(attribute(x, :start)) for x in names]
-    #= the starts that read a parameter as written too: an override of it reaches them (the array code); the references
-       to elements of array variables as the variables subscripted (`c[2].s` of a rolled component's `c.s`) =#
-    local startExprs::Vector{IR.Expression} =
-      IR.Expression[IR.mapExp((y::IR.Expression) -> elementReference(y, variables), something(attribute(x, :start), IR.REAL(0.0)))
-                    for x in names]
-    local readsParameter::Bool = any((s::IR.Expression) -> IR.anyExp((y::IR.Expression) -> y isa IR.CREF, s), startExprs)
-    local fixedGiven::Vector{Union{Nothing, IR.Expression}} = Union{Nothing, IR.Expression}[attribute(x, :fixed) for x in names]
-    local fixed::Vector{Union{Nothing, Bool}} = Union{Nothing, Bool}[f === nothing ? nothing : Passes.Evaluation.evaluateCondition(f, values)
-                                                                     for f in fixedGiven]
-    local fixedEvaluates::Bool = all(k -> fixedGiven[k] === nothing || fixed[k] !== nothing, eachindex(fixed))
+    local fixed::Vector{Union{Nothing, Bool}} =
+      Union{Nothing, Bool}[a.fixed === nothing ? nothing : Passes.Evaluation.evaluateCondition(a.fixed, values)
+                           for a in attributes]
+    local fixedEvaluates::Bool = true
+    for k::Int in eachindex(fixed)
+      fixedEvaluates &= attributes[k].fixed === nothing || fixed[k] !== nothing
+    end
     local vtype::Symbol = valueType(simType(v.ty))
     local paramValues::Union{Nothing, Vector{Any}} = nothing
     if known && vtype !== :other
@@ -193,13 +205,13 @@ function elementValues(variables::IR.VariableSet, E::Passes.IndexReduction.Eleme
         (paramValues = Any[vtype === :int ? round(Int, x) : vtype === :bool ? x != 0 : x for x in vals])
     end
     #= the nominal values: of the unknowns only (the loop solves' scale) =#
-    local nominalGiven::Vector{Union{Nothing, IR.Expression}} =
-      known ? Union{Nothing, IR.Expression}[] : Union{Nothing, IR.Expression}[attribute(x, :nominal) for x in names]
-    local nominals::Union{Nothing, Vector{Float64}} = all(isnothing, nominalGiven) ? nothing :
-      Float64[_nominalValue(x === nothing ? nothing : Passes.Evaluation.evaluate(x, values)) for x in nominalGiven]
+    local nominals::Union{Nothing, Vector{Float64}} =
+      (known || all((a::IR.VariableAttributes) -> a.nominal === nothing, attributes)) ? nothing :
+      Float64[_nominalValue(a.nominal === nothing ? nothing : Passes.Evaluation.evaluate(a.nominal, values))
+              for a in attributes]
     out[v.name] = ElementValues(names, startGiven,
                                 all((x::Union{Nothing, Float64}) -> x !== nothing, starts) ? Float64[x for x in starts] : nothing,
-                                fixed, fixedEvaluates, paramValues, (readsParameter && !known) ? startExprs : nothing, nominals)
+                                fixed, fixedEvaluates, paramValues, startExps, nominals)
   end
   return out
 end
@@ -240,7 +252,7 @@ end
 
 "The rows of dimension `k` of the constant `constantExp` makes, from the value after `offset` on, of elements `el`."
 function constantRows(vals::Vector{Any}, dims::Vector{Int}, offset::Int, k::Int, el::SType)::Exp
-  local stride::Int = prod(dims[k + 1:end]; init = 1)
+  local stride::Int = prod(@view(dims[k + 1:end]); init = 1)
   local elements::Vector{Exp} = Exp[k == length(dims) ? constantOf(vals[offset + i]) : constantRows(vals, dims, offset + (i - 1) * stride, k + 1, el)
                                     for i in 1:dims[k]]
   return ARRAY_EXP(TYPE_ARRAY(el, dims[k:end]), k == length(dims), elements)
@@ -284,13 +296,12 @@ variables subscripted (`elementReference`): new variables (`variableSetCopy`), w
 """
 function elementReferenceVariables(variables::IR.VariableSet)::IR.VariableSet
   local out::IR.VariableSet = Passes.IndexReduction.variableSetCopy(variables)
-  local refs::Function = (e::IR.Expression) -> IR.mapExp((x::IR.Expression) -> elementReference(x, out), e)
-  local optional::Function = (e::Union{Nothing, IR.Expression}) -> e === nothing ? nothing : refs(e)
   for v in out
-    v.binding = optional(v.binding)
+    v.binding = withElementReferences(v.binding, out)
     local a::IR.VariableAttributes = v.attributes
-    v.attributes = IR.VariableAttributes(optional(a.start), optional(a.fixed), optional(a.nominal), optional(a.min),
-                                         optional(a.max), a.unit, a.displayUnit, a.quantity, a.stateSelect)
+    v.attributes = IR.VariableAttributes(withElementReferences(a.start, out), withElementReferences(a.fixed, out),
+                                         withElementReferences(a.nominal, out), withElementReferences(a.min, out),
+                                         withElementReferences(a.max, out), a.unit, a.displayUnit, a.quantity, a.stateSelect)
   end
   return out
 end
@@ -322,6 +333,15 @@ function elementReference(x::IR.Expression, variables::IR.VariableSet)::IR.Expre
   v === nothing && return x
   return IR.SUBSCRIPTED(IR.CREF(v.cref, v.ty), allSubscripts(x.cref), x.ty)
 end
+
+"`e` with its references to elements of array variables subscripted (`elementReference`); `nothing` as it is."
+withElementReferences(e::IR.Expression, variables::IR.VariableSet)::IR.Expression =
+  IR.mapExp((x::IR.Expression) -> elementReference(x, variables), e)
+withElementReferences(::Nothing, ::IR.VariableSet)::Nothing = nothing
+
+"The equation `eq` lowered (`arrayEquation`), its element references subscripted (`elementReference`); `eq` unchanged."
+lowerArrayEquation(names::Names, variables::IR.VariableSet, eq::IR.Equation)::Equation =
+  arrayEquation(names, IR.mapEquation!((x::IR.Expression) -> elementReference(x, variables), IR.copyEquation(eq)))
 
 "An equation of a model with its arrays kept in the simulation code (`lowerArraySystem`)."
 arrayEquation(names::Names, eq::IR.SCALAR_EQUATION)::Equation =

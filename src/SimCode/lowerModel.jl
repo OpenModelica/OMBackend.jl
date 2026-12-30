@@ -175,11 +175,16 @@ function codeIdentifiers(order::Vector{String}, references::Dict{String, IR.Comp
   #= the variables by their legacy names, in the IR's order =#
   local byLegacy::OrderedDict{String, Vector{String}} = OrderedDict{String, Vector{String}}()
   for key::String in order
-    haskey(references, key) || continue
-    push!(get!(Vector{String}, byLegacy, derivedKey(references[key])), key)
+    local ref::Union{Nothing, IR.ComponentRef} = get(references, key, nothing)
+    ref === nothing || push!(get!(Vector{String}, byLegacy, derivedKey(ref)), key)
   end
   local taken::Set{String} = Set{String}(keys(byLegacy))
   for (legacy::String, keys::Vector{String}) in byLegacy
+    #= the only variable of its legacy name, as nearly all are =#
+    if length(keys) == 1
+      out[keys[1]] = legacy
+      continue
+    end
     local keep::String = keys[argmin(Int[length(references[k].parts) for k in keys])]
     for key in keys
       if key == keep
@@ -269,11 +274,14 @@ regular, initial and structural when-equations, the if-equations, the asserts. A
 record equation (the expansion leaves none) is not supported.
 """
 function classifyEquations(equations::Vector{IR.Equation})::ClassifiedEquations
-  local c = ClassifiedEquations(IR.SCALAR_EQUATION[], IR.WHEN_EQUATION[], IR.WHEN_EQUATION[], IR.WHEN_EQUATION[],
-                                IR.IF_EQUATION[], IR.ASSERT_EQUATION[])
+  #= room for all as residuals, as most are; cut at the end =#
+  local residuals::Vector{IR.SCALAR_EQUATION} = Vector{IR.SCALAR_EQUATION}(undef, length(equations))
+  local c::ClassifiedEquations = ClassifiedEquations(residuals, IR.WHEN_EQUATION[], IR.WHEN_EQUATION[], IR.WHEN_EQUATION[],
+                                                     IR.IF_EQUATION[], IR.ASSERT_EQUATION[])
+  local n::Int = 0
   for eq in equations
     if eq isa IR.SCALAR_EQUATION
-      push!(c.residuals, eq)
+      residuals[n += 1] = eq
     elseif eq isa IR.WHEN_EQUATION
       push!(IR.isRuntimeWhen(eq.kind) ? c.whens : eq.kind in (IR.INITIAL_WHEN, IR.INITIAL_SECTION) ? c.initialWhens : c.structural, eq)
     elseif eq isa IR.IF_EQUATION
@@ -284,6 +292,7 @@ function classifyEquations(equations::Vector{IR.Equation})::ClassifiedEquations
       unsupported("this equation in the simulation code", IR.toString(eq))
     end
   end
+  resize!(residuals, n)
   return c
 end
 
@@ -339,7 +348,8 @@ branches must have as many plain equations (MLS 8.3.4: in a non-parameter condit
 another if-equation is left as it is.
 """
 function lowerInitialIfEquations(equations::Vector{Equation})::Vector{Equation}
-  local out = Equation[]
+  any(eq -> eq isa INLINE_IF_EQUATION, equations) || return equations
+  local out::Vector{Equation} = Equation[]
   for eq in equations
     local lowered = eq isa INLINE_IF_EQUATION ? lowerInitialIf(eq) : nothing
     lowered === nothing ? push!(out, eq) : append!(out, lowered)
@@ -364,19 +374,21 @@ function lowerInitialIf(eq::INLINE_IF_EQUATION)::Union{Nothing, Vector{Equation}
   end
   local n = length(first(branches))
   (n > 0 && all(b -> length(b) == n && all(e -> e isa EQUATION, b), branches)) || return nothing
-  local lowered = Equation[]
+  local lowered::Vector{Equation} = Vector{Equation}(undef, n)
   for k in 1:n
-    local ks = EQUATION[b[k] for b in branches]
-    local sameLhs = ks[1].lhs isa EXP_CREF && all(e -> e.lhs == ks[1].lhs, ks)
-    local value = e -> sameLhs ? e.rhs : BINARY(e.lhs, OP_SUB, e.rhs)
-    local exp = value(ks[end])
+    local ks::Vector{EQUATION} = EQUATION[b[k] for b in branches]
+    local sameLhs::Bool = ks[1].lhs isa EXP_CREF && all(e -> e.lhs == ks[1].lhs, ks)
+    local exp::Exp = _initialIfValue(ks[end], sameLhs)
     for j in length(eq.conditions):-1:1
-      exp = IFEXP(eq.conditions[j], value(ks[j]), exp)
+      exp = IFEXP(eq.conditions[j], _initialIfValue(ks[j], sameLhs), exp)
     end
-    push!(lowered, EQUATION(sameLhs ? ks[1].lhs : RCONST(0.0), exp, eq.source, eq.attr))
+    lowered[k] = EQUATION(sameLhs ? ks[1].lhs : RCONST(0.0), exp, eq.source, eq.attr)
   end
   return lowered
 end
+
+"What a branch gives for its equation `e` in `lowerInitialIf`: its right side with `sameLhs`, else `lhs - rhs`."
+_initialIfValue(e::EQUATION, sameLhs::Bool)::Exp = sameLhs ? e.rhs : BINARY(e.lhs, OP_SUB, e.rhs)
 
 """
     splitTupleInitialEquations(equations, ht)
@@ -387,7 +399,8 @@ Buildings' occupant windows' `(ran, state) = Xorshift1024star.random(...)`. A pu
 per element; with a target that is a parameter the equation stays.
 """
 function splitTupleInitialEquations(equations::Vector{Equation}, ht::HT)::Vector{Equation}
-  local out = Equation[]
+  any(eq -> eq isa EQUATION && eq.lhs isa TUPLE, equations) || return equations
+  local out::Vector{Equation} = Equation[]
   for eq in equations
     local split = eq isa EQUATION ? splitTupleEquation(eq, ht) : nothing
     split === nothing ? push!(out, eq) : append!(out, split)
@@ -451,9 +464,10 @@ function lowerAsserts(names::Names, ht::OrderedDict{String, Tuple{Int, SIMVAR}},
       push!(initial, INITIAL_ALGORITHM(Statement[ASSERT(a.condition, a.message, a.level, a.source)], false))
     end
   end
-  local inline::Function = (@nospecialize(e::Exp)) ->
-                             inlineParameters(e, ht, names; keepTunable = true, keepCalls = true)
-  out = ASSERT_EQUATION[ASSERT_EQUATION(inline(a.condition), inline(a.message), a.level, a.source) for a in out]
+  for (i::Int, a::ASSERT_EQUATION) in enumerate(out)
+    out[i] = ASSERT_EQUATION(inlineParameters(a.condition, ht, names; keepTunable = true, keepCalls = true),
+                             inlineParameters(a.message, ht, names; keepTunable = true, keepCalls = true), a.level, a.source)
+  end
   return (out, initial)
 end
 
@@ -476,35 +490,37 @@ weather data, `getTimeSpanTMY3(filNam, "tab1")` reading the weather file, 40 ms 
 """
 function inlineParameters(@nospecialize(e::Exp), ht::OrderedDict{String, Tuple{Int, SIMVAR}}, names::Names;
                           keepTunable::Bool = false, keepCalls::Bool = false)::Exp
-  local visit = x -> begin
-    local name = x isa EXP_CREF ? crefName(x.cref) : nothing
-    name === nothing && return x
-    #= the tunable parameters are the user's, by their identifiers (`codeIdentifiers`' legacy names) =#
-    local id::String = x.cref.ref === nothing ? name : derivedKey(x.cref.ref)
+  local visit::Function = (@nospecialize(x::Exp)) ->
+    x isa EXP_CREF ? inlinedReference(x, ht, keepTunable, keepCalls) :
+    x isa ASUB ? something(elementsBySubscript(x, ht, names), x) : x
+  local current::Exp = e
+  for _ in 1:100
+    local next::Exp = mapExp(visit, current)
+    #= `mapExp` returns `current` itself where nothing changed =#
+    (next === current || next == current) && return current
+    current = next
+  end
+  return current
+end
+
+"The reference `x` as its parameter's binding, or as it is: one step of `inlineParameters` (its keyword arguments)."
+function inlinedReference(x::EXP_CREF, ht::HT, keepTunable::Bool, keepCalls::Bool)::Exp
+  #= the tunable parameters are the user's, by their identifiers (`codeIdentifiers`' legacy names) =#
+  if !isempty(TUNABLE_PARAMETERS[])
+    local id::String = x.cref.ref === nothing ? crefName(x.cref) : derivedKey(x.cref.ref)
     if isTunableParameter(id)
       keepTunable && return x
       throw(ArgumentError("tunable parameter $(id) is read in an initial algorithm, which is evaluated " *
                           "when the model is compiled, so it would keep its compiled value; leave it out of " *
                           "withTunableParameters"))
     end
-    local entry = get(ht, name, nothing)
-    if entry !== nothing
-      local k = last(entry).varKind
-      local bind = k isa PARAMETER ? k.bindExp : nothing
-      (bind === nothing || (keepCalls && anyExp(y -> y isa CALL && y.kind !== CALL_BUILTIN, bind))) && return x
-      return bind
-    end
-    return something(scalarizedArrayParameter(x, ht), Some(x))
   end
-  local visitElements::Function = (@nospecialize(x::Exp)) ->
-                                    x isa ASUB ? something(elementsBySubscript(x, ht, names), Some(x)) : visit(x)
-  local current = e
-  for _ in 1:100
-    local next = mapExp(visitElements, current)
-    next == current && return current
-    current = next
-  end
-  return current
+  local entry::Union{Nothing, Tuple{Int, SIMVAR}} = get(ht, crefName(x.cref), nothing)
+  entry === nothing && return something(scalarizedArrayParameter(x, ht), x)
+  local k::SimVarType = last(entry).varKind
+  local bind::Union{Nothing, Exp} = k isa PARAMETER ? k.bindExp : nothing
+  (bind === nothing || (keepCalls && anyExp(y -> y isa CALL && y.kind !== CALL_BUILTIN, bind))) && return x
+  return bind
 end
 
 "The last variable table (weakly) with its length and `subscriptedVariables`."
@@ -611,27 +627,27 @@ samTri.y`, `lat.clr = notHolAndTic.y`, `notHolAndTic.y = notHol.y and samTri.y`;
 with a guard is dropped beside the same sample() alone (`_dropGuardedTriggers`).
 """
 function substituteSampleTriggers(whens::Vector{IR.WHEN_EQUATION}, equations::Vector{IR.Equation})::Vector{IR.WHEN_EQUATION}
-  local defs = Dict{Symbol, IR.Expression}()
+  isempty(whens) && return whens
+  local defs::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}()
+  for eq in equations
+    eq isa IR.SCALAR_EQUATION || continue
+    _noteSampleTrigger!(defs, eq.lhs, eq.rhs)
+    _noteSampleTrigger!(defs, eq.rhs, eq.lhs)
+  end
+  isempty(defs) && return whens
   #= `a = b` with b a reference or a conjunction: a definition where b reads one =#
   local through::Vector{Tuple{Symbol, IR.Expression}} = Tuple{Symbol, IR.Expression}[]
   for eq in equations
     eq isa IR.SCALAR_EQUATION || continue
-    for (a, b) in ((eq.lhs, eq.rhs), (eq.rhs, eq.lhs))
-      a isa IR.CREF || continue
-      if isSampleTrigger(b)
-        defs[a.cref.name] = b
-      elseif b isa IR.CREF || (b isa IR.LBINARY && b.op === IR.AND)
-        push!(through, (a.cref.name, b))
-      end
-    end
+    _noteReadThrough!(through, eq.lhs, eq.rhs)
+    _noteReadThrough!(through, eq.rhs, eq.lhs)
   end
-  isempty(defs) && return whens
   local grew::Bool = !isempty(through)
   while grew
     grew = false
     for (n, b) in through
       haskey(defs, n) && continue
-      any(c -> c isa IR.CREF && haskey(defs, c.cref.name), andOperands!(IR.Expression[], b)) || continue
+      _readsTrigger(b, defs) || continue
       local s::IR.Expression = _sampleTriggersInCondition(b, defs)
       isSampleTrigger(s) || continue
       defs[n] = s
@@ -643,6 +659,28 @@ function substituteSampleTriggers(whens::Vector{IR.WHEN_EQUATION}, equations::Ve
                                                                       IR.Statement[_sampleTriggersInStatement(s, defs) for s in whenOperators(b.body)])
                                                           for b in w.branches], w.kind, w.source, w.attributes)
                           for w in whens]
+end
+
+"`a = b` with `b` a sample trigger (`isSampleTrigger`: a call or a conjunction): the definition of `a`, into `defs`."
+function _noteSampleTrigger!(defs::Dict{Symbol, IR.Expression}, @nospecialize(a::IR.Expression),
+                             @nospecialize(b::IR.Expression))::Nothing
+  (a isa IR.CREF && (b isa IR.CALL || (b isa IR.LBINARY && b.op === IR.AND)) && isSampleTrigger(b)) || return nothing
+  defs[a.cref.name] = b
+  return nothing
+end
+
+"`a = b` with `b` a reference or a conjunction: `a` and `b` onto `through` (`substituteSampleTriggers`)."
+function _noteReadThrough!(through::Vector{Tuple{Symbol, IR.Expression}}, @nospecialize(a::IR.Expression),
+                           @nospecialize(b::IR.Expression))::Nothing
+  (a isa IR.CREF && (b isa IR.CREF || (b isa IR.LBINARY && b.op === IR.AND))) || return nothing
+  push!(through, (a.cref.name, b))
+  return nothing
+end
+
+"Whether an operand of the conjunction `e` (`andOperands!`: `e` itself where it is none) is a reference `defs` defines."
+function _readsTrigger(@nospecialize(e::IR.Expression), defs::Dict{Symbol, IR.Expression})::Bool
+  e isa IR.CREF && return haskey(defs, e.cref.name)
+  return e isa IR.LBINARY && e.op === IR.AND && (_readsTrigger(e.exp1, defs) || _readsTrigger(e.exp2, defs))
 end
 
 """

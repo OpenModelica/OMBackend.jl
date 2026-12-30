@@ -128,11 +128,14 @@ function foldNumeric(@nospecialize(e::Exp))::Exp
     elseif e.op === OP_DIV
       v2 == 1 && return f1
     end
+    #= nothing folded below: the node itself, not a copy =#
+    (f1 === e.exp1 && f2 === e.exp2) && return e
     return BINARY(f1, e.op, f2)
   elseif e isa UNARY
     local f = foldNumeric(e.exp)
     local v = literalValue(f)
     (v !== nothing && e.op === OP_UMINUS) && return RCONST(-v)
+    f === e.exp && return e
     return UNARY(e.op, f)
   end
   return e
@@ -215,14 +218,24 @@ function eliminateFrozenOnce(simCode::SIM_CODE, kept::OrderedSet{String})::Union
   @debug "[SIMCODE: $(simCode.name): eliminateFrozenStates] frozen: $(sort(collect(keys(frozen))))"
   local rs = Replacements(n => Replacement(v, false, true) for (n, (v, _)) in frozen)
   local removed = Set{Int}(i for (_, i) in values(frozen))
-  local fold = eq::RESIDUAL_EQUATION -> RESIDUAL_EQUATION(foldNumeric(substitute(eq.exp, rs)), eq.source, eq.attr)
+  #= one residual removed per frozen variable =#
+  local folded::Vector{RESIDUAL_EQUATION} = Vector{RESIDUAL_EQUATION}(undef, length(residuals) - length(removed))
+  local k::Int = 0
+  for (i, eq) in enumerate(residuals)
+    i in removed && continue
+    folded[k += 1] = RESIDUAL_EQUATION(foldNumeric(substitute(eq.exp, rs)), eq.source, eq.attr)
+  end
   local newHT = copy(ht)
   #= a frozen state's der() is 0 everywhere (the replacement is time-invariant): its entry goes too =#
   local derivatives::Dict{String, String} = derivativeKeys(ht)
-  foreach(n -> (haskey(derivatives, n) && delete!(newHT, derivatives[n]); delete!(newHT, n)), keys(frozen))
+  for n in keys(frozen)
+    local derivative::Union{Nothing, String} = get(derivatives, n, nothing)
+    derivative === nothing || delete!(newHT, derivative)
+    delete!(newHT, n)
+  end
   local eliminated = sort(collect(keys(frozen)))
   return update(simCode;
-                residualEquations = RESIDUAL_EQUATION[fold(eq) for (i, eq) in enumerate(residuals) if !(i in removed)],
+                residualEquations = folded,
                 initialEquations = Equation[frozenInitial(eq, rs) for eq in simCode.initialEquations],
                 asserts = ASSERT_EQUATION[substitute(a, rs) for a in simCode.asserts],
                 initialAlgorithms = INITIAL_ALGORITHM[substitute(a, rs) for a in simCode.initialAlgorithms],

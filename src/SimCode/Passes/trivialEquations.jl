@@ -100,15 +100,21 @@ unknowns is kept); of the initial equations likewise; of an if-equation's branch
 position trivial in every branch (their alignment is kept). Run after each pass.
 """
 function cleanupTrivialResidualEquations(simCode::SIM_CODE; sourcePass::AbstractString = "")::SIM_CODE
-  local residuals = RESIDUAL_EQUATION[eq for eq in simCode.residualEquations if !isTrivialResidualEquation(eq, simCode)]
-  local initials = Equation[eq for eq in simCode.initialEquations if !isTrivialInitialEquation(eq, simCode)]
-  local ifs = IF_EQUATION[]
-  local changedIfs = false
+  #= `filter` allocates once for all: nearly all are kept =#
+  local residuals::Vector{RESIDUAL_EQUATION} =
+    filter(eq -> !isTrivialResidualEquation(eq, simCode), simCode.residualEquations)
+  local initials::Vector{Equation} = filter(eq -> !isTrivialInitialEquation(eq, simCode), simCode.initialEquations)
+  local ifs::Vector{IF_EQUATION} = Vector{IF_EQUATION}(undef, length(simCode.ifEquations))
+  local n::Int = 0
+  local changedIfs::Bool = false
   for ifEq in simCode.ifEquations
     local (new, removed) = cleanupTrivialBranchResiduals(ifEq, simCode)
     changedIfs |= removed > 0 || new === nothing
-    new === nothing || push!(ifs, new)
+    new === nothing && continue
+    n += 1
+    ifs[n] = new
   end
+  resize!(ifs, n)
   (length(residuals) == length(simCode.residualEquations) && length(initials) == length(simCode.initialEquations) &&
    !changedIfs) && return simCode
   @debug "[SIMCODE: $(simCode.name): trivialCleanup] removed trivial equations$(isempty(sourcePass) ? "" : " after $sourcePass")"
@@ -138,13 +144,19 @@ preDer1 = ...` on a parameter `curve`), one whose do not as it is.
 """
 function pushInitialEquation!(out::Vector{Equation}, eq::Equation, simCode::SIM_CODE)::Vector{Equation}
   eq isa INLINE_IF_EQUATION || return push!(out, resolvedInitialEquation(eq, simCode))
-  local branch = nothing
   for (c, eqs) in zip(eq.conditions, eq.branchesTrue)
     local v = tryEvalCondition(c, simCode)
     v === nothing && return push!(out, eq)
-    v && (branch = eqs; break)
+    v && return pushInitialEquations!(out, eqs, simCode)
   end
-  foreach(e -> pushInitialEquation!(out, e, simCode), something(branch, eq.branchElse))
+  return pushInitialEquations!(out, eq.branchElse, simCode)
+end
+
+"`pushInitialEquation!` of each of the equations `eqs`, in order."
+function pushInitialEquations!(out::Vector{Equation}, eqs::Vector{Equation}, simCode::SIM_CODE)::Vector{Equation}
+  for eq in eqs
+    pushInitialEquation!(out, eq, simCode)
+  end
   return out
 end
 
@@ -155,11 +167,11 @@ end
 
 "The branches numbered again, the last (or an else-branch) the else-branch."
 function reindexIfBranches(branches::Vector{BRANCH})::Vector{BRANCH}
-  local out = BRANCH[]
+  local out::Vector{BRANCH} = Vector{BRANCH}(undef, length(branches))
   for (k, b) in enumerate(branches)
-    local isElse = b.identifier == ELSE_BRANCH || k == length(branches)
-    push!(out, BRANCH(isElse ? SCONST("ELSE_BRANCH") : b.condition, b.residualEquations, isElse ? ELSE_BRANCH : k,
-                      isElse ? ELSE_BRANCH : k + 1))
+    local isElse::Bool = b.identifier == ELSE_BRANCH || k == length(branches)
+    out[k] = BRANCH(isElse ? SCONST("ELSE_BRANCH") : b.condition, b.residualEquations, isElse ? ELSE_BRANCH : k,
+                    isElse ? ELSE_BRANCH : k + 1)
   end
   return out
 end
@@ -204,15 +216,22 @@ a branch chosen before any condition that does not evaluate is the residuals at 
 """
 function pruneConstantConditions(simCode::SIM_CODE)::SIM_CODE
   local residuals = RESIDUAL_EQUATION[resolvedResidual(eq, simCode) for eq in simCode.residualEquations]
-  local initials = Equation[]
-  foreach(eq -> pushInitialEquation!(initials, eq, simCode), simCode.initialEquations)
-  local ifs = IF_EQUATION[]
-  local resolved = IF_EQUATION[]
+  local initials::Vector{Equation} = sizehint!(Equation[], length(simCode.initialEquations))
+  pushInitialEquations!(initials, simCode.initialEquations, simCode)
+  local ifs::Vector{IF_EQUATION} = Vector{IF_EQUATION}(undef, length(simCode.ifEquations))
+  local n::Int = 0
+  local resolved::Vector{IF_EQUATION} = IF_EQUATION[]
   for ifEq in simCode.ifEquations
     local (new, promoted) = pruneIfEquation(ifEq, simCode)
     append!(residuals, promoted)
-    new === nothing ? push!(resolved, ifEq) : push!(ifs, new)
+    if new === nothing
+      push!(resolved, ifEq)
+    else
+      n += 1
+      ifs[n] = new
+    end
   end
+  resize!(ifs, n)
   isempty(resolved) && return update(simCode; residualEquations = residuals, initialEquations = initials, ifEquations = ifs)
   return update(simCode; residualEquations = residuals, initialEquations = initials, ifEquations = ifs,
                 irreducibleVariables = releasedIrreducibles(simCode, resolved, ifs))
@@ -228,19 +247,33 @@ abscissas). A variable of an if-equation left, a state, a discrete or a dummy de
 function releasedIrreducibles(simCode::SIM_CODE, resolved::Vector{IF_EQUATION}, left::Vector{IF_EQUATION})::Vector{String}
   local names = Set{String}()
   for ifEq in resolved, b in ifEq.branches, eq in b.residualEquations
-    union!(names, allCrefNames(eq.exp))
+    addCrefNames!(names, eq.exp)
   end
   for ifEq in left, b in ifEq.branches
-    setdiff!(names, allCrefNames(b.condition))
+    removeCrefNames!(names, b.condition)
     for eq in b.residualEquations
-      setdiff!(names, allCrefNames(eq.exp))
+      removeCrefNames!(names, eq.exp)
     end
   end
-  local ht = simCode.stringToSimVarHT
-  local released = (n::String) -> n in names && haskey(ht, n) && let v = last(ht[n])
-    v.varKind isa ALG_VARIABLE && !(v.irKind isa IR.DUMMY_DER)
-  end
-  return filter(!released, simCode.irreducibleVariables)
+  local ht::HT = simCode.stringToSimVarHT
+  return filter(n -> !isReleased(n, names, ht), simCode.irreducibleVariables)
+end
+
+"The names of the references in `e` (`allCrefNames`) added to `names`."
+addCrefNames!(names::Set{String}, @nospecialize(e::Exp))::Nothing =
+  foreachExp((@nospecialize(x::Exp)) -> x isa CrefExp && push!(names, crefName(x.cref)), e)
+
+"The names of the references in `e` (`allCrefNames`) taken out of `names`."
+removeCrefNames!(names::Set{String}, @nospecialize(e::Exp))::Nothing =
+  foreachExp((@nospecialize(x::Exp)) -> x isa CrefExp && delete!(names, crefName(x.cref)), e)
+
+"Whether the irreducible variable `n` is an algebraic one, no dummy derivative, of `names` (`releasedIrreducibles`)."
+function isReleased(n::String, names::Set{String}, ht::HT)::Bool
+  n in names || return false
+  local entry::Union{Nothing, Tuple{Int, SIMVAR}} = get(ht, n, nothing)
+  entry === nothing && return false
+  local v::SIMVAR = last(entry)
+  return v.varKind isa ALG_VARIABLE && !(v.irKind isa IR.DUMMY_DER)
 end
 
 #= Redundant equations =#
@@ -313,6 +346,7 @@ function simplifySemiLinear(simCode::SIM_CODE)::SIM_CODE
     m === nothing && continue
     push!(get!(groups, (m[1], m[2]), Tuple{Int, Exp, Exp, Exp, Exp}[]), (i, m...))
   end
+  isempty(groups) && return simCode
   local newRes = copy(res)
   local nChains = 0
   for (_, eqs) in groups

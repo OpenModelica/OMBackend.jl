@@ -41,15 +41,17 @@ hasFixedStart(v::SIMVAR)::Bool = v.elementType isa TYPE_REAL && isTrueLiteral(v.
 """
     explicitDefinition(e, ht)
 
-The variable `v` of the table and the expression `x` of a residual `v - x` (`x - v`), exactly
-one side a variable reference; `nothing` for another residual.
+The variable `v` of the table (its name and entry) and the expression `x` of a residual `v - x` (`x - v`),
+exactly one side a variable reference; `nothing` for another residual.
 """
-function explicitDefinition(e::Exp, ht::HT)::Union{Nothing, Tuple{String, Exp}}
+function explicitDefinition(@nospecialize(e::Exp), ht::HT)::Union{Nothing, Tuple{String, SIMVAR, Exp}}
   (e isa BINARY && e.op === OP_SUB) || return nothing
-  (e.exp1 isa EXP_CREF) == (e.exp2 isa EXP_CREF) && return nothing
-  local (v, x) = e.exp1 isa EXP_CREF ? (e.exp1, e.exp2) : (e.exp2, e.exp1)
-  local name = crefName(v.cref)
-  return haskey(ht, name) ? (name, x) : nothing
+  local (left::Exp, right::Exp) = (e.exp1, e.exp2)
+  (left isa EXP_CREF) == (right isa EXP_CREF) && return nothing
+  local (v::EXP_CREF, x::Exp) = left isa EXP_CREF ? (left, right) : (right, left)
+  local name::String = crefName(v.cref)
+  local entry::Union{Nothing, Tuple{Int, SIMVAR}} = get(ht, name, nothing)
+  return entry === nothing ? nothing : (name, last(entry), x)
 end
 
 """
@@ -85,15 +87,15 @@ function foldExplicitOnce(simCode::SIM_CODE, kept::OrderedSet{String})::Union{No
   local residuals = simCode.residualEquations
   local aliases = Set{String}(Iterators.flatten((e.eliminatedName, e.representativeName) for e in simCode.aliasMap))
   local definitions = OrderedDict{String, Vector{Tuple{Int, Exp}}}()
+  local reads::OrderedSet{String} = OrderedSet{String}()
   for (i, eq) in enumerate(residuals)
     local d = explicitDefinition(eq.exp, ht)
     d === nothing && continue
-    local (name, x) = d
+    local (name::String, v::SIMVAR, x::Exp) = d
     (elementArray(simCode, name) !== nothing || name in kept || name in aliases) && continue
-    local v = last(ht[name])
     (v.varKind isa ALG_VARIABLE && !hasFixedStart(v)) || continue
     anyExp(y -> y isa DER || (y isa CALL && y.name === :der), x) && continue
-    name in crefNames!(OrderedSet{String}(), x) && continue
+    name in crefNames!(empty!(reads), x) && continue
     push!(get!(definitions, name, Tuple{Int, Exp}[]), (i, x))
   end
   local folded = OrderedDict{String, Tuple{Int, Exp}}(n => only(ds) for (n, ds) in definitions if length(ds) == 1)
@@ -150,6 +152,8 @@ structural changes.
 function orientReciprocalEquations(simCode::SIM_CODE)::SIM_CODE
   (hasSubModels(simCode) || hasFrontendModel(simCode)) && return simCode
   isempty(simCode.residualEquations) && return simCode
+  #= without a residual of that form nothing is oriented: the names of all the equations are not collected =#
+  any((eq::RESIDUAL_EQUATION) -> hasReciprocal(eq.exp), simCode.residualEquations) || return simCode
   local excluded = eventAndComplexNames(simCode)
   for eq in simCode.initialEquations
     eq isa ARRAY_EQUATION && continue
@@ -157,14 +161,16 @@ function orientReciprocalEquations(simCode::SIM_CODE)::SIM_CODE
   end
   foreach(eq -> crefNames!(excluded, eq.exp), simCode.eliminatedEquations)
   local uses = Dict{String, Int}()
-  for eq in simCode.residualEquations, n in crefNames!(OrderedSet{String}(), eq.exp)
+  local names::OrderedSet{String} = OrderedSet{String}()
+  for eq in simCode.residualEquations, n in crefNames!(empty!(names), eq.exp)
     uses[n] = get(uses, n, 0) + 1
   end
-  local oriented = 0
-  local residuals = RESIDUAL_EQUATION[]
-  for eq in simCode.residualEquations
+  local oriented::Int = 0
+  local residuals::Vector{RESIDUAL_EQUATION} = Vector{RESIDUAL_EQUATION}(undef, length(simCode.residualEquations))
+  for (i::Int, eq::RESIDUAL_EQUATION) in enumerate(simCode.residualEquations)
     local e::Union{Nothing, Exp} = reciprocalOrientation(eq.exp, simCode, uses, excluded)
-    e === nothing ? push!(residuals, eq) : (push!(residuals, RESIDUAL_EQUATION(e, eq.source, eq.attr)); oriented += 1)
+    residuals[i] = e === nothing ? eq : RESIDUAL_EQUATION(e, eq.source, eq.attr)
+    e === nothing || (oriented += 1)
   end
   oriented == 0 && return simCode
   @debug "[SIMCODE: $(simCode.name): orientReciprocalEquations] $(oriented) equations as y = 1/x"
@@ -176,6 +182,10 @@ function reciprocalOf(e::Exp)::Union{Nothing, EXP_CREF}
   (e isa BINARY && e.op === OP_DIV && isOneLiteral(e.exp1)) || return nothing
   return e.exp2 isa EXP_CREF ? e.exp2 : nothing
 end
+
+"Whether `e` is a difference with a side `1/y`: the residuals `reciprocalOrientation` can orient."
+hasReciprocal(@nospecialize(e::Exp))::Bool =
+  e isa BINARY && e.op === OP_SUB && (reciprocalOf(e.exp2) !== nothing || reciprocalOf(e.exp1) !== nothing)
 
 "`x - 1/y` (`1/y - x`) as `y - 1/x`, both scalar algebraic unknowns without a fixed start, `y` in this equation only and in no excluded one; `nothing` for another residual."
 function reciprocalOrientation(e::Exp, simCode::SIM_CODE, uses::Dict{String, Int}, excluded::OrderedSet{String})::Union{Nothing, Exp}

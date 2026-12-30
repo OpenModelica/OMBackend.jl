@@ -707,6 +707,9 @@ end
 
 PARAMETER(bindExp::Union{Nothing, Exp}) = PARAMETER(bindExp, nothing)
 
+"A variable category with a binding (`bindExp`): a parameter's, a data structure's, a String's."
+const BoundVarType = Union{PARAMETER, DATA_STRUCTURE, STRING}
+
 "A discrete-time variable."
 struct DISCRETE <: SimVarType end
 
@@ -1087,9 +1090,9 @@ irRef(v::SIMVAR)::IR.ComponentRef = v.ref === nothing ? error("SimCode variable 
 function referenceKeys(references::Dict{String, IR.ComponentRef})::Dict{Symbol, String}
   local byReference::Dict{Symbol, String} = Dict{Symbol, String}()
   for (key::String, ref::IR.ComponentRef) in references
-    local other::Union{Nothing, String} = get(byReference, ref.name, nothing)
-    other === nothing || error("SimCode variables $(join(sort([other, key]), " and ")) have one IR reference, $(ref.name)")
-    byReference[ref.name] = key
+    #= the keys are distinct: another one is there where two variables have the reference =#
+    local other::String = get!(byReference, ref.name, key)
+    other == key || error("SimCode variables $(join(sort([other, key]), " and ")) have one IR reference, $(ref.name)")
   end
   return byReference
 end

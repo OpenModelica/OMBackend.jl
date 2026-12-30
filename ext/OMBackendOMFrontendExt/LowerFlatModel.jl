@@ -144,12 +144,14 @@ function complexType(ty::F.ModelicaType)::IR.ModelicaType
     local outermost::Bool = isempty(inProgress)
     push!(inProgress, name)
     try
-      local fields = IR.Field[]
-      for c in F.getComponents(F.getClass(cls).elements)
+      local components = F.getComponents(F.getClass(cls).elements)
+      local fields::Vector{IR.Field} = Vector{IR.Field}(undef, length(components))
+      local n::Int = 0
+      for c in components
         F.isOnlyOuter(c) && continue
-        push!(fields, IR.Field(Symbol(F.name(c)), lowerType(F.getType(F.component(c)))))
+        fields[n += 1] = IR.Field(Symbol(F.name(c)), lowerType(F.getType(F.component(c))))
       end
-      made = IR.T_RECORD(name, fields)
+      made = IR.T_RECORD(name, resize!(fields, n))
     finally
       delete!(inProgress, name)
     end
@@ -196,16 +198,24 @@ end
 
 "The parts of the frontend component reference `cref`, the outermost first."
 function crefParts(cref::F.ComponentRef)::Vector{IR.CrefPart}
-  local parts = IR.CrefPart[]
-  while isvariant(cref, F.COMPONENT_REF_CREF)
-    local subscripts = IR.Subscript[lowerSubscript(s) for s in cref.subscripts]
+  local n::Int = 0
+  local part::F.ComponentRef = cref
+  while isvariant(part, F.COMPONENT_REF_CREF)
+    n += 1
+    part = part.restCref
+  end
+  local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, n)
+  #= the frontend's reference is linked from the innermost part outwards =#
+  part = cref
+  for k in n:-1:1
+    local subscripts = IR.Subscript[lowerSubscript(s) for s in part.subscripts]
     #= all of each dimension (`y[:]`) is the part itself: as a target the passes take the array, not a slice of it
        (CDL's TimeTable, `y[:] = val[idx, :]` in a when-equation and an initial equation) =#
     all((s::IR.Subscript) -> s isa IR.WHOLE, subscripts) && empty!(subscripts)
-    push!(parts, IR.CrefPart(Symbol(F.name(cref.node)), subscripts, lowerType(cref.ty)))
-    cref = cref.restCref
+    parts[k] = IR.CrefPart(Symbol(F.name(part.node)), subscripts, lowerType(part.ty))
+    part = part.restCref
   end
-  return reverse!(parts)
+  return parts
 end
 
 "The OMJLIR reference of the frontend component reference `cref`."
@@ -430,12 +440,15 @@ The equations `eqs`, in reverse for the top-level, initial and else-branch equat
 previous backend's order, see the module's documentation).
 """
 function lowerEquations(eqs::Vector{F.Equation}; reversed::Bool)::Vector{IR.Equation}
-  local out = IR.Equation[]
-  for eq in (reversed ? Iterators.reverse(eqs) : eqs)
-    local lowered = lowerEquation(eq)
-    lowered === nothing || push!(out, lowered)
+  local n::Int = length(eqs)
+  local out::Vector{IR.Equation} = Vector{IR.Equation}(undef, n)
+  local kept::Int = 0
+  for i in 1:n
+    local lowered::Union{Nothing, IR.Equation} = lowerEquation(eqs[reversed ? n + 1 - i : i])
+    lowered === nothing && continue
+    out[kept += 1] = lowered
   end
-  return out
+  return resize!(out, kept)
 end
 
 "The OMJLIR equation of the frontend equation `eq`; `nothing` for a connect equation."
@@ -505,17 +518,16 @@ assignment, an if-equation an if-statement), in an order that solves them (`when
 One with a structural change (`recompilation`) is a structural when-equation.
 """
 function lowerWhenEquation(eq::F.Equation, source::IR.Source)::IR.WHEN_EQUATION
-  local branches = IR.WhenBranch[]
-  for b in eq.branches
-    push!(branches, whenBranch(lowerExp(b.condition), whenEquationOrder(whenStatements(b.body))))
-  end
+  local branches = IR.WhenBranch[whenBranch(lowerExp(b.condition), whenEquationOrder(whenStatements(b.body)))
+                                 for b in eq.branches]
   local structural = any(br -> any(s -> s isa IR.RECOMPILATION || s isa IR.AGENTIC_RECOMPILATION, br.body), branches)
   return IR.WHEN_EQUATION(branches, structural ? IR.STRUCTURAL_WHEN : IR.REGULAR_WHEN, source, ATTRIBUTES)
 end
 
 "The equations of a when-equation's branch, or of an if-equation in it, as statements."
 function whenStatements(eqs::Vector{F.Equation})::Vector{IR.Statement}
-  local out = IR.Statement[]
+  #= one statement per equation, more for an unrolled for-equation =#
+  local out::Vector{IR.Statement} = sizehint!(IR.Statement[], length(eqs))
   for eq in eqs
     local source = lowerSource(eq.source)
     if isvariant(eq, F.EQUATION_EQUALITY) || isvariant(eq, F.EQUATION_ARRAY_EQUALITY)
@@ -548,10 +560,11 @@ function whenStatements(eqs::Vector{F.Equation})::Vector{IR.Statement}
          and CDL): unrolled, its iterator replaced by each value, as the frontend unrolls one in an equation section
          (Flatten.unrollForLoop) =#
       local rangeIt = F.RangeIterator_fromExp(F.evalExp(eq.range.value, F.EVALTARGET_RANGE(F.Equation_info(eq))))
+      local body::Vector{F.Equation} = eq.body
       while F.hasNext(rangeIt)
         local value
         (rangeIt, value) = F.next(rangeIt)
-        append!(out, whenStatements(F.replaceIteratorList(collect(eq.body), eq.iterator, value)))
+        append!(out, whenStatements(F.replaceIteratorList(body, eq.iterator, value)))
       end
     else
       #= An array or record equation in a when-equation =#
@@ -674,14 +687,41 @@ end
 "The built-in attributes of a variable (MLS 4.8), from the frontend's type attributes."
 function lowerAttributes(typeAttributes::Vector{Tuple{String, F.Binding}})::IR.VariableAttributes
   isempty(typeAttributes) && return IR.NO_ATTRIBUTES
-  local values = Dict{String, Any}()
+  local start::Union{Nothing, IR.Expression} = nothing
+  local fixed::Union{Nothing, IR.Expression} = nothing
+  local nominal::Union{Nothing, IR.Expression} = nothing
+  local lowest::Union{Nothing, IR.Expression} = nothing
+  local highest::Union{Nothing, IR.Expression} = nothing
+  local unit::Union{Nothing, IR.Expression} = nothing
+  local displayUnit::Union{Nothing, IR.Expression} = nothing
+  local quantity::Union{Nothing, IR.Expression} = nothing
+  local stateSelect::Union{Nothing, IR.StateSelect} = nothing
   for (name, b) in typeAttributes
-    values[name] = name == "stateSelect" ? lowerStateSelect(b) :
-                   name == "unbounded" ? nothing : lowerExp(F.getTypedExp(b))
+    if name == "stateSelect"
+      stateSelect = lowerStateSelect(b)
+      continue
+    end
+    name == "unbounded" && continue
+    local value::IR.Expression = lowerExp(F.getTypedExp(b))
+    if name == "start"
+      start = value
+    elseif name == "fixed"
+      fixed = value
+    elseif name == "nominal"
+      nominal = value
+    elseif name == "min"
+      lowest = value
+    elseif name == "max"
+      highest = value
+    elseif name == "unit"
+      unit = value
+    elseif name == "displayUnit"
+      displayUnit = value
+    elseif name == "quantity"
+      quantity = value
+    end
   end
-  local get_(n) = get(values, n, nothing)
-  return IR.VariableAttributes(get_("start"), get_("fixed"), get_("nominal"), get_("min"), get_("max"),
-                               get_("unit"), get_("displayUnit"), get_("quantity"), get_("stateSelect"))
+  return IR.VariableAttributes(start, fixed, nominal, lowest, highest, unit, displayUnit, quantity, stateSelect)
 end
 
 "The OMJLIR variable of the frontend variable `v`."
@@ -701,10 +741,10 @@ end
 
 "The algorithm sections as ALGORITHM equations, their assigned variables their outputs."
 function lowerAlgorithms(algorithms::Vector{F.ALGORITHM})::Vector{IR.Equation}
-  local out = IR.Equation[]
-  for alg in algorithms
+  local out::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(algorithms))
+  for (k, alg) in enumerate(algorithms)
     local statements = lowerStatements(alg.statements)
-    push!(out, IR.ALGORITHM(statements, assignedCrefs(statements), lowerSource(alg.source), ATTRIBUTES))
+    out[k] = IR.ALGORITHM(statements, assignedCrefs(statements), lowerSource(alg.source), ATTRIBUTES)
   end
   return out
 end
@@ -725,21 +765,22 @@ function lowerSystem(eqs::Vector{F.Equation}, initialEqs::Vector{F.Equation}, al
   return IR.Partition(1, IR.CONTINUOUS_PARTITION(), unknowns, equations, initialEquations)
 end
 
+"Whether `v` has a start or a fixed attribute."
+hasStartOrFixed(v::IR.Variable)::Bool = v.attributes.start !== nothing || v.attributes.fixed !== nothing
+
 "The variables of a flat model."
 function lowerVariables(fm::F.FLAT_MODEL)::IR.VariableSet
-  local variables = IR.VariableSet()
+  local variables::IR.VariableSet = sizehint!(IR.VariableSet(), length(fm.variables))
   for v in fm.variables
     local lowered = lowerVariable(v)
     #= The frontend emits an inner/outer component's variable twice (the previous backend
        kept the first, or the one with a start or fixed attribute) =#
-    if haskey(variables, lowered.name)
-      local kept = variables[lowered.name]
-      local hasStartOrFixed(x) = x.attributes.start !== nothing || x.attributes.fixed !== nothing
-      !hasStartOrFixed(kept) && hasStartOrFixed(lowered) &&
-        (variables.variables[variables.index[lowered.name]] = lowered)
-      continue
+    local at::Int = get(variables.index, lowered.name, 0)
+    if at == 0
+      push!(variables, lowered)
+    elseif !hasStartOrFixed(variables.variables[at]) && hasStartOrFixed(lowered)
+      variables.variables[at] = lowered
     end
-    push!(variables, lowered)
   end
   structuralBindingReads!(variables)
   return variables
@@ -909,7 +950,8 @@ function loweredFlatModel(fm::F.FLAT_MODEL, functions::FunctionList)::IR.Model
   local variables = lowerVariables(fm)
   local initialMode = nothing
   local transitions = IR.StructuralTransition[]
-  local equations = F.Equation[]
+  local equations::Vector{F.Equation} = Vector{F.Equation}(undef, length(fm.equations))
+  local kept::Int = 0
   local initialEquations = fm.initialEquations
   for eq in fm.equations
     local sc = structuralCall(eq)
@@ -917,7 +959,7 @@ function loweredFlatModel(fm::F.FLAT_MODEL, functions::FunctionList)::IR.Model
       initialEquations === fm.initialEquations && (initialEquations = copy(fm.initialEquations))
       push!(initialEquations, eq)
     elseif sc === nothing
-      push!(equations, eq)
+      equations[kept += 1] = eq
     elseif sc[1] === :initialStructuralState
       initialMode = F.toString(sc[2][1])
     else
@@ -925,7 +967,7 @@ function loweredFlatModel(fm::F.FLAT_MODEL, functions::FunctionList)::IR.Model
       push!(transitions, IR.StructuralTransition(F.toString(from), F.toString(to), lowerExp(condition)))
     end
   end
-  local system = lowerSystem(equations, initialEquations, fm.algorithms, fm.initialAlgorithms)
+  local system = lowerSystem(resize!(equations, kept), initialEquations, fm.algorithms, fm.initialAlgorithms)
   local modes = IR.StructuralMode[]
   for sub in fm.structuralSubmodels
     push!(modes, IR.StructuralMode(sub.name, lowerVariables(sub),

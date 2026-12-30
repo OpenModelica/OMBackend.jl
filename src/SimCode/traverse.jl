@@ -296,7 +296,8 @@ The key of the element `index` (literal subscripts) of the array reference `c` i
 of its reference (`elementRead`: `A[1,2]` of `A`, `c[2].T` of `c` and `[2]`... as the IR names it); without a
 reference (a test's) its name `crefName(c, index)`.
 """
-elementKey(c::SimCref, index::Vector{Int})::String = c.ref === nothing ? crefName(c, index) : refKey(irRef(elementRead(c, index)))
+elementKey(c::SimCref, index::Vector{Int})::String =
+  c.ref === nothing ? crefName(c, index) : refKey(IR.elementCref(c.ref::IR.ComponentRef, index))
 
 """
     readKey(c) -> String
@@ -359,10 +360,17 @@ algorithms' statements, the asserts' conditions and messages; `statement(place, 
 expressions.
 """
 function foreachEquationExp(f::F, simCode::SIM_CODE; eliminated::Bool = false, statement::G = noPlacedStatement)::Nothing where {F, G}
-  foreach(((i, eq),) -> f((:residualEquations, i), eq.exp), enumerate(simCode.residualEquations))
-  eliminated && foreach(((i, eq),) -> f((:eliminatedEquations, i), eq.exp), enumerate(simCode.eliminatedEquations))
-  foreach(((i, eq),) -> foreach((@nospecialize(e::Exp)) ->
-                                  f((:initialEquations, i), e), equationExps(eq)), enumerate(simCode.initialEquations))
+  for (i, eq) in enumerate(simCode.residualEquations)
+    f((:residualEquations, i), eq.exp)
+  end
+  if eliminated
+    for (i, eq) in enumerate(simCode.eliminatedEquations)
+      f((:eliminatedEquations, i), eq.exp)
+    end
+  end
+  for (i, eq) in enumerate(simCode.initialEquations), e in equationExps(eq)
+    f((:initialEquations, i), e)
+  end
   for (i, ifEq) in enumerate(simCode.ifEquations), b in ifEq.branches
     f((:ifEquations, i), b.condition)
     foreach(eq -> f((:ifEquations, i), eq.exp), b.residualEquations)
@@ -388,10 +396,17 @@ end
 noPlacedStatement(::Tuple{Symbol, Int}, ::Statement)::Nothing = nothing
 
 "A reference's name: its symbol, with its Integer subscripts (`A[1][2]`)."
-crefName(c::SimCref)::String = isempty(c.subs) ? String(c.sym) : string(c.sym, join(("[$(i)]" for i in c.subs)))
+crefName(c::SimCref)::String = isempty(c.subs) ? String(c.sym) : crefName(c, Int[])
 
 "The name of the element `index` of the array reference `c` (`crefName` of `elementRead`), without making its reference."
-crefName(c::SimCref, index::Vector{Int})::String = string(crefName(c), join(("[$(i)]" for i in index)))
+function crefName(c::SimCref, index::Vector{Int})::String
+  local io::IOBuffer = IOBuffer()
+  print(io, c.sym)
+  for subscripts::Vector{Int} in (c.subs, index), i::Int in subscripts
+    print(io, '[', i, ']')
+  end
+  return String(take!(io))
+end
 
 #= Traversals with an accumulator (the passes') =#
 
