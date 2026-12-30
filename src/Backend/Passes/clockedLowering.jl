@@ -175,7 +175,8 @@ function _augmentAssignment!(owner::Dict{Symbol, Int}, result::Vector{Union{Noth
   for v in candidates[i]
     v in seen && continue
     push!(seen, v)
-    if !haskey(owner, v) || _augmentAssignment!(owner, result, candidates, owner[v], seen)
+    local held::Int = get(owner, v, 0)
+    if held == 0 || _augmentAssignment!(owner, result, candidates, held, seen)
       owner[v] = i
       result[i] = v
       return true
@@ -212,8 +213,9 @@ The keys a clocked partition's assignments and reads of `name` are matched by: o
 equation assigns its element and a read of the whole array waits for all of them; of any other name, the name.
 """
 function elementKeys(name::Symbol, variables::IR.VariableSet)::Vector{Symbol}
-  haskey(variables, name) || return Symbol[name]
-  local ty::IR.ModelicaType = variables[name].ty
+  local v::Union{Nothing, IR.Variable} = get(variables, name, nothing)
+  v === nothing && return Symbol[name]
+  local ty::IR.ModelicaType = v.ty
   (ty isa IR.T_ARRAY && all(d::IR.Dimension -> d isa IR.DIM_SIZE, ty.dimensions)) || return Symbol[name]
   local sizes::Tuple = Tuple(Int[d.size for d in ty.dimensions])
   return Symbol[Symbol(name, "[", join(Tuple(i), ","), "]") for i in CartesianIndices(sizes)]
@@ -233,8 +235,7 @@ kept) is matched and checked by its elements (`elementKeys`): `x = u[2]` written
 """
 function partitionStatements(partition::IR.Partition, r::ClockOperators,
                              variables::IR.VariableSet)::Tuple{Vector{IR.Statement}, Vector{IR.Equation}}
-  local keysOf = (n::Symbol) -> elementKeys(n, variables)
-  local names = Set{Symbol}(k for v in partition.unknowns for k in keysOf(v))
+  local names = Set{Symbol}(k for v in partition.unknowns for k in elementKeys(v, variables))
   local statements = IR.Statement[]
   local initialWhens = IR.Equation[]
   local assigned = Set{Symbol}()
@@ -269,7 +270,7 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
          of them to an alias equation next to it (`(y, s) = f(...); y = w`). =#
       local (target, value) = eq.lhs isa IR.TUPLE ? (eq.lhs, eq.rhs) : (eq.rhs, eq.lhs)
       local ns = targetNames(target)
-      all(x -> x === nothing || all(in(names), keysOf(x)), ns) ||
+      all(x -> x === nothing || all(in(names), elementKeys(x, variables)), ns) ||
         unsupported("a clocked tuple equation that assigns other variables than its partition's", eq)
       push!(statements, IR.ASSIGNMENT(target, rewrite(r, value), eq.source))
       foreach(n -> n === nothing || push!(assigned, n), ns)
@@ -280,19 +281,8 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
     end
   end
   #= the equations: each written for one of the partition's variables =#
-  local assignedKeys = Set{Symbol}(k for n in assigned for k in keysOf(n))
-  local candidates = Vector{Symbol}[]
-  for eq in pending
-    local c = Symbol[]
-    for side in (eq.lhs, eq.rhs)
-      local n = nameOf(side)
-      (n === nothing || n in c) && continue
-      local ks::Vector{Symbol} = keysOf(n)
-      (all(in(names), ks) && !any(in(assignedKeys), ks)) && push!(c, n)
-    end
-    push!(candidates, c)
-  end
-  local matched = matchAssignments(candidates)
+  local assignedKeys = Set{Symbol}(k for n in assigned for k in elementKeys(n, variables))
+  local matched = matchAssignments(Vector{Symbol}[assignableSides(eq, names, assignedKeys, variables) for eq in pending])
   for (i, eq) in enumerate(pending)
     local v = matched[i]
     v === nothing && unsupported("a clocked equation that is not an assignment of one of its partition's variables", eq)
@@ -301,7 +291,7 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
   end
   #= each of the partition's variables assigned once at a tick =#
   local count = Dict{Symbol, Int}()
-  for s in statements, t in statementTargets(s), k in keysOf(t)
+  for s in statements, t in statementTargets(s), k in elementKeys(t, variables)
     count[k] = get(count, k, 0) + 1
   end
   local twice = sortedKeys((v for (v, k) in count if k > 1), variables)
@@ -309,6 +299,19 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
   local unassigned = sortedKeys((v for v in names if !haskey(count, v)), variables)
   isempty(unassigned) || unsupported("a variable of a clocked partition no equation assigns", unassigned)
   return (statements, initialWhens)
+end
+
+"The variables on the sides of `eq` it can be written for: the partition's (`names`, by `elementKeys`), not assigned yet."
+function assignableSides(eq::Union{IR.SCALAR_EQUATION, IR.ARRAY_EQUATION}, names::Set{Symbol}, assignedKeys::Set{Symbol},
+                         variables::IR.VariableSet)::Vector{Symbol}
+  local out::Vector{Symbol} = Symbol[]
+  for side in (eq.lhs, eq.rhs)
+    local n::Union{Nothing, Symbol} = nameOf(side)
+    (n === nothing || n in out) && continue
+    local ks::Vector{Symbol} = elementKeys(n, variables)
+    (all(in(names), ks) && !any(in(assignedKeys), ks)) && push!(out, n)
+  end
+  return out
 end
 
 """
@@ -319,13 +322,13 @@ assignments, by element).
 """
 function unrolledLoops(equations::Vector{IR.Equation}, unrolls::F = Returns(true))::Vector{IR.Equation} where {F <: Function}
   any((eq::IR.Equation) -> eq isa IR.FOR_EQUATION, equations) || return equations
-  local out::Vector{IR.Equation} = IR.Equation[]
+  local out::Vector{IR.Equation} = sizehint!(IR.Equation[], length(equations))
   for eq::IR.Equation in equations
     local values::Union{Nothing, Vector{Int}} = (eq isa IR.FOR_EQUATION && unrolls(eq)) ? rangeValues(eq.iterator.range) : nothing
     values === nothing && (push!(out, eq); continue)
     for v::Int in values
-      append!(out, unrolledLoops(IR.Equation[withIterator(b, Dict{Symbol, Int}((eq::IR.FOR_EQUATION).iterator.name => v))
-                                             for b in (eq::IR.FOR_EQUATION).body], unrolls))
+      local at::Dict{Symbol, Int} = Dict{Symbol, Int}((eq::IR.FOR_EQUATION).iterator.name => v)
+      append!(out, unrolledLoops(IR.Equation[withIterator(b, at) for b in (eq::IR.FOR_EQUATION).body], unrolls))
     end
   end
   return out
@@ -454,7 +457,7 @@ function discretizedPartition(p::IR.Partition, method::String, interval::Union{N
       IR.CREF(IR.auxiliaryDerivativeCref(x.cref), IR.T_REAL())
     end
   end
-  local equations = IR.Equation[p.equations...]
+  local equations::Vector{IR.Equation} = copy(p.equations)
   foreach(eq -> IR.mapEquation!(derivativeOf, eq), equations)
   any(eq -> usesOperator(eq, :der), p.initialEquations) &&
     unsupported("der() in an initial equation of a clocked discretized partition", method)
@@ -614,12 +617,14 @@ function sortStatements(statements::Vector{IR.Statement}, variables::IR.Variable
   local deps = [Set{Int}(assignedBy[v] for v in readKeys[i] if haskey(assignedBy, v) && assignedBy[v] != i)
                 for i in eachindex(statements)]
   local done = falses(length(statements))
-  local order = Int[]
-  while length(order) < length(statements)
+  local order::Vector{Int} = Vector{Int}(undef, length(statements))
+  local placed::Int = 0
+  while placed < length(statements)
     local progressed = false
     for i in eachindex(statements)
       (done[i] || !all(d -> done[d], deps[i])) && continue
-      push!(order, i)
+      placed += 1
+      order[placed] = i
       done[i] = true
       progressed = true
     end

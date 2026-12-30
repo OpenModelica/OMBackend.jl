@@ -99,10 +99,14 @@ function runsLoops(stmts::Vector{IR.Statement}, iterValues::Dict{Symbol, Int})::
 end
 
 "Whether `e` has a slice of an array over a range that is not of Integer literals (`x[1:n]`)."
-readsRunSlice(@nospecialize(e::IR.Expression))::Bool = IR.anyExp(e) do x::IR.Expression
-  local subscripts::Vector{IR.Subscript} = x isa IR.CREF ? IR.subscripts(x.cref) : x isa IR.SUBSCRIPTED ? x.subscripts : IR.Subscript[]
-  return any(s -> s isa IR.SLICE && s.exp isa IR.RANGE && rangeValues(s.exp) === nothing, subscripts)
-end
+readsRunSlice(@nospecialize(e::IR.Expression))::Bool = IR.anyExp(hasRunSlice, e)
+
+"Whether `x` itself is a reference or a subscripted expression with such a slice (`readsRunSlice`)."
+hasRunSlice(@nospecialize(x::IR.Expression))::Bool =
+  x isa IR.CREF ? any(isRunSlice, IR.subscripts(x.cref)) : x isa IR.SUBSCRIPTED && any(isRunSlice, x.subscripts)
+
+"Whether the subscript is a slice over a range that is not of Integer literals."
+isRunSlice(s::IR.Subscript)::Bool = s isa IR.SLICE && s.exp isa IR.RANGE && rangeValues(s.exp) === nothing
 
 """
     BodyVariables(variables, iterators)
@@ -200,10 +204,11 @@ end
 withOwnIterators(e::IR.Expression, names::Set{Symbol})::IR.Expression = IR.mapExp(e) do x::IR.Expression
   x isa Union{IR.REDUCTION, IR.ARRAY_CONSTRUCTOR} || return x
   local body::IR.Expression = x.body
-  local iterators::Vector{IR.Iterator} = map(x.iterators) do i::IR.Iterator
+  local iterators::Vector{IR.Iterator} = Vector{IR.Iterator}(undef, length(x.iterators))
+  for (k::Int, i::IR.Iterator) in enumerate(x.iterators)
     local own::Symbol = ownIterator!(names)
     body = renamedIterator(body, i.name, own)
-    return IR.Iterator(own, i.range)
+    iterators[k] = IR.Iterator(own, i.range)
   end
   return x isa IR.REDUCTION ? IR.REDUCTION(x.reducer, body, iterators, x.ty) : IR.ARRAY_CONSTRUCTOR(body, iterators, x.ty)
 end
@@ -262,8 +267,9 @@ function bodyReference(x::IR.CREF, at::BodyVariables, before::Bool)::IR.Expressi
     return x
   end
   local whole::IR.CREF = IR.CREF(v.cref, v.ty)
+  local own::Union{Nothing, Symbol} = get(at.names, v.name, nothing)
   local base::IR.CREF = before ? bodyInput!(at, IR.CALL(:pre, IR.Expression[whole], v.ty, IR.BUILTIN_CALL)) :
-    haskey(at.names, v.name) ? IR.CREF(IR.ComponentRef(at.names[v.name], v.ty), v.ty) : bodyInput!(at, whole)
+    own === nothing ? bodyInput!(at, whole) : IR.CREF(IR.ComponentRef(own, v.ty), v.ty)
   local subscripts::Vector{IR.Subscript} = IR.subscripts(x.cref)
   isempty(subscripts) && return base
   local mapped::Vector{IR.Subscript} = IR.Subscript[s isa IR.INDEX ? IR.INDEX(inFunction(s.exp, at)) :
@@ -287,8 +293,12 @@ section the run does not take is left as it is, reported (`_fallback`: its `v` k
 function whenPulsesAsEquations!(model::IR.Model)::IR.Model
   for p in model.continuous
     any(eq -> eq isa IR.ALGORITHM, p.equations) || continue
-    p.equations = reduce(vcat, Vector{IR.Equation}[eq isa IR.ALGORITHM ? pulsesAsEquations(eq, model.variables) : IR.Equation[eq]
-                                                   for eq in p.equations])
+    local equations::Vector{IR.Equation} = IR.Equation[]
+    sizehint!(equations, length(p.equations))
+    for eq::IR.Equation in p.equations
+      eq isa IR.ALGORITHM ? append!(equations, pulsesAsEquations(eq, model.variables)) : push!(equations, eq)
+    end
+    p.equations = equations
   end
   return model
 end
@@ -357,6 +367,7 @@ function pulseEquations(alg::IR.ALGORITHM, variables::IR.VariableSet, pulses::Se
     bodyStatements(plain, BodyLowering(false, true, "an algorithm section with when-statements", Temporaries(variables, true)); ends)
   local run::AlgorithmRun = AlgorithmRun(ops, assigned, realStartValues(variables))
   local targets::Vector{IR.CREF} = IR.CREF[]
+  local targetNames::Set{Symbol} = Set{Symbol}()
   local done::Int = 0
   for (k::Int, s::IR.Statement) in enumerate(alg.statements)
     #= a when's body reads the section's variables where it stands; its own, the pulses, start from their values there =#
@@ -374,7 +385,8 @@ function pulseEquations(alg::IR.ALGORITHM, variables::IR.VariableSet, pulses::Se
       end
       op isa IR.ASSIGNMENT || unsupported("this statement in an algorithm section with when-statements", op)
       runAssignment!(run, op) === nothing && oversized(op.lhs)
-      any(t::IR.CREF -> t.cref.name === op.lhs.cref.name, targets) || push!(targets, op.lhs)
+      local target::IR.CREF = op.lhs
+      target.cref.name in targetNames || (push!(targetNames, target.cref.name); push!(targets, target))
     end
     done = ends[k]
   end

@@ -323,13 +323,18 @@ isBoundIterator(x::IR.CREF, bound::Set{Symbol})::Bool =
 
 "The dimensions of an array type; NotHandled for a dimension of a size not known (`what` names it)."
 function knownSizes(@nospecialize(ty::IR.ModelicaType), what::String)::Vector{Int}
-  local sizes = Int[]
-  for d in IR.dimensions(ty)
-    local n = IR.dimensionSize(d)
-    n === nothing && throw(NotHandled("$(what) of a dimension whose size is not known"))
-    push!(sizes, n)
-  end
+  local sizes::Union{Nothing, Vector{Int}} = literalSizes(IR.dimensions(ty))
+  sizes === nothing && throw(NotHandled("$(what) of a dimension whose size is not known"))
   return sizes
+end
+
+"`index` with `k` after it, a new vector (`vcat` of a vector and a number: 40 times slower)."
+function appendedIndex(index::Vector{Int}, k::Int)::Vector{Int}
+  local n::Int = length(index)
+  local out::Vector{Int} = Vector{Int}(undef, n + 1)
+  copyto!(out, index)
+  out[n + 1] = k
+  return out
 end
 
 "The position of the subscripts `index` in an array of `sizes`, row-major."
@@ -380,7 +385,13 @@ indexSubscript(d::IR.Dimension, k::Int)::IR.Subscript =
   INTEGER_INDICES[k]
 
 "The subscripts `[1]` to `[1024]`, made once: the element references share them (values; MSL EngineV6: 19318 references a first view)."
-const INTEGER_INDICES = IR.INDEX[IR.INDEX(IR.INTEGER(k)) for k in 1:1024]
+const INTEGER_INDICES = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in 1:1024]
+
+"The subscript `[k]` of an integer; up to 1024 the one made once (`INTEGER_INDICES`)."
+integerSubscript(k::Int)::IR.Subscript = 1 <= k <= length(INTEGER_INDICES) ? INTEGER_INDICES[k] : IR.INDEX(IR.INTEGER(k))
+
+"The subscripts of the integers `index` (`integerSubscript`)."
+integerSubscripts(index::AbstractVector{Int})::Vector{IR.Subscript} = IR.Subscript[integerSubscript(k) for k in index]
 
 "The elements `crefs` (row-major) of the array `v` of `sizes` into `E`; kept for the views to come (`Elements.shared`), a derivative array's with the elements `base` it is made of."
 function addElements!(E::Elements, v::IR.Variable, sizes::Vector{Int}, crefs::Vector{IR.ComponentRef},
@@ -435,8 +446,13 @@ function elements(variables::IR.VariableSet; passesFollow::Bool = false,
   #= room for the elements (the table grown an element at a time: 11 of 41 MiB of a heated rod's view) =#
   sizehint!(E.array, sum(elementCountHint, variables; init = 0))
   #= the arrays of rolled components first (their elements may be another array's, kept beside them: rollComponents!) =#
-  local rolledFirst::Vector{IR.Variable} = IR.Variable[v for v in variables if IR.isRolled(v.cref.parts[1].ty)]
-  append!(rolledFirst, IR.Variable[v for v in variables if !IR.isRolled(v.cref.parts[1].ty)])
+  local rolledFirst::Vector{IR.Variable} = Vector{IR.Variable}(undef, length(variables))
+  local placed::Int = 0
+  for rolled::Bool in (true, false), v::IR.Variable in variables
+    IR.isRolled(v.cref.parts[1].ty) == rolled || continue
+    placed += 1
+    rolledFirst[placed] = v
+  end
   for v in rolledFirst
     v.ty isa IR.T_ARRAY || continue
     local from = derivedFrom(v, variables)
@@ -625,7 +641,11 @@ function addDerivedArrays!(E::Elements, derived::Vector{Tuple{IR.Variable, Vecto
     local (v::IR.Variable, operators::Vector{IR.CrefPart}, of::Symbol) = derived[pop!(ready)]
     addDerivedElements!(E, v, operators, of)
     done += 1
-    foreach(k::Int -> push!(ready, k), something(pop!(waiting, v.name, nothing), Int[]))
+    local released::Union{Nothing, Vector{Int}} = pop!(waiting, v.name, nothing)
+    released === nothing && continue
+    for k::Int in released
+      push!(ready, k)
+    end
   end
   if done < length(derived)
     local left::Vector{Int} = sort!(collect(Iterators.flatten(values(waiting))))
@@ -692,9 +712,9 @@ function selectedElements(array::Symbol, index::Vector{Int}, selection::Vector{U
     return IR.CREF(E.arrays[array].crefs[rowMajorIndex(index, sizes)], element)
   end
   local picked = selection[d]
-  picked isa Int && return selectedElements(array, push!(copy(index), picked), selection, E, element)
-  local dims = IR.Dimension[IR.DIM_SIZE(length(s)) for s in selection[d:end] if s isa Vector{Int}]
-  return IR.ARRAY(IR.Expression[selectedElements(array, push!(copy(index), k), selection, E, element) for k in picked],
+  picked isa Int && return selectedElements(array, appendedIndex(index, picked), selection, E, element)
+  local dims = IR.Dimension[IR.DIM_SIZE(length(s)) for s in @view(selection[d:end]) if s isa Vector{Int}]
+  return IR.ARRAY(IR.Expression[selectedElements(array, appendedIndex(index, k), selection, E, element) for k in picked],
                   IR.T_ARRAY(element, dims))
 end
 
@@ -708,8 +728,12 @@ loop) leaves the reference as it is; `danglingReference` finds those where they 
 """
 function elementReference(e::IR.CREF, E::Elements)::IR.Expression
   #= an element variable's reference already (`directElement`'s; an unrolled equation's): the table's =#
-  (IR.hasSubscripts(e.cref) && haskey(E.array, e.cref.name)) && return IR.CREF(elementCrefOf(E, e.cref.name), IR.elementType(e.ty))
-  local array = IR.hasSubscripts(e.cref) ? unsubscriptedName(e.cref) : e.cref.name
+  local subscripted::Bool = IR.hasSubscripts(e.cref)
+  if subscripted
+    local (of::Symbol, k::Int) = get(E.array, e.cref.name, (NO_ARRAY, 0))
+    k == 0 || return IR.CREF(E.arrays[of].crefs[k], IR.elementType(e.ty))
+  end
+  local array::Symbol = subscripted ? unsubscriptedName(e.cref) : e.cref.name
   local sizes = get(E.sizes, array, nothing)
   #= an array without elements has no variables: the empty array literal, as the frontend's scalarization writes it =#
   (sizes === nothing && isEmptyArrayType(e.ty)) && return IR.ARRAY(IR.Expression[], e.ty)
@@ -782,12 +806,11 @@ are arrays (`s.pin[2].i`); a part of no dimensions as it is (`c[1]` of a compone
 `withoutFixedElementParts`).
 """
 function recordElementCref(cref::IR.ComponentRef, index::Vector{Int})::IR.ComponentRef
-  local parts::Vector{IR.CrefPart} = IR.CrefPart[]
+  local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(cref.parts))
   local k::Int = 0
-  for p in cref.parts
+  for (j::Int, p::IR.CrefPart) in enumerate(cref.parts)
     local n::Int = length(IR.dimensions(p.ty))
-    n == 0 && (push!(parts, p); continue)
-    push!(parts, IR.CrefPart(p.name, IR.Subscript[IR.INDEX(IR.INTEGER(i)) for i in index[k + 1:k + n]], p.ty))
+    parts[j] = n == 0 ? p : IR.CrefPart(p.name, integerSubscripts(@view index[(k + 1):(k + n)]), p.ty)
     k += n
   end
   return IR.ComponentRef(parts)
@@ -844,10 +867,10 @@ function selectedRecords(cref::IR.ComponentRef, index::Vector{Int}, selection::V
     return IR.CREF(recordElementCref(cref, index), element)
   end
   local picked::Union{Int, Vector{Int}} = selection[d]
-  picked isa Int && return selectedRecords(cref, push!(copy(index), picked), selection, sizes, element)
-  local dims = IR.Dimension[IR.DIM_SIZE(length(s)) for s in selection[d:end] if s isa Vector{Int}]
+  picked isa Int && return selectedRecords(cref, appendedIndex(index, picked), selection, sizes, element)
+  local dims = IR.Dimension[IR.DIM_SIZE(length(s)) for s in @view(selection[d:end]) if s isa Vector{Int}]
   local elements::Vector{IR.Expression} =
-    IR.Expression[selectedRecords(cref, push!(copy(index), k), selection, sizes, element) for k in picked]
+    IR.Expression[selectedRecords(cref, appendedIndex(index, k), selection, sizes, element) for k in picked]
   return IR.ARRAY(elements, IR.T_ARRAY(element, dims))
 end
 
@@ -917,21 +940,6 @@ function withBodyDimensions(@nospecialize(e::IR.Expression))::IR.Expression
     body isa IR.T_ARRAY || return x
     return IR.ARRAY_CONSTRUCTOR(x.body, x.iterators, IR.T_ARRAY(x.ty.elementType, vcat(x.ty.dimensions, body.dimensions)))
   end
-end
-
-"""
-    literalRange(e) -> Union{Nothing, StepRange{Int, Int}}
-
-The values of a range of Integer literals (`1:n - 1` once `n` is folded; `1:n` with a parameter `n` is not);
-`nothing` for another expression. `rangeValues` without the vector.
-"""
-function literalRange(@nospecialize(e::IR.Expression))::Union{Nothing, StepRange{Int, Int}}
-  e isa IR.RANGE || return nothing
-  local start = foldInteger(e.start)
-  local stop = foldInteger(e.stop)
-  local step = e.step === nothing ? 1 : foldInteger(e.step)
-  (start === nothing || stop === nothing || step === nothing || step == 0) && return nothing
-  return start:step:stop
 end
 
 """
@@ -1156,7 +1164,7 @@ function slicedElement(x::IR.SUBSCRIPTED, values::Dict{Symbol, Int})::Union{Noth
         used <= length(outer) || return nothing
         local v::Union{Nothing, Int} = sliceValue(s.exp, outer[used])
         v === nothing && return nothing
-        subs[k] = IR.INDEX(IR.INTEGER(v))
+        subs[k] = integerSubscript(v)
       else
         return nothing
       end
@@ -1164,7 +1172,7 @@ function slicedElement(x::IR.SUBSCRIPTED, values::Dict{Symbol, Int})::Union{Noth
     for k in (length(p.subscripts) + 1):length(subs)
       used += 1
       used <= length(outer) || return nothing
-      subs[k] = IR.INDEX(IR.INTEGER(outer[used]))
+      subs[k] = integerSubscript(outer[used])
     end
     out[n] = IR.CrefPart(p.name, subs, p.ty)
   end
@@ -1276,13 +1284,15 @@ function expandedScalarProduct(e::IR.BINARY, E::Elements)::IR.Expression
   size === nothing && (size = vectorSize(IR.typeOf(e.exp2)))
   size === nothing && return e
   local element::IR.ModelicaType = IR.elementType(ty1)
-  local terms::Vector{IR.Expression} = IR.Expression[]
-  for k in 1:size
-    local index::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(k))]
-    push!(terms, times(pickElement(e.exp1, index, element, E), pickElement(e.exp2, index, element, E)))
-  end
+  local terms::Vector{IR.Expression} = IR.Expression[scalarProductTerm(e, k, element, E) for k in 1:size]
   isempty(terms) && return zeroOf(e)
   return foldTree(foldl(plus, terms))
+end
+
+"The product of the `k`-th elements (of type `element`) of the vectors of `e` (`expandedScalarProduct`)."
+function scalarProductTerm(e::IR.BINARY, k::Int, @nospecialize(element::IR.ModelicaType), E::Elements)::IR.Expression
+  local index::Vector{IR.Subscript} = IR.Subscript[integerSubscript(k)]
+  return times(pickElement(e.exp1, index, element, E), pickElement(e.exp2, index, element, E))
 end
 
 "The size of a vector type where it is a literal; `nothing` for another type."
@@ -1545,7 +1555,7 @@ the component arrays both are fields of (the parts of the same names from the fi
 lack those of the parts before its component). `cref` itself where it names none.
 """
 componentCref(cref::IR.ComponentRef, own::IR.ComponentRef, index::Vector{Int}, missing::Int)::IR.ComponentRef =
-  componentCref(cref, own, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index], missing)
+  componentCref(cref, own, integerSubscripts(index), missing)
 
 "`componentCref` by the subscripts `index` of the element (the iterators of a for-equation over the elements)."
 function componentCref(cref::IR.ComponentRef, own::IR.ComponentRef, index::Vector{IR.Subscript},
@@ -1591,8 +1601,7 @@ function valueAt(v::ArrayValue, index::Vector{Int}, E::Elements)::IR.Expression
      general way 5 KB each, 36 of the 57 MiB of a view's element variables) =#
   local literal::Union{Nothing, IR.Expression} = literalElement(v.value, index, v.lead)
   literal === nothing || return literal
-  return checkedValue(pickElement(v.value, IR.Subscript[IR.INDEX(IR.INTEGER(index[k])) for k in (v.lead + 1):length(index)],
-                                  IR.elementType(v.ty), E), E)
+  return checkedValue(pickElement(v.value, integerSubscripts(@view index[(v.lead + 1):end]), IR.elementType(v.ty), E), E)
 end
 
 "A literal value: a number, a truth value, a string, an enumeration's literal."
@@ -1612,7 +1621,7 @@ function valueAt(v::NestedValue, index::Vector{Int}, E::Elements)::IR.Expression
   local at::Vector{Int} = index[v.kept]
   local literal::Union{Nothing, IR.Expression} = literalElement(v.value, at, 0)
   literal === nothing || return literal
-  return checkedValue(pickElement(v.value, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in at], IR.elementType(v.ty), E), E)
+  return checkedValue(pickElement(v.value, integerSubscripts(at), IR.elementType(v.ty), E), E)
 end
 
 """
@@ -1655,8 +1664,7 @@ function componentElement(v::ComponentValue, index::Vector{Int}, E::Elements)::I
   end
   local value::IR.Expression = scalarExpression(named, NO_ITERATORS, E)
   v.lead == length(index) && return value
-  return pickElement(value, IR.Subscript[IR.INDEX(IR.INTEGER(index[k])) for k in (v.lead + 1):length(index)],
-                     IR.elementType(v.ty), E)
+  return pickElement(value, integerSubscripts(@view index[(v.lead + 1):end]), IR.elementType(v.ty), E)
 end
 
 "The element of the array `name` at `index` where `name` is an array of `E`; NotHandled for a scalar."
@@ -1697,11 +1705,15 @@ function scalarVariables(variables::IR.VariableSet, E::Elements)::IR.VariableSet
     #= as an earlier view of the reduction made them, where the variable and what it reads are as then =#
     local kept::Union{Nothing, ElementVariables} = shared === nothing ? nothing : get(shared.variables, v, nothing)
     if kept !== nothing && sameAsMade(kept, v, E)
-      foreach((x::IR.Variable) -> push!(out, x), kept.made)
+      for x::IR.Variable in kept.made
+        push!(out, x)
+      end
       continue
     end
     local made::Vector{IR.Variable} = elementVariables(v, E)
-    foreach((x::IR.Variable) -> push!(out, x), made)
+    for x::IR.Variable in made
+      push!(out, x)
+    end
     shared === nothing || (shared.variables[v] = madeOf(v, E, made))
   end
   return out
@@ -1720,16 +1732,14 @@ variableSetCopy(variables::IR.VariableSet)::IR.VariableSet =
 
 "The variables an element view has for `v`: itself for a scalar or an array whose elements are variables already, else its elements (`scalarVariables`)."
 function elementVariables(v::IR.Variable, E::Elements)::Vector{IR.Variable}
-  local out::Vector{IR.Variable} = IR.Variable[]
-  local a = v.attributes
+  local a::IR.VariableAttributes = v.attributes
   #= a scalar, or an array whose elements are variables already (`elements`): itself =#
   if !haskey(E.elements, v.name)
     local attributes = IR.VariableAttributes(scalarOptional(a.start, E), scalarOptional(a.fixed, E), scalarOptional(a.nominal, E),
                                              scalarOptional(a.min, E), scalarOptional(a.max, E), a.unit, a.displayUnit,
                                              a.quantity, a.stateSelect)
-    push!(out, IR.Variable(v.cref, v.ty, v.kind, scalarOptional(v.binding, E), attributes, v.direction, v.isProtected,
-                           v.connector, v.source, v.origin))
-    return out
+    return IR.Variable[IR.Variable(v.cref, v.ty, v.kind, scalarOptional(v.binding, E), attributes, v.direction,
+                                   v.isProtected, v.connector, v.source, v.origin)]
   end
   local element = IR.elementType(v.ty)
   #= external objects (a table of each of an array of components: the array code makes one per element,
@@ -1741,7 +1751,7 @@ function elementVariables(v::IR.Variable, E::Elements)::Vector{IR.Variable}
     (elementValue(v.binding, v, E), elementValue(a.start, v, E), elementValue(a.fixed, v, E), elementValue(a.nominal, v, E),
      elementValue(a.min, v, E), elementValue(a.max, v, E))
   local own::ArrayElements = E.arrays[v.name]
-  sizehint!(out, length(own.names))
+  local out::Vector{IR.Variable} = Vector{IR.Variable}(undef, length(own.names))
   #= the attributes of the element before, where this one's are the same values (`each start = 0`): one object =#
   local before::Union{Nothing, IR.VariableAttributes} = nothing
   for (k::Int, name::Symbol) in enumerate(own.names)
@@ -1752,8 +1762,8 @@ function elementVariables(v::IR.Variable, E::Elements)::Vector{IR.Variable}
       (before !== nothing && before.start === s && before.fixed === f && before.nominal === n && before.min === l && before.max === h) ?
       before : IR.VariableAttributes(s, f, n, l, h, a.unit, a.displayUnit, a.quantity, a.stateSelect)
     before = attributes
-    push!(out, IR.Variable(own.crefs[k], element, elementKind(v.kind, index, E), valueAt(binding, index, E), attributes,
-                           v.direction, v.isProtected, v.connector, v.source, v.origin))
+    out[k] = IR.Variable(own.crefs[k], element, elementKind(v.kind, index, E), valueAt(binding, index, E), attributes,
+                         v.direction, v.isProtected, v.connector, v.source, v.origin)
   end
   return out
 end
@@ -1825,7 +1835,7 @@ function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrig
   local paths = Vector{Int}[vcat(origin.path, b) for b in eachindex(eq.body)]
   for k in range
     inner[eq.iterator.name] = k
-    local iteration = vcat(origin.iteration, k)
+    local iteration::Vector{Int} = appendedIndex(origin.iteration, k)
     for (b, body) in enumerate(eq.body)
       local at::EquationOrigin = EquationOrigin(origin.equation, paths[b], iteration, NO_ELEMENT)
       #= a scalar body by a call known here (one chosen at run time copies the origin to the heap, a row) =#
@@ -1879,7 +1889,7 @@ function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrig
      does not need) =#
   E.passesFollow && reverse!(indices)
   for index in indices
-    local subscripts = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index]
+    local subscripts::Vector{IR.Subscript} = integerSubscripts(index)
     local (l, r) = (pickElement(lhs, subscripts, element, E), pickElement(rhs, subscripts, element, E))
     local at = EquationOrigin(origin.equation, origin.path, origin.iteration, index)
     if element isa IR.T_RECORD   # an element of an array of records: the record equation of the two elements
@@ -1919,9 +1929,13 @@ end
 
 "The equations of a branch of an if-equation the scalarized model keeps, scalarized."
 function scalarBranch(equations::Vector{IR.Equation}, origin::EquationOrigin, values::Dict{Symbol, Int}, E::Elements)::Vector{IR.Equation}
-  local out = IR.Equation[]
-  local origins = EquationOrigin[]
-  foreach(e -> scalarEquations!(out, origins, e, origin, values, E), equations)
+  local out::Vector{IR.Equation} = IR.Equation[]
+  local origins::Vector{EquationOrigin} = EquationOrigin[]
+  sizehint!(out, length(equations))
+  sizehint!(origins, length(equations))
+  for e::IR.Equation in equations
+    scalarEquations!(out, origins, e, origin, values, E)
+  end
   return out
 end
 
@@ -1945,10 +1959,11 @@ function scalarEquations!(out::Vector{IR.Equation}, origins::Vector{EquationOrig
   if loop !== nothing && range !== nothing
     #= one algorithm per iteration, as the frontend's scalarization has one per component =#
     local inner::Dict{Symbol, Int} = copy(values)
-    for k in range
+    local each::IR.ALGORITHM = IR.ALGORITHM(loop.body, assignedCrefs(loop.body), eq.source, eq.attributes)
+    for k::Int in range
       inner[loop.iterator.name] = k
-      scalarEquations!(out, origins, IR.ALGORITHM(loop.body, assignedCrefs(loop.body), eq.source, eq.attributes),
-                       EquationOrigin(origin.equation, origin.path, vcat(origin.iteration, k), Int[]), inner, E)
+      scalarEquations!(out, origins, each,
+                       EquationOrigin(origin.equation, origin.path, appendedIndex(origin.iteration, k), Int[]), inner, E)
     end
     return nothing
   end
@@ -2218,7 +2233,7 @@ function elementAssignments!(out::Vector{IR.Statement}, s::IR.ASSIGNMENT, E::Ele
     return nothing
   end
   for index in rowMajor(knownSizes(ty, "an array assigned in a when-equation"))
-    local subscripts::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index]
+    local subscripts::Vector{IR.Subscript} = integerSubscripts(index)
     push!(out, IR.ASSIGNMENT(pickElement(s.lhs, subscripts, element, E), pickElement(s.rhs, subscripts, element, E),
                              s.source))
   end
@@ -2347,8 +2362,10 @@ function scalarPartition(p::IR.Partition, E::Elements,
     scalarEquationsOf!(initialEquations, initialOrigins, eq, i, W, cache)
   end
   local unknowns::Vector{Symbol} = Symbol[]
-  for n in p.unknowns
-    haskey(E.elements, n) ? append!(unknowns, E.elements[n]) : push!(unknowns, n)
+  sizehint!(unknowns, length(p.unknowns))
+  for n::Symbol in p.unknowns
+    local own::Union{Nothing, Vector{Symbol}} = get(E.elements, n, nothing)
+    own === nothing ? push!(unknowns, n) : append!(unknowns, own)
   end
   return (IR.Partition(p.index, p.association, unknowns, equations, initialEquations), origins, starts)
 end
@@ -2419,8 +2436,11 @@ function scalarEquationsOf!(out::Vector{IR.Equation}, origins::Vector{EquationOr
   end
   append!(out, entry[1])
   #= the origins as kept where the equation is the `i`-th as it was then (no object a row a view) =#
-  for o::EquationOrigin in entry[2]
-    push!(origins, o.equation == i ? o : EquationOrigin(i, o.path, o.iteration, o.element))
+  local own::Vector{EquationOrigin} = entry[2]
+  local n::Int = length(origins)
+  resize!(origins, n + length(own))
+  for (k::Int, o::EquationOrigin) in enumerate(own)
+    origins[n + k] = o.equation == i ? o : EquationOrigin(i, o.path, o.iteration, o.element)
   end
   return nothing
 end
@@ -2451,7 +2471,9 @@ as many index subscripts as it has dimensions. `nothing` for another (an iterato
 record, a slice).
 """
 function lazyBody(eq::IR.SCALAR_EQUATION, values::Dict{Symbol, Int}, E::Elements)::Union{Nothing, LazyBody}
-  haskey(E.lazy, eq) && return E.lazy[eq]
+  #= asked at every iteration: one lookup for a body that is one =#
+  local known::Union{Nothing, LazyBody} = get(E.lazy, eq, nothing)
+  (known !== nothing || haskey(E.lazy, eq)) && return known
   local made::Union{Nothing, LazyBody} = regularBody(eq, values, E)
   made === nothing && (made = renamedBody(eq, values, E))
   E.lazy[eq] = made
@@ -2683,7 +2705,7 @@ function renamedReference(cref::IR.ComponentRef, parts::Vector{Vector{Tuple{Int,
       made[k] = IR.CrefPart(member.group, IR.Subscript[IR.INDEX(IR.INTEGER(v))], member.components)
     else
       local subscripts::Vector{IR.Subscript} = copy(part.subscripts)
-      subscripts[m] = IR.INDEX(IR.INTEGER(v))
+      subscripts[m] = integerSubscript(v)
       made[k] = IR.CrefPart(part.name, subscripts, part.ty)
     end
   end
@@ -2741,7 +2763,7 @@ function learnRenaming!(lazy::LazyBody, made::IR.SCALAR_EQUATION, values::Dict{S
   local at::Vector{Int} = iteratorValues(lazy.naming, values)
   local learning::Union{Nothing, RowLearning} = get(lazy.learning, key, nothing)
   if learning === nothing
-    local arrays::Vector{Symbol} = Symbol[haskey(E.array, n) ? E.array[n][1] : NO_ARRAY for n in shape.names]
+    local arrays::Vector{Symbol} = Symbol[first(get(E.array, n, (NO_ARRAY, 0))) for n in shape.names]
     local indices::Vector{Vector{Int}} = Vector{Int}[haskey(E.array, n) ? elementIndexOf(E, n) : Int[] for n in shape.names]
     #= the references that are no elements, by their nodes in the equation (one node each, else not told) =#
     local nodes::Union{Nothing, Vector{IR.Expression}} = ownReferences(made, shape.names)
@@ -2758,14 +2780,14 @@ function learnRenaming!(lazy::LazyBody, made::IR.SCALAR_EQUATION, values::Dict{S
   (length(differing) == 1 && !learning.sampled[differing[1]]) || return nothing
   local c::Int = differing[1]
   local fits::Bool = shape.class === learning.shape.class && length(shape.names) == length(learning.shape.names)
-  local dims::Vector{Vector{Int}} = Vector{Int}[]
-  local parts::Vector{Vector{Tuple{Int, Int}}} = Vector{Tuple{Int, Int}}[]
+  local dims::Vector{Vector{Int}} = Vector{Vector{Int}}(undef, length(shape.names))
+  local parts::Vector{Vector{Tuple{Int, Int}}} = Vector{Vector{Tuple{Int, Int}}}(undef, length(shape.names))
   local sampleNodes::Union{Nothing, Vector{IR.Expression}} = fits ? ownReferences(made, shape.names) : nothing
   if fits
     for (p::Int, n::Symbol) in enumerate(shape.names)
-      push!(parts, Tuple{Int, Int}[])
+      parts[p] = Tuple{Int, Int}[]
       if learning.arrays[p] === NO_ARRAY
-        push!(dims, Int[])
+        dims[p] = Int[]
         if n !== learning.shape.names[p]
           #= a reference that is no element, named by the iterator in its parts =#
           local templateCref::Union{Nothing, IR.ComponentRef} = learning.crefs[p]
@@ -2777,12 +2799,12 @@ function learnRenaming!(lazy::LazyBody, made::IR.SCALAR_EQUATION, values::Dict{S
         end
       else
         local index::Vector{Int} = learning.indices[p]
-        local array::Symbol = haskey(E.array, n) ? E.array[n][1] : NO_ARRAY
-        local mine::Vector{Int} = array === NO_ARRAY ? Int[] : elementIndexOf(E, n)
+        local (array::Symbol, j::Int) = get(E.array, n, (NO_ARRAY, 0))
+        local mine::Vector{Int} = j == 0 ? Int[] : E.arrays[array].indices[j]
         fits = array === learning.arrays[p] && length(mine) == length(index)
         local changed::Vector{Int} = fits ? Int[d for d in eachindex(index) if mine[d] != index[d]] : Int[]
         fits = fits && all(d::Int -> index[d] == learning.values[c] && mine[d] == at[c], changed)
-        push!(dims, changed)
+        dims[p] = changed
       end
       fits || break
     end
@@ -2830,9 +2852,10 @@ function specializedRenaming(lazy::LazyBody, values::Dict{Symbol, Int}, E::Eleme
   local (class::ShapeClass, slots::Vector{Int}) = found
   local m::Int = length(class.names)
   local own::Vector{Symbol} = Vector{Symbol}(undef, m)
-  local arrays::Vector{Symbol} = fill(NO_ARRAY, m)
-  local indices::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:m]
-  local dims::Vector{Vector{Vector{Int}}} = Vector{Vector{Int}}[Vector{Int}[Int[] for _ in 1:m] for _ in lazy.naming]
+  #= each place assigned where its class position is met (`seen`), none read before; all met, or none kept =#
+  local arrays::Vector{Symbol} = Vector{Symbol}(undef, m)
+  local indices::Vector{Vector{Int}} = Vector{Vector{Int}}(undef, m)
+  local dims::Vector{Vector{Vector{Int}}} = Vector{Vector{Int}}[Vector{Vector{Int}}(undef, m) for _ in lazy.naming]
   local crefs::Vector{Union{Nothing, IR.ComponentRef}} = Vector{Union{Nothing, IR.ComponentRef}}(nothing, m)
   local parts::Vector{Vector{Vector{Tuple{Int, Int}}}} =
     Vector{Vector{Tuple{Int, Int}}}[Vector{Tuple{Int, Int}}[Tuple{Int, Int}[] for _ in 1:m] for _ in lazy.naming]
@@ -2846,8 +2869,8 @@ function specializedRenaming(lazy::LazyBody, values::Dict{Symbol, Int}, E::Eleme
   local seen::BitVector = falses(m)
   for (k::Int, p::Int) in enumerate(slots)
     local n::Symbol = names[k]
-    local array::Symbol = haskey(E.array, n) ? E.array[n][1] : NO_ARRAY
-    local index::Vector{Int} = array === NO_ARRAY ? Int[] : elementIndexOf(E, n)
+    local (array::Symbol, j::Int) = get(E.array, n, (NO_ARRAY, 0))
+    local index::Vector{Int} = j == 0 ? Int[] : E.arrays[array].indices[j]
     local named::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in lazy.naming]
     if k > nFixed
       local subscripts::Vector{IR.Expression} = regular.subscripts[k - nFixed]
@@ -3087,12 +3110,8 @@ literal size, or the value's dimensions are not the variable's trailing ones.
 function bindingEquation(v::IR.Variable, variables::IR.VariableSet)::Union{Nothing, IR.FOR_EQUATION}
   local binding::Union{Nothing, IR.Expression} = v.binding
   (binding === nothing || !(v.ty isa IR.T_ARRAY)) && return nothing
-  local sizes::Vector{Int} = Int[]
-  for d in IR.dimensions(v.ty)
-    local n::Union{Nothing, Int} = IR.dimensionSize(d)
-    n === nothing && return nothing
-    push!(sizes, n)
-  end
+  local sizes::Union{Nothing, Vector{Int}} = literalSizes(IR.dimensions(v.ty))
+  sizes === nothing && return nothing
   local ty::IR.ModelicaType = IR.typeOf(binding)
   local own::Int = ty isa IR.T_ARRAY ? length(IR.dimensions(ty)) : 0
   local lead::Int = length(sizes) - own
@@ -3130,12 +3149,9 @@ function discreteBindingEquations(v::IR.Variable, variables::IR.VariableSet)::Ve
   end
   local picked = (@nospecialize(x::IR.Expression)) ->
     x isa IR.SUBSCRIPTED ? subscriptedReference(foldTree(selectElement(x.exp, x.subscripts, x.ty))) : x
-  local out::Vector{IR.Equation} = IR.Equation[]
-  for eq::IR.Equation in unrollIterators(rolled, iterators)
-    push!(out, eq isa IR.SCALAR_EQUATION ?
-                 IR.SCALAR_EQUATION(eq.lhs, IR.mapExp(picked, eq.rhs), eq.ty, eq.source, eq.attributes) : eq)
-  end
-  return out
+  return IR.Equation[eq isa IR.SCALAR_EQUATION ?
+                       IR.SCALAR_EQUATION(eq.lhs, IR.mapExp(picked, eq.rhs), eq.ty, eq.source, eq.attributes) : eq
+                     for eq in unrollIterators(rolled, iterators)]
 end
 
 """
@@ -3168,6 +3184,7 @@ over their elements (`nestedFor`), before `expandEquations` would split them int
 function rollArrayEquations!(model::IR.Model)::IR.Model
   for p in model.continuous
     local equations::Vector{IR.Equation} = IR.Equation[]
+    sizehint!(equations, length(p.equations))
     for eq in p.equations
       local rolled::IR.Equation = rolledEquation(eq, model.variables)
       local elements::Union{Nothing, Vector{IR.Equation}} =
@@ -3201,14 +3218,14 @@ subscript appended the body read `mediums[:].state[i].p` ("of more subscripts th
 """
 function sliceElementCref(cref::IR.ComponentRef, subscripts::Vector{IR.Subscript})::IR.ComponentRef
   local next::Int = 0
-  local parts::Vector{IR.CrefPart} = IR.CrefPart[]
-  for p::IR.CrefPart in cref.parts
-    local own::Vector{IR.Subscript} = IR.Subscript[]
-    for s::IR.Subscript in p.subscripts
+  local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(cref.parts))
+  for (j::Int, p::IR.CrefPart) in enumerate(cref.parts)
+    local own::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, length(p.subscripts))
+    for (k::Int, s::IR.Subscript) in enumerate(p.subscripts)
       local slice::Bool = s isa Union{IR.WHOLE, IR.SLICE} && next < length(subscripts)
-      push!(own, slice ? sliceMember(s, subscripts[next += 1]) : s)
+      own[k] = slice ? sliceMember(s, subscripts[next += 1]) : s
     end
-    push!(parts, own == p.subscripts ? p : IR.CrefPart(p.name, own, p.ty))
+    parts[j] = own == p.subscripts ? p : IR.CrefPart(p.name, own, p.ty)
   end
   local resolved::IR.ComponentRef = IR.ComponentRef(parts)
   return next == length(subscripts) ? resolved : IR.appendSubscripts(resolved, subscripts[(next + 1):end])
@@ -3258,15 +3275,11 @@ two unknowns (MSL QuasiStatic Polyphase: 18 unknowns over the rows).
 function recordElementEquations(eq::IR.ARRAY_EQUATION, variables::IR.VariableSet)::Union{Nothing, Vector{IR.Equation}}
   local element::IR.ModelicaType = IR.elementType(eq.ty)
   element isa IR.T_RECORD || return nothing
-  local sizes::Vector{Int} = Int[]
-  for d in eq.ty.dimensions
-    local n::Union{Nothing, Int} = IR.dimensionSize(d)
-    n === nothing && return nothing
-    push!(sizes, n)
-  end
+  local sizes::Union{Nothing, Vector{Int}} = literalSizes(eq.ty.dimensions)
+  sizes === nothing && return nothing
   local out::Vector{IR.Equation} = IR.Equation[]
   for index in rowMajor(sizes)
-    local subscripts::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index]
+    local subscripts::Vector{IR.Subscript} = integerSubscripts(index)
     local elements::IR.RECORD_EQUATION =
       IR.RECORD_EQUATION(recordElementAt(eq.lhs, subscripts, element, variables),
                          recordElementAt(eq.rhs, subscripts, element, variables), element, length(element.fields),
@@ -3307,12 +3320,8 @@ equation by its fields in the body (`bodyRecordEquations`: a Complex one by its 
 = 0.0`), as it is where that leaves a record equation (a function's record result).
 """
 function elementLoop(eq::IR.ARRAY_EQUATION, variables::IR.VariableSet, used::Int = 0)::IR.Equation
-  local sizes::Vector{Int} = Int[]
-  for d in eq.ty.dimensions
-    local n::Union{Nothing, Int} = IR.dimensionSize(d)
-    n === nothing && return eq
-    push!(sizes, n)
-  end
+  local sizes::Union{Nothing, Vector{Int}} = literalSizes(eq.ty.dimensions)
+  sizes === nothing && return eq
   local subscripts::Vector{IR.Subscript} = iteratorSubscripts(sizes, used)
   local element::IR.ModelicaType = IR.elementType(eq.ty)
   if element isa IR.T_RECORD
@@ -3340,12 +3349,8 @@ function rolledEquation(eq::IR.IF_EQUATION, variables::IR.VariableSet, used::Int
     Vector{IR.Equation}[[b.equations for b in eq.branches]; [eq.elseEquations]]
   local lead::Union{Nothing, IR.Equation} = isempty(bodies[1]) ? nothing : bodies[1][1]
   lead isa IR.ARRAY_EQUATION || return eq
-  local sizes::Vector{Int} = Int[]
-  for d in lead.ty.dimensions
-    local n::Union{Nothing, Int} = IR.dimensionSize(d)
-    n === nothing && return eq
-    push!(sizes, n)
-  end
+  local sizes::Union{Nothing, Vector{Int}} = literalSizes(lead.ty.dimensions)
+  sizes === nothing && return eq
   local alike = (b::IR.Equation) -> b isa IR.ARRAY_EQUATION && b.ty.dimensions == lead.ty.dimensions
   all(body -> !isempty(body) && all(alike, body), bodies) || return eq
   local subscripts::Vector{IR.Subscript} = iteratorSubscripts(sizes, used)
@@ -3371,7 +3376,12 @@ array form read them as any for-equation's body.
 """
 function splitStaticIfs!(model::IR.Model)::IR.Model
   for p in model.continuous
-    p.equations = IR.Equation[x for eq in p.equations for x in staticIfsSplit(eq)]
+    local equations::Vector{IR.Equation} = IR.Equation[]
+    sizehint!(equations, length(p.equations))
+    for eq::IR.Equation in p.equations
+      eq isa IR.FOR_EQUATION ? append!(equations, staticIfsSplit(eq)) : push!(equations, eq)
+    end
+    p.equations = equations
   end
   return model
 end
@@ -3410,8 +3420,8 @@ The branch an if-equation takes at each value of the iterator `name` in `range` 
 conditions are of literals there (`literalCondition`); `nothing` where one is not.
 """
 function staticBranches(eq::IR.IF_EQUATION, name::Symbol, range::StepRange{Int, Int})::Union{Nothing, Vector{Int}}
-  local taken::Vector{Int} = Int[]
-  for v in range
+  local taken::Vector{Int} = Vector{Int}(undef, length(range))
+  for (j::Int, v::Int) in enumerate(range)
     local branch::Int = 0
     for (k, b) in enumerate(eq.branches)
       local c::Union{Nothing, Bool} = literalCondition(foldTree(withIterator(b.condition, name, v)))
@@ -3421,7 +3431,7 @@ function staticBranches(eq::IR.IF_EQUATION, name::Symbol, range::StepRange{Int, 
         break
       end
     end
-    push!(taken, branch)
+    taken[j] = branch
   end
   return taken
 end

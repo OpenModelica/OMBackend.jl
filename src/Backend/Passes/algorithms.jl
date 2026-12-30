@@ -107,7 +107,7 @@ function whenLoopSections(algorithms::Vector{IR.ALGORITHM})::Vector{IR.ALGORITHM
     end
     local loop::IR.Statement = alg.statements[1]
     local range::Union{Nothing, StepRange{Int, Int}} =
-      (length(alg.statements) == 1 && loop isa IR.FOR_STATEMENT) ? literalIteratorRange(loop.iterator.range) : nothing
+      (length(alg.statements) == 1 && loop isa IR.FOR_STATEMENT) ? literalRange(loop.iterator.range) : nothing
     range === nothing && unsupported("a when-statement in a loop of an algorithm", IR.toString(alg))
     for value::Int in range
       local values::Dict{Symbol, Int} = Dict{Symbol, Int}((loop::IR.FOR_STATEMENT).iterator.name => value)
@@ -134,16 +134,6 @@ function holdsWhen(s::IR.Statement)::Bool
   s isa Union{IR.FOR_STATEMENT, IR.WHILE_STATEMENT} && return any(holdsWhen, s.body)
   s isa IR.IF_STATEMENT && return any(b -> any(holdsWhen, b.body), s.branches) || any(holdsWhen, s.elseBody)
   return false
-end
-
-"The values of a for-statement's range of Integer literals (`1:2`, `1:2:5`); `nothing` for another range."
-function literalIteratorRange(e::IR.Expression)::Union{Nothing, StepRange{Int, Int}}
-  e isa IR.RANGE || return nothing
-  local start::Union{Nothing, Int} = foldInteger(e.start)
-  local stop::Union{Nothing, Int} = foldInteger(e.stop)
-  local step::Union{Nothing, Int} = e.step === nothing ? 1 : foldInteger(e.step)
-  (start === nothing || stop === nothing || step === nothing || step == 0) && return nothing
-  return start:step:stop
 end
 
 """
@@ -491,7 +481,7 @@ end
 
 "Whether one of `conditions` reads (outside `pre()`) a variable the if-statement `s` assigns (by its array: `elementBase`)."
 function conditionsReadAssigned(conditions::Vector{IR.Expression}, s::IR.IF_STATEMENT)::Bool
-  local targets::Set{Symbol} = Set{Symbol}(keys(assignmentCounts(IR.Statement[s])))
+  local targets::Set{Symbol} = assignedBases(IR.Statement[s])
   isempty(targets) && return false
   return any((c::IR.Expression) -> any((r::IR.ComponentRef) -> elementBase(r) in targets, crefsReadOutsidePre(c)), conditions)
 end
@@ -500,8 +490,9 @@ function appendStatement!(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, s
                           active::Union{Nothing, IR.Expression}, iterValues::Dict{Symbol, Int}, lowering::BodyLowering)::Bool
   local values = rangeValues(prepare(s.iterator.range, iterValues, lowering))
   values === nothing && return false
+  #= one table for all the iterations: the statements are lowered with its values at once =#
+  local nested::Dict{Symbol, Int} = copy(iterValues)
   for v in values
-    local nested = copy(iterValues)
     nested[s.iterator.name] = v
     appendBody!(ops, assigned, s.body, active, nested, lowering) || return false
   end
@@ -625,6 +616,8 @@ the array of one whole, through a subscript that is not a literal, or subscripte
 the arrays kept), or the record of a field whole (`r` of `r.a`: `r := swapR(r)`); not inside `pre()`.
 """
 function readsEarlierTarget(writes::Vector{ElementWrite})::Bool
+  #= one write (a scalar assignment) has no earlier target =#
+  length(writes) > 1 || return false
   local names::Set{Symbol} = Set{Symbol}()
   local bases::Set{Symbol} = Set{Symbol}()
   local earlier::Vector{IR.ComponentRef} = IR.ComponentRef[]
@@ -740,15 +733,15 @@ function scalarTargets!(out::Vector{Tuple{IR.CREF, Union{Nothing, IR.Expression}
   if sub isa IR.WHOLE
     n === nothing && return false
     for k in 1:n
-      scalarTargets!(out, lhs, subs, dims, elementTy, pos + 1, IR.Subscript[newSubs..., IR.INDEX(indexOf(dims[pos], k))],
-                     guard, Int[rhsIndices..., k]) || return false
+      scalarTargets!(out, lhs, subs, dims, elementTy, pos + 1, IR.Subscript[newSubs; IR.INDEX(indexOf(dims[pos], k))],
+                     guard, Int[rhsIndices; k]) || return false
     end
   elseif IR.isLiteralSubscript(sub)
-    scalarTargets!(out, lhs, subs, dims, elementTy, pos + 1, IR.Subscript[newSubs..., sub], guard, rhsIndices) || return false
+    scalarTargets!(out, lhs, subs, dims, elementTy, pos + 1, IR.Subscript[newSubs; sub], guard, rhsIndices) || return false
   elseif sub isa IR.INDEX
     n === nothing && return false
     for k in 1:n
-      scalarTargets!(out, lhs, subs, dims, elementTy, pos + 1, IR.Subscript[newSubs..., IR.INDEX(indexOf(dims[pos], k))],
+      scalarTargets!(out, lhs, subs, dims, elementTy, pos + 1, IR.Subscript[newSubs; IR.INDEX(indexOf(dims[pos], k))],
                      andCondition(guard, indexEqualsCondition(sub.exp, k)), rhsIndices) || return false
     end
   else
@@ -807,14 +800,14 @@ function scalarizedCandidates!(candidates::Vector{Tuple{Union{Nothing, IR.Expres
   if sub isa IR.WHOLE
     rhsPos <= length(rhsIndices) || return nothing
     scalarizedCandidates!(candidates, e, rhsIndices, subs, dims, elementTy, pos + 1, rhsPos + 1,
-                          IR.Subscript[newSubs..., IR.INDEX(indexOf(dims[pos], rhsIndices[rhsPos]))], guard)
+                          IR.Subscript[newSubs; IR.INDEX(indexOf(dims[pos], rhsIndices[rhsPos]))], guard)
   elseif IR.isLiteralSubscript(sub)
-    scalarizedCandidates!(candidates, e, rhsIndices, subs, dims, elementTy, pos + 1, rhsPos, IR.Subscript[newSubs..., sub], guard)
+    scalarizedCandidates!(candidates, e, rhsIndices, subs, dims, elementTy, pos + 1, rhsPos, IR.Subscript[newSubs; sub], guard)
   elseif sub isa IR.INDEX
     n === nothing && return nothing
     for k in 1:n
       scalarizedCandidates!(candidates, e, rhsIndices, subs, dims, elementTy, pos + 1, rhsPos,
-                            IR.Subscript[newSubs..., IR.INDEX(indexOf(dims[pos], k))],
+                            IR.Subscript[newSubs; IR.INDEX(indexOf(dims[pos], k))],
                             andCondition(guard, indexEqualsCondition(sub.exp, k)))
     end
   elseif sub isa IR.SLICE
@@ -826,12 +819,12 @@ function scalarizedCandidates!(candidates::Vector{Tuple{Union{Nothing, IR.Expres
     local pick::IR.Expression = picks[rhsIndices[rhsPos]]
     if pick isa Union{IR.INTEGER, IR.ENUM_LITERAL}
       scalarizedCandidates!(candidates, e, rhsIndices, subs, dims, elementTy, pos + 1, rhsPos + 1,
-                            IR.Subscript[newSubs..., IR.INDEX(pick)], guard)
+                            IR.Subscript[newSubs; IR.INDEX(pick)], guard)
     else
       n === nothing && return nothing
       for k in 1:n
         scalarizedCandidates!(candidates, e, rhsIndices, subs, dims, elementTy, pos + 1, rhsPos + 1,
-                              IR.Subscript[newSubs..., IR.INDEX(indexOf(dims[pos], k))],
+                              IR.Subscript[newSubs; IR.INDEX(indexOf(dims[pos], k))],
                               andCondition(guard, indexEqualsCondition(pick, k)))
       end
     end
@@ -1173,11 +1166,12 @@ function lastAssignment(last::LastAssignments, c::IR.ComponentRef)::Int
 end
 
 "Whether the `k`-th statement `s` reads (outside `pre()`) a variable that a later one assigns (`lastAssignment`), not one of `except`."
-function readsAssignedLater(s::IR.Statement, k::Int, last::LastAssignments, except::Set{Symbol} = Set{Symbol}())::Bool
+function readsAssignedLater(s::IR.Statement, k::Int, last::LastAssignments, except::Set{Symbol} = NO_NAMES)::Bool
   any(>(k), values(last.at)) || return false
   local hit::Base.RefValue{Bool} = Ref(false)
   mapRoots(s) do e::IR.Expression
-    hit[] |= any((c::IR.ComponentRef) -> lastAssignment(last, c) > k && !(elementBase(c) in except), crefsReadOutsidePre(e))
+    hit[] = hit[] || any((c::IR.ComponentRef) -> lastAssignment(last, c) > k && !(elementBase(c) in except),
+                         crefsReadOutsidePre(e))
     return e
   end
   return hit[]
@@ -1237,44 +1231,22 @@ it is. UnsupportedLowering for a target through a subscript of a slice or of a d
 function preStarts(ops::Vector{IR.Statement})::Vector{IR.Statement}
   #= the references read by the statements before, and those assigned, by their variable's first part, each as far as
      it may reach (`readExtent`) =#
-  local reads::Dict{Symbol, Set{IR.ComponentRef}} = Dict{Symbol, Set{IR.ComponentRef}}()
-  local assignedRefs::Dict{Symbol, Set{IR.ComponentRef}} = Dict{Symbol, Set{IR.ComponentRef}}()
-  local add!::Function = (table::Dict{Symbol, Set{IR.ComponentRef}}, c::IR.ComponentRef) ->
-    push!(get!(() -> Set{IR.ComponentRef}(), table, c.parts[1].name), readExtent(c))
-  local note::Function = (e::IR.Expression) -> (foreach((c::IR.ComponentRef) -> add!(reads, c), eventReads!(IR.ComponentRef[], e)); e)
-  local overlaps::Function = (table::Dict{Symbol, Set{IR.ComponentRef}}, target::IR.ComponentRef) -> begin
-    local seen::Union{Nothing, Set{IR.ComponentRef}} = get(table, target.parts[1].name, nothing)
-    seen === nothing && return false
-    local extent::IR.ComponentRef = readExtent(target)
-    extent in seen && return true
-    return any((r::IR.ComponentRef) -> IR.crefsOverlap(r, extent), seen)
-  end
-  local reads!::Function = (op::IR.ASSIGNMENT) -> begin
-    note(op.rhs)
-    #= a target's subscripts are reads =#
-    op.lhs isa IR.CREF && foreach((sub::IR.Subscript) -> (sub isa IR.INDEX && note(sub.exp)), allSubscripts(op.lhs.cref))
-  end
+  local reads::ReferenceExtents = ReferenceExtents()
+  local assignedRefs::ReferenceExtents = ReferenceExtents()
   local assigned::Set{IR.Expression} = Set{IR.Expression}()
   local started::Set{IR.ComponentRef} = Set{IR.ComponentRef}()
   local starts::Vector{IR.Statement} = IR.Statement[]
-  local start!::Function = (c::IR.ComponentRef, op::IR.ASSIGNMENT) -> begin
-    c in started && return nothing
-    push!(started, c)
-    local ref::IR.CREF = IR.CREF(c, IR.typeOf(op.lhs))
-    push!(starts, IR.ASSIGNMENT(ref, builtinCall(:pre, IR.Expression[ref], IR.typeOf(op.lhs)), op.source))
-    return nothing
-  end
-  local out::Vector{IR.Statement} = IR.Statement[]
-  for op in ops
+  local out::Vector{IR.Statement} = Vector{IR.Statement}(undef, length(ops))
+  for (k, op) in enumerate(ops)
     if !(op isa IR.ASSIGNMENT)
-      mapRoots(note, op)
-      push!(out, op)
+      mapRoots(e::IR.Expression -> noteReads!(reads, e), op)
+      out[k] = op
       continue
     end
     if !(op.lhs isa IR.CREF) || op.lhs in assigned
-      reads!(op)
-      op.lhs isa IR.CREF && add!(assignedRefs, op.lhs.cref)
-      push!(out, op)
+      noteReads!(reads, op)
+      op.lhs isa IR.CREF && addExtent!(assignedRefs, op.lhs.cref)
+      out[k] = op
       continue
     end
     push!(assigned, op.lhs)
@@ -1284,13 +1256,15 @@ function preStarts(ops::Vector{IR.Statement})::Vector{IR.Statement}
          between the passes and within the body) =#
       local elements::Union{Nothing, Vector{IR.ComponentRef}} = targetElements(target)
       elements === nothing && unsupported("an algorithm's target through a subscript of a slice or of a dimension of no known size", target)
-      foreach((c::IR.ComponentRef) -> start!(c, op), elements)
-      reads!(op)
-      add!(assignedRefs, target)
-      push!(out, op)
+      for c::IR.ComponentRef in elements
+        startFromPre!(starts, started, c, op)
+      end
+      noteReads!(reads, op)
+      addExtent!(assignedRefs, target)
+      out[k] = op
       continue
     end
-    local start::Bool = overlaps(reads, target)
+    local start::Bool = overlapsExtent(reads, target)
     local first::IR.ASSIGNMENT = op
     if !start
       #= its own first assignment reading it only as itself, no earlier statement assigning it (through any reference):
@@ -1300,24 +1274,72 @@ function preStarts(ops::Vector{IR.Statement})::Vector{IR.Statement}
         x == op.lhs && return (builtinCall(:pre, IR.Expression[x], IR.typeOf(x)), false)
         return (x, true)
       end, op.source)
-      local ownReads::Dict{Symbol, Set{IR.ComponentRef}} = Dict{Symbol, Set{IR.ComponentRef}}()
-      foreach((c::IR.ComponentRef) -> add!(ownReads, c), eventReads!(IR.ComponentRef[], own.rhs))
-      for sub in allSubscripts(target)
-        sub isa IR.INDEX && foreach((c::IR.ComponentRef) -> add!(ownReads, c), eventReads!(IR.ComponentRef[], sub.exp))
-      end
+      local ownReads::ReferenceExtents = ReferenceExtents()
+      noteReads!(ownReads, own)
       local readsItself::Bool = own.rhs != op.rhs
-      if overlaps(ownReads, target) || (readsItself && overlaps(assignedRefs, target))
+      if overlapsExtent(ownReads, target) || (readsItself && overlapsExtent(assignedRefs, target))
         start = true
       else
         first = own
       end
     end
-    start && start!(target, op)
-    reads!(first)
-    add!(assignedRefs, target)
-    push!(out, first)
+    start && startFromPre!(starts, started, target, op)
+    noteReads!(reads, first)
+    addExtent!(assignedRefs, target)
+    out[k] = first
   end
-  return IR.Statement[starts; out]
+  return isempty(starts) ? out : IR.Statement[starts; out]
+end
+
+"References by their variable's first part, each as far as it may reach (`readExtent`), of `preStarts`."
+const ReferenceExtents = Dict{Symbol, Set{IR.ComponentRef}}
+
+"The reference `c`, as far as it may reach, into `table`."
+function addExtent!(table::ReferenceExtents, c::IR.ComponentRef)::Nothing
+  push!(get!(Set{IR.ComponentRef}, table, c.parts[1].name), readExtent(c))
+  return nothing
+end
+
+"The references `e` reads at the event (`eventReads!`) into `reads`; returns `e` (for `mapRoots`)."
+function noteReads!(reads::ReferenceExtents, e::IR.Expression)::IR.Expression
+  for c::IR.ComponentRef in eventReads!(IR.ComponentRef[], e)
+    addExtent!(reads, c)
+  end
+  return e
+end
+
+"What the assignment `op` reads at the event into `reads`: its value's references and its target's subscripts'."
+function noteReads!(reads::ReferenceExtents, op::IR.ASSIGNMENT)::Nothing
+  noteReads!(reads, op.rhs)
+  local lhs::IR.Expression = op.lhs
+  lhs isa IR.CREF || return nothing
+  for sub::IR.Subscript in allSubscripts(lhs.cref)
+    sub isa IR.INDEX && noteReads!(reads, sub.exp)
+  end
+  return nothing
+end
+
+"Whether `target` may overlap a reference of `table`."
+function overlapsExtent(table::ReferenceExtents, target::IR.ComponentRef)::Bool
+  local seen::Union{Nothing, Set{IR.ComponentRef}} = get(table, target.parts[1].name, nothing)
+  seen === nothing && return false
+  local extent::IR.ComponentRef = readExtent(target)
+  extent in seen && return true
+  for r::IR.ComponentRef in seen
+    IR.crefsOverlap(r, extent) && return true
+  end
+  return false
+end
+
+"`c := pre(c)` onto `starts`, once per reference (`started`), of the type and at the source of the assignment `op`."
+function startFromPre!(starts::Vector{IR.Statement}, started::Set{IR.ComponentRef}, c::IR.ComponentRef,
+                       op::IR.ASSIGNMENT)::Nothing
+  c in started && return nothing
+  push!(started, c)
+  local ty::IR.ModelicaType = IR.typeOf(op.lhs)
+  local ref::IR.CREF = IR.CREF(c, ty)
+  push!(starts, IR.ASSIGNMENT(ref, builtinCall(:pre, IR.Expression[ref], ty), op.source))
+  return nothing
 end
 
 """
@@ -1385,15 +1407,19 @@ function targetElements(c::IR.ComponentRef)::Union{Nothing, Vector{IR.ComponentR
       local n::Union{Nothing, Int} = IR.dimensionSize(dims[k])
       n === nothing && return nothing
       #= loops, not nested comprehensions: the inner one would capture (box) the reassigned choices =#
-      local nextChoices::Vector{Vector{IR.Subscript}} = Vector{IR.Subscript}[]
+      local nextChoices::Vector{Vector{IR.Subscript}} = Vector{Vector{IR.Subscript}}(undef, length(choices) * length(1:n))
+      local m::Int = 0
       for ch::Vector{IR.Subscript} in choices, i::Int in 1:n
-        push!(nextChoices, IR.Subscript[ch; IR.INDEX(IR.dimensionIndex(dims[k], i))])
+        m += 1
+        nextChoices[m] = IR.Subscript[ch; IR.INDEX(IR.dimensionIndex(dims[k], i))]
       end
       choices = nextChoices
     end
-    local nextPrefixes::Vector{Vector{IR.CrefPart}} = Vector{IR.CrefPart}[]
+    local nextPrefixes::Vector{Vector{IR.CrefPart}} = Vector{Vector{IR.CrefPart}}(undef, length(prefixes) * length(choices))
+    local filled::Int = 0
     for q::Vector{IR.CrefPart} in prefixes, ch::Vector{IR.Subscript} in choices
-      push!(nextPrefixes, IR.CrefPart[q; IR.CrefPart(p.name, ch, p.ty)])
+      filled += 1
+      nextPrefixes[filled] = IR.CrefPart[q; IR.CrefPart(p.name, ch, p.ty)]
     end
     prefixes = nextPrefixes
   end
@@ -1422,8 +1448,13 @@ countAssignments!(counts::Dict{Symbol, Int}, s::IR.Statement)::Nothing =
 "`f` of each variable's reference the statement `s` assigns, in if-, for-, while- and when-statements too."
 function foreachTarget(f::F, s::IR.Statement)::Nothing where {F}
   if s isa IR.ASSIGNMENT
-    for t in (s.lhs isa IR.TUPLE ? s.lhs.elements : IR.Expression[s.lhs])
-      t isa IR.CREF && f(t.cref)
+    local lhs::IR.Expression = s.lhs
+    if lhs isa IR.TUPLE
+      for t::IR.Expression in lhs.elements
+        t isa IR.CREF && f(t.cref)
+      end
+    elseif lhs isa IR.CREF
+      f(lhs.cref)
     end
   elseif s isa Union{IR.IF_STATEMENT, IR.WHEN_STATEMENT}
     for b in s.branches, x::IR.Statement in b.body
@@ -1622,17 +1653,26 @@ The variables the statements' expressions read outside `pre()`.
 """
 function readOutsidePre(ops::Vector{IR.Statement})::Set{Symbol}
   local out::Set{Symbol} = Set{Symbol}()
-  local visit::Function = (e::IR.Expression) -> union!(out, namesReadOutsidePre(e))
   for op in ops
     if op isa IR.ASSIGNMENT
-      visit(op.rhs)
+      addNamesRead!(out, op.rhs)
     elseif op isa IR.NORETCALL
-      visit(op.call)
+      addNamesRead!(out, op.call)
     elseif op isa IR.ASSERT
-      visit(op.condition); visit(op.message); visit(op.level)
+      addNamesRead!(out, op.condition)
+      addNamesRead!(out, op.message)
+      addNamesRead!(out, op.level)
     end
   end
   return out
+end
+
+"The names of the variables `e` reads outside `pre()` (`crefsReadOutsidePre`) into `out`."
+function addNamesRead!(out::Set{Symbol}, e::IR.Expression)::Nothing
+  for c::IR.ComponentRef in crefsReadOutsidePre(e)
+    push!(out, c.name)
+  end
+  return nothing
 end
 
 """
@@ -1754,20 +1794,20 @@ reference (`wholesOf`), its path (`unsubscriptedPath`).
 function AlgorithmRun(ops::Vector{IR.Statement}, assigned::Vector{Symbol}, realStarts::Dict{Symbol, IR.Expression})
   local wholes::Set{Symbol} = Set{Symbol}()
   local paths::Set{Symbol} = Set{Symbol}()
+  local reassigned::Dict{Symbol, Int} = Dict{Symbol, Int}()
   for op in ops
     op isa IR.ASSIGNMENT || continue
-    local cref::IR.ComponentRef = (op.lhs::IR.CREF).cref
-    union!(wholes, wholesOf(cref))
-    push!(paths, unsubscriptedPath(cref))
+    local target::IR.CREF = op.lhs
+    union!(wholes, wholesOf(target.cref))
+    push!(paths, unsubscriptedPath(target.cref))
+    target.ty isa IR.T_RECORD && (reassigned[target.cref.name] = get(reassigned, target.cref.name, 0) + 1)
   end
-  local records::Vector{Symbol} = Symbol[op.lhs.cref.name for op in ops if op isa IR.ASSIGNMENT && op.lhs.ty isa IR.T_RECORD]
-  local reassigned::Dict{Symbol, Int} = Dict{Symbol, Int}(r => count(==(r), records) for r in records)
   filter!(r -> last(r) > 1, reassigned)
   return AlgorithmRun(Dict{Symbol, IR.Expression}(), Set{Symbol}(assigned), wholes, paths, realStarts, Set{Symbol}(), reassigned, Set{Symbol}())
 end
 
 "The name of `cref` without its subscripts (`c.a.x` of `c[1].a.x[2]`)."
-unsubscriptedPath(cref::IR.ComponentRef)::Symbol = IR.ComponentRef(IR.CrefPart[IR.unsubscriptedPart(p) for p in cref.parts]).name
+unsubscriptedPath(cref::IR.ComponentRef)::Symbol = IR.hasSubscripts(cref) ? IR.withoutSubscripts(cref).name : cref.name
 
 "Whether the path `p` is one of `paths`, a part of one (`c.r` of `c.r.a`) or has one as a part (`c.r.a` of `c.r`)."
 function pathOverlaps(p::Symbol, paths::Set{Symbol})::Bool
@@ -1775,10 +1815,14 @@ function pathOverlaps(p::Symbol, paths::Set{Symbol})::Bool
   local s::String = String(p)
   for q in paths
     local t::String = String(q)
-    (startswith(s, t * ".") || startswith(t, s * ".")) && return true
+    (isPathPart(t, s) || isPathPart(s, t)) && return true
   end
   return false
 end
+
+"Whether the path `path` is one of a part of `whole`: `whole` and a dot before the rest (`c.r.a` of `c.r`)."
+isPathPart(whole::String, path::String)::Bool =
+  ncodeunits(path) > ncodeunits(whole) && codeunit(path, ncodeunits(whole) + 1) == UInt8('.') && startswith(path, whole)
 
 """
     wholesOf(cref) -> Vector{Symbol}
@@ -1798,6 +1842,9 @@ end
 "Above this many nodes a value is not built: `if v[i] > m then m := v[i]` doubles it each time."
 const ALGORITHM_VALUE_NODE_LIMIT = 10_000
 
+"No names: the default of the sets that are only read (`algorithmValue`'s `variables`); never changed."
+const NO_NAMES = Set{Symbol}()
+
 "The operators whose argument is the variable itself, not its value so far in a section's run (`algorithmValue`)."
 const VARIABLE_OPERATORS = (:pre, :der, :edge, :change, :previous)
 
@@ -1810,7 +1857,7 @@ the value before the event; inside `der()`, `edge()` and `change()` the variable
 its equation defines (its value at the end: not supported if it is assigned again later). The names `variables` are
 read as the variables (their value at that point is the variable's).
 """
-function algorithmValue(e::IR.Expression, run::AlgorithmRun; variables::Set{Symbol} = Set{Symbol}())::IR.Expression
+function algorithmValue(e::IR.Expression, run::AlgorithmRun; variables::Set{Symbol} = NO_NAMES)::IR.Expression
   local value::IR.Expression = unlimitedValue(e, run, variables)
   expressionLargerThan(value, ALGORITHM_VALUE_NODE_LIMIT) && oversized(e)
   return value
@@ -1832,7 +1879,7 @@ function unlimitedValue(e::IR.Expression, run::AlgorithmRun, variables::Set{Symb
       return (x, false)
     end
     x isa IR.CREF || return (x, true)
-    local cref = foldSubscripts(x.cref)
+    local cref::IR.ComponentRef = IR.hasSubscripts(x.cref) ? foldSubscripts(x.cref) : x.cref
     local name = cref.name
     name in variables && return (x, false)
     haskey(run.values, name) && return (run.values[name], false)
@@ -1986,20 +2033,26 @@ end
 "How often the statements after the `k`-th of `ops` read the variable it assigns, up to the one that assigns it again."
 function readsUntilReplaced(ops::Vector{IR.Statement}, k::Int)::Int
   local target::IR.ComponentRef = (ops[k]::IR.ASSIGNMENT).lhs.cref
+  local base::Symbol = elementBase(target)
   local reads::Base.RefValue{Int} = Ref(0)
-  local note::Function = (e::IR.Expression) -> begin
-    reads[] += count((c::IR.ComponentRef) -> c == target || (elementBase(c) === elementBase(target) && readExtent(c) != c), crefsReadOutsidePre(e))
-    return e
-  end
   for op::IR.Statement in @view(ops[(k + 1):end])
     if op isa IR.ASSIGNMENT
-      note(op.rhs)
+      reads[] += targetReads(op.rhs, target, base)
       op.lhs.cref == target && break
     else
-      mapRoots(note, op)
+      mapRoots(e::IR.Expression -> (reads[] += targetReads(e, target, base); e), op)
     end
   end
   return reads[]
+end
+
+"How often `e` reads `target` outside `pre()`: itself, or an element of its array `base` that may be it."
+function targetReads(e::IR.Expression, target::IR.ComponentRef, base::Symbol)::Int
+  local n::Int = 0
+  for c::IR.ComponentRef in crefsReadOutsidePre(e)
+    (c == target || (elementBase(c) === base && readExtent(c) != c)) && (n += 1)
+  end
+  return n
 end
 
 "Above this many nodes an earlier value of a Real variable is a variable of its own (`earlierValues!`)."
@@ -2026,7 +2079,7 @@ and each step of `s := s + 0.1*sin(s)` doubles it. Not one that changes at event
 function earlierValues!(temps::Temporaries, stmts::Vector{IR.Statement}, last::LastAssignments,
                         realStarts::Dict{Symbol, IR.Expression}, functions::Union{Nothing, Vector{IR.ModelicaFunction}})::Nothing
   local body::Vector{IR.Statement} = IR.Statement[s for s in stmts if !(s isa IR.WHEN_STATEMENT)]
-  (isempty(realTargets(body)) || any(statementMentionsInitial, body)) && return nothing
+  (!any(hasRealTarget, body) || any(statementMentionsInitial, body)) && return nothing
   local section::Union{Nothing, SectionInOrder} = sectionInOrder(stmts, false, temps, realStarts)
   section === nothing && return nothing
   local readInOrder::Bool = any(k -> stmts[k] isa IR.WHEN_STATEMENT && readsAssignedLater(stmts[k], k, last), eachindex(stmts)) ||
@@ -2035,7 +2088,7 @@ function earlierValues!(temps::Temporaries, stmts::Vector{IR.Statement}, last::L
   (readInOrder || long) || return nothing
   local running::SectionInOrder = sectionInOrder(stmts, false, temps, realStarts)::SectionInOrder
   local lastOf::Dict{Symbol, Int} = Dict{Symbol, Int}(op.lhs.cref.name => k for (k, op) in enumerate(running.ops) if op isa IR.ASSIGNMENT)
-  local inWhens::Set{Symbol} = Set{Symbol}(keys(assignmentCounts(IR.Statement[s for s in stmts if s isa IR.WHEN_STATEMENT])))
+  local inWhens::Set{Symbol} = assignedBases(IR.Statement[s for s in stmts if s isa IR.WHEN_STATEMENT])
   local compared::Bool = all(op -> !(op isa IR.ASSIGNMENT && isDiscreteType(op.lhs.ty)) || readsRealsCompared(op.rhs, lastOf), running.ops) &&
     all(s -> !(s isa IR.WHEN_STATEMENT) || all(b -> all(t -> readsRealsCompared(t, lastOf), b.triggers), s.branches), stmts)
   local found::Vector{Tuple{Int, IR.CREF, IR.Expression}} = Tuple{Int, IR.CREF, IR.Expression}[]
@@ -2110,8 +2163,18 @@ reaches(c::IR.ComponentRef, extents::Vector{IR.ComponentRef})::Bool =
 function readsRealAfter(section::SectionInOrder, k::Int, @nospecialize(e::IR.Expression))::Bool
   local reads::Vector{IR.ComponentRef} = filter!(c::IR.ComponentRef -> get(section.last, c.parts[1].name, 0) > k, crefsReadOutsidePre(e))
   isempty(reads) && return false
-  local later::Vector{IR.ComponentRef} = assignedAfter(section, k, false)
-  return any(c::IR.ComponentRef -> reaches(c, later), reads)
+  map!(readExtent, reads, reads)
+  #= `assignedAfter` and `reaches`, up to the first that overlaps =#
+  for op::IR.Statement in @view(section.ops[(k + 1):end])
+    op isa IR.ASSIGNMENT || continue
+    local target::IR.CREF = op.lhs
+    isDiscreteType(target.ty) && continue
+    local extent::IR.ComponentRef = readExtent(target.cref)
+    for c::IR.ComponentRef in reads
+      IR.crefsOverlap(extent, c) && return true
+    end
+  end
+  return false
 end
 
 """
@@ -2139,7 +2202,7 @@ function discreteStatements(stmts::Vector{IR.Statement}, initialValue::Bool, tem
                             realStarts::Dict{Symbol, IR.Expression})::Tuple{Vector{IR.Statement}, Vector{Symbol}}
   local (ops::Vector{IR.Statement}, assigned::Vector{Symbol}) =
     bodyStatements(stmts, BodyLowering(initialValue, false, "an algorithm section", temps))
-  (isempty(ops) || isempty(realTargets(IR.Statement[s for s in stmts if !(s isa IR.WHEN_STATEMENT)]))) && return (ops, assigned)
+  (isempty(ops) || !any(hasRealTarget, stmts)) && return (ops, assigned)
   try
     local section::Union{Nothing, SectionInOrder} = sectionInOrder(stmts, initialValue, temps, realStarts)
     section === nothing && unsupported("a discrete assignment beside a Real one that the section's run does not take", first(ops))
@@ -2177,8 +2240,9 @@ itself assigns.
 """
 function whensInOrder(stmts::Vector{IR.Statement}, last::LastAssignments, temps::Temporaries,
                       realStarts::Dict{Symbol, IR.Expression})::Vector{IR.Statement}
-  local own::Function = (k::Int) -> Set{Symbol}(keys(assignmentCounts(IR.Statement[stmts[k]])))
-  local whens::Vector{Int} = Int[k for (k, s) in enumerate(stmts) if s isa IR.WHEN_STATEMENT && readsAssignedLater(s, k, last, own(k))]
+  local whens::Vector{Int} =
+    Int[k for (k, s) in enumerate(stmts)
+        if s isa IR.WHEN_STATEMENT && readsAssignedLater(s, k, last, assignedBases(IR.Statement[s]))]
   isempty(whens) && return stmts
   local out::Vector{IR.Statement} = copy(stmts)
   local section::Union{Nothing, SectionInOrder} = sectionInOrder(stmts, false, temps, realStarts)
@@ -2191,7 +2255,7 @@ function whensInOrder(stmts::Vector{IR.Statement}, last::LastAssignments, temps:
         runStatement!(section, done + 1, temps)
         done += 1
       end
-      local except::Set{Symbol} = own(k)
+      local except::Set{Symbol} = assignedBases(IR.Statement[stmts[k]])
       local later::Vector{IR.ComponentRef} = filter!(c::IR.ComponentRef -> !(elementBase(c) in except), assignedAfter(section, done, true))
       out[k] = mapRoots((e::IR.Expression) -> valuesInOrder(e, section, later), stmts[k])
     catch err
@@ -2216,19 +2280,20 @@ function realAssignmentEquations(stmts::Vector{IR.Statement}, source::IR.Source,
                                  realStarts::Dict{Symbol, IR.Expression}, whenLifted::Set{Symbol},
                                  temps::Temporaries)::Vector{IR.Equation}
   local body = IR.Statement[s for s in stmts if !(s isa IR.WHEN_STATEMENT)]
-  local targets = realTargets(body)
+  local assignsReal::Bool = any(hasRealTarget, body)
   #= a section without Real targets runs for its asserts and terminate() (their values where they stand); one reading
      initial() is `assertsOfAlgorithms`' =#
-  (isempty(targets) && !runsSymbolically(body)) && return IR.Equation[]
-  if any(s -> statementMentionsInitial(s), body)
+  (!assignsReal && !runsSymbolically(body)) && return IR.Equation[]
+  if any(statementMentionsInitial, body)
     try
-      unsupported("an algorithm section reading initial() with Real targets outside a when (not lowered)", join(targets, ", "))
+      unsupported("an algorithm section reading initial() with Real targets outside a when (not lowered)",
+                  join(realTargets(body), ", "))
     catch err
       _fallback(err, :algorithmRealAssign; only = UnsupportedLowering, impact = :result)
     end
     return IR.Equation[]
   end
-  local (ops::Vector{IR.Statement}, assigned::Vector{Symbol}) = if isempty(targets)
+  local (ops::Vector{IR.Statement}, assigned::Vector{Symbol}) = if !assignsReal
     try
       bodyStatements(body, BodyLowering(false, true, "an algorithm section with asserts or terminate()", temps))
     catch err
@@ -2243,17 +2308,15 @@ function realAssignmentEquations(stmts::Vector{IR.Statement}, source::IR.Source,
   end
   local run::AlgorithmRun = AlgorithmRun(ops, assigned, realStarts)
   local values = Tuple{Symbol, IR.CREF}[]
+  local seen::Set{Symbol} = Set{Symbol}()
   local out = IR.Equation[]
   #= an assert or terminate() reads a discrete target the when lowering assigns as the variable where its value there is
      its last (the run's value inlined, `n >= 5` of `n := if x > 0.5 then 5 else 0` was
      `(if x > 0.5 then 5 else 0) >= 5`, whose operand lands on the threshold: the array code's hysteresis never fired it) =#
   local lastAssigned::Dict{Symbol, Int} = Dict{Symbol, Int}(op.lhs.cref.name => i for (i, op) in enumerate(ops)
                                                             if op isa IR.ASSIGNMENT && op.lhs isa IR.CREF)
-  local settledAt::Function = (i::Int) -> Set{Symbol}(name for (name, j) in lastAssigned
-                                            if j < i && name in whenLifted && !isTemporary(temps, name) &&
-                                               isDiscreteType(ops[j].lhs.ty))
   for (i, op) in enumerate(ops)
-    local settled::Set{Symbol} = op isa IR.ASSIGNMENT ? Set{Symbol}() : settledAt(i)
+    local settled::Set{Symbol} = op isa IR.ASSIGNMENT ? NO_NAMES : settledNames(ops, i, lastAssigned, whenLifted, temps)
     if op isa IR.ASSIGNMENT
       local name = op.lhs.cref.name
       name in run.readAsVariable &&
@@ -2262,7 +2325,10 @@ function realAssignmentEquations(stmts::Vector{IR.Statement}, source::IR.Source,
       local value::Union{Nothing, IR.Expression} = runAssignment!(run, op, earlier)
       earlier === nothing || push!(out, IR.SCALAR_EQUATION(earlier, value, earlier.ty, source, DYNAMIC))
       #= a temporary's value is read in place, it is no variable =#
-      (isTemporary(temps, name) || any(v -> first(v) === name, values)) || push!(values, (name, op.lhs))
+      if !(name in seen)
+        push!(seen, name)
+        isTemporary(temps, name) || push!(values, (name, op.lhs))
+      end
     elseif op isa IR.ASSERT
       push!(out, IR.ASSERT_EQUATION(algorithmValue(op.condition, run; variables = settled),
                                     algorithmValue(op.message, run; variables = settled), op.level, op.source))
@@ -2289,6 +2355,20 @@ function realAssignmentEquations(stmts::Vector{IR.Statement}, source::IR.Source,
 end
 
 """
+The discrete variables of `whenLifted` whose last assignment of `ops` (`lastAssigned`) is before the `i`-th statement, not
+the temporaries of `temps`.
+"""
+function settledNames(ops::Vector{IR.Statement}, i::Int, lastAssigned::Dict{Symbol, Int}, whenLifted::Set{Symbol},
+                      temps::Temporaries)::Set{Symbol}
+  local out::Set{Symbol} = Set{Symbol}()
+  for (name, j) in lastAssigned
+    (j < i && name in whenLifted && !isTemporary(temps, name) && isDiscreteType((ops[j]::IR.ASSIGNMENT).lhs.ty)) &&
+      push!(out, name)
+  end
+  return out
+end
+
+"""
     runAssignment!(run, op, earlier) -> Union{Nothing, Expression}
 
 The assignment `op` run symbolically: its target's value from here on (a record's fields' too), `earlier` in its place
@@ -2300,7 +2380,7 @@ function runAssignment!(run::AlgorithmRun, op::IR.ASSIGNMENT, earlier::Union{Not
   local name::Symbol = target.cref.name
   if isDiscreteType(target.ty)
     local small::Bool = !any(c::IR.ComponentRef -> c.name in run.oversized, IR.crefsOf(op.rhs))
-    local v::Union{Nothing, IR.Expression} = small ? unlimitedValue(op.rhs, run, Set{Symbol}()) : nothing
+    local v::Union{Nothing, IR.Expression} = small ? unlimitedValue(op.rhs, run, NO_NAMES) : nothing
     if v === nothing || expressionLargerThan(v, ALGORITHM_VALUE_NODE_LIMIT)
       push!(run.oversized, name)
       delete!(run.values, name)
@@ -2372,11 +2452,22 @@ function recordValueEquations(lhs::IR.CREF, value::IR.Expression, own::Vector{IR
 end
 
 "Whether a statement mentions `initial()` in one of its expressions."
-function statementMentionsInitial(s::IR.Statement)::Bool
-  local found = Ref(false)
-  IR.foreachExp(x -> isInitialCall(x) && (found[] = true), s)
-  return found[]
+statementMentionsInitial(s::IR.Statement)::Bool = IR.anyExp(isInitialCall, s)
+
+"Whether the statement `s` (its nested statements too) has a Real or record target outside when statements (`realTargets`)."
+function hasRealTarget(s::IR.Statement)::Bool
+  if s isa IR.ASSIGNMENT
+    local lhs::IR.Expression = s.lhs
+    return lhs isa IR.TUPLE ? any(isRealTarget, lhs.elements) : isRealTarget(lhs)
+  elseif s isa IR.IF_STATEMENT
+    return any(b -> any(hasRealTarget, b.body), s.branches) || any(hasRealTarget, s.elseBody)
+  end
+  return s isa Union{IR.FOR_STATEMENT, IR.WHILE_STATEMENT} && any(hasRealTarget, s.body)
 end
+
+"Whether `t` is a reference to a Real variable (an array too) or to a record."
+isRealTarget(::IR.Expression)::Bool = false
+isRealTarget(t::IR.CREF)::Bool = isRealType(t.ty) || t.ty isa IR.T_RECORD
 
 "The Real and record targets of the statements, outside when statements, as written."
 function realTargets(stmts::Vector{IR.Statement})::Vector{String}
@@ -2431,7 +2522,7 @@ Whether the body of an algorithm section (outside its when-statements) runs symb
 assigns Real variables or has asserts or `terminate()` (read where they stand), and does not read `initial()`.
 """
 runsSymbolically(body::Vector{IR.Statement})::Bool =
-  (!isempty(realTargets(body)) || hasEffects(body)) && !any(statementMentionsInitial, body)
+  (any(hasRealTarget, body) || hasEffects(body)) && !any(statementMentionsInitial, body)
 
 "Whether `stmts` have an assert or a `terminate()`, in if-, for- and while-statements too (not in when-statements)."
 hasEffects(stmts::Vector{IR.Statement})::Bool = any(stmts) do s

@@ -148,11 +148,12 @@ function foldScalar(x::IR.Expression)::IR.Expression
     #= a scalar product of two vector literals: the sum of their elements' products (`{dh_dX} * {der_X}`, the
        derivative of a medium function by its mass fractions written out, where the element view of a for-equation
        has the terms: "a for-equation whose derivative in array form is not the element's") =#
-    if x.op === IR.SCALAR_PRODUCT && x.exp1 isa IR.ARRAY && x.exp2 isa IR.ARRAY && !isempty(x.exp1.elements) &&
-       length(x.exp1.elements) == length(x.exp2.elements) &&
-       !any((y::IR.Expression) -> y isa IR.ARRAY, x.exp1.elements) &&
-       !any((y::IR.Expression) -> y isa IR.ARRAY, x.exp2.elements)
-      return foldl(plus, IR.Expression[times(a, b) for (a, b) in zip(x.exp1.elements, x.exp2.elements)])
+    if x.op === IR.SCALAR_PRODUCT
+      local (a::IR.Expression, b::IR.Expression) = (x.exp1, x.exp2)
+      if a isa IR.ARRAY && b isa IR.ARRAY && !isempty(a.elements) && length(a.elements) == length(b.elements) &&
+         !any((y::IR.Expression) -> y isa IR.ARRAY, a.elements) && !any((y::IR.Expression) -> y isa IR.ARRAY, b.elements)
+        return sumOfProducts(a.elements, b.elements)
+      end
     end
   elseif x isa IR.UNARY && x.op === IR.UMINUS && x.ty isa IR.T_REAL
     return negate(x.exp)
@@ -161,12 +162,13 @@ function foldScalar(x::IR.Expression)::IR.Expression
   elseif x isa IR.SIZE && x.dimension isa IR.INTEGER
     #= `size({a, b}, 1)`: the literal's elements' number (`if size({Xi[1]}, 1) == 2 then ... else ...`, a state record
        chosen by the mass fractions' number in MSL Fluid: its condition is a literal's then, `ifThenElse`) =#
-    (x.exp isa IR.ARRAY && x.dimension.value == 1) && return IR.INTEGER(length(x.exp.elements))
+    local k::Int = (x.dimension::IR.INTEGER).value
+    local sized::IR.Expression = x.exp
+    (sized isa IR.ARRAY && k == 1) && return IR.INTEGER(length(sized.elements))
     #= of a call of a known size (`size(noEvent({Xi[1]}), 1)`: the literal under the noEvent of a body inlined after
        index reduction, Buildings' ConstantEffectiveness; the if-expression stayed and the array code declined it) =#
-    if x.exp isa IR.CALL
-      local ty::IR.ModelicaType = x.exp.ty
-      local k::Int = x.dimension.value
+    if sized isa IR.CALL
+      local ty::IR.ModelicaType = sized.ty
       if ty isa IR.T_ARRAY && 1 <= k <= length(ty.dimensions)
         local n::Union{Nothing, Int} = IR.dimensionSize(ty.dimensions[k])
         n === nothing || return IR.INTEGER(n)
@@ -174,6 +176,15 @@ function foldScalar(x::IR.Expression)::IR.Expression
     end
   end
   return x
+end
+
+"The sum of the products of the elements of `a` and `b` (as many as `a`, at least one), folded (`plus`, `times`)."
+function sumOfProducts(a::Vector{IR.Expression}, b::Vector{IR.Expression})::IR.Expression
+  local total::IR.Expression = times(a[1], b[1])
+  for k::Int in 2:length(a)
+    total = plus(total, times(a[k], b[k]))
+  end
+  return total
 end
 
 """
@@ -186,9 +197,11 @@ otherwise.
 """
 function literalElement(x::IR.SUBSCRIPTED)::IR.Expression
   local e::IR.Expression = x.exp
-  for s in x.subscripts
-    (e isa IR.ARRAY && s isa IR.INDEX && s.exp isa IR.INTEGER && 1 <= s.exp.value <= length(e.elements)) || return x
-    e = e.elements[s.exp.value]
+  for s::IR.Subscript in x.subscripts
+    (e isa IR.ARRAY && s isa IR.INDEX) || return x
+    local at::IR.Expression = s.exp
+    (at isa IR.INTEGER && 1 <= at.value <= length(e.elements)) || return x
+    e = e.elements[at.value]
   end
   return e
 end

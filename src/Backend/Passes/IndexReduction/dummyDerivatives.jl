@@ -56,19 +56,21 @@ function declaredClasses(s::Structure, partition::IR.Partition, variables::IR.Va
                          dynamic::Bool = false)::Vector{IR.StateSelect}
   local classes = fill(IR.DEFAULT, length(s.variables))
   local root = dynamic ? aliasRoots(s, partition) : Int[]
-  local explicit = Dict{Int, IR.StateSelect}()
+  #= the highest StateSelect declared in each alias set, by its representative variable, where one is =#
+  local explicit::Vector{IR.StateSelect} = fill(IR.NEVER, length(root))
+  local given::BitVector = falses(length(root))
   for v in eachindex(s.variables)
     local var = get(variables, s.variables[v], nothing)
     (var === nothing || var.attributes.stateSelect === nothing) && continue
     classes[v] = var.attributes.stateSelect
-    dynamic && (explicit[root[v]] = max(get(explicit, root[v], IR.NEVER), classes[v]))
+    dynamic && (explicit[root[v]] = max(explicit[root[v]], classes[v]); given[root[v]] = true)
   end
   dynamic || return classes
   for v in eachindex(s.variables)
     local var = get(variables, s.variables[v], nothing)
     (var === nothing || var.attributes.stateSelect !== nothing) && continue
     local own = (s.derivative[v] != 0 && natural[s.derivative[v]]) ? IR.DEFAULT : IR.NEVER
-    classes[v] = min(get(explicit, root[v], own), own)
+    classes[v] = given[root[v]] ? min(explicit[root[v]], own) : own
   end
   return classes
 end
@@ -101,13 +103,14 @@ variable can be; by the kinds, `antiderivatives`).
 function aliasClasses(s::Structure, partition::IR.Partition, variables::IR.VariableSet,
                       declared::Vector{IR.StateSelect})::Vector{IR.StateSelect}
   local root = aliasRoots(s, partition)
-  local best = Dict{Int, IR.StateSelect}()
+  #= by the set's representative variable; NEVER where no declared variable is in it =#
+  local best::Vector{IR.StateSelect} = fill(IR.NEVER, length(s.variables))
   local antiderivative::Dict{Symbol, Symbol} = antiderivatives(variables)
   for v in eachindex(s.variables)
     (haskey(variables, s.variables[v]) && !haskey(antiderivative, s.variables[v])) || continue
-    best[root[v]] = max(get(best, root[v], IR.NEVER), declared[v])
+    best[root[v]] = max(best[root[v]], declared[v])
   end
-  return IR.StateSelect[get(best, root[v], IR.NEVER) for v in eachindex(s.variables)]
+  return best[root]
 end
 
 """
@@ -120,13 +123,6 @@ function aliasRoots(s::Structure, partition::IR.Partition; shapes::Union{Nothing
   local parent = collect(eachindex(s.variables))
   #= an equation not written (`RowSource`): an alias where its shape's first equation is one, of its own names =#
   local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int}}} = IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int}}}()
-  local find = function (v::Int)
-    while parent[v] != v
-      parent[v] = parent[parent[v]]
-      v = parent[v]
-    end
-    return v
-  end
   for i::Int in eachindex(partition.equations)
     local pair::Union{Nothing, Tuple{Symbol, Symbol}} = nothing
     if isassigned(partition.equations, i)
@@ -134,29 +130,50 @@ function aliasRoots(s::Structure, partition::IR.Partition; shapes::Union{Nothing
     else
       local shape::EquationShape = shapeAt!(shapes::EquationShapes, partition.equations, i)::EquationShape
       local class::ShapeClass = shape.class
-      if !haskey(forms, class)
-        local own::Union{Nothing, Tuple{Symbol, Symbol}} = aliasPair(IR.SCALAR_EQUATION(class.lhs, class.rhs, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
-        forms[class] = own === nothing ? nothing : (IR.shapePosition(class.names, own[1]), IR.shapePosition(class.names, own[2]))
-      end
-      local form::Union{Nothing, Tuple{Int, Int}} = forms[class]
+      local form::Union{Nothing, Tuple{Int, Int}} = get!(() -> aliasPairForm(class), forms, class)
       form === nothing || (pair = (shape.names[form[1]], shape.names[form[2]]))
     end
     pair === nothing && continue
     local (a, b) = (get(s.index, first(pair), 0), get(s.index, last(pair), 0))
     (a == 0 || b == 0) && continue
-    local (ra, rb) = (find(a), find(b))
+    local (ra::Int, rb::Int) = (aliasRoot!(parent, a), aliasRoot!(parent, b))
     ra == rb || (parent[ra] = rb)
   end
-  return Int[find(v) for v in eachindex(s.variables)]
+  return Int[aliasRoot!(parent, v) for v in eachindex(s.variables)]
+end
+
+"The root of `v` in `aliasRoots`' union-find `parent`, the path to it halved."
+function aliasRoot!(parent::Vector{Int}, v::Int)::Int
+  while parent[v] != v
+    parent[v] = parent[parent[v]]
+    v = parent[v]
+  end
+  return v
+end
+
+"The positions among `class.names` of the two variables its first equation makes aliases (`aliasPair`); `nothing`: none."
+function aliasPairForm(class::ShapeClass)::Union{Nothing, Tuple{Int, Int}}
+  local own::Union{Nothing, Tuple{Symbol, Symbol}} =
+    aliasPair(IR.SCALAR_EQUATION(class.lhs, class.rhs, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
+  own === nothing && return nothing
+  return (IR.shapePosition(class.names, own[1]), IR.shapePosition(class.names, own[2]))
 end
 
 "The two variables of an alias equation (`a = b`, `a = -b`, `-a = b`); `nothing` for another equation."
 function aliasPair(eq::IR.Equation)::Union{Nothing, Tuple{Symbol, Symbol}}
   eq isa IR.SCALAR_EQUATION || return nothing
-  local name = e::IR.Expression -> e isa IR.CREF ? e.cref.name :
-    (e isa IR.UNARY && e.op === IR.UMINUS && e.exp isa IR.CREF) ? e.exp.cref.name : nothing
-  local (a, b) = (name(eq.lhs), name(eq.rhs))
-  return (a === nothing || b === nothing) ? nothing : (a, b)
+  local a::Union{Nothing, Symbol} = aliasedName(eq.lhs)
+  a === nothing && return nothing
+  local b::Union{Nothing, Symbol} = aliasedName(eq.rhs)
+  return b === nothing ? nothing : (a, b)
+end
+
+"The variable a side of an alias equation names (`a`, `-a`); `nothing` for another expression."
+function aliasedName(@nospecialize(e::IR.Expression))::Union{Nothing, Symbol}
+  e isa IR.CREF && return e.cref.name
+  (e isa IR.UNARY && e.op === IR.UMINUS) || return nothing
+  local x::IR.Expression = e.exp
+  return x isa IR.CREF ? x.cref.name : nothing
 end
 
 """
@@ -224,9 +241,12 @@ the if-equation itself where a position holds another kind of equation.
 function ifPosition(eq::IR.IF_EQUATION, k::Int)::IR.Equation
   local es = positionEquations(eq, k)
   all(e -> e isa IR.SCALAR_EQUATION, es) || return eq
-  local residual = e::IR.SCALAR_EQUATION -> minus(e.lhs, e.rhs)
-  local value = foldr((i, rest) -> IR.IF_EXPRESSION(eq.branches[i].condition, residual(es[i]), rest, IR.T_REAL()),
-                      eachindex(eq.branches); init = residual(es[end]))
+  local otherwise::IR.SCALAR_EQUATION = es[end]
+  local value::IR.Expression = minus(otherwise.lhs, otherwise.rhs)
+  for i::Int in length(eq.branches):-1:1
+    local taken::IR.SCALAR_EQUATION = es[i]
+    value = IR.IF_EXPRESSION(eq.branches[i].condition, minus(taken.lhs, taken.rhs), value, IR.T_REAL())
+  end
   return IR.SCALAR_EQUATION(value, ZERO, IR.T_REAL(), eq.source, eq.attributes)
 end
 
@@ -332,26 +352,38 @@ function isConstantEntry(e::IR.Expression, s::Structure)::Bool
 end
 
 """
-    components(rows, columns, incidence) -> Vector{Tuple{Vector{Int}, Vector{Int}}}
+    components(rows, columns, reads) -> Vector{Tuple{Vector{Int}, Vector{Int}}}
 
 The independent blocks of a rows-by-columns structure (connected components of its bipartite
-graph): selection can be made block by block.
+graph; `reads[r]`: what the row `r` of `rows` reads, the columns among it): selection can be
+made block by block.
 """
-function components(rows::Vector{Int}, columns::Vector{Int}, reads::Dict{Int, Vector{Int}})::Vector{Tuple{Vector{Int}, Vector{Int}}}
-  local parent = Dict{Int, Int}()
-  local find(x::Int)::Int = (while parent[x] != x; parent[x] = parent[parent[x]]; x = parent[x]; end; x)
-  local key(c::Int)::Int = -c                        # columns as negative keys next to the rows
-  foreach(r -> parent[r] = r, rows)
-  foreach(c -> parent[key(c)] = key(c), columns)
-  local columnSet = Set(columns)
-  for r in rows, c in reads[r]
-    c in columnSet || continue
-    local (a, b) = (find(r), find(key(c)))
-    a == b || (parent[a] = b)
+function components(rows::Vector{Int}, columns::Vector{Int}, reads::Vector{Vector{Int}})::Vector{Tuple{Vector{Int}, Vector{Int}}}
+  #= the rows by their indices, the columns next to them by the negative of theirs =#
+  local parent::Dict{Int, Int} = sizehint!(Dict{Int, Int}(), length(rows) + length(columns))
+  for r::Int in rows
+    parent[r] = r
   end
-  local groups = Dict{Int, Tuple{Vector{Int}, Vector{Int}}}()
-  foreach(r -> push!(get!(() -> (Int[], Int[]), groups, find(r))[1], r), rows)
-  foreach(c -> push!(get!(() -> (Int[], Int[]), groups, find(key(c)))[2], c), columns)
+  for c::Int in columns
+    parent[-c] = -c
+  end
+  for r::Int in rows
+    local a::Int = findRoot!(parent, r)
+    for c::Int in reads[r]
+      haskey(parent, -c) || continue
+      local b::Int = findRoot!(parent, -c)
+      a == b && continue
+      parent[a] = b
+      a = b
+    end
+  end
+  local groups::Dict{Int, Tuple{Vector{Int}, Vector{Int}}} = Dict{Int, Tuple{Vector{Int}, Vector{Int}}}()
+  for r::Int in rows
+    push!(get!(() -> (Int[], Int[]), groups, findRoot!(parent, r))[1], r)
+  end
+  for c::Int in columns
+    push!(get!(() -> (Int[], Int[]), groups, findRoot!(parent, -c))[2], c)
+  end
   return collect(values(groups))
 end
 
@@ -412,8 +444,8 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
      declared variable it equals, `w = der(phi)`, makes the better state), then of variables without
      a fixed start (of the aliases `I1.phi`, `I1.flange_a.phi`, whose entries tie, the one the user
      fixed stays the state, as OpenModelica), then the later declared =#
-  local firstOrder = c -> (s.antiderivative[c] != 0 && s.antiderivative[s.antiderivative[c]] == 0) ? 1 : 0
-  local order = sort(columns; by = c -> (classes[c], firstOrder(c), fixedStart(s, variables, c) ? 1 : 0, -baseVariable(s, c), -c))
+  local ranked::Vector{NTuple{5, Int}} = sort!(NTuple{5, Int}[dummyRank(s, variables, classes, c) for c in columns])
+  local order::Vector{Int} = Int[-last(k) for k in ranked]
   local undifferentiated::Base.RefValue{Bool} = Base.RefValue{Bool}(false)
   local atStart = numericChoice(s, rows, order, classes, partition, differentiated, functions, values; partial = true,
                                 undifferentiated)
@@ -453,6 +485,13 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
   return structuralChoice(s, rows, order)
 end
 
+"The place of the candidate `c` in the order `chooseDummies` tries them in: the lower first, `-c` last."
+dummyRank(s::Structure, variables::IR.VariableSet, classes::Dict{Int, Int}, c::Int)::NTuple{5, Int} =
+  (classes[c], isFirstDerivative(s, c) ? 1 : 0, fixedStart(s, variables, c) ? 1 : 0, -baseVariable(s, c), -c)
+
+"Whether `c` is the derivative of a variable that is no derivative itself."
+isFirstDerivative(s::Structure, c::Int)::Bool = s.antiderivative[c] != 0 && s.antiderivative[s.antiderivative[c]] == 0
+
 """
     numericChoice(s, rows, order, classes, partition, differentiated, functions, values) -> Union{Nothing, Vector{Int}}
 
@@ -484,7 +523,7 @@ function numericChoice(s::Structure, rows::Vector{Int}, order::Vector{Int}, clas
       x == 0 && continue
       push!(entries, (i, j, x))
       nonzero[j] = true
-      isConstantEntry(d, s) || (constant[j] = false)
+      (constant[j] && !isConstantEntry(d, s)) && (constant[j] = false)
     end
   end
   #= within a class, first the columns whose entries are constant (the variable solved linearly,
@@ -503,33 +542,37 @@ function numericChoice(s::Structure, rows::Vector{Int}, order::Vector{Int}, clas
   end
   local tolerance = 1e-10 * scale
   A.negligible = 1e-15 * scale
-  local chosen = Int[]
+  #= a pivot takes a row: at most as many as rows, the first `n` made =#
+  local chosen::Vector{Int} = Vector{Int}(undef, length(rows))
+  local n::Int = 0
   #= the columns already chosen elsewhere (at the start values) first, each by its largest entry =#
-  local at = Dict{Int, Int}(c => j for (j, c) in enumerate(columns))
-  for c in forced
-    local bj = get(at, c, 0)
-    bj == 0 && return nothing
+  for c::Int in forced
+    local k::Int = get(position, c, 0)
+    k == 0 && return nothing
+    local bj::Int = moved[k]
     local (_, bi, _) = largestEntry(A, bj:bj, tolerance)
     bi == 0 && return nothing
     eliminate!(A, bi, bj)
-    push!(chosen, columns[bj])
+    n += 1
+    chosen[n] = c
   end
   local j0 = 1
-  while length(chosen) < length(rows) && j0 <= length(columns)
+  while n < length(rows) && j0 <= length(columns)
     #= the columns of the next StateSelect class (its constant columns, then the others) =#
     local j1 = j0
     while j1 < length(columns) && groups[j1 + 1] == groups[j0]
       j1 += 1
     end
-    while length(chosen) < length(rows)
+    while n < length(rows)
       local (_, bi, bj) = largestEntry(A, j0:j1, tolerance)
       bi == 0 && break
       eliminate!(A, bi, bj)
-      push!(chosen, columns[bj])
+      n += 1
+      chosen[n] = columns[bj]
     end
     j0 = j1 + 1
   end
-  return (partial || length(chosen) == length(rows)) ? chosen : nothing
+  return (partial || n == length(rows)) ? resize!(chosen, n) : nothing
 end
 
 """
@@ -574,7 +617,7 @@ end
 "Entry (i, j) of `A` set to `x` (dropped where it is negligible)."
 function setEntry!(A::Elimination, i::Int, j::Int, x::Float64)::Nothing
   if abs(x) <= A.negligible
-    haskey(A.rows[i], j) && (delete!(A.rows[i], j); delete!(A.columns[j], i))
+    pop!(A.rows[i], j, nothing) === nothing || delete!(A.columns[j], i)
   else
     A.rows[i][j] = x
     push!(A.columns[j], i)
@@ -681,14 +724,22 @@ function propagatedValues(s::Structure, partition::IR.Partition, differentiated:
   local point = generic ? genericValues(values) : ownValues(values)
   local assigned = falses(length(s.variables))
   local open = Int[length(s.incidence[r]) for r in eachindex(s.rows)]
-  local readers = [Int[] for _ in s.variables]
-  for r in eachindex(s.rows), c in s.incidence[r]
-    push!(readers[c], r)
+  #= the rows that read each variable: counted, then filled in order =#
+  local filled::Vector{Int} = zeros(Int, length(s.variables))
+  for r::Int in eachindex(s.rows), c::Int in s.incidence[r]
+    filled[c] += 1
+  end
+  local readers::Vector{Vector{Int}} = Vector{Int}[Vector{Int}(undef, n) for n in filled]
+  fill!(filled, 0)
+  for r::Int in eachindex(s.rows), c::Int in s.incidence[r]
+    filled[c] += 1
+    readers[c][filled[c]] = r
   end
   local queue = Int[r for r in eachindex(s.rows) if open[r] == 1]
-  local state = v::Int -> s.derivative[v] != 0 && natural[s.derivative[v]]
-  local rank = v::Int -> generic ? 0 : startRank(s, values.variables, v)
-  local seeds = sort(collect(eachindex(s.variables)); by = v -> (rank(v), state(v) ? 0 : 1, derivativeOrder(s, v), v))
+  #= each variable's rank once, not at every comparison of the sort =#
+  local ranked::Vector{NTuple{4, Int}} =
+    sort!(NTuple{4, Int}[seedRank(s, values.variables, natural, generic, v) for v in eachindex(s.variables)])
+  local seeds::Vector{Int} = Int[last(k) for k in ranked]
   local next = 1
   while true
     while !isempty(queue)
@@ -710,6 +761,12 @@ function propagatedValues(s::Structure, partition::IR.Partition, differentiated:
     markAssigned!(queue, assigned, open, readers, seeds[next])
   end
   return point
+end
+
+"The order in which `propagatedValues` gives the variables their starts: that of variable `v`, itself last."
+function seedRank(s::Structure, variables::IR.VariableSet, natural::BitVector, generic::Bool, v::Int)::NTuple{4, Int}
+  local d::Int = s.derivative[v]
+  return (generic ? 0 : startRank(s, variables, v), d != 0 && natural[d] ? 0 : 1, derivativeOrder(s, v), v)
 end
 
 "How much the start of variable `v` is given: 0 a fixed start, 1 a declared one, 2 none (or no variable of its own)."
@@ -765,24 +822,30 @@ matroid: a column is taken where a matching of the rows to the taken columns gro
 function structuralChoice(s::Structure, rows::Vector{Int}, order::Vector{Int})::Vector{Int}
   local columnRows = Dict{Int, Vector{Int}}(c => Int[] for c in order)
   for (i, r) in enumerate(rows), c in s.incidence[r]
-    haskey(columnRows, c) && push!(columnRows[c], i)
+    local reading::Union{Nothing, Vector{Int}} = get(columnRows, c, nothing)
+    reading === nothing || push!(reading, i)
   end
   local rowMatch::Vector{Int} = zeros(Int, length(rows))     # row -> column taken
-  local chosen::Vector{Int} = Int[]
-  for c in order
-    length(chosen) == length(rows) && break
-    _augmentChoice!(rowMatch, columnRows, c, Set{Int}()) && push!(chosen, c)
+  local chosen::Vector{Int} = Vector{Int}(undef, length(rows))
+  local n::Int = 0
+  local seen::Vector{Int} = zeros(Int, length(rows))         # row -> the last search that visited it
+  for (search::Int, c::Int) in enumerate(order)
+    n == length(rows) && break
+    _augmentChoice!(rowMatch, columnRows, c, seen, search) || continue
+    n += 1
+    chosen[n] = c
   end
-  length(chosen) == length(rows) || throw(NotHandled("dummy derivatives: no regular choice of $(length(rows)) of $(length(order)) derivatives (a structural error)"))
+  n == length(rows) || throw(NotHandled("dummy derivatives: no regular choice of $(length(rows)) of $(length(order)) derivatives (a structural error)"))
   return chosen
 end
 
-"An augmenting path from the column `c` (`structuralChoice`'s matching, rows `seen` visited): `rowMatch` changed along it."
-function _augmentChoice!(rowMatch::Vector{Int}, columnRows::Dict{Int, Vector{Int}}, c::Int, seen::Set{Int})::Bool
-  for i in columnRows[c]
-    i in seen && continue
-    push!(seen, i)
-    if rowMatch[i] == 0 || _augmentChoice!(rowMatch, columnRows, rowMatch[i], seen)
+"An augmenting path from `c` (`structuralChoice`'s matching; row `i` visited: `seen[i] == search`); `rowMatch` with it."
+function _augmentChoice!(rowMatch::Vector{Int}, columnRows::Dict{Int, Vector{Int}}, c::Int, seen::Vector{Int},
+                         search::Int)::Bool
+  for i::Int in columnRows[c]
+    seen[i] == search && continue
+    seen[i] = search
+    if rowMatch[i] == 0 || _augmentChoice!(rowMatch, columnRows, rowMatch[i], seen, search)
       rowMatch[i] = c
       return true
     end
@@ -848,13 +911,13 @@ function dynamicSets(s::Structure, level::Int, rows::Vector{Int}, columns::Vecto
   reduced === nothing && return DynamicSet[]
   local (dummies, remaining, M) = reduced
   isempty(dummies) && return DynamicSet[]
-  local eliminated = Set{Int}(c for c in chosen if !(c in dummies))
+  #= the dummies as a set: the membership tests here and below ran over the vector per entry =#
+  local dummySet::Set{Int} = Set{Int}(dummies)
+  local eliminated = Set{Int}(c for c in chosen if !(c in dummySet))
   local sets = DynamicSet[]
   #= an entry that vanishes at the generic point that keeps the explicit relations is zero on the trajectories
      (MSL ActuatorWithNoise: a rotor angle's, the machine's and its controller's angles tied, gamma = gammaC) =#
   generic[] === nothing && (generic[] = propagatedValues(s, partition, differentiated, functions, values, natural))
-  #= the dummies as a set: the membership tests below ran over the vector per entry =#
-  local dummySet::Set{Int} = Set{Int}(dummies)
   for k::Int in unique(Int[classes[c] for c in dummies])
     local group::Vector{Int} = sort(Int[c for c in columns if classes[c] == k && !(c in eliminated)])
     local groupSet::Set{Int} = Set{Int}(group)
@@ -871,11 +934,15 @@ function dynamicSets(s::Structure, level::Int, rows::Vector{Int}, columns::Vecto
         (isfinite(x) && x <= 1e-10 * scale) && delete!(M[i], c)
       end
     end
-    local reads::Dict{Int, Vector{Int}} = Dict{Int, Vector{Int}}(i => Int[c for c in group if haskey(M[i], c)] for i in classRows)
+    #= of the rows of the class only, those `components` reads =#
+    local reads::Vector{Vector{Int}} = Vector{Vector{Int}}(undef, length(M))
+    for i::Int in classRows
+      reads[i] = Int[c for c in group if haskey(M[i], c)]
+    end
     for (partRows, partColumns) in components(classRows, group, reads)
       local partDummies::Vector{Int} = filter(c -> c in dummySet, partColumns)
       (length(partRows) == 1 && length(partDummies) == 1 && length(partColumns) >= 2) || continue
-      all(c -> s.antiderivative[c] != 0 && s.antiderivative[s.antiderivative[c]] == 0, partColumns) || continue
+      all(c::Int -> isFirstDerivative(s, c), partColumns) || continue
       local candidates::Vector{Int} = sort(partColumns)
       local J::Matrix{IR.Expression} = IR.Expression[get(M[only(partRows)], c, ZERO) for _ in 1:1, c in candidates]
       isConstantEntry(M[only(partRows)][only(partDummies)], s) && continue
@@ -932,26 +999,32 @@ function staticElimination(s::Structure, rows::Vector{Int}, equations::Vector{IR
     #= the largest constant entry of the column, of equal ones the first row's =#
     local (pivot, value) = (0, 0.0)
     for i::Int in get(rowsOf, c, noRows)
-      (active[i] && haskey(M[i], c) && isConstantEntry(M[i][c], s)) || continue
-      local x = evaluate(M[i][c], values)
+      active[i] || continue
+      local d::Union{Nothing, IR.Expression} = get(M[i], c, nothing)
+      (d === nothing || !isConstantEntry(d, s)) && continue
+      local x = evaluate(d, values)
       x === nothing && return nothing
       (abs(x) > max(abs(value), ZERO_PIVOT) || (pivot != 0 && abs(x) == abs(value) && i < pivot)) && ((pivot, value) = (i, x))
     end
     pivot == 0 && continue
     for i::Int in rowsOf[c]
-      (i == pivot || !active[i] || !haskey(M[i], c)) && continue
-      local factor = times(real(1.0 / value), M[i][c])
+      (i == pivot || !active[i]) && continue
+      local row::Dict{Int, IR.Expression} = M[i]
+      local below::Union{Nothing, IR.Expression} = get(row, c, nothing)
+      below === nothing && continue
+      local factor = times(real(1.0 / value), below)
       for (j, e) in M[pivot]
         if j == c
-          delete!(M[i], c)
+          delete!(row, c)
           continue
         end
-        local updated = minus(get(M[i], j, ZERO), times(factor, e))
+        local entry::Union{Nothing, IR.Expression} = get(row, j, nothing)
+        local updated = minus(entry === nothing ? ZERO : entry, times(factor, e))
         if isZero(updated)
-          delete!(M[i], j)
+          delete!(row, j)
         else
-          haskey(M[i], j) || push!(get!(() -> Int[], rowsOf, j), i)
-          M[i][j] = updated
+          entry === nothing && push!(get!(() -> Int[], rowsOf, j), i)
+          row[j] = updated
         end
         #= the column's dummy tried again: later in this pass, or in the next =#
         local kj::Int = get(place, j, 0)
@@ -1055,12 +1128,12 @@ function dummyDerivatives(s::Structure, partition::IR.Partition, differentiated:
   local dummies = Set{Int}()
   local rows = Int[r for r in eachindex(s.rows) if s.differentiated[r] == 0 && s.origin[r] != 0]
   local candidates = unique(Int[v for r in rows for v in s.incidence[r] if isHighest(s, v) && s.antiderivative[v] != 0])
-  local reads = Dict{Int, Vector{Int}}(r => s.incidence[r] for r in eachindex(s.rows))
   local level = 0
   while !isempty(rows)
     level += 1
-    local chosenLevel = Int[]
-    for (blockRows, blockColumns) in components(rows, candidates, reads)
+    #= a dummy derivative per row =#
+    local chosenLevel::Vector{Int} = sizehint!(Int[], length(rows))
+    for (blockRows, blockColumns) in components(rows, candidates, s.incidence)
       isempty(blockRows) && continue
       length(blockColumns) < length(blockRows) &&
         throw(NotHandled("dummy derivatives: $(length(blockRows)) differentiated equations and $(length(blockColumns)) derivatives in a block"))
@@ -1179,7 +1252,10 @@ natural state (a filter's output, a body's position).
 function naturalDerivatives(s::Structure)::BitVector
   local natural = falses(length(s.variables))
   for r in eachindex(s.rows)
-    s.origin[r] == 0 && (natural[s.incidence[r]] .= true)
+    s.origin[r] == 0 || continue
+    for v::Int in s.incidence[r]
+      natural[v] = true
+    end
   end
   return natural
 end

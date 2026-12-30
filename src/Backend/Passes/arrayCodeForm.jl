@@ -151,8 +151,9 @@ every event too (`SimCode.EQ_ATTR`'s `everyEvent`).
 """
 function everyPassClusters!(model::IR.Model)::IR.Model
   local partition::IR.Partition = model.continuous[1]
+  any(isEveryPassCluster, partition.equations) || return model
   local targets::Set{Symbol} = Set{Symbol}()
-  local out::Vector{IR.Equation} = IR.Equation[]
+  local out::Vector{IR.Equation} = sizehint!(IR.Equation[], length(partition.equations))
   for eq in partition.equations
     if isEveryPassCluster(eq)
       for st in (eq::IR.WHEN_EQUATION).branches[1].body
@@ -358,8 +359,8 @@ initialization assigns it, an element at a time, the reference on the left (the 
 function rollLeftArrayEquations!(model::IR.Model)::IR.Model
   local partition::IR.Partition = model.continuous[1]
   local variables::IR.VariableSet = model.variables
-  partition.equations = IR.Equation[elementLoops(eq, variables, 0) for eq in partition.equations]
-  local initial::Vector{IR.Equation} = IR.Equation[]
+  partition.equations = elementLoops(partition.equations, variables, 0)
+  local initial::Vector{IR.Equation} = sizehint!(IR.Equation[], length(partition.initialEquations))
   for eq in partition.initialEquations
     local rolled::IR.Equation = elementLoops(eq, variables, 0)
     local assigned::Bool = eq isa Union{IR.ARRAY_EQUATION, IR.FOR_EQUATION} && !readsContinuous(eq, variables)
@@ -411,21 +412,23 @@ end
 "`eq` with its array equations as for-equations over their elements, by iterators after the enclosing ones (`used`)."
 function elementLoops(eq::IR.Equation, variables::IR.VariableSet, used::Int)::IR.Equation
   eq isa IR.ARRAY_EQUATION && return IndexReduction.elementLoop(eq, variables, used)
-  local rolled::Function = (eqs::Vector{IR.Equation}, inner::Int) ->
-    IR.Equation[elementLoops(e, variables, inner) for e in eqs]
   if eq isa IR.FOR_EQUATION
     local inner::Int = max(used, IndexReduction.iteratorIndex(eq.iterator.name))
-    return IR.FOR_EQUATION(eq.iterator, rolled(eq.body, inner), eq.source, eq.attributes)
+    return IR.FOR_EQUATION(eq.iterator, elementLoops(eq.body, variables, inner), eq.source, eq.attributes)
   elseif eq isa IR.IF_EQUATION
     #= branches of array equations of one size: one for-equation with the if-equation in its body =#
     local whole::IR.Equation = IndexReduction.rolledEquation(eq, variables, used)
     whole === eq || return whole
     local branches::Vector{IR.EquationBranch} =
-      IR.EquationBranch[IR.EquationBranch(b.condition, rolled(b.equations, used)) for b in eq.branches]
-    return IR.IF_EQUATION(branches, rolled(eq.elseEquations, used), eq.source, eq.attributes)
+      IR.EquationBranch[IR.EquationBranch(b.condition, elementLoops(b.equations, variables, used)) for b in eq.branches]
+    return IR.IF_EQUATION(branches, elementLoops(eq.elseEquations, variables, used), eq.source, eq.attributes)
   end
   return eq
 end
+
+"The equations `eqs`, each with its array equations as for-equations over their elements (`elementLoops` of it)."
+elementLoops(eqs::Vector{IR.Equation}, variables::IR.VariableSet, used::Int)::Vector{IR.Equation} =
+  IR.Equation[elementLoops(eq, variables, used) for eq in eqs]
 
 """
     unrollElementLoops!(model) -> Model
@@ -438,31 +441,39 @@ that is no literal one, or an empty one, as it is.
 """
 function unrollElementLoops!(model::IR.Model)::IR.Model
   local partition::IR.Partition = model.continuous[1]
-  local isVariable::Function = (n::Symbol) -> haskey(model.variables, n)
-  #= one comprehension (`reduce(vcat, ...; init)` over a generator copies pairwise: MSL EngineV6's 9484 equations 0.2-0.7 s) =#
-  partition.equations = IR.Equation[u for eq in partition.equations for u in unrolledEquations(eq, isVariable)]
-  partition.initialEquations = IR.Equation[u for eq in partition.initialEquations for u in unrolledEquations(eq, isVariable)]
+  local variables::IR.VariableSet = model.variables
+  partition.equations = unrolledEquations(partition.equations, variables)
+  partition.initialEquations = unrolledEquations(partition.initialEquations, variables)
   return model
 end
 
+"""
+The equations of `equations` in turn, each as `unrolledEquations` of it: one comprehension (`reduce(vcat, ...; init)`
+over a generator copies pairwise: MSL EngineV6's 9484 equations 0.2-0.7 s).
+"""
+unrolledEquations(equations::Vector{IR.Equation}, variables::IR.VariableSet)::Vector{IR.Equation} =
+  IR.Equation[u for eq in equations for u in unrolledEquations(eq, variables)]
+
 "The equations of `eq` with its for-equations unrolled where `unrollElementLoops!` unrolls them."
-function unrolledEquations(eq::IR.Equation, isVariable::Function)::Vector{IR.Equation}
+function unrolledEquations(eq::IR.Equation, variables::IR.VariableSet)::Vector{IR.Equation}
   if eq isa IR.FOR_EQUATION
     local range::Union{Nothing, StepRange{Int, Int}} = IndexReduction.literalRange(IndexReduction.foldTree(eq.iterator.range))
     (range === nothing || isempty(range)) && return IR.Equation[eq]
-    if any((b::IR.Equation) -> readsElementArray(b, isVariable) || subscriptsLiteral(b, eq.iterator.name), eq.body)
-      local out::Vector{IR.Equation} = IR.Equation[]
-      for value in range, b in eq.body
-        append!(out, unrolledEquations(withIterator(b, Dict{Symbol, Int}(eq.iterator.name => value)), isVariable))
+    if any((b::IR.Equation) -> readsElementArray(b, variables) || subscriptsLiteral(b, eq.iterator.name), eq.body)
+      local out::Vector{IR.Equation} = sizehint!(IR.Equation[], length(range) * length(eq.body))
+      for value in range
+        local at::Dict{Symbol, Int} = Dict{Symbol, Int}(eq.iterator.name => value)
+        for b in eq.body
+          append!(out, unrolledEquations(withIterator(b, at), variables))
+        end
       end
       return out
     end
-    local body::Vector{IR.Equation} = IR.Equation[u for b in eq.body for u in unrolledEquations(b, isVariable)]
-    return IR.Equation[IR.FOR_EQUATION(eq.iterator, body, eq.source, eq.attributes)]
+    return IR.Equation[IR.FOR_EQUATION(eq.iterator, unrolledEquations(eq.body, variables), eq.source, eq.attributes)]
   elseif eq isa IR.IF_EQUATION
-    local unrolled::Function = (eqs::Vector{IR.Equation}) -> IR.Equation[u for b in eqs for u in unrolledEquations(b, isVariable)]
-    return IR.Equation[IR.IF_EQUATION(IR.EquationBranch[IR.EquationBranch(b.condition, unrolled(b.equations)) for b in eq.branches],
-                                      unrolled(eq.elseEquations), eq.source, eq.attributes)]
+    local branches::Vector{IR.EquationBranch} =
+      IR.EquationBranch[IR.EquationBranch(b.condition, unrolledEquations(b.equations, variables)) for b in eq.branches]
+    return IR.Equation[IR.IF_EQUATION(branches, unrolledEquations(eq.elseEquations, variables), eq.source, eq.attributes)]
   end
   return IR.Equation[eq]
 end
@@ -471,7 +482,7 @@ end
 Whether the equation reads an array that is no variable by subscripts (`frame_a.R.w[\$i1]`: a record's array field,
 whose elements are variables of their own, `expandRecordFieldArrays!`, read by a for-equation rolled before).
 """
-function readsElementArray(eq::IR.Equation, isVariable::Function)::Bool
+function readsElementArray(eq::IR.Equation, variables::IR.VariableSet)::Bool
   return IR.anyExp(eq) do x::IR.Expression
     #= also as a reference subscripted on its last part (`observed.offset[\$i1]`, inlined: `subscriptedReference`) =#
     local base::Union{Nothing, IR.ComponentRef} =
@@ -480,8 +491,9 @@ function readsElementArray(eq::IR.Equation, isVariable::Function)::Bool
        !any(IR.isSubscripted, @view x.cref.parts[1:end - 1])) ? x.cref : nothing
     base === nothing && return false
     local last::IR.CrefPart = base.parts[end]
-    local nm::Symbol = IR.ComponentRef(IR.CrefPart[base.parts[1:end - 1]; IR.CrefPart(last.name, IR.Subscript[], last.ty)]).name
-    return !isVariable(nm)
+    local parts::Vector{IR.CrefPart} = copy(base.parts)
+    parts[end] = IR.CrefPart(last.name, IR.Subscript[], last.ty)
+    return !haskey(variables, IR.ComponentRef(parts).name)
   end
 end
 
@@ -788,12 +800,13 @@ function subscriptedForm(e::IR.SUBSCRIPTED, cx::ElementContext)::IR.Expression
   picked isa IR.SUBSCRIPTED || return elementFormExp(picked, cx)
   local base::IR.Expression = fieldExpression(picked.exp)
   base === picked.exp || return elementFormExp(IR.SUBSCRIPTED(base, picked.subscripts, e.ty), cx)
-  local subscripts::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(elementFormExp((s::IR.INDEX).exp, cx)) for s in picked.subscripts]
   if base isa IR.CREF
     local parts::Union{Nothing, Vector{IR.CrefPart}} = composedParts(base.cref.parts, picked.subscripts)
     parts === nothing && return e
     return crefForm(IR.CREF(IR.ComponentRef(parts), e.ty), cx)
-  elseif base isa IR.ARRAY
+  end
+  local subscripts::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(elementFormExp((s::IR.INDEX).exp, cx)) for s in picked.subscripts]
+  if base isa IR.ARRAY
     return IR.SUBSCRIPTED(IR.ARRAY(IR.Expression[elementFormExp(x, cx) for x in base.elements], base.ty), subscripts, e.ty)
   elseif isModelFunctionCall(cx, base) || base isa IR.RECORD_ELEMENT
     return IR.SUBSCRIPTED(valueForm(base, cx), subscripts, e.ty)
@@ -831,7 +844,7 @@ field's reference (`R.T`), of another (a call) its record element.
 """
 function fieldOf(a::IR.Expression, k::Int, f::IR.Field)::IR.Expression
   a isa IR.RECORD && return a.elements[k]
-  a isa IR.CREF && return IR.CREF(IR.ComponentRef(IR.CrefPart[a.cref.parts..., IR.CrefPart(f.name, IR.Subscript[], f.ty)]), f.ty)
+  a isa IR.CREF && return IR.CREF(IR.withField(a.cref, f.name, f.ty), f.ty)
   return IR.RECORD_ELEMENT(a, k, f.name, f.ty)
 end
 
@@ -843,7 +856,7 @@ subscripts do not compose, where the inner subscripts end inside a part before t
 without subscripts stands before a sliced one (its dimension comes first, and it has no subscript to take it).
 """
 function composedParts(parts::Vector{IR.CrefPart}, inner::Vector{IR.Subscript})::Union{Nothing, Vector{IR.CrefPart}}
-  local out::Vector{IR.CrefPart} = IR.CrefPart[]
+  local out::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(parts))
   local next::Int = 1
   local unsubscriptedArray::Bool = false
   for k in 1:length(parts) - 1
@@ -851,19 +864,19 @@ function composedParts(parts::Vector{IR.CrefPart}, inner::Vector{IR.Subscript}):
     local open::Int = count((s::IR.Subscript) -> !(s isa IR.INDEX), p.subscripts)
     if open == 0
       unsubscriptedArray |= isempty(p.subscripts) && p.ty isa Union{IR.T_ARRAY, IR.T_COMPONENTS}
-      push!(out, p)
+      out[k] = p
       continue
     end
     (unsubscriptedArray || next + open - 1 > length(inner)) && return nothing
     local composed::Union{Nothing, Vector{IR.Subscript}} = composedSubscripts(p.subscripts, inner[next:next + open - 1])
     composed === nothing && return nothing
-    push!(out, IR.CrefPart(p.name, composed, p.ty))
+    out[k] = IR.CrefPart(p.name, composed, p.ty)
     next += open
   end
   local last::IR.CrefPart = parts[end]
   local rest::Union{Nothing, Vector{IR.Subscript}} = composedSubscripts(last.subscripts, inner[next:end])
   rest === nothing && return nothing
-  push!(out, IR.CrefPart(last.name, rest, last.ty))
+  out[end] = IR.CrefPart(last.name, rest, last.ty)
   return out
 end
 
@@ -873,28 +886,29 @@ indexed by the next inner subscript (a literal range's element, or `first + step
 inner subscripts left after them appended; `nothing` where a slice is subscripted partly or is no literal range.
 """
 function composedSubscripts(outer::Vector{IR.Subscript}, inner::Vector{IR.Subscript})::Union{Nothing, Vector{IR.Subscript}}
-  local out::Vector{IR.Subscript} = IR.Subscript[]
+  local out::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, length(outer) + length(inner))
   local next::Int = 1
-  for s in outer
+  for (i, s) in enumerate(outer)
     if s isa IR.INDEX
-      push!(out, s)
+      out[i] = s
       continue
     end
     next <= length(inner) || return nothing
     local k::IR.Expression = (inner[next]::IR.INDEX).exp
     next += 1
     if s isa IR.WHOLE
-      push!(out, IR.INDEX(k))
+      out[i] = IR.INDEX(k)
       continue
     end
     local range::Union{Nothing, StepRange{Int, Int}} = IndexReduction.literalRange(IndexReduction.foldTree((s::IR.SLICE).exp))
     range === nothing && return nothing
-    push!(out, IR.INDEX(k isa IR.INTEGER ? IR.INTEGER(range[k.value]) :
+    out[i] = IR.INDEX(k isa IR.INTEGER ? IR.INTEGER(range[k.value]) :
       IndexReduction.foldTree(IR.BINARY(IR.INTEGER(first(range) - step(range)), IR.ADD,
-                                        IR.BINARY(IR.INTEGER(step(range)), IR.MUL, k, IR.T_INTEGER()), IR.T_INTEGER()))))
+                                        IR.BINARY(IR.INTEGER(step(range)), IR.MUL, k, IR.T_INTEGER()), IR.T_INTEGER())))
   end
-  append!(out, inner[next:end])
-  return out
+  local left::Int = length(inner) - next + 1
+  copyto!(out, length(outer) + 1, inner, next, left)
+  return resize!(out, length(outer) + left)
 end
 
 """
@@ -928,14 +942,15 @@ end
 
 "The array literal of the elements of the array `e` of dimensions `dims` (`subscriptedForm` of each), its rows nested."
 function elementArray(e::IR.Expression, dims::Vector{Int}, ty::IR.T_ARRAY, cx::ElementContext,
-                      prefix::Vector{Int} = Int[])::IR.Expression
+                      prefix::Vector{IR.Subscript} = IR.Subscript[])::IR.Expression
   local k::Int = length(prefix) + 1
-  local elements::Vector{IR.Expression} = IR.Expression[]
+  local elements::Vector{IR.Expression} = Vector{IR.Expression}(undef, dims[k])
   for i in 1:dims[k]
-    local index::Vector{Int} = Int[prefix; i]
-    push!(elements, k == length(dims) ?
-      elementFormExp(IR.SUBSCRIPTED(e, IR.Subscript[IR.INDEX(IR.INTEGER(j)) for j in index], ty.elementType), cx) :
-      elementArray(e, dims, ty, cx, index))
+    local index::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, k)
+    copyto!(index, prefix)
+    index[k] = IR.INDEX(IR.INTEGER(i))
+    elements[i] = k == length(dims) ? elementFormExp(IR.SUBSCRIPTED(e, index, ty.elementType), cx) :
+                                      elementArray(e, dims, ty, cx, index)
   end
   return IR.ARRAY(elements, IR.T_ARRAY(ty.elementType, ty.dimensions[k:end]))
 end
@@ -945,16 +960,14 @@ A call of a Modelica function of the model with its arguments' values in their e
 argument as the record literal of its fields' values (records of records as they are).
 """
 function functionCallForm(e::IR.CALL, cx::ElementContext)::IR.CALL
-  local arguments::Vector{IR.Expression} = IR.Expression[]
-  for a in e.arguments
-    local ty::IR.ModelicaType = IR.typeOf(a)
-    if ty isa IR.T_RECORD && !any((f::IR.Field) -> f.ty isa IR.T_RECORD, ty.fields)
-      push!(arguments, IR.RECORD(IR.Expression[valueForm(fieldOf(a, k, f), cx) for (k, f) in enumerate(ty.fields)], ty))
-    else
-      push!(arguments, valueForm(a, cx))
-    end
-  end
-  return IR.CALL(e.name, arguments, e.ty, e.attributes)
+  return IR.CALL(e.name, IR.Expression[argumentForm(a, cx) for a in e.arguments], e.ty, e.attributes)
+end
+
+"The argument `a` of a function call in its element form (`functionCallForm`)."
+function argumentForm(a::IR.Expression, cx::ElementContext)::IR.Expression
+  local ty::IR.ModelicaType = IR.typeOf(a)
+  (ty isa IR.T_RECORD && !any((f::IR.Field) -> f.ty isa IR.T_RECORD, ty.fields)) || return valueForm(a, cx)
+  return IR.RECORD(IR.Expression[valueForm(fieldOf(a, k, f), cx) for (k, f) in enumerate(ty.fields)], ty)
 end
 
 """
@@ -997,12 +1010,10 @@ function reductionForm(fname::Symbol, @nospecialize(arg::IR.Expression), cx::Ele
   kept === nothing || return kept
   n <= MAX_REDUCTION_TERMS || return nothing
   n == 0 && return fname === :product ? IR.REAL(1.0) : fname === :sum ? IR.REAL(0.0) : nothing
-  local terms::Vector{IR.Expression} = IR.Expression[]
-  for t in Iterators.product(reverse([1:d for d in dims])...)   #= row-major: the last index fastest =#
-    local subscripts::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(i)) for i in reverse(collect(t))]
-    push!(terms, elementFormExp(IR.SUBSCRIPTED(arg, subscripts, ty.elementType), cx))
-  end
   local el::IR.ModelicaType = ty.elementType
+  local terms::Vector{IR.Expression} =
+    IR.Expression[elementFormExp(IR.SUBSCRIPTED(arg, IR.Subscript[IR.INDEX(IR.INTEGER(i)) for i in index], el), cx)
+                  for index in rowMajor(dims)]
   fname === :sum && return balancedFold((a::IR.Expression, b::IR.Expression) -> IR.BINARY(a, IR.ADD, b, el), terms)
   fname === :product && return balancedFold((a::IR.Expression, b::IR.Expression) -> IR.BINARY(a, IR.MUL, b, el), terms)
   local attributes::IR.CallAttributes = IR.CallAttributes(true, false, false)
@@ -1042,11 +1053,12 @@ function scalarProductForm(e::IR.BINARY, cx::ElementContext)::IR.Expression
   (ty1 isa IR.T_ARRAY && ty2 isa IR.T_ARRAY && length(ty1.dimensions) == 1 && ty1.dimensions[1] isa IR.DIM_SIZE &&
    (ty1.dimensions[1]::IR.DIM_SIZE).size <= MAX_REDUCTION_TERMS) ||
     return IR.mapChildren((x::IR.Expression) -> elementFormExp(x, cx), e)
-  local terms::Vector{IR.Expression} = IR.Expression[]
-  for k in 1:(ty1.dimensions[1]::IR.DIM_SIZE).size
+  local n::Int = (ty1.dimensions[1]::IR.DIM_SIZE).size
+  local terms::Vector{IR.Expression} = Vector{IR.Expression}(undef, n)
+  for k in 1:n
     local index::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(k))]
-    push!(terms, IR.BINARY(elementFormExp(IR.SUBSCRIPTED(e.exp1, index, ty1.elementType), cx), IR.MUL,
-                           elementFormExp(IR.SUBSCRIPTED(e.exp2, index, ty2.elementType), cx), e.ty))
+    terms[k] = IR.BINARY(elementFormExp(IR.SUBSCRIPTED(e.exp1, index, ty1.elementType), cx), IR.MUL,
+                         elementFormExp(IR.SUBSCRIPTED(e.exp2, index, ty2.elementType), cx), e.ty)
   end
   isempty(terms) && return IR.REAL(0.0)
   return balancedFold((a::IR.Expression, b::IR.Expression) -> IR.BINARY(a, IR.ADD, b, e.ty), terms)

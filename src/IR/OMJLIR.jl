@@ -1168,7 +1168,7 @@ end
 VariableSet() = VariableSet(Dict{Symbol, Int}(), Variable[])
 
 function VariableSet(variables::Vector{Variable})
-  local set = VariableSet()
+  local set::VariableSet = sizehint!(VariableSet(), length(variables))
   for v in variables
     push!(set, v)
   end
@@ -1190,9 +1190,10 @@ end
 
 "Add `v`; a variable of the same name must not be in `set`."
 function Base.push!(set::VariableSet, v::Variable)::VariableSet
-  haskey(set.index, v.name) && error("OMJLIR: variable $(v.name) is already in the set")
+  #= one lookup: the position of a variable already in the set is at most the set's length =#
+  local n::Int = length(set.variables) + 1
+  get!(set.index, v.name, n) == n || error("OMJLIR: variable $(v.name) is already in the set")
   push!(set.variables, v)
-  set.index[v.name] = length(set.variables)
   return set
 end
 
@@ -1355,7 +1356,9 @@ no part has subscripts.
 function upToFirstSubscripted(c::ComponentRef)::ComponentRef
   for (k::Int, p::CrefPart) in enumerate(c.parts)
     isempty(p.subscripts) && continue
-    return ComponentRef(CrefPart[c.parts[1:k - 1]; CrefPart(p.name, Subscript[], p.ty)])
+    local parts::Vector{CrefPart} = c.parts[1:k]
+    parts[k] = CrefPart(p.name, Subscript[], p.ty)
+    return ComponentRef(parts)
   end
   return c
 end
@@ -1374,13 +1377,13 @@ end
 "Whether `s` is a literal index: an Integer's or an enumeration literal (`x[2]`, `x[E.b]`; `literalIndex` for its Integer value)."
 isLiteralSubscript(s::Subscript)::Bool = s isa INDEX && s.exp isa Union{INTEGER, ENUM_LITERAL}
 
-"The literal Integer indices of `subscripts` (`literalIndex`); `nothing` if one is not."
-function literalIndices(subscripts::Vector{Subscript})::Union{Nothing, Vector{Int}}
-  local out::Vector{Int} = Vector{Int}(undef, length(subscripts))
-  for (k::Int, s::Subscript) in enumerate(subscripts)
-    local i::Union{Nothing, Int} = literalIndex(s)
+"The literal Integer indices of `subscripts` from the place `from` on (`literalIndex`); `nothing` if one is not."
+function literalIndices(subscripts::Vector{Subscript}, from::Int = 1)::Union{Nothing, Vector{Int}}
+  local out::Vector{Int} = Vector{Int}(undef, length(subscripts) - from + 1)
+  for k::Int in from:length(subscripts)
+    local i::Union{Nothing, Int} = literalIndex(subscripts[k])
     i === nothing && return nothing
-    out[k] = i
+    out[k - from + 1] = i
   end
   return out
 end
@@ -2183,7 +2186,8 @@ _anyRootExp(s::_Any, r::REINIT)::Bool = _anyExp(s, CREF(r.state, T_REAL())) || _
 "The direct subexpressions of `e`, the subscripts' expressions included, in field order."
 children(@nospecialize(e::Expression))::Vector{Expression} = last(traverseFields(e, _pushChild, Expression[]))
 
-_pushChild(x::Expression, out::Vector{Expression})::Tuple{Expression, Vector{Expression}} = (push!(out, x); (x, out))
+_pushChild(@nospecialize(x::Expression), out::Vector{Expression})::Tuple{Expression, Vector{Expression}} =
+  (push!(out, x); (x, out))
 
 #= Statements and equations =#
 
@@ -2260,11 +2264,17 @@ foreachExp(@nospecialize(f),
            @nospecialize(x::Union{Statement, Equation}))::Nothing = _foreachRootExp(_RootVisit(_VisitChild(f)), x)
 
 "The component references in `e`, in the order of a top-down traversal, with duplicates."
-function crefsOf(e::Expression)::Vector{ComponentRef}
-  local out = ComponentRef[]
-  foreachExp(s -> s isa CREF && push!(out, s.cref), e)
+function crefsOf(@nospecialize(e::Expression))::Vector{ComponentRef}
+  local out::Vector{ComponentRef} = ComponentRef[]
+  foreachExp(_PushCref(out), e)
   return out
 end
+
+"The visitor of `crefsOf`: the reference of a `CREF` pushed onto `out`; compiled once, not per node type."
+struct _PushCref
+  out::Vector{ComponentRef}
+end
+(c::_PushCref)(@nospecialize(x::Expression))::Nothing = (x isa CREF && push!(c.out, x.cref); nothing)
 
 """
     referenceProblems(model) -> Vector{Symbol}
@@ -2813,7 +2823,13 @@ out what one occurrence carries: a source, an equation's attributes, a relation'
 instances' equations of one class are alike (IndexReduction's component rolling matches them by it, `formHash`).
 """
 sameForm(a, b)::Bool = a == b
-sameForm(a::Vector, b::Vector)::Bool = length(a) == length(b) && all(k::Int -> sameForm(a[k], b[k]), eachindex(a))
+function sameForm(a::Vector, b::Vector)::Bool
+  length(a) == length(b) || return false
+  for k::Int in eachindex(a)
+    sameForm(a[k], b[k]) || return false
+  end
+  return true
+end
 sameForm(::Source, ::Source)::Bool = true
 sameForm(::EquationAttributes, ::EquationAttributes)::Bool = true
 sameForm(a::RELATION, b::RELATION)::Bool = a.op === b.op && sameForm(a.exp1, b.exp1) && sameForm(a.exp2, b.exp2)

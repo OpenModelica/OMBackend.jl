@@ -136,9 +136,15 @@ function scanExp!(s::EquationScan, @nospecialize(e::IR.Expression))::Nothing
   elseif e isa IR.CALL
     scanCall!(s, e) || return nothing
   end
-  foreach((@nospecialize(c::IR.Expression)) -> scanExp!(s, c), IR.children(e))
+  scanChildren!(s, e)
   return nothing
 end
+
+"The children of `e` scanned into `s`, compiled per node type; without a vector of them (`IR.children`)."
+scanChildren!(s::EquationScan, e::IR.Expression)::Nothing = (IR.traverseFields(e, s, nothing); nothing)
+
+"`scanExp!` as a traversal's `recur`: a child scanned, kept."
+(s::EquationScan)(@nospecialize(x::IR.Expression), a::Nothing) = (scanExp!(s, x); (x, a))
 
 "The variables of `e`, a boundary argument (of `sample`, `hold`, a sub-clock operator), into `target`."
 function collectInto!(s::EquationScan, target::Set{Symbol}, e::IR.Expression)::Nothing
@@ -377,7 +383,7 @@ variable's definition) into `ctx`; which equations are clock equations.
 """
 function clockEquations!(ctx::ClockContext, equations::Vector{IR.Equation}, scans::Vector{EquationScan},
                          clockVars::Set{Symbol}, variables::IR.VariableSet)::Vector{Bool}
-  local isClockEq = falses(length(equations))
+  local isClockEq::Vector{Bool} = fill(false, length(equations))
   local definitions = Tuple{Symbol, IR.Expression}[]
   for v in variables
     (v.ty isa IR.T_CLOCK && v.binding !== nothing) || continue
@@ -418,8 +424,13 @@ end
 isPartitionVariable(v::IR.Variable)::Bool = !(IR.isKnown(v) || v.kind isa IR.EXTERNAL_OBJECT || v.ty isa IR.T_CLOCK)
 
 "The names of variables of `variables` sorted as the previous backend sorted them."
-sortedByName(names::Union{AbstractSet{Symbol}, AbstractVector{Symbol}, Base.Generator}, variables::IR.VariableSet)::Vector{Symbol} =
-  sort!(collect(names); by = n -> legacyName(variables[n].cref))
+function sortedByName(names::Union{AbstractSet{Symbol}, AbstractVector{Symbol}, Base.Generator},
+                      variables::IR.VariableSet)::Vector{Symbol}
+  local unsorted::Vector{Symbol} = collect(Symbol, names)
+  length(unsorted) < 2 && return unsorted
+  local legacyNames::Vector{String} = String[legacyName(variables[n].cref) for n in unsorted]
+  return unsorted[sortperm(legacyNames)]
+end
 
 """
 The partitions: variables connected by an equation's own variables (`sub`); a base partition also
@@ -629,7 +640,7 @@ function partitioned!(model::IR.Model, clockVars::Set{Symbol}, isClockEq::Abstra
     end
   end
   for node in sortedByName(clocked, model.variables)
-    node in order || push!(order, node)
+    haskey(partitionEqs, node) || push!(order, node)
   end
   filter!(v -> !(v.name in clockVars), model.variables)
   local partitionVars = Dict{Symbol, Vector{Symbol}}(node => Symbol[] for node in order)
@@ -653,13 +664,13 @@ function partitioned!(model::IR.Model, clockVars::Set{Symbol}, isClockEq::Abstra
       unsupported("an initial equation of several partitions", eq)
     end
   end
-  local baseIndex = k -> findfirst(b -> b == k, bases)
-  local used = sort!(unique(baseIndex(clockOf[node].base) for node in order))
-  local renumber = Dict(old => new for (new, old) in enumerate(used))
+  local baseIndices::Vector{Int} = Int[findfirst(==(clockOf[node].base), bases) for node in order]
+  local used::Vector{Int} = sort!(unique(baseIndices))
+  local renumber::Dict{Int, Int} = Dict{Int, Int}(old => new for (new, old) in enumerate(used))
   empty!(model.clocked)
   for (i, node) in enumerate(order)
     local c = clockOf[node]
-    local association = IR.CLOCKED_PARTITION(renumber[baseIndex(c.base)], IR.SubClock(c.factor, c.shift, c.solverMethod))
+    local association = IR.CLOCKED_PARTITION(renumber[baseIndices[i]], IR.SubClock(c.factor, c.shift, c.solverMethod))
     push!(model.clocked, IR.Partition(i + 1, association, partitionVars[node], get(partitionEqs, node, IR.Equation[]),
                                       partitionInitial[node]))
   end

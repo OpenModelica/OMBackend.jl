@@ -85,8 +85,7 @@ function withIteratorExpressions(e::IR.Expression, values::Dict{Symbol, IR.Expre
       return (IR.mapChildren(c::IR.Expression -> withIteratorExpressions(c, inner), x), false)
     end
     x isa IR.CREF || return (x, true)
-    (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) && return (values[x.cref.name], false)
-    IR.hasSubscripts(x.cref) || return (x, false)
+    IR.hasSubscripts(x.cref) || return (length(x.cref.parts) == 1 ? get(values, x.cref.name, x) : x, false)
     #= an index's and a slice's (`y[i:n]`) =#
     local parts::Vector{IR.CrefPart} = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[s isa IR.INDEX ? IR.INDEX(withIteratorExpressions(s.exp, values)) :
                                                                                   s isa IR.SLICE ? IR.SLICE(withIteratorExpressions(s.exp, values)) : s
@@ -166,12 +165,10 @@ function wholeArray(t::SolvedTemplate, x::IR.CREF, values::IR.Expression)::IR.Ex
   same === nothing || return same
   prod(known) <= WHOLE_ARRAY_ELEMENTS ||
     throw(NotHandled("a solved derivative read as a whole array of $(prod(known)) elements ($(x.cref.name))"))
-  local leaves::Vector{IR.Expression} = IR.Expression[]
-  #= row-major: the last subscript fastest =#
-  for at in CartesianIndices(Tuple(reverse(known)))
-    local index::Vector{Int} = reverse(collect(Tuple(at)))
-    local map::Dict{Symbol, IR.Expression} = Dict{Symbol, IR.Expression}(it => IR.INTEGER(k) for (it, k) in zip(iterators, index))
-    push!(leaves, withIteratorExpressions(values, map))
+  local places::Vector{Vector{Int}} = rowMajor(known)
+  local leaves::Vector{IR.Expression} = Vector{IR.Expression}(undef, length(places))
+  for (k::Int, at::Vector{Int}) in enumerate(places)
+    leaves[k] = withIteratorExpressions(values, Dict{Symbol, IR.Expression}(it => IR.INTEGER(i) for (it, i) in zip(iterators, at)))
   end
   return nestedArray(known, (x.ty::IR.T_ARRAY).elementType, leaves)
 end
@@ -273,15 +270,6 @@ function solvedTemplate(body::IR.SCALAR_EQUATION, iterators::Vector{Symbol}, row
                         functions::Dict{Symbol, IR.ModelicaFunction}, forms::SolveForms = SolveForms())::SolvedTemplate
   local canonical::IR.SCALAR_EQUATION = IR.SCALAR_EQUATION(canonicalReferences(body.lhs, E, model.variables), canonicalReferences(body.rhs, E, model.variables),
                                        body.ty, body.source, body.attributes)
-  #= the iterators' values at a row: one table filled again at each row (read before the next is asked for) =#
-  local rowValues::Dict{Symbol, Int} = Dict{Symbol, Int}()
-  local valuesAt::Function = (r::Int) -> begin
-    local iteration::Vector{Int} = view.origins[r].iteration
-    for (k::Int, it::Symbol) in enumerate(iterators)
-      rowValues[it] = iteration[k]
-    end
-    return rowValues
-  end
   local (r1::Int, d1::Symbol) = rows[1]
   local candidates::Dict{Symbol, IR.CREF} = Dict{Symbol, IR.CREF}()
   local values1::Dict{Symbol, Int} = Dict{Symbol, Int}(zip(iterators, view.origins[r1].iteration))
@@ -291,7 +279,8 @@ function solvedTemplate(body::IR.SCALAR_EQUATION, iterators::Vector{Symbol}, row
   length(candidates) == 1 ||
     throw(NotHandled("a body solved for $(d1) through $(length(candidates)) references ($(equationLine(body)))"))
   local cref::IR.CREF = only(values(candidates))
-  all(((r, d)::Pair{Int, Symbol},) -> isElementAt(cref, valuesAt(r), d, E), rows) ||
+  #= the first row's table filled again at each row (not read after) =#
+  all(((r, d)::Pair{Int, Symbol},) -> isElementAt(cref, iterationValues!(values1, iterators, view, r), d, E), rows) ||
     throw(NotHandled("a for-equation whose iterations are solved for different references ($(equationLine(body)))"))
   #= each iterator once, as a subscript of its own: the value is over the iterators, read at any subscripts; a variable
      of its own (an element of an array split for index reduction, `\$DER.x[2]`, as `solvedTarget` reads it) has none =#
@@ -325,7 +314,7 @@ function solvedTemplate(body::IR.SCALAR_EQUATION, iterators::Vector{Symbol}, row
                        pickedElements(withIteratorExpressions(canonical.rhs, fixed)), canonical.ty, canonical.source, canonical.attributes)
   local c::Union{Nothing, IR.Expression} = partialDerivative(solvedBody, cref.cref.name, functions; derivativeCalls = true)
   c === nothing && throw(NotHandled("the coefficient of $(cref.cref.name) in $(equationLine(body))"))
-  return SolvedTemplate(cref, kept, solvedValue(solvedBody, cref.cref.name, rowLiteral(c, rows, valuesAt, E)))
+  return SolvedTemplate(cref, kept, solvedValue(solvedBody, cref.cref.name, rowLiteral(c, rows, r::Int -> iterationValues!(values1, iterators, view, r), E)))
 end
 
 "`e` with the elements its literal subscripts pick out of an expression picked (`selectElement`), folded."
@@ -337,6 +326,15 @@ pickedElements(e::IR.Expression)::IR.Expression =
 isIterator(s::IR.Subscript, name::Symbol)::Bool =
   s isa IR.INDEX && s.exp isa IR.CREF && length(s.exp.cref.parts) == 1 && !IR.hasSubscripts(s.exp.cref) && s.exp.cref.name === name
 
+"The values of `iterators` at the element view's row `r`, into `values` (one table filled again at each row)."
+function iterationValues!(values::Dict{Symbol, Int}, iterators::Vector{Symbol}, view::Scalarized, r::Int)::Dict{Symbol, Int}
+  local iteration::Vector{Int} = view.origins[r].iteration
+  for (k::Int, it::Symbol) in enumerate(iterators)
+    values[it] = iteration[k]
+  end
+  return values
+end
+
 """
     rowLiteral(c, rows, valuesAt, E) -> Expression
 
@@ -346,7 +344,7 @@ all give the same one; else `c`. A product rule's terms on a matrix read by the 
 in array form the coefficient was an expression, the value divided by it, and the element view's value (the literal's
 reciprocal) was another form.
 """
-function rowLiteral(c::IR.Expression, rows::Vector{Pair{Int, Symbol}}, valuesAt::Function, E::Elements)::IR.Expression
+function rowLiteral(c::IR.Expression, rows::Vector{Pair{Int, Symbol}}, valuesAt::F, E::Elements)::IR.Expression where {F}
   isLiteral(c) && return c
   local literal::Union{Nothing, IR.Expression} = nothing
   for (r, _) in rows
@@ -510,10 +508,16 @@ function mixedSmallElements(templates::Dict{Symbol, SolvedTemplate}, namesOf::Di
   for target::Symbol in keys(templates)
     (haskey(namesOf, target) || target in small || !haskey(elements, target)) && continue
     for d::Symbol in elements[target]
-      (!(d in kept) && haskey(solution.resolved, d) && !valueIsLarge(solution.resolved[d])) && push!(mixed, d)
+      (!(d in kept) && hasSmallValue(solution, d)) && push!(mixed, d)
     end
   end
   return mixed
+end
+
+"Whether `d` has a value in `solution` that is not large (`valueIsLarge`)."
+function hasSmallValue(solution::DerivativeSolution, d::Symbol)::Bool
+  local value::Union{Nothing, DerivativeValue} = get(solution.resolved, d, nothing)
+  return value !== nothing && !valueIsLarge(value)
 end
 
 "The name of the template of the array `a` rolled from its one-element pieces (`rolledTemplate!`)."
@@ -637,7 +641,7 @@ function smallTargets(templates::Dict{Symbol, SolvedTemplate}, namesOf::Dict{Sym
     local piece::Bool = haskey(namesOf, target)
     local elementNames::Vector{Symbol} = piece ? namesOf[target] : haskey(E.elements, target) ? E.elements[target] : Symbol[target]
     (piece && any(d::Symbol -> d in kept, elementNames)) && continue
-    all(d::Symbol -> haskey(solution.resolved, d) && !valueIsLarge(solution.resolved[d]), elementNames) &&
+    all(d::Symbol -> hasSmallValue(solution, d), elementNames) &&
       push!(small, target)
   end
   return small
@@ -819,17 +823,13 @@ function takeReducedElements!(model::IR.Model, working::IR.Model)::ElementCache
   isempty(model.continuous) && return ElementCache()
   local kept::Union{Nothing, ElementCache} = pop!(REDUCED_ELEMENTS, model.continuous[1], nothing)
   kept === nothing && return ElementCache()
-  local copyOf::IdDict{IR.Variable, IR.Variable} = IdDict{IR.Variable, IR.Variable}()
-  for (v::IR.Variable, w::IR.Variable) in zip(model.variables, working.variables)
-    copyOf[v] = w
-  end
   local out::ElementCache = ElementCache(IdDict{IR.Variable, ArrayElements}(), IdDict{IR.Variable, ElementVariables}(),
                                          IdDict{IR.Equation, Union{Nothing, LazyBody}}(), kept.arrayNames)
-  for (v::IR.Variable, e::ArrayElements) in kept.arrays
-    haskey(copyOf, v) && (out.arrays[copyOf[v]] = e)
-  end
-  for (v::IR.Variable, e::ElementVariables) in kept.variables
-    haskey(copyOf, v) && (out.variables[copyOf[v]] = e)
+  for (v::IR.Variable, w::IR.Variable) in zip(model.variables, working.variables)
+    local elements::Union{Nothing, ArrayElements} = get(kept.arrays, v, nothing)
+    elements === nothing || (out.arrays[w] = elements)
+    local made::Union{Nothing, ElementVariables} = get(kept.variables, v, nothing)
+    made === nothing || (out.variables[w] = made)
   end
   return out
 end
@@ -1099,8 +1099,12 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
                         templates::TemplateCache = TemplateCache(), forms::SolveForms = SolveForms())::TemplatesAndBodies
   local E::Elements = view.elements
   local partition::IR.Partition = model.continuous[1]
-  local rowsOf::Dict{Tuple{Int, Vector{Int}}, Vector{Int}} = Dict{Tuple{Int, Vector{Int}}, Vector{Int}}()
-  foreach(((r, o)::Tuple{Int, EquationOrigin},) -> push!(get!(() -> Int[], rowsOf, (o.equation, o.path)), r), enumerate(view.origins))
+  #= the number of element rows of each body =#
+  local rowCounts::Dict{Tuple{Int, Vector{Int}}, Base.RefValue{Int}} = Dict{Tuple{Int, Vector{Int}}, Base.RefValue{Int}}()
+  for o::EquationOrigin in view.origins
+    local rowCount::Base.RefValue{Int} = get!(() -> Ref(0), rowCounts, (o.equation, o.path))
+    rowCount[] += 1
+  end
   #= the rows each body's iterations solve, by body; each solved derivative array (or scalar) from one body =#
   local solvedRows::Dict{Tuple{Int, Vector{Int}}, Vector{Pair{Int, Symbol}}} = Dict{Tuple{Int, Vector{Int}}, Vector{Pair{Int, Symbol}}}()
   local bodyOf::Dict{Symbol, Tuple{Int, Vector{Int}}} = Dict{Symbol, Tuple{Int, Vector{Int}}}()
@@ -1121,7 +1125,7 @@ function arrayTemplates(model::IR.Model, view::Scalarized, solution::DerivativeS
   end
   #= a body whose iterations do not all solve a derivative: unrolled =#
   for (_, bodies) in keysOf, key in bodies
-    length(solvedRows[key]) == length(rowsOf[key]) || push!(splitEquations, key[1])
+    length(solvedRows[key]) == rowCounts[key][] || push!(splitEquations, key[1])
   end
   #= arrays solved from several bodies, or only partly from one: in pieces, each piece's elements by name (`pieceOf`),
      the elements of a piece (`namesOf`) =#
@@ -1363,9 +1367,11 @@ function solvedInArraysOnce(model::IR.Model, view::Scalarized, whole::Derivative
   local current::Base.RefValue{Int} = Ref(0)
   local substitute::Function = (x::IR.Expression) -> begin
     local s::Union{Nothing, Symbol} = equationRead(x, current[], E, readTemplates, pieces)
-    (s === nothing || !haskey(readValues, s) || !(s in readSmall)) && return x
+    (s === nothing || !(s in readSmall)) && return x
+    local value::Union{Nothing, IR.Expression} = get(readValues, s, nothing)
+    value === nothing && return x
     putIn[] = true
-    return instantiated(readTemplates[s], x, readValues[s])
+    return instantiated(readTemplates[s], x, value)
   end
   local left::Vector{Bool} = fill(true, length(equations))
   for (i, eq) in enumerate(equations)
@@ -1425,7 +1431,7 @@ function solvedInArraysOnce(model::IR.Model, view::Scalarized, whole::Derivative
                        unsubstitutedNote(a, solution, E, templates, small)))
   end
   #= the solved derivatives: a piece by its array =#
-  local names::Set{Symbol} = Set{Symbol}(t for t in keys(resolved) if !startswith(String(t), "#piece "))
+  local names::Set{Symbol} = Set{Symbol}(t for t in keys(resolved) if !haskey(namesOf, t))
   for d in keys(pieceOf)
     push!(names, E.array[d][1])
   end

@@ -66,13 +66,12 @@ end
 "What `linearTerms!` adds an equation's terms to: a linear row, or the record of one."
 const LinearTerms = Union{LinearRow, RecordedRow}
 
-"`scale` added to the coefficient of the continuous variable `name` (`index`: its number)."
-function addCoefficient!(row::LinearRow, name::Symbol, scale::Rational{Int}, index::Dict{Symbol, Int})::Nothing
-  local v::Int = index[name]
+"`scale` added to the coefficient of the continuous variable `name`, the `v`-th."
+function addCoefficient!(row::LinearRow, ::Symbol, scale::Rational{Int}, v::Int)::Nothing
   row.coefficients[v] = get(row.coefficients, v, 0 // 1) + scale
   return nothing
 end
-function addCoefficient!(row::RecordedRow, name::Symbol, scale::Rational{Int}, ::Dict{Symbol, Int})::Nothing
+function addCoefficient!(row::RecordedRow, name::Symbol, scale::Rational{Int}, ::Int)::Nothing
   push!(row.terms, (IR.shapePosition(row.names, name), scale))
   return nothing
 end
@@ -139,7 +138,13 @@ function fillReads!(table::ContinuousReads, @nospecialize(e::IR.Expression), res
   push!(table.sizes, 1)
   local at::Int = length(table.reads)
   local reads::Bool = false
-  if readsThroughArguments(e)
+  if e isa IR.UNARY
+    reads = fillReads!(table, e.exp, resolve)
+  elseif e isa IR.BINARY
+    #= both, in order: the second's positions follow the first's =#
+    local left::Bool = fillReads!(table, e.exp1, resolve)
+    reads = fillReads!(table, e.exp2, resolve) || left
+  elseif readsThroughArguments(e)
     for c::IR.Expression in IR.children(e)
       fillReads!(table, c, resolve) && (reads = true)
     end
@@ -162,8 +167,9 @@ incomplete and not used). `reads`: the answers of `readsContinuous` for the side
 """
 function linearTerms!(row::LinearTerms, @nospecialize(e::IR.Expression), scale::Rational{Int}, index::Dict{Symbol, Int},
                       resolve::Resolver, values::StartValues, reads::ContinuousReads, at::Int)::Bool
-  if e isa IR.CREF && haskey(index, e.cref.name)
-    addCoefficient!(row, e.cref.name, scale, index)
+  local v::Int = e isa IR.CREF ? get(index, e.cref.name, 0) : 0
+  if v != 0
+    addCoefficient!(row, (e::IR.CREF).cref.name, scale, v)
     return true
   elseif !reads.reads[at]
     push!(row.known, (scale, e))
@@ -260,9 +266,7 @@ function templateRow!(templates::LinearTemplates, shape::EquationShape, i::Int, 
     local v::Int = index[shape.names[k]]
     row.coefficients[v] = get(row.coefficients, v, 0 // 1) + a
   end
-  for (c::Rational{Int}, e::IR.Expression) in template.known
-    push!(row.known, (c, e))
-  end
+  append!(row.known, template.known)
   return row
 end
 
@@ -276,10 +280,9 @@ function rowTemplate!(templates::LinearTemplates, shape::EquationShape, i::Int, 
   local byKey::Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, LinearTemplate}} =
     get!(() -> Dict{Vector{Tuple{UInt8, Float64}}, Union{Nothing, LinearTemplate}}(), templates, shape.class)
   local key::Vector{Tuple{UInt8, Float64}} = linearKey(shape.names, index, resolve, values)
-  if !haskey(byKey, key)
-    byKey[key] = linearTemplate(writtenRow(shapes, shapes.sources[equations], i), shape, index, resolve, values)
+  return get!(byKey, key) do
+    linearTemplate(writtenRow(shapes, shapes.sources[equations], i), shape, index, resolve, values)
   end
-  return byKey[key]
 end
 
 """
@@ -327,9 +330,11 @@ function linearCore!(made::Dict{Int, Union{Nothing, LinearRow}}, templates::Line
                      index::Dict{Symbol, Int}, isState::BitVector, resolve::Resolver, values::StartValues,
                      shapes::Union{Nothing, EquationShapes}, variables::IR.VariableSet)::Bool
   #= each row's variables that are no states, flat: the row r's are entries[starts[r]:(starts[r + 1] - 1)] =#
-  local starts::Vector{Int} = Int[1]
+  local starts::Vector{Int} = sizehint!(Int[1], length(partition.equations) + 1)
   local entries::Vector{Int} = Int[]
   local own::Vector{Int} = Int[]
+  #= placeOf[v]: the place of the variable v in `own` while its row is read, else 0 =#
+  local placeOf::Vector{Int} = zeros(Int, length(isState))
   local coefficients::Vector{Rational{Int}} = Rational{Int}[]
   for i::Int in eachindex(partition.equations)
     if !isassigned(partition.equations, i)
@@ -341,11 +346,12 @@ function linearCore!(made::Dict{Int, Union{Nothing, LinearRow}}, templates::Line
         empty!(own); empty!(coefficients)
         for (k::Int, a::Rational{Int}) in template.terms
           local v::Int = index[shape.names[k]]
-          local at::Union{Nothing, Int} = findfirst(==(v), own)
-          at === nothing ? (push!(own, v); push!(coefficients, a)) : (coefficients[at] += a)
+          local at::Int = placeOf[v]
+          at == 0 ? (push!(own, v); push!(coefficients, a); placeOf[v] = length(own)) : (coefficients[at] += a)
         end
         local before::Int = length(entries)
         for (k::Int, v::Int) in enumerate(own)
+          placeOf[v] = 0
           (iszero(coefficients[k]) || isState[v]) || push!(entries, v)
         end
         length(entries) > before && push!(starts, length(entries) + 1)
@@ -439,11 +445,14 @@ greedy start.
 function matchedColumns(rows::Vector{Vector{Int}}, nColumns::Int)::Vector{Int}
   local rowOf = zeros(Int, nColumns)
   local colOf = zeros(Int, length(rows))
-  for (r, cols) in enumerate(rows), c in cols
-    rowOf[c] == 0 || continue
-    rowOf[c] = r
-    colOf[r] = c
-    break
+  #= two loops: a `break` in one loop over both ended the start at its first match =#
+  for (r, cols) in enumerate(rows)
+    for c::Int in cols
+      rowOf[c] == 0 || continue
+      rowOf[c] = r
+      colOf[r] = c
+      break
+    end
   end
   local visited = zeros(Int, nColumns)
   local stamp = 0
@@ -506,12 +515,12 @@ function eliminate!(rows::Vector{LinearRow}, isState::BitVector)::Union{Nothing,
     isState[v] || push!(get!(() -> Set{Int}(), rowsOf, v), r)
   end
   local limit = LINEAR_CONSTRAINT_FILL * entries + 100_000
-  local order = sort!(collect(keys(rowsOf)); by = v -> (length(rowsOf[v]), v))
+  local order::Vector{Tuple{Int, Int}} = sort!(Tuple{Int, Int}[(length(holders), v) for (v, holders) in rowsOf])
   try
-    for v in order
+    for (_, v::Int) in order
       local holding = Int[r for r in rowsOf[v] if active[r]]
       isempty(holding) && continue
-      local p = holding[argmin(Int[length(rows[r].coefficients) for r in holding])]
+      local p::Int = argmin(r::Int -> length(rows[r].coefficients), holding)
       active[p] = false
       local pivot = rows[p]
       local pv = pivot.coefficients[v]
@@ -583,7 +592,9 @@ function linearConstraints(model::IR.Model, partition::IR.Partition;
   local index = Dict{Symbol, Int}(n => i for (i, n) in enumerate(names))
   local isState = falses(length(names))
   for v in model.variables
-    (v.kind isa IR.STATE && haskey(index, v.name)) && (isState[index[v.name]] = true)
+    v.kind isa IR.STATE || continue
+    local at::Int = get(index, v.name, 0)
+    at == 0 || (isState[at] = true)
   end
   any(isState) || return none
   local resolve = Resolver(names)

@@ -108,7 +108,7 @@ clocked partitions).
 function runPasses!(model::IR.Model; through::Union{Nothing, String} = nothing)::IR.Model
   (through === nothing || any(p -> p.first == through, PIPELINE)) || throw(ArgumentError("no pass named $(through)"))
   for (name, pass) in PIPELINE
-    model = pass(model)
+    model = pass(model)::IR.Model
     name == through && break
   end
   #= OMBackend's own index reduction (OMBACKEND_INDEX_REDUCTION off: MTK's structural_simplify reduces the index) =#
@@ -144,7 +144,7 @@ function runPassesKeepingArrays!(model::IR.Model)::IR.Model
     name == "removeSmooth" && (model = streamsWithoutEvents!(streamsOfKnownDirection!(model)))
     model = pass === lowerClockedPartitions! ? lowerClockedPartitions!(model; startTicks = true) :
             pass === liftAlgorithms! ? liftAlgorithms!(whenPulsesAsEquations!(whenBodiesAsFunctions!(model)); starts = true) :
-            pass === liftIfExpressions! ? liftIfExpressions!(model; logical = true) : pass(model)
+            pass === liftIfExpressions! ? liftIfExpressions!(model; logical = true) : pass(model)::IR.Model
   end
   #= the array form has Real values only: what is left of Complex ones is their projections =#
   model = lowerComplexProjections!(model)

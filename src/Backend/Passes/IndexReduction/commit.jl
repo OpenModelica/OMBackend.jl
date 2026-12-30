@@ -68,6 +68,9 @@ function's constant outputs among them: MSL Spice3's `capbx`, which takes a capa
 """
 const KNOWN_VALUES = Ref{Union{Nothing, Function}}(nothing)
 
+"Whether `x` is a call of a function that is no built-in."
+isFunctionCall(@nospecialize(x::IR.Expression))::Bool = x isa IR.CALL && !x.attributes.builtin
+
 """
     simulationValues(model) -> Dict{Symbol, IR.Expression}
 
@@ -85,16 +88,15 @@ had eliminated as an alias, a value they inferred from another equation), with t
 """
 function simulationValues(model::IR.Model; shapes::Union{Nothing, EquationShapes} = nothing)::Dict{Symbol, IR.Expression}
   KNOWN_VALUES[] === nothing && return Dict{Symbol, IR.Expression}()
-  local calls::Function = (x::IR.Expression) -> x isa IR.CALL && !x.attributes.builtin
   #= an equation not written (`RowSource`) calls a function where its shape's first equation does =#
   local byClass::IdDict{ShapeClass, Bool} = IdDict{ShapeClass, Bool}()
   local called::Bool = false
   for p::IR.Partition in model.continuous, i::Int in eachindex(p.equations)
     if isassigned(p.equations, i)
-      called = IR.anyExp(calls, p.equations[i])
+      called = IR.anyExp(isFunctionCall, p.equations[i])
     else
       local class::ShapeClass = (shapeAt!(shapes::EquationShapes, p.equations, i)::EquationShape).class
-      called = get!(() -> IR.anyExp(calls, class.lhs) || IR.anyExp(calls, class.rhs), byClass, class)
+      called = get!(() -> IR.anyExp(isFunctionCall, class.lhs) || IR.anyExp(isFunctionCall, class.rhs), byClass, class)
     end
     called && break
   end
@@ -133,7 +135,6 @@ only (`readVariables`); without `representatives`, every such equation and every
 """
 function functionCallModel(model::IR.Model, shapes::Union{Nothing, EquationShapes};
                            representatives::Bool = true)::Tuple{IR.Model, Vector{Pair{Symbol, Vector{Symbol}}}}
-  local calls::Function = (x::IR.Expression) -> x isa IR.CALL && !x.attributes.builtin
   local table::EquationShapes = shapes === nothing ? EquationShapes() : shapes
   local partitions::Vector{IR.Partition} = IR.Partition[]
   local alike::Vector{Pair{Symbol, Vector{Symbol}}} = Pair{Symbol, Vector{Symbol}}[]
@@ -152,12 +153,12 @@ function functionCallModel(model::IR.Model, shapes::Union{Nothing, EquationShape
       if !isassigned(folded.equations, i)
         local row::EquationShape = shapeAt!(table, folded.equations, i)::EquationShape
         local class::ShapeClass = row.class
-        get!(() -> class.lhs isa IR.CREF && IR.anyExp(calls, class.rhs), wanted, class) && push!(defining, i)
+        get!(() -> class.lhs isa IR.CREF && IR.anyExp(isFunctionCall, class.rhs), wanted, class) && push!(defining, i)
         set = setsConstant(row, model.variables, forms)
       else
         local eq::IR.Equation = folded.equations[i]
         eq isa IR.SCALAR_EQUATION || continue
-        (eq.lhs isa Union{IR.CREF, IR.TUPLE} && IR.anyExp(calls, eq.rhs)) && push!(defining, i)
+        (eq.lhs isa Union{IR.CREF, IR.TUPLE} && IR.anyExp(isFunctionCall, eq.rhs)) && push!(defining, i)
         set = setsConstant(eq, model.variables)
       end
       set === nothing || (literals[set[1]] = (something(literalValue(set[2]), NaN), i))
@@ -216,15 +217,8 @@ function readVariables(model::IR.Model, resolve::Resolver)::IR.VariableSet
   local variables::IR.VariableSet = model.variables
   local read::Set{Symbol} = Set{Symbol}()
   local queue::Vector{Symbol} = Symbol[]
-  local add::Function = (n::Symbol) -> begin
-    for x::Symbol in resolve(n)
-      x in read && continue
-      push!(read, x)
-      push!(queue, x)
-    end
-    return nothing
-  end
-  local visit::Function = (@nospecialize(x::IR.Expression)) -> (x isa IR.CREF && add(x.cref.name); nothing)
+  local visit::Function = (@nospecialize(x::IR.Expression)) ->
+    (x isa IR.CREF && queueRead!(queue, read, resolve, x.cref.name); nothing)
   for p::IR.Partition in model.continuous, eq::IR.Equation in p.equations
     IR.foreachExp(visit, eq)
   end
@@ -234,13 +228,24 @@ function readVariables(model::IR.Model, resolve::Resolver)::IR.VariableSet
     for e::Union{Nothing, IR.Expression} in (v.binding, a.start, a.fixed, a.nominal, a.min, a.max)
       e === nothing || IR.foreachExp(visit, e)
     end
-    IR.mapKindNames((x::Symbol) -> (add(x); x), v.kind)
+    IR.mapKindNames((x::Symbol) -> (queueRead!(queue, read, resolve, x); x), v.kind)
   end
-  local out::IR.VariableSet = IR.VariableSet()
+  #= `read` has names of the model's variables only (the resolver is of them) =#
+  local out::IR.VariableSet = sizehint!(IR.VariableSet(), length(read))
   for v::IR.Variable in variables
     v.name in read && push!(out, v)
   end
   return out
+end
+
+"The variables under the name `n` (`resolve`) that are not in `read` yet, into it and onto `queue` (`readVariables`)."
+function queueRead!(queue::Vector{Symbol}, read::Set{Symbol}, resolve::Resolver, n::Symbol)::Nothing
+  for x::Symbol in resolve(n)
+    x in read && continue
+    push!(read, x)
+    push!(queue, x)
+  end
+  return nothing
 end
 
 """
@@ -255,6 +260,7 @@ literal, of another its kind; any other name by itself.
 function callKey(names::Vector{Symbol}, variables::IR.VariableSet, resolve::Resolver, values::StartValues,
                  literals::Dict{Symbol, Tuple{Float64, Int}})::Vector{CallKeyEntry}
   local key::Vector{CallKeyEntry} = CallKeyEntry[]
+  sizehint!(key, length(names))
   for n::Symbol in names
     local v::Union{Nothing, IR.Variable} = get(variables, n, nothing)
     if v !== nothing
@@ -267,7 +273,7 @@ function callKey(names::Vector{Symbol}, variables::IR.VariableSet, resolve::Reso
       continue
     end
     push!(key, (0x08, Float64(length(under)), :_))
-    local prefix::Int = ncodeunits(String(n))
+    local prefix::Int = sizeof(n)
     for f::Symbol in under
       local field::IR.Variable = variables[f]
       local after::Symbol = Symbol(SubString(String(f), prefix + 1))
@@ -457,10 +463,18 @@ function markFoldedParameters!(variables::IR.VariableSet, plan::Plan, sourceOf::
     if !isempty(plan.constants) && !(source isa IR.FOR_EQUATION)
       local row::IR.Equation = rowOf(r)
       local constantsRead = eq::IR.Equation -> namesReadOf(eq, plan.constants)
-      local lost::Set{Symbol} = setdiff(constantsRead(row), (constantsRead(d) for d in chain)...)
+      local lost::Set{Symbol} = constantsRead(row)
+      for d::IR.Equation in chain
+        isempty(lost) && break
+        setdiff!(lost, constantsRead(d))
+      end
       isempty(lost) || union!(behind, intersect!(lost, derivativeNames(row, length(chain), seeds, byName, constantsRead)))
     end
-    local folded::Set{Symbol} = setdiff(parametersRead(variables, source), (parametersRead(variables, d) for d in chain)...)
+    local folded::Set{Symbol} = parametersRead(variables, source)
+    for d::IR.Equation in chain
+      isempty(folded) && break
+      setdiff!(folded, parametersRead(variables, d))
+    end
     isempty(folded) && continue
     if source isa IR.FOR_EQUATION
       #= differentiated as written (`forDerivatives`), but for the zeros =#
@@ -468,7 +482,9 @@ function markFoldedParameters!(variables::IR.VariableSet, plan::Plan, sourceOf::
     else
       intersect!(folded, derivativeNames(source, length(chain), seeds, byName, eq::IR.Equation -> parametersRead(variables, eq)))
     end
-    foreach(n::Symbol -> (variables[n].kind = IR.PARAMETER(true)), folded)
+    for n::Symbol in folded
+      variables[n].kind = IR.PARAMETER(true)
+    end
   end
   isempty(behind) && return nothing
   local out::Set{Symbol} = Set{Symbol}()
@@ -481,9 +497,12 @@ end
 function namesReadOf(eq::IR.Equation, names::Set{Symbol})::Set{Symbol}
   local out::Set{Symbol} = Set{Symbol}()
   IR.foreachExp(eq) do e
-    if e isa IR.CREF
-      e.cref.name in names ? push!(out, e.cref.name) :
-        (IR.hasSubscripts(e.cref) && unsubscriptedName(e.cref) in names && push!(out, unsubscriptedName(e.cref)))
+    e isa IR.CREF || return nothing
+    if e.cref.name in names
+      push!(out, e.cref.name)
+    elseif IR.hasSubscripts(e.cref)
+      local base::Symbol = unsubscriptedName(e.cref)
+      base in names && push!(out, base)
     end
     return nothing
   end
@@ -586,7 +605,7 @@ function commit!(model::IR.Model, partition::IR.Partition, plan::Plan)::Nothing
      equations do not read (no derivative variable in the structure: MSL Fourbar_analytic's rod1.v_CM_0, known 0) has
      the derivative 0 =#
   expandDerivatives!(partition.equations,
-                     Set{Symbol}(n for n in continuousNames(model.variables, partition) if haskey(s.index, n) && s.derivative[s.index[n]] != 0),
+                     Set{Symbol}(n for n in continuousNames(model.variables, partition) if hasDerivativeVariable(s, n)),
                      model.variables, Dict{Symbol, IR.ModelicaFunction}(f.name => f for f in model.functions))
   for (name, cref) in zip(s.variables, s.crefs)
     haskey(model.variables, name) && continue
@@ -600,7 +619,7 @@ function commit!(model::IR.Model, partition::IR.Partition, plan::Plan)::Nothing
   applyCarried!(model.variables, plan.carried)
   local asWritten = r::Int -> partition.equations[r]
   markFoldedParameters!(model.variables, plan, asWritten, asWritten, identity, partition.equations, model.functions)
-  for (eq, chain) in sort(collect(plan.differentiated); by = first)
+  for (eq, chain) in sort!(collect(plan.differentiated); by = first)
     local previous = partition.equations[eq]
     for derivative in chain
       setDerivative!(previous, derivative)
@@ -611,8 +630,16 @@ function commit!(model::IR.Model, partition::IR.Partition, plan::Plan)::Nothing
   for v in selectedStates(s, D)
     linkStateDerivative!(model, partition, s.variables[v], s.variables[s.derivative[v]])
   end
-  foreach(((k, set),) -> dynamicSet!(model, partition, s, set, k, plan.carried.values), enumerate(plan.sets))
+  for (k::Int, set::DynamicSet) in enumerate(plan.sets)
+    dynamicSet!(model, partition, s, set, k, plan.carried.values)
+  end
   return nothing
+end
+
+"Whether the variable `n` is one of the structure's with a derivative variable."
+function hasDerivativeVariable(s::Structure, n::Symbol)::Bool
+  local v::Int = get(s.index, n, 0)
+  return v != 0 && s.derivative[v] != 0
 end
 
 """
@@ -759,15 +786,15 @@ derivatives `xˍt` the same way). A `derivative` that is a state itself (a secon
 stays one: `der(x) = \$DER.x` is then the order reduction.
 """
 function linkStateDerivative!(model::IR.Model, partition::IR.Partition, state::Symbol, derivative::Symbol)::Nothing
-  local linkCref::IR.ComponentRef = IR.stateDerivativeCref(model.variables[state].cref)
-  local link::Symbol = linkCref.name
+  local x::IR.Variable = model.variables[state]
+  local dx::IR.Variable = model.variables[derivative]
+  local linkCref::IR.ComponentRef = IR.stateDerivativeCref(x.cref)
   push!(model.variables, IR.Variable(linkCref, IR.T_REAL(), IR.STATE_DER(state), nothing,
                                      IR.NO_ATTRIBUTES, IR.NO_DIRECTION, false, IR.NOT_CONNECTOR, IR.NO_SOURCE, :indexReduction))
-  model.variables[state].kind = IR.STATE(1, link, true)
-  model.variables[derivative].kind isa IR.STATE || (model.variables[derivative].kind = IR.ALGEBRAIC_DER(state))
-  local ref = name -> IR.CREF(model.variables[name].cref, IR.T_REAL())
-  push!(partition.equations, IR.SCALAR_EQUATION(ref(link), ref(derivative), IR.T_REAL(), IR.NO_SOURCE,
-                                                IR.DERIVATIVE_LINK_ATTRIBUTES))
+  x.kind = IR.STATE(1, linkCref.name, true)
+  dx.kind isa IR.STATE || (dx.kind = IR.ALGEBRAIC_DER(state))
+  push!(partition.equations, IR.SCALAR_EQUATION(IR.CREF(linkCref, IR.T_REAL()), IR.CREF(dx.cref, IR.T_REAL()), IR.T_REAL(),
+                                                IR.NO_SOURCE, IR.DERIVATIVE_LINK_ATTRIBUTES))
   return nothing
 end
 
