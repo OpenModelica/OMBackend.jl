@@ -37,13 +37,7 @@
   Creates the structural callbacks
 """
 function createStructuralCallbacks(simCode::SC.SIM_CODE, structuralTransitions::Vector{SC.StructuralTransition})
-  local structuralCallbacks = Expr[]
-  local idx = 1
-  for structuralTransisiton in structuralTransitions
-    push!(structuralCallbacks, createStructuralCallback(simCode, structuralTransisiton, idx))
-    idx += 1
-  end
-  return structuralCallbacks
+  return Expr[createStructuralCallback(simCode, transition, idx) for (idx, transition) in enumerate(structuralTransitions)]
 end
 
 """
@@ -247,11 +241,10 @@ end
   This is to allow the model to modify itself.
 """
 function createStructuralAssignments(simCode::SC.SIM_CODE, structuralTransitions::Vector{SC.StructuralTransition})
-  local structuralAssignments = Expr[]
-  for (idx, transition) in enumerate(structuralTransitions)
-    push!(structuralAssignments, transition isa SC.EXPLICIT_STRUCTURAL_TRANSITION ?
-      createStructuralAssignment(simCode, transition) : createStructuralAssignment(simCode, transition, idx))
-  end
+  local structuralAssignments = Expr[transition isa SC.EXPLICIT_STRUCTURAL_TRANSITION ?
+                                       createStructuralAssignment(simCode, transition) :
+                                       createStructuralAssignment(simCode, transition, idx)
+                                     for (idx, transition) in enumerate(structuralTransitions)]
   result = quote
     structuralCallbacks = OMBackend.Runtime.AbstractStructuralChange[]
     callbackSet = Any[]
@@ -310,13 +303,7 @@ end
   Creates the variables that are shared between the structural modes of a model.
 """
 function createCommonVariables(commonVariables::Vector{String})
-  commonVariablesExpr = Expr[]
-  for variable in commonVariables
-    res = :(
-      push!(commonVariables, $variable)
-    )
-    push!(commonVariablesExpr, res)
-  end
+  local commonVariablesExpr = Expr[:(push!(commonVariables, $variable)) for variable in commonVariables]
   return quote
     commonVariables = String[]
     $(commonVariablesExpr...)

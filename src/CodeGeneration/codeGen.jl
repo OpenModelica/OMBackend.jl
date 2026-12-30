@@ -53,7 +53,13 @@ _elsewhenStmtLst(arm::SC.WHEN_EQUATION)::Vector{SC.Statement} = arm.whenEquation
 """
 The names a when body reads (getRHSVariables of each statement).
 """
-_bodyReads(body::Vector{SC.Statement})::Vector{String} = unique!(String[v for s in body for v in getRHSVariables(s)])
+function _bodyReads(body::Vector{SC.Statement})::Vector{String}
+  local out::Vector{String} = String[]
+  for s in body
+    append!(out, getRHSVariables(s))
+  end
+  return unique!(out)
+end
 
 """
 The names a when body assigns.
@@ -73,8 +79,12 @@ value before the iteration, MLS 3.7.5).
 """
 function _whenReads(conditions::Vector{SC.Exp}, body::Vector{SC.Statement})::Vector{String}
   local out::Vector{String} = String[]
-  foreach((@nospecialize(c::SC.Exp)) -> _currentReads!(out, c), conditions)
-  foreach(s -> _statementReads!(out, s), body)
+  for c in conditions
+    _currentReads!(out, c)
+  end
+  for s in body
+    _statementReads!(out, s)
+  end
   return unique!(filter!(!=("time"), out))
 end
 
@@ -82,32 +92,52 @@ function _currentReads!(out::Vector{String}, @nospecialize(e::SC.Exp))::Nothing
   e isa SC.PRE && return nothing
   (e isa SC.CALL && e.name === :pre) && return nothing
   e isa Union{SC.EXP_CREF, SC.DER} && push!(out, SC.crefName(e.cref))
-  foreach((@nospecialize(x::SC.Exp)) -> _currentReads!(out, x), SC.children(e))
+  for x in SC.children(e)
+    _currentReads!(out, x)
+  end
   return nothing
 end
 
 _statementReads!(out::Vector{String}, s::SC.ASSIGN)::Nothing = _currentReads!(out, s.right)
 function _statementReads!(out::Vector{String}, s::SC.IF)::Nothing
-  foreach(b -> _currentReads!(out, b.condition), s.branches)
-  foreach(x -> _statementReads!(out, x), Iterators.flatten((Iterators.flatten(b.body for b in s.branches), s.elseBody)))
+  for b in s.branches
+    _currentReads!(out, b.condition)
+  end
+  for b in s.branches, x in b.body
+    _statementReads!(out, x)
+  end
+  for x in s.elseBody
+    _statementReads!(out, x)
+  end
   return nothing
 end
-_statementReads!(out::Vector{String}, s::SC.Statement)::Nothing =
-  (foreach(e -> _currentReads!(out, e), SC.whenStatementExps(s)); nothing)
+function _statementReads!(out::Vector{String}, s::SC.Statement)::Nothing
+  for e in SC.whenStatementExps(s)
+    _currentReads!(out, e)
+  end
+  return nothing
+end
 
 """
 The names a when body assigns, in its if-statements too, and the states it reinitializes (`_sweepOrder`).
 """
 function _whenWrites(body::Vector{SC.Statement})::Vector{String}
   local out::Vector{String} = String[]
-  foreach(s -> _statementWrites!(out, s), body)
+  for s in body
+    _statementWrites!(out, s)
+  end
   return unique!(out)
 end
 
 _statementWrites!(out::Vector{String}, s::SC.ASSIGN)::Nothing = (append!(out, SC.allCrefNames(s.left)); nothing)
 _statementWrites!(out::Vector{String}, s::SC.REINIT)::Nothing = (push!(out, SC.crefName(s.stateVar)); nothing)
 function _statementWrites!(out::Vector{String}, s::SC.IF)::Nothing
-  foreach(x -> _statementWrites!(out, x), Iterators.flatten((Iterators.flatten(b.body for b in s.branches), s.elseBody)))
+  for b in s.branches, x in b.body
+    _statementWrites!(out, x)
+  end
+  for x in s.elseBody
+    _statementWrites!(out, x)
+  end
   return nothing
 end
 _statementWrites!(::Vector{String}, ::SC.Statement)::Nothing = nothing
@@ -138,20 +168,12 @@ function _bareCrefStrings!(out::OrderedSet{String}, @nospecialize(e::SC.Exp), in
   return out
 end
 
-#= To keep track of generated callbacks. =#
-let CALLBACKS = 0
-  global function ADD_CALLBACK()
-    CALLBACKS += 1
-    return CALLBACKS
-  end
-  global function RESET_CALLBACKS()
-    CALLBACKS = 0
-    return CALLBACKS
-  end
-  global function COUNT_CALLBACKS()
-    return CALLBACKS
-  end
-end
+"The number of callbacks generated so far for the model: their names are `cb1`, `cb2`, ..."
+const _CALLBACK_COUNT = Base.RefValue{Int}(0)
+
+ADD_CALLBACK()::Int = _CALLBACK_COUNT[] += 1
+RESET_CALLBACKS()::Int = _CALLBACK_COUNT[] = 0
+COUNT_CALLBACKS()::Int = _CALLBACK_COUNT[]
 
 """
     createCallbackCode(modelName, simCode; generateSaveFunction = true)
@@ -227,19 +249,19 @@ emitAssertsFunction).
 """
 function createEquations(equations::Vector{SC.WHEN_EQUATION}, simCode::SC.SIM_CODE,
                          modelName::String)::Tuple{Vector{Expr}, Vector{Expr}}
-  local functions = Expr[]
-  local calls = Expr[]
+  local functions::Vector{Expr} = Vector{Expr}(undef, length(equations))
+  local calls::Vector{Expr} = Vector{Expr}(undef, length(equations))
   for (i, eq) in enumerate(equations)
     local firstIndex::Int = COUNT_CALLBACKS() + 1
     local code::Expr = eqToJulia(eq, simCode)
     local cbs::Vector{Symbol} = Symbol[Symbol("cb", k) for k in firstIndex:COUNT_CALLBACKS()]
     local name::Symbol = Symbol("_", modelName, "_whenCallbacks", i)
-    push!(functions, :(function $(name)(p, reals, reducedSystem)
-                         $(code)
-                         return ($(cbs...),)
-                       end))
-    push!(calls, isempty(cbs) ? :($(name)(p, reals, reducedSystem)) :
-                                :(($(cbs...),) = $(name)(p, reals, reducedSystem)))
+    functions[i] = :(function $(name)(p, reals, reducedSystem)
+                       $(code)
+                       return ($(cbs...),)
+                     end)
+    calls[i] = isempty(cbs) ? :($(name)(p, reals, reducedSystem)) :
+                              :(($(cbs...),) = $(name)(p, reals, reducedSystem))
   end
   return (functions, calls)
 end
@@ -282,33 +304,42 @@ binding (createDataStructureAssignments), never a state or parameter slot.
 """
 function _whenLookupBindings(names::Vector{String}, simCode::SC.SIM_CODE)::Vector{Expr}
   local u = _WHEN_STATE_VECTOR
-  #= a Ref: a flag the closure sets is boxed =#
+  #= whether a lookup reads a state (`_whenLookup`) =#
   local readsStates::Base.RefValue{Bool} = Base.RefValue{Bool}(false)
-  #= a state lookup `getindex(x, i)` reads `u` instead =#
-  local lookup = function (key::String)
-    local e = getIdxForLookupMTK(key, simCode)
-    (e isa Expr && e.head === :call && e.args[1] === getindex && e.args[2] === :x) || return e
-    readsStates[] = true
-    return Expr(:call, getindex, u, e.args[3:end]...)
-  end
-  local out = Expr[]
-  for name in unique(names)
+  local distinct::Vector{String} = unique(names)
+  local out::Vector{Expr} = Vector{Expr}(undef, length(distinct))
+  local n::Int = 0
+  for name in distinct
     local entry = get(simCode.stringToSimVarHT, name, nothing)
     if entry === nothing
       local keys = _scalarizedElementKeys(name, simCode)
       isempty(keys) && continue
       name in _WHEN_CALLBACK_LOCALS &&
         OMBackend.unsupported("a when reading the whole array $(name) (a name the event callback uses itself)", name)
-      push!(out, Expr(:(=), Symbol(name), Expr(:vect, map(lookup, keys)...)))
+      n += 1
+      out[n] = Expr(:(=), Symbol(name), Expr(:vect, Any[_whenLookup(key, simCode, readsStates) for key in keys]...))
       continue
     end
-    OMBackend.envSwitch("OMBACKEND_WHEN_STRING_SKIP") && last(entry).varKind isa SC.STRING && continue
+    last(entry).varKind isa SC.STRING && OMBackend.envSwitch("OMBACKEND_WHEN_STRING_SKIP") && continue
     last(entry).varKind isa SC.DATA_STRUCTURE && continue
-    push!(out, Expr(:(=), Symbol(name), lookup(name)))
+    n += 1
+    out[n] = Expr(:(=), Symbol(name), _whenLookup(name, simCode, readsStates))
   end
+  resize!(out, n)
   #= taken where a lookup reads it (a callback that reads no state may have no `x`) =#
   readsStates[] && pushfirst!(out, :($(u) = @isdefined($(u)) ? $(u) : x))
   return out
+end
+
+"""
+The lookup of `key` in a when callback (`getIdxForLookupMTK`), a state's `getindex(x, i)` read from
+`_WHEN_STATE_VECTOR` instead: `readsStates` is then set.
+"""
+function _whenLookup(key::String, simCode::SC.SIM_CODE, readsStates::Base.RefValue{Bool})::Union{Symbol, Expr}
+  local e::Union{Symbol, Expr} = getIdxForLookupMTK(key, simCode)
+  (e isa Expr && e.head === :call && e.args[1] === getindex && e.args[2] === :x) || return e
+  readsStates[] = true
+  return Expr(:call, getindex, _WHEN_STATE_VECTOR, e.args[3])
 end
 
 _isTimeCref(e::SC.Exp)::Bool = e isa SC.EXP_CREF && e.cref.sym === :time && isempty(e.cref.subs)
@@ -376,7 +407,9 @@ the operands of its and/or, and the arguments of its edge()/change(), into `out`
 """
 function _conditionTimeThresholds!(out::Vector{SC.Exp}, @nospecialize(cond::SC.Exp), simCode::SC.SIM_CODE)::Vector{SC.Exp}
   if cond isa SC.ARRAY_EXP
-    foreach(e -> _conditionTimeThresholds!(out, e, simCode), cond.elements)
+    for e in cond.elements
+      _conditionTimeThresholds!(out, e, simCode)
+    end
   elseif cond isa SC.LBINARY
     _conditionTimeThresholds!(out, cond.exp1, simCode)
     _conditionTimeThresholds!(out, cond.exp2, simCode)
@@ -676,7 +709,7 @@ function _collectIfCondRefresh(writtenLHS::OrderedSet{String}, simCode::SC.SIM_C
     for (i, branch) in enumerate(ifEq.branches)
       branch.identifier == -1 && continue
       local cCrefs = SC.allCrefNames(branch.condition)
-      any(c -> c in writtenLHS, cCrefs) || continue
+      any(in(writtenLHS), cCrefs) || continue
       append!(refreshCrefs, cCrefs)
       local nameSym = Symbol("ifCond$(identifier)$(i)")
       push!(assigns, quote
@@ -709,7 +742,7 @@ function _collectDiscreteBoolWhenRefresh(writtenLHS::OrderedSet{String}, simCode
     _extractChangeRelations(weq.whenEquation.condition, simCode) === nothing && continue
     clusters && _gatherClusterAssigns(weq, simCode) !== nothing && continue
     local condCrefs = SC.allCrefNames(weq.whenEquation.condition)
-    any(c -> c in writtenLHS, condCrefs) || continue
+    any(in(writtenLHS), condCrefs) || continue
     #= pre(v) from the periodic affect's snapshot (the values before the tick). =#
     append!(refreshStmts, Base.ScopedValues.with(MTK_CodeGenerationUtil.PRE_FROM_SNAPSHOT => true) do
       createWhenStatementsMTK(weq.whenEquation.body, simCode)
@@ -797,13 +830,17 @@ function _emitRelationWhen(eq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE, callbacks
   local body = eq.whenEquation.body
   local (e1, e2, isLess, strict) = rel
   local zc = isLess ? SC.BINARY(e1, SC.OP_SUB, e2) : SC.BINARY(e2, SC.OP_SUB, e1)
-  local names = String[]
-  for n in SC.allCrefNames(SC.BINARY(e1, SC.OP_SUB, e2))
-    (n == "time" || n in names) && continue
+  local reads::Vector{String} = SC.allCrefNames(SC.BINARY(e1, SC.OP_SUB, e2))     # each name once
+  local names::Vector{String} = Vector{String}(undef, length(reads))
+  local k::Int = 0
+  for n in reads
+    n == "time" && continue
     local entry = get(simCode.stringToSimVarHT, n, nothing)
     (entry === nothing || last(entry).varKind isa SC.STRING) && continue
-    push!(names, n)
+    k += 1
+    names[k] = n
   end
+  resize!(names, k)
   local args = Symbol[Symbol(n) for n in names]
   #= The body runs in the event iteration: pre(v) from the sweep's snapshot. =#
   local whenStmts = Base.ScopedValues.with(MTK_CodeGenerationUtil.PRE_FROM_SNAPSHOT => true) do
@@ -1049,18 +1086,21 @@ condition is a closure of the model's module.
 """
 function _compiledConditionNames(cond::SC.Exp, simCode::SC.SIM_CODE)::Union{Nothing, Vector{String}}
   SC.anyExp(_excludedFromRelationWhen, cond) && return nothing
-  local names = String[]
-  for n in SC.allCrefNames(cond)
-    (n == "time" || n in names) && continue
+  local reads::Vector{String} = SC.allCrefNames(cond)     # each name once
+  local names::Vector{String} = Vector{String}(undef, length(reads))
+  local k::Int = 0
+  for n in reads
+    n == "time" && continue
     local entry = get(simCode.stringToSimVarHT, n, nothing)
     if entry === nothing
       isempty(_scalarizedElementKeys(n, simCode)) || return nothing
       continue
     end
     last(entry).varKind isa Union{SC.STRING, SC.DATA_STRUCTURE} && return nothing
-    push!(names, n)
+    k += 1
+    names[k] = n
   end
-  return names
+  return resize!(names, k)
 end
 
 """
@@ -1082,7 +1122,7 @@ function _continuousWhenCondition(cond::SC.Exp, simCode::SC.SIM_CODE, callbacks:
                                                @__MODULE__))
     end
   end
-  local names = filter(n -> n != "time", SC.allCrefNames(cond))
+  local names = filter!(!=("time"), SC.allCrefNames(cond))
   local xs = Symbol[Symbol(n) for n in names]
   local unresolved = withParameters ?
     :(!isempty(xs) && all(isnothing, indices) && all(isnothing, indexin(xs, params))) :
@@ -1337,20 +1377,22 @@ end
 change()/edge() memory.
 """
 function _changeMemoryUpdates(names::Vector{String}, simCode::SC.SIM_CODE, stateVector::Union{Symbol, Expr})::Vector{Expr}
-  local out = Expr[]
+  local out::Vector{Expr} = Vector{Expr}(undef, length(names))
+  local k::Int = 0
   for n in names
     local entry = get(simCode.stringToSimVarHT, n, nothing)
     (entry === nothing || SC.isScalarParameter(last(entry))) && continue
     local sym = QuoteNode(Symbol(last(entry).name))
-    push!(out, quote
+    k += 1
+    out[k] = quote
       let _idx = get(lookuptableStates, $(sym), nothing)
         if _idx !== nothing
           _changePreValues[$(sym)] = $(stateVector)[_idx]
         end
       end
-    end)
+    end
   end
-  return out
+  return resize!(out, k)
 end
 
 """
@@ -1443,7 +1485,7 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
       $(ewRefSym)[] = _ewThr
     end
   end
-  local condCrefs = filter(c -> c != "time", SC.allCrefNames(cond))
+  local condCrefs = filter!(!=("time"), SC.allCrefNames(cond))
   #= The ticks of or-ed sample()s (_sampleTickCallback): the when fires at a tick it has not
      taken, once at an instant. =#
   local tickCb = tickCalls === nothing ? 0 : ADD_CALLBACK()
@@ -1474,12 +1516,15 @@ function _discreteWhen(eq::SC.WHEN_EQUATION, @nospecialize(condition::SC.Exp), @
     local _r = $(expToJuliaBoolMTK(condition, simCode; cachedChange = true))
     OMBackend.CodeGeneration.boolValue(_r)
   end
-  local changeSeedPairs = Expr[]
+  local changeSeedPairs::Vector{Expr} = Vector{Expr}(undef, length(condCrefs))
+  local nSeeds::Int = 0
   for c in condCrefs
     local entry = get(simCode.stringToSimVarHT, c, nothing)
     (entry === nothing || SC.isScalarParameter(last(entry))) && continue
-    push!(changeSeedPairs, :($(QuoteNode(Symbol(last(entry).name))) => $(_readStartAttributeAsLiteral(last(entry)))))
+    nSeeds += 1
+    changeSeedPairs[nSeeds] = :($(QuoteNode(Symbol(last(entry).name))) => $(_readStartAttributeAsLiteral(last(entry))))
   end
+  resize!(changeSeedPairs, nSeeds)
   #= Whether the when fires. `_follow`: whether change()/edge() may take the values now,
      where it does not fire (false within an event iteration's sweep; see below). =#
   local condBody = quote
@@ -1641,7 +1686,10 @@ function expToJuliaExp(e::SC.EXP_CREF, simCode::SC.SIM_CODE; varPrefix::String =
   local (index, v) = simCode.stringToSimVarHT[name]
   local k = v.varKind
   SC.isScalarParameter(v) && return quote p[$index] end
-  (k isa Union{SC.STATE, SC.ALG_VARIABLE, SC.DISCRETE} && !SC.isArrayAlgebraic(v)) && return quote $(Meta.parse(varPrefix))[$index] end
+  if k isa Union{SC.STATE, SC.ALG_VARIABLE, SC.DISCRETE} && !SC.isArrayAlgebraic(v)
+    local solution = varPrefix == "x" ? :x : Meta.parse(varPrefix)
+    return quote $(solution)[$index] end
+  end
   k isa SC.STATE_DERIVATIVE && return quote $(Symbol("dx", varSuffix))[$index] end
   k isa Union{SC.DATA_STRUCTURE, SC.STRING} && return quote $(Symbol(v.name)) end
   unsupported("a reference to a $(nameof(typeof(k))) over the solver's arrays", name)

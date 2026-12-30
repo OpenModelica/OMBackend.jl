@@ -153,7 +153,8 @@ time-varying assert is checked and the problem has its variables.
 """
 function withAssertCallback(callbacks, problem, asserts::Vector; discrete::Vector{Symbol} = Symbol[],
                             crossings::Union{Nothing, AssertCrossings} = nothing)
-  local checks = Tuple{ModelicaAssert, Any}[]
+  local checks::Vector{Tuple{ModelicaAssert, Any}} = Vector{Tuple{ModelicaAssert, Any}}(undef, length(asserts))
+  local nChecks::Int = 0
   local byName = _variablesByName(problem)
   for a in asserts
     local absent = [n for n in values(a.observed) if !haskey(byName, n)]
@@ -163,8 +164,9 @@ function withAssertCallback(callbacks, problem, asserts::Vector; discrete::Vecto
     end
     local getter = isempty(a.observed) ? nothing :
       ModelingToolkit.SymbolicIndexingInterface.getu(problem, [byName[n] for n in values(a.observed)])
-    push!(checks, (a, getter))
+    checks[nChecks += 1] = (a, getter)
   end
+  resize!(checks, nChecks)
   isempty(checks) && return callbacks
   local violated = falses(length(checks))
   #= A failure just past a crossing, decided at the next check: a relation that
@@ -187,7 +189,7 @@ function withAssertCallback(callbacks, problem, asserts::Vector; discrete::Vecto
   local stepStartU::Base.RefValue{Vector{Float64}} = Ref(Float64[])
   local stateWithin::Function = function (integrator, τ, i::Int)
     local u::Vector{Float64} = integrator(τ)
-    pendingU[i] === nothing || (u[discreteIdx] .= pendingU[i][discreteIdx])
+    pendingU[i] === nothing || (u[discreteIdx] .= @view(pendingU[i][discreteIdx]))
     return ModelingToolkit.SymbolicIndexingInterface.ProblemState(; u = u, p = something(pendingP[i], integrator.p), t = τ)
   end
   local mark!::Function = function (integrator, i::Int)
@@ -397,7 +399,7 @@ function _violationTime(a::ModelicaAssert, getter, integrator, stepStartU::Vecto
   local lo = integrator.tprev; local hi = integrator.t
   hi > lo || return hi
   local within::Function = (u::Vector{Float64}, τ) -> begin
-    (isempty(discreteIdx) || length(stepStartU) != length(u)) || (u[discreteIdx] .= stepStartU[discreteIdx])
+    (isempty(discreteIdx) || length(stepStartU) != length(u)) || (u[discreteIdx] .= @view(stepStartU[discreteIdx]))
     ModelingToolkit.SymbolicIndexingInterface.ProblemState(; u = u, p = integrator.p, t = τ)
   end
   local holds(τ) = a.condition(_assertValues(a, getter, within(integrator(τ), τ)), (t = τ,))

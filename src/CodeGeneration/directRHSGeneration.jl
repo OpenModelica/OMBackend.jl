@@ -282,7 +282,9 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
      evaluated at every step otherwise (an assert in it stopped a run). =#
   local homotopyIdx::Union{Nothing, Int} = findfirst(p -> variableName(p) == String(HOMOTOPY_LAMBDA), params)
   local rhs_list = homotopyIdx === nothing ? rhs_init :
-    [Symbolics.substitute(r, Dict(params[homotopyIdx] => 1.0)) for r in rhs_init]
+    let actual = Dict(params[homotopyIdx] => 1.0)
+      [Symbolics.substitute(r, actual) for r in rhs_init]
+    end
   local f_ip_expr = _buildRHSExpression(rhs_list, states, params, iv)
 
   # Dump the actual generated RHS expression — see MTKDump.
@@ -502,13 +504,13 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
         (du, u) -> begin
           local zdot = needAlg ?
             _algebraicDerivatives!(J, rhsFunc, jacFunc, ftAlg, mm, algIdx, difIdx, u, du, pv, t0) : Float64[]
-          local rows = zdot[tPos] .- tVal
+          local rows = Float64[zdot[k] - v for (k, v) in zip(tPos, tVal)]
           obsDer === nothing && return rows
           local (nzF, I, Jc, n, tgts) = obsDer
           local udot = Float64[du[i] / (mm[i, i] == 0 ? 1.0 : mm[i, i]) for i in 1:n]
           needAlg && (udot[algIdx] = zdot)
           nzF(nz, u, pv, t0)
-          local obsRows = -copy(tgts)
+          local obsRows = -tgts
           for k in eachindex(I)
             obsRows[I[k]] += nz[k] * (Jc[k] <= n ? udot[Jc[k]] : 1.0)
           end
@@ -1171,7 +1173,8 @@ function _inlineObservedRows!(exprs, reducedSystem, states, params, iv)::Vector{
       for v in Symbolics.get_variables(exprs[i])
         local vs::Union{Nothing, String} = variableName(v)
         (vs === nothing || vs in allowed) && continue
-        haskey(obsByStr, vs) && (pending[v] = obsByStr[vs])
+        local definition = get(obsByStr, vs, nothing)
+        definition === nothing || (pending[v] = definition)
       end
       isempty(pending) && break
       exprs[i] = Symbolics.substitute(exprs[i], pending)
@@ -1470,7 +1473,9 @@ function _algebraicDerivatives!(J, rhs, jac, ft!, mm, algIdx, difIdx, u, du, p, 
       local d2 = similar(du)
       rhs(d1, u, p, t + h)
       rhs(d2, u, p, t + 2h)
-      Ft .= (-3 .* du[algIdx] .+ 4 .* d1[algIdx] .- d2[algIdx]) ./ (2h)
+      for (k, i) in enumerate(algIdx)
+        Ft[k] = (-3 * du[i] + 4 * d1[i] - d2[i]) / (2h)
+      end
     end
     local udot_d = Float64[du[i] / mm[i, i] for i in difIdx]
     local b = J[algIdx, difIdx] * udot_d .+ Ft
@@ -1940,17 +1945,22 @@ function _readStructure(rows::AbstractVector, states::AbstractVector)::Union{Not
   local arrParents::Set{Any} = Set{Any}(SymbolicUtils.arguments(u)[1] for u in keys(stateIdx)
                                         if SymbolicUtils.iscall(u) && SymbolicUtils.operation(u) === getindex)
   local memo::IdDict{Any, BitSet} = IdDict{Any, BitSet}()
-  local rowIdx::Vector{Int} = Int[]
-  local colIdx::Vector{Int} = Int[]
+  local readsOf::Vector{BitSet} = Vector{BitSet}(undef, length(rows))
   for (i, r) in enumerate(rows)
     local reads::Union{Nothing, BitSet} = _stateReads!(memo, Symbolics.unwrap(r), stateIdx, arrParents)
     reads === nothing && return nothing
-    for j in reads
-      push!(rowIdx, i)
-      push!(colIdx, j)
-    end
+    readsOf[i] = reads
   end
-  return SA.sparse(rowIdx, colIdx, ones(length(rowIdx)), length(rows), length(states))
+  local n::Int = sum(length, readsOf; init = 0)
+  local rowIdx::Vector{Int} = Vector{Int}(undef, n)
+  local colIdx::Vector{Int} = Vector{Int}(undef, n)
+  local k::Int = 0
+  for (i, reads) in enumerate(readsOf), j in reads
+    k += 1
+    rowIdx[k] = i
+    colIdx[k] = j
+  end
+  return SA.sparse(rowIdx, colIdx, ones(n), length(rows), length(states))
 end
 
 "The states `x` reads (_readStructure), `memo` by node; `nothing` for a scalarized state's whole array."
@@ -1997,11 +2007,13 @@ function _dagSparseJacobian(rhs_list, states; columns::Union{Nothing, AbstractSe
   local I = Int[]
   local J = Int[]
   local V = Symbolics.Num[]
-  local memos = [IdDict{Any, Any}() for _ in states]
+  #= made at a state's first use: `columns` may be one of thousands =#
+  local memos::Vector{IdDict{Any, Any}} = Vector{IdDict{Any, Any}}(undef, length(states))
   for (i, ex) in enumerate(rhs_list)
     local x = Symbolics.unwrap(ex)
     for j in _dagDeps(D, x)
       columns === nothing || j in columns || continue
+      isassigned(memos, j) || (memos[j] = IdDict{Any, Any}())
       push!(I, i)
       push!(J, j)
       push!(V, Symbolics.Num(_dagDerivative(D, x, j, memos[j])))
@@ -2094,15 +2106,15 @@ function _dagDerivative(D::_DagDeps, x, j::Int, memo::IdDict{Any, Any})
     elseif f isa SymbolicUtils.BasicSymbolic
       throw(_NoDagDerivative(string(f), false))
     else
-      local terms = Any[]
+      local total::Any = 0
       for (i, a) in enumerate(args)
         j in _dagDeps(D, a) || continue
         local rule = Symbolics.derivative_idx(x, i)
         rule === nothing && throw(_NoDagDerivative(string(f), false))
         _dagIsZero(rule) && continue
-        push!(terms, _dagTimes(rule, _dagDerivative(D, a, j, memo)))
+        total = _dagPlus(total, _dagTimes(rule, _dagDerivative(D, a, j, memo)))
       end
-      _dagSum(terms)
+      total
     end
   else
     throw(_NoDagDerivative(string(typeof(x)), true))
@@ -2122,8 +2134,14 @@ and exceed Float64's 2^53 integer range.
 _demoteWideNumericLiterals!(x) =
   x isa Union{Rational, BigFloat, Irrational} ? Float64(x) : x
 function _demoteWideNumericLiterals!(ex::Expr)
-  for (i, a) in pairs(ex.args)
-    ex.args[i] = _demoteWideNumericLiterals!(a)
+  local args::Vector{Any} = ex.args
+  for i in eachindex(args)
+    local a = args[i]
+    if a isa Expr
+      _demoteWideNumericLiterals!(a)
+    elseif a isa Union{Rational, BigFloat, Irrational}
+      args[i] = Float64(a)
+    end
   end
   return ex
 end
@@ -2165,10 +2183,11 @@ function _statements(exprs::AbstractVector, states::AbstractVector, params::Abst
   return (statements, Any[SymbolicUtils.Code.toexpr(v, state) for v in bound.body])
 end
 
-"The function of `arguments` whose body is `statements`, without bounds checks."
-_functionCode(arguments::Vector{Any}, statements::Vector{Any})::Expr =
-  Expr(:function, Expr(:tuple, arguments...),
-       Expr(:block, Expr(:macrocall, Symbol("@inbounds"), LineNumberNode(0), Expr(:block, statements...))))
+"The function of `arguments` whose body is `statements` (the vector itself, not a copy), without bounds checks."
+function _functionCode(arguments::Vector{Any}, statements::Vector{Any})::Expr
+  return Expr(:function, Expr(:tuple, arguments...),
+              Expr(:block, Expr(:macrocall, Symbol("@inbounds"), LineNumberNode(0), _exprOfArgs(:block, statements))))
+end
 
 "The code of `(u, p, t) -> values of exprs` (`_statements`), the branches' assignments in their branches."
 function _vectorFunctionCode(exprs::AbstractVector, states::AbstractVector, params::AbstractVector, iv::SymbolicUtils.BasicSymbolic)::Expr
@@ -2223,30 +2242,37 @@ end
 
 "The two-branch `if` a temporary's statement assigns, or `nothing` (an `elseif` chain is not split)."
 function _assignedIf(@nospecialize(st))::Union{Nothing, Expr}
-  _assignedTemporary(st) === nothing && return nothing
+  (st isa Expr && st.head === :(=) && length(st.args) == 2) || return nothing
   local rhs = st.args[2]
-  return rhs isa Expr && rhs.head === :if && length(rhs.args) == 3 ? rhs : nothing
+  (rhs isa Expr && rhs.head === :if && length(rhs.args) == 3) || return nothing
+  return _assignedTemporary(st) === nothing ? nothing : rhs
 end
 
-"The temporaries of `defined` that `e` reads, added to `out`."
-function _readTemporaries!(out::Set{Symbol}, @nospecialize(e), defined::Dict{Symbol, Int})::Set{Symbol}
+"""
+The branch path `at` of the statement (or branch) `e` recorded in `readAt` for each temporary of `defined` that `e`
+reads: the common prefix of the paths of its reads.
+"""
+function _recordReads!(readAt::Dict{Symbol, Vector{Tuple{Int, Int}}}, @nospecialize(e), at::Vector{Tuple{Int, Int}},
+                       defined::Dict{Symbol, Int})::Nothing
   if e isa Symbol
-    haskey(defined, e) && push!(out, e)
+    haskey(defined, e) || return nothing
+    local before::Union{Nothing, Vector{Tuple{Int, Int}}} = get(readAt, e, nothing)
+    readAt[e] = before === nothing ? at : _commonBranchPrefix(before, at)
   elseif e isa Expr
     for a in e.args
-      _readTemporaries!(out, a, defined)
+      _recordReads!(readAt, a, at, defined)
     end
   end
-  return out
+  return nothing
 end
 
-"The longest common prefix of two branch paths."
+"The longest common prefix of two branch paths (`a` itself where it is the whole of it: the paths are not changed)."
 function _commonBranchPrefix(a::Vector{Tuple{Int, Int}}, b::Vector{Tuple{Int, Int}})::Vector{Tuple{Int, Int}}
   local n = 0
   while n < min(length(a), length(b)) && a[n + 1] == b[n + 1]
     n += 1
   end
-  return a[1:n]
+  return n == length(a) ? a : a[1:n]
 end
 
 """
@@ -2259,27 +2285,28 @@ branch, its own branches one level deeper.
 function _sinkBranchAssignmentsInBlock!(block::Expr)::Expr
   local stmts = block.args
   local defined = Dict{Symbol, Int}()
+  local temporaries::Vector{Union{Nothing, Symbol}} = Vector{Union{Nothing, Symbol}}(undef, length(stmts))
   for (i, st) in enumerate(stmts)
     local v = _assignedTemporary(st)
+    temporaries[i] = v
     v === nothing || (defined[v] = i)
   end
   any(i -> _assignedIf(stmts[i]) !== nothing, values(defined)) || return block
-  local place = [Tuple{Int, Int}[] for _ in stmts]
+  #= one empty path for every statement outside the branches: the paths are shared, never changed =#
+  local top::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[]
+  local place::Vector{Vector{Tuple{Int, Int}}} = fill(top, length(stmts))
   local readAt = Dict{Symbol, Vector{Tuple{Int, Int}}}()
-  local record! = (reads::Set{Symbol}, at::Vector{Tuple{Int, Int}}) -> for s in reads
-    readAt[s] = haskey(readAt, s) ? _commonBranchPrefix(readAt[s], at) : at
-  end
   for i in length(stmts):-1:1
     local st = stmts[i]
-    local v = _assignedTemporary(st)
-    v === nothing || (place[i] = get(readAt, v, Tuple{Int, Int}[]))
+    local v::Union{Nothing, Symbol} = temporaries[i]
+    v === nothing || (place[i] = get(readAt, v, top))
     local ifex = _assignedIf(st)
     if ifex === nothing
-      record!(_readTemporaries!(Set{Symbol}(), v === nothing ? st : st.args[2], defined), place[i])
+      _recordReads!(readAt, v === nothing ? st : st.args[2], place[i], defined)
     else
-      record!(_readTemporaries!(Set{Symbol}(), ifex.args[1], defined), place[i])
+      _recordReads!(readAt, ifex.args[1], place[i], defined)
       for k in (2, 3)
-        record!(_readTemporaries!(Set{Symbol}(), ifex.args[k], defined), vcat(place[i], [(i, k)]))
+        _recordReads!(readAt, ifex.args[k], vcat(place[i], [(i, k)]), defined)
       end
     end
   end
@@ -2370,8 +2397,9 @@ function _buildStateVector(states, finalInitialValues;
       val = 0.0
     end
     hardValueMap[pair.first] = val
-    if haskey(stateStrToIdx, name)
-      u0[stateStrToIdx[name]] = val
+    local i::Int = get(stateStrToIdx, name, 0)
+    if i > 0
+      u0[i] = val
       push!(matchedSet, name)
     end
   end
@@ -2379,8 +2407,9 @@ function _buildStateVector(states, finalInitialValues;
     for (key, val) in hardInitialValues
       hardValueMap[key] = val
       local name::Union{Nothing, String} = variableName(key)
-      if haskey(stateStrToIdx, name) && !(name in matchedSet)
-        u0[stateStrToIdx[name]] = val
+      local i::Int = get(stateStrToIdx, name, 0)
+      if i > 0 && !(name in matchedSet)
+        u0[i] = val
         push!(matchedSet, name)
       end
     end
@@ -2398,9 +2427,10 @@ function _buildStateVector(states, finalInitialValues;
   if systemGuesses !== nothing && !isempty(systemGuesses)
     for (gk, gv) in systemGuesses
       local name::Union{Nothing, String} = variableName(gk)
-      if haskey(stateStrToIdx, name) && !(name in matchedSet)
+      local i::Int = get(stateStrToIdx, name, 0)
+      if i > 0 && !(name in matchedSet)
         local val = _toFloat64(gv; resolvedParams=resolvedParams)
-        u0[stateStrToIdx[name]] = val
+        u0[i] = val
         push!(matchedSet, name)
         guessMatched += 1
       end
@@ -2478,7 +2508,8 @@ function _propagateObservedAliasInitialValues!(u0, states, matchedSet::OrderedSe
       known[st] = resolved
       push!(matchedSet, stStr)
       aliasMatched += 1
-      for e::Int in get(equationsByVariable, stStr, Int[]), nm::String in namesOf[e], j::Int in get(statesOf, nm, Int[])
+      local none::Vector{Int} = Int[]
+      for e::Int in get(equationsByVariable, stStr, none), nm::String in namesOf[e], j::Int in get(statesOf, nm, none)
         names[j] in matchedSet && continue
         if j > i
           inNow[j] || (push!(now, j); inNow[j] = true)
@@ -2562,8 +2593,9 @@ function _buildParamVector(params, pars; resolvedParams::Union{Dict{String,Float
   local matched = 0
   for (i, p) in enumerate(params)
     local pStr::Union{Nothing, String} = variableName(p)
-    if haskey(resolvedParams, pStr)
-      p_vec[i] = resolvedParams[pStr]
+    local value::Union{Nothing, Float64} = get(resolvedParams, pStr, nothing)
+    if value !== nothing
+      p_vec[i] = value
       matched += 1
     end
   end
@@ -2589,7 +2621,7 @@ function _setStartValueParameters!(p_vec::Vector{Float64}, params, finalInitialV
     local plain = Set{String}()
     for eq in observedEquations
       local (l, r) = (variableName(eq.lhs), variableName(eq.rhs))
-      (l !== nothing && r == string(l, "#0")) && push!(plain, l)
+      (l !== nothing && r !== nothing && endswith(r, "#0") && chop(r; tail = 2) == l) && push!(plain, l)
     end
     filter!(kv -> first(kv) in plain, idx)
   end
@@ -2661,11 +2693,12 @@ function _symbolicCallValue(expr, nameToNumeric::Dict{String, Float64})
       cv isa Real || return nothing
       return _symbolicCallValue(MTK_CodeGenerationUtil._noEventCondition(cv) ? t : f, nameToNumeric)
     end
-    local args = Any[]
-    for a in SymbolicUtils.arguments(expr)
+    local operands = SymbolicUtils.arguments(expr)
+    local args::Vector{Any} = Vector{Any}(undef, length(operands))
+    for (i, a) in enumerate(operands)
       local av = _symbolicCallValue(a, nameToNumeric)
       av === nothing && return nothing
-      push!(args, av)
+      args[i] = av
     end
     local result = try
       Base.invokelatest(SymbolicUtils.operation(expr), args...)
@@ -2731,12 +2764,6 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
     end
   end
 
-  # Build a name-based lookup for substitution fallback
-  local nameToNumeric = Dict{String, Float64}()
-  for (kStr, fval) in numericByStr
-    nameToNumeric[kStr] = fval
-  end
-
   #= Each pass resolves a parameter at least, or is the last: a chain of bindings in the reverse order takes one pass
      per parameter. =#
   for iteration in 1:length(symbolicByKey)
@@ -2755,7 +2782,6 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
       if cval !== nothing
         local fval = Float64(cval)
         numericByStr[kStr] = fval
-        nameToNumeric[kStr] = fval
         subDict[uk] = fval
         newlyResolved += 1
       else
@@ -2770,9 +2796,8 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
         end
         for fv in freeVars
           local fvName::Union{Nothing, String} = variableName(fv)
-          if haskey(nameToNumeric, fvName)
-            nameDict[fv] = nameToNumeric[fvName]
-          end
+          local fvValue::Union{Nothing, Float64} = get(numericByStr, fvName, nothing)
+          fvValue === nothing || (nameDict[fv] = fvValue)
         end
         if !isempty(nameDict)
           local resolved2 = try
@@ -2787,7 +2812,6 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
           if cval2 !== nothing
             local fval2 = Float64(cval2)
             numericByStr[kStr] = fval2
-            nameToNumeric[kStr] = fval2
             subDict[uk] = fval2
             newlyResolved += 1
             continue
@@ -2798,7 +2822,6 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
           local numVal::Union{Nothing, Float64} = value2 isa Real && !(value2 isa Symbolics.Num) ? Float64(value2) : nothing
           if numVal !== nothing && isfinite(numVal)
             numericByStr[kStr] = numVal
-            nameToNumeric[kStr] = numVal
             subDict[uk] = numVal
             newlyResolved += 1
             continue
@@ -2810,14 +2833,13 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
           # Module's namespace. `invokelatest` covers the case where the
           # function was registered after this call site was compiled.
           local fnVal = try
-            _evalSymbolicFunctionCall(unwrapped2, nameToNumeric)
+            _evalSymbolicFunctionCall(unwrapped2, numericByStr)
           catch _e
             OMBackend._fallback(_e, :_resolveParamValues_5)
             nothing
           end
           if fnVal !== nothing && isfinite(fnVal)
             numericByStr[kStr] = fnVal
-            nameToNumeric[kStr] = fnVal
             subDict[uk] = fnVal
             newlyResolved += 1
             continue
@@ -3256,9 +3278,11 @@ function _tryToFloat64(val; resolvedParams::Union{Dict{String,Float64},Nothing}=
     haskey(resolvedParams, key) && return resolvedParams[key]
     # Substitute known parameters into the expression
     if !isempty(freeVars)
-      local subDict::Dict{Any,Any} = Dict{Any,Any}(fv => resolvedParams[variableName(fv)]
-                                     for fv in freeVars
-                                     if haskey(resolvedParams, variableName(fv)))
+      local subDict::Dict{Any,Any} = Dict{Any,Any}()
+      for fv in freeVars
+        local fvValue::Union{Nothing, Float64} = get(resolvedParams, variableName(fv), nothing)
+        fvValue === nothing || (subDict[fv] = fvValue)
+      end
       if !isempty(subDict)
         local resolved = Symbolics.substitute(unwrapped, subDict)
         local cval = _constantNumber(resolved)

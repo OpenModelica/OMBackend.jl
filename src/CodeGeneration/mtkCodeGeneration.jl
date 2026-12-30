@@ -230,9 +230,10 @@ function collectIrreducibleSymbols(simCode::SC.SIM_CODE,
       lhs isa Symbol && push!(syms, lhs)
     end
   end
+  local seen::Set{Symbol} = Set{Symbol}(syms)
   for vn in fixedStartVarNames(vcat(stateVariables, algebraicVariables), simCode)
-    local sym = Symbol(vn)
-    sym in syms || push!(syms, sym)
+    local sym::Symbol = Symbol(vn)
+    sym in seen || (push!(seen, sym); push!(syms, sym))
   end
   return syms
 end
@@ -251,7 +252,8 @@ function whenConditionDiscreteSyms(simCode::SC.SIM_CODE)::OrderedSet{Symbol}
     local stmts = weq.whenEquation
     while stmts !== nothing
       for nm in SC.allCrefNames(stmts.condition)
-        (haskey(ht, nm) && SC.isDiscrete(last(ht[nm]))) && push!(out, Symbol(nm))
+        local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, nm, nothing)
+        (entry !== nothing && SC.isDiscrete(last(entry))) && push!(out, Symbol(nm))
       end
       stmts = stmts.elsewhenPart
     end
@@ -275,7 +277,8 @@ function whenAssignedDiscreteSyms(simCode::SC.SIM_CODE)::OrderedSet{Symbol}
       for st in stmts.body
         (st isa SC.ASSIGN && st.left isa SC.EXP_CREF) || continue
         local nm::String = SC.crefName(st.left.cref)
-        (haskey(ht, nm) && SC.isDiscrete(last(ht[nm]))) && push!(out, Symbol(nm))
+        local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, nm, nothing)
+        (entry !== nothing && SC.isDiscrete(last(entry))) && push!(out, Symbol(nm))
       end
       stmts = stmts.elsewhenPart
     end
@@ -566,15 +569,18 @@ function defaultSolverFor(solver, problem, reducedSystem, eventTriggers::Abstrac
   end
   (hasWhens || nDiff == n) && return solver
   local unknowns::Vector = ModelingToolkit.unknowns(reducedSystem)
-  local isModelDiscrete::Function = (u) -> begin
-    local k::Union{Nothing, SimCodeKind} = simCodeKind(u)
-    k !== nothing && k.category === SC.DISCRETE && !(ModelingToolkit.getname(u) in eventTriggers)
-  end
-  if any(i -> mm[i, i] == 0 && isModelDiscrete(unknowns[i]), 1:min(n, length(unknowns)))
+  for i in 1:min(n, length(unknowns))
+    (mm[i, i] == 0 && _isModelDiscrete(unknowns[i], eventTriggers)) || continue
     @info "[MTK GEN: solver] algebraic rows involving generated discrete variables detected in mass-matrix system; switching default $(name) -> FBDF"
     return OMBackend.daeFallbackSolver()
   end
   return solver
+end
+
+"Whether the unknown `u` is a discrete variable of the model that is not one of the `eventTriggers` (`defaultSolverFor`)."
+function _isModelDiscrete(@nospecialize(u), eventTriggers::AbstractSet{Symbol})::Bool
+  local k::Union{Nothing, SimCodeKind} = simCodeKind(u)
+  return k !== nothing && k.category === SC.DISCRETE && !(ModelingToolkit.getname(u) in eventTriggers)
 end
 
 """
@@ -667,11 +673,13 @@ function _derivativeRows(problem, rows::Vector{Int})::Vector{Int}
   local unknowns::Vector = ModelingToolkit.get_unknowns(problem.f.sys)
   length(unknowns) == length(problem.u0) || return Int[]
   local mtkDerivatives::Set{Any} = mtkDerivativeVariables(problem.f.sys)
-  local isDerivative::Function = (u) -> begin
-    local k::Union{Nothing, SimCodeKind} = simCodeKind(u)
-    k === nothing ? Symbolics.unwrap(u) in mtkDerivatives : k.irKind isa Union{SC.IR.DUMMY_DER, SC.IR.ALGEBRAIC_DER}
-  end
-  return Int[k for k in rows if isDerivative(unknowns[k])]
+  return Int[k for k in rows if _isDerivativeUnknown(unknowns[k], mtkDerivatives)]
+end
+
+"Whether the unknown `u` is a derivative: OMBackend's by its kind, MTK's own by `mtkDerivatives` (`_derivativeRows`)."
+function _isDerivativeUnknown(@nospecialize(u), mtkDerivatives::Set{Any})::Bool
+  local k::Union{Nothing, SimCodeKind} = simCodeKind(u)
+  return k === nothing ? Symbolics.unwrap(u) in mtkDerivatives : k.irKind isa Union{SC.IR.DUMMY_DER, SC.IR.ALGEBRAIC_DER}
 end
 
 "OrdinaryDiffEqRosenbrock, whose Rodas5Pr OrdinaryDiffEq does not export (`_statesErrorControl`)."
@@ -1246,14 +1254,10 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
   #= ifCond variables are parameters (not ODE unknowns).
      Build @parameters declarations WITHOUT time dependency to avoid MTK creating
      Shift operators. Plain parameters are still modifiable by callback affects. =#
-  local ifCondParamDecls = Expr[]
-  local ifCondParamPairs = Expr[]
-  for (name, initVal) in ifConditionNameAndIV
-    local sym = Symbol(name)
-    local numVal = initVal ? 1.0 : 0.0
-    push!(ifCondParamDecls, Expr(:(=), sym, numVal))
-    push!(ifCondParamPairs, :($(sym) => $(numVal)))
-  end
+  local ifCondParamDecls::Vector{Expr} =
+    Expr[Expr(:(=), Symbol(name), initVal ? 1.0 : 0.0) for (name, initVal) in ifConditionNameAndIV]
+  local ifCondParamPairs::Vector{Expr} =
+    Expr[:($(Symbol(name)) => $(initVal ? 1.0 : 0.0)) for (name, initVal) in ifConditionNameAndIV]
   #= Branch events with a hysteresis share the parameter H (set per solve). =#
   local IF_RELATIONS = collect(Iterators.flatten(c.relations for c in IF_EQUATION_COMPONENTS))
   #= Kill switch OMBACKEND_INIT_DISCRETES=false: no initial fixpoint of the
@@ -1347,45 +1351,20 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
   local _relayFixedStarts = simCode.indexReduced ? relayFixedStarts(algebraicVariables, _ifEqRelay_aliases, simCode) : String[]
   if !isempty(_ifEqRelay_aliases)
     @info "[RELAY] aliases" _ifEqRelay_aliases
-    local _drop = OrderedSet(keys(_ifEqRelay_aliases))
-    local _dropStr = OrderedSet(string.(keys(_ifEqRelay_aliases)))
-    stateVariablesSym = filter(s -> s ∉ _drop, stateVariablesSym)
-    algebraicVariablesSym = filter(s -> s ∉ _drop, algebraicVariablesSym)
-    algebraicVariables = filter(s -> s ∉ _dropStr, algebraicVariables)
-    irreducibleSyms = filter(s -> s ∉ _drop, irreducibleSyms)
+    stateVariablesSym = _withoutRelayed(stateVariablesSym, _ifEqRelay_aliases)
+    algebraicVariablesSym = _withoutRelayed(algebraicVariablesSym, _ifEqRelay_aliases)
+    algebraicVariables = _withoutRelayed(algebraicVariables, _ifEqRelay_aliases)
+    irreducibleSyms = _withoutRelayed(irreducibleSyms, _ifEqRelay_aliases)
     irreducibleSet = Set{Symbol}(irreducibleSyms)
-    local _keepPair = eq -> begin
-      local inner = _unwrapBlock(eq)
-      if inner isa Expr && inner.head === :call && length(inner.args) == 3 && inner.args[1] === :(=>)
-        inner.args[2] isa Symbol && inner.args[2] in _drop && return false
-      end
-      true
-    end
-    local _keepDummy = eq -> begin
-      local inner = _unwrapBlock(eq)
-      if inner isa Expr && inner.head === :call && length(inner.args) == 3 && inner.args[1] === :~
-        local lhs = _unwrapBlock(inner.args[2])
-        if lhs isa Expr && lhs.head === :call && length(lhs.args) == 2 &&
-           (lhs.args[1] === :der || lhs.args[1] === :D)
-          local sym = _simpleLeafSymbol(lhs.args[2])
-          sym !== nothing && sym in _drop && return false
-        end
-      end
-      true
-    end
-    local _nBefore = length(INITIAL_GUESS_EQUATIONS)
-    INITIAL_GUESS_EQUATIONS = filter(_keepPair, INITIAL_GUESS_EQUATIONS)
-    @info "[RELAY] INITIAL_GUESS_EQUATIONS filtered" before=_nBefore after=length(INITIAL_GUESS_EQUATIONS)
-    INITIAL_VALUE_EQUATIONS = filter(_keepPair, INITIAL_VALUE_EQUATIONS)
-    DISCRETE_START_VALUES = filter(_keepPair, DISCRETE_START_VALUES)
-    #= Substitute the relay aliases inside the surviving pairs/equations so a
-       value side referencing an eliminated leaf (e.g. `variance_mu => variance_u`)
+    #= The pairs and equations of the dropped symbols out, the relay aliases substituted inside the surviving
+       ones so a value side referencing an eliminated leaf (e.g. `variance_mu => variance_u`)
        resolves to the surviving rep symbol rather than leaving an undefined name. =#
-    INITIAL_GUESS_EQUATIONS = [_substSyms(eq, _ifEqRelay_aliases) for eq in INITIAL_GUESS_EQUATIONS]
-    INITIAL_VALUE_EQUATIONS = [_substSyms(eq, _ifEqRelay_aliases) for eq in INITIAL_VALUE_EQUATIONS]
-    DISCRETE_START_VALUES = [_substSyms(eq, _ifEqRelay_aliases) for eq in DISCRETE_START_VALUES]
-    DISCRETE_DUMMY_EQUATIONS = filter(_keepDummy, DISCRETE_DUMMY_EQUATIONS)
-    DISCRETE_DUMMY_EQUATIONS = [_substSyms(eq, _ifEqRelay_aliases) for eq in DISCRETE_DUMMY_EQUATIONS]
+    local _nBefore::Int = length(INITIAL_GUESS_EQUATIONS)
+    INITIAL_GUESS_EQUATIONS = _relayedEquations(_isRelayedPair, INITIAL_GUESS_EQUATIONS, _ifEqRelay_aliases)
+    @info "[RELAY] INITIAL_GUESS_EQUATIONS filtered" before=_nBefore after=length(INITIAL_GUESS_EQUATIONS)
+    INITIAL_VALUE_EQUATIONS = _relayedEquations(_isRelayedPair, INITIAL_VALUE_EQUATIONS, _ifEqRelay_aliases)
+    DISCRETE_START_VALUES = _relayedEquations(_isRelayedPair, DISCRETE_START_VALUES, _ifEqRelay_aliases)
+    DISCRETE_DUMMY_EQUATIONS = _relayedEquations(_isRelayedDummy, DISCRETE_DUMMY_EQUATIONS, _ifEqRelay_aliases)
     IF_EQUATION_EVENTS = [_substSyms(ev, _ifEqRelay_aliases) for ev in IF_EQUATION_EVENTS]
     IF_EQUATION_EVENT_DECLARATION = buildIfEquationEventDecl(IF_EQUATION_EVENTS)
     CONDITIONAL_EQUATIONS = [_substSyms(eq, _ifEqRelay_aliases) for eq in CONDITIONAL_EQUATIONS]
@@ -1399,7 +1378,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
      must survive structural_simplify: an explicit algebraic a when body reads
      (`z = w2` with `w2 = w + 1`) became observed, and the affect failed with a
      KeyError. =#
-  local _declared = OrderedSet{Symbol}(vcat(stateVariablesSym, algebraicVariablesSym))
+  local _declared::Set{Symbol} = union!(Set{Symbol}(stateVariablesSym), algebraicVariablesSym)
   for _n in NAMED_STATE_LOOKUPS
     local _s = Symbol(_n)
     _s in _declared && !(_s in irreducibleSet) && (push!(irreducibleSet, _s); push!(irreducibleSyms, _s))
@@ -1415,21 +1394,19 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
   for _s in zeroDerivativeSymbols(EQUATIONS)
     _s in irreducibleSet || (push!(irreducibleSet, _s); push!(irreducibleSyms, _s))
   end
-  local _seenMtkEquationExprs = OrderedSet{String}()
-  local _dedupedMtkEquations = Expr[]
-  local _nDedupedMtkEquations = 0
+  local _seenMtkEquationExprs::Set{String} = sizehint!(Set{String}(), length(EQUATIONS))
+  local _dedupedMtkEquations::Vector{Expr} = Vector{Expr}(undef, length(EQUATIONS))
+  local _nKeptMtkEquations::Int = 0
   for eq in EQUATIONS
-    local key = string(stripLineNodes(eq))
-    if key in _seenMtkEquationExprs
-      _nDedupedMtkEquations += 1
-    else
-      push!(_seenMtkEquationExprs, key)
-      push!(_dedupedMtkEquations, eq)
-    end
+    local key::String = string(stripLineNodes(eq))
+    key in _seenMtkEquationExprs && continue
+    push!(_seenMtkEquationExprs, key)
+    _nKeptMtkEquations += 1
+    _dedupedMtkEquations[_nKeptMtkEquations] = eq
   end
-  if _nDedupedMtkEquations > 0
-    @debug "[MTK GEN: equations] removed $(_nDedupedMtkEquations) duplicate MTK equations after rewrite"
-    EQUATIONS = _dedupedMtkEquations
+  if _nKeptMtkEquations < length(EQUATIONS)
+    @debug "[MTK GEN: equations] removed $(length(EQUATIONS) - _nKeptMtkEquations) duplicate MTK equations after rewrite"
+    EQUATIONS = resize!(_dedupedMtkEquations, _nKeptMtkEquations)
   end
   #= Reset the callback counter=#
   RESET_CALLBACKS()
@@ -1451,8 +1428,7 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
   #= StateSelect priorities of the declared variables only: one dropped since the
      classification has no binding to set metadata on (UndefVarError: MSL Fluid
      TanksWithOverflow's lowerTank_V, stateSelect = never). =#
-  local _declaredVariables = OrderedSet{Symbol}(vcat(stateVariablesSym, algebraicVariablesSym))
-  statePriorityPairs = filter(p -> first(p) in _declaredVariables, statePriorityPairs)
+  statePriorityPairs = filter(p -> first(p) in _declared, statePriorityPairs)
   local asserts::Vector{AssertCode} = assertEntries(simCode)
   model = quote
     $(CALL_BACK_EQUATIONS)
@@ -1670,6 +1646,43 @@ function ODE_MODE_MTK_MODEL_GENERATION(simCode::SC.SIM_CODE, modelName::String, 
   return hoistBuildClosures!(model, Symbol(MODEL_NAME * "Model"))
 end
 
+"The variables `names` without those the relay elimination dropped (the keys of `aliases`)."
+_withoutRelayed(names::Vector{Symbol}, aliases::Dict{Symbol, Symbol})::Vector{Symbol} =
+  Symbol[s for s in names if !haskey(aliases, s)]
+_withoutRelayed(names::Vector{String}, aliases::Dict{Symbol, Symbol})::Vector{String} =
+  String[s for s in names if !haskey(aliases, Symbol(s))]
+
+"Whether `eq` is a pair `x => v` of a variable `x` the relay elimination dropped (a key of `aliases`)."
+function _isRelayedPair(eq::Expr, aliases::Dict{Symbol, Symbol})::Bool
+  local inner::Any = _unwrapBlock(eq)
+  (inner isa Expr && inner.head === :call && length(inner.args) == 3 && inner.args[1] === :(=>)) || return false
+  local x::Any = inner.args[2]
+  return x isa Symbol && haskey(aliases, x)
+end
+
+"Whether `eq` is the equation `der(x) ~ v` of a variable `x` the relay elimination dropped (a key of `aliases`)."
+function _isRelayedDummy(eq::Expr, aliases::Dict{Symbol, Symbol})::Bool
+  local inner::Any = _unwrapBlock(eq)
+  (inner isa Expr && inner.head === :call && length(inner.args) == 3 && inner.args[1] === :~) || return false
+  local lhs::Any = _unwrapBlock(inner.args[2])
+  (lhs isa Expr && lhs.head === :call && length(lhs.args) == 2 &&
+   (lhs.args[1] === :der || lhs.args[1] === :D)) || return false
+  local x::Union{Nothing, Symbol} = _simpleLeafSymbol(lhs.args[2])
+  return x !== nothing && haskey(aliases, x)
+end
+
+"The `equations` that are not `isRelayed(eq, aliases)`, with the relay aliases substituted in them."
+function _relayedEquations(isRelayed::F, equations::Vector{Expr}, aliases::Dict{Symbol, Symbol})::Vector{Expr} where {F}
+  local out::Vector{Expr} = Vector{Expr}(undef, length(equations))
+  local n::Int = 0
+  for eq in equations
+    isRelayed(eq, aliases) && continue
+    n += 1
+    out[n] = _substSyms(eq, aliases)
+  end
+  return resize!(out, n)
+end
+
 #= The build function's `Base.invokelatest(() -> body)` calls (the if-equation events, the discrete clusters, the
    if-relations' start literals, the delays) as functions of the model's module. Julia's lowering of a function is
    quadratic in its closures: MSL BatchPlant's build function held 471, and lowering it took 2.4-4.6 s, 0.7 s without
@@ -1756,13 +1769,15 @@ The locals the build function's body `e` binds into `out` (_buildLocals).
 """
 function _buildLocals!(out::Set{Symbol}, @nospecialize(e))::Nothing
   e isa Expr || return nothing
-  if e.head === :(=) || e.head === :local
-    for x in (e.head === :local ? e.args : Any[e.args[1]])
+  if e.head === :local
+    for x in e.args
       _assignedNames!(out, x)
     end
+  elseif e.head === :(=)
+    local lhs::Any = e.args[1]
+    _assignedNames!(out, lhs)
     #= the right side of a short-form function is its body, a new scope =#
-    local lhs::Any = e.head === :(=) ? e.args[1] : nothing
-    e.head === :(=) && !(lhs isa Expr && lhs.head in (:call, :where)) && _buildLocals!(out, e.args[2])
+    (lhs isa Expr && lhs.head in (:call, :where)) || _buildLocals!(out, e.args[2])
   elseif e.head === :function
     e.args[1] isa Expr && _assignedNames!(out, e.args[1])
   elseif e.head === :macrocall
@@ -1781,8 +1796,8 @@ end
 
 "Whether `e` is `Base.invokelatest(() -> body)`."
 _isInvokelatestClosure(@nospecialize(e))::Bool =
-  e isa Expr && e.head === :call && length(e.args) == 2 && e.args[1] == :(Base.invokelatest) &&
-  e.args[2] isa Expr && e.args[2].head === :-> && e.args[2].args[1] == Expr(:tuple)
+  e isa Expr && e.head === :call && length(e.args) == 2 && e.args[2] isa Expr && e.args[2].head === :-> &&
+  _isInvokeLatest(e.args[1]) && e.args[2].args[1] == Expr(:tuple)
 
 """
 `e`'s `Base.invokelatest(() -> body)` calls hoisted (`hoistBuildClosures!`) into `parts`, each function's body,
@@ -1872,12 +1887,28 @@ Whether the code `a` and `b` are the same but for line numbers, in quoted code t
 function _sameCode(@nospecialize(a), @nospecialize(b))::Bool
   if a isa Expr
     (b isa Expr && a.head === b.head) || return false
-    local xs::Vector{Any} = filter(x -> !(x isa LineNumberNode), a.args)
-    local ys::Vector{Any} = filter(y -> !(y isa LineNumberNode), b.args)
-    return length(xs) == length(ys) && all(k -> _sameCode(xs[k], ys[k]), eachindex(xs))
+    local xs::Vector{Any} = a.args
+    local ys::Vector{Any} = b.args
+    local i::Int = _nextCodeIndex(xs, 1)
+    local j::Int = _nextCodeIndex(ys, 1)
+    while i <= length(xs) && j <= length(ys)
+      _sameCode(xs[i], ys[j]) || return false
+      i = _nextCodeIndex(xs, i + 1)
+      j = _nextCodeIndex(ys, j + 1)
+    end
+    return i > length(xs) && j > length(ys)
   end
   a isa QuoteNode && return b isa QuoteNode && _sameCode(a.value, b.value)
   return typeof(a) === typeof(b) && isequal(a, b)
+end
+
+"The index of the first of `args` from `k` on that is no line number; `length(args) + 1` without one."
+function _nextCodeIndex(args::Vector{Any}, k::Int)::Int
+  local i::Int = k
+  while i <= length(args) && args[i] isa LineNumberNode
+    i += 1
+  end
+  return i
 end
 
 "The names a quoted expression interpolates (`\$x`)."
@@ -1915,37 +1946,26 @@ function generateAliasObservedBlock(simCode::SC.SIM_CODE,
      The alias map entries are known at code-gen time, so we can embed
      the variable names as string literals. At runtime, these create
      Symbolics variables and equations. =#
-  local obsEntries = Tuple{Symbol, Symbol, Bool}[]
-  local elimSymbols = Symbol[]
-  local emittedElims = OrderedSet{Symbol}()
-  for entry in simCode.aliasMap
-    local elimSym = Symbol(entry.eliminatedName)
-    local repSym = Symbol(entry.representativeName)
-    repSym = get(relayAliases, repSym, repSym)
-    push!(elimSymbols, elimSym)
+  local nAliases::Int = length(simCode.aliasMap)
+  local obsEntries = Vector{Tuple{Symbol, Symbol, Bool}}(undef, nAliases + length(relayAliases))
+  local emittedElims::Set{Symbol} = Set{Symbol}()
+  for (i, entry) in enumerate(simCode.aliasMap)
+    local elimSym::Symbol = Symbol(entry.eliminatedName)
+    local repSym::Symbol = Symbol(entry.representativeName)
     push!(emittedElims, elimSym)
-    push!(obsEntries, (elimSym, repSym, entry.negated))
+    obsEntries[i] = (elimSym, get(relayAliases, repSym, repSym), entry.negated)
   end
-  local _relayRepresentative(sym::Symbol)::Symbol = begin
-    local seen = OrderedSet{Symbol}()
-    local cur = sym
-    while haskey(relayAliases, cur) && !(cur in seen)
-      push!(seen, cur)
-      cur = relayAliases[cur]
-    end
-    cur
-  end
-  for elimSym in sort!(collect(keys(relayAliases)); by = string)
+  local nEntries::Int = nAliases
+  for elimSym in sort!(collect(keys(relayAliases)))
     elimSym in emittedElims && continue
-    local repSym = _relayRepresentative(relayAliases[elimSym])
-    push!(elimSymbols, elimSym)
-    push!(emittedElims, elimSym)
-    push!(obsEntries, (elimSym, repSym, false))
+    nEntries += 1
+    obsEntries[nEntries] = (elimSym, _relayRepresentative(relayAliases, relayAliases[elimSym]), false)
   end
+  resize!(obsEntries, nEntries)
   #= Collect eliminated symbol names at code-gen time. The Num objects
      are constructed at runtime (below) using the function-scope `t` so
      they share the system's independent variable. =#
-  unique!(elimSymbols)
+  local elimSymbols::Vector{Symbol} = unique!(Symbol[first(entry) for entry in obsEntries])
   return quote
     #= Build eliminated alias variables at function scope so they share
        the `@independent_variables t` object with the main system, then
@@ -1972,6 +1992,20 @@ function generateAliasObservedBlock(simCode::SC.SIM_CODE,
   end
 end
 
+"The representative the relay `aliases` lead from `sym` to; of a cycle the first name met twice."
+function _relayRepresentative(aliases::Dict{Symbol, Symbol}, sym::Symbol)::Symbol
+  local next::Union{Nothing, Symbol} = get(aliases, sym, nothing)
+  next === nothing && return sym
+  local cur::Symbol = sym
+  local seen::Set{Symbol} = Set{Symbol}()
+  while next !== nothing && !(cur in seen)
+    push!(seen, cur)
+    cur = next
+    next = get(aliases, cur, nothing)
+  end
+  return cur
+end
+
 """
 The eliminated pairs in an order where each equation comes after the
 eliminated variables it reads (the observed equations are evaluated in
@@ -1984,9 +2018,10 @@ function _eliminatedDependencyOrder(elimVars::Vector{String}, elimEqs::Vector{SC
   local position = Dict(v => i for (i, v) in enumerate(elimVars))
   local reads = map(elimEqs) do eq
     local names = SC.identifierNames!(OrderedSet{String}(), eq.exp)
-    Int[position[n] for n in names if haskey(position, n)]
+    filter!(>(0), Int[get(position, n, 0) for n in names])
   end
-  local order = Int[]
+  local order::Vector{Int} = Vector{Int}(undef, length(elimVars))
+  local nPlaced::Int = 0
   local state = zeros(Int8, length(elimVars))  #= 0 new, 1 on the stack, 2 placed =#
   local stack = Tuple{Int, Int}[]               #= (pair, its next read) =#
   for root in eachindex(elimVars)
@@ -2005,7 +2040,8 @@ function _eliminatedDependencyOrder(elimVars::Vector{String}, elimEqs::Vector{SC
       else
         pop!(stack)
         state[i] = 2
-        push!(order, i)
+        nPlaced += 1
+        order[nPlaced] = i
       end
     end
   end

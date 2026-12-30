@@ -126,9 +126,11 @@ struct ModelicaFunctionCall <: Function
 end
 
 function (c::ModelicaFunctionCall)(args::Tuple)
-  !isempty(args) && hasSymbolicArgs(args...) &&
-    return _symbolicFuncDispatch(c.name, Any[args...], c.arrayFunction, c.outputDims)
-  return Base.invokelatest(MODELICA_FUNCTION_IMPLS[c.name], args...)
+  any(isSymbolicArg, args) && return _symbolicFuncDispatch(c.name, Any[args...], c.arrayFunction, c.outputDims)
+  local impl::Function = MODELICA_FUNCTION_IMPLS[c.name]
+  #= a compiled one takes the tuple as it is: splatted, each argument is boxed =#
+  impl isa CompiledModelicaFunction && return _callWithTuple(impl, args)
+  return Base.invokelatest(impl, args...)
 end
 Base.nameof(w::ModelicaFunctionWrapper) = w.name
 Base.show(io::IO, w::ModelicaFunctionWrapper) = print(io, w.name)
@@ -527,7 +529,7 @@ end
 
 function _centralPartial(impl, args::Tuple, idx::Tuple, rel::Float64, relIn::Int = 0)::Float64
   if isempty(idx)
-    local r = Base.invokelatest(impl, args...)
+    local r = _callWithTuple(impl, args)
     return Float64(r isa Tuple ? first(r) : r)
   end
   local i = last(idx)
@@ -851,31 +853,36 @@ function _hoistExtractorCalls!(ex::Expr)::Expr
   return ex
 end
 
+"Whether the statement `st` assigns a call of an element extractor (EXTRACTOR_INFO)."
+function _isExtractorCall(@nospecialize(st))::Bool
+  (st isa Expr && st.head === :(=) && length(st.args) == 2) || return false
+  local call::Any = st.args[2]
+  return call isa Expr && call.head === :call && !isempty(call.args) && haskey(EXTRACTOR_INFO, call.args[1])
+end
+
 """
 `_hoistExtractorCalls!` in the statements of one block.
 """
 function _hoistExtractorCallsInBlock!(block::Expr)::Expr
-  local wholes = Dict{Tuple{ExtractorWhole, Vector{Any}}, Symbol}()
-  local statements = Any[]
-  local changed = false
-  for st in block.args
-    local call = st isa Expr && st.head === :(=) && length(st.args) == 2 ? st.args[2] : nothing
-    local info = call isa Expr && call.head === :call && !isempty(call.args) ? get(EXTRACTOR_INFO, call.args[1], nothing) : nothing
-    if info !== nothing
-      local (whole, pick, indices) = info
-      local args = call.args[2:end]
-      local v = get(wholes, (whole, args), nothing)
+  any(_isExtractorCall, block.args) || return block
+  local wholes::Dict{Tuple{ExtractorWhole, Vector{Any}}, Symbol} = Dict{Tuple{ExtractorWhole, Vector{Any}}, Symbol}()
+  local statements::Vector{Any} = sizehint!(Any[], length(block.args) + 1)
+  for st::Any in block.args
+    if _isExtractorCall(st)
+      local call::Expr = st.args[2]
+      local (whole::ExtractorWhole, pick::Symbol, indices::Tuple{Vararg{Int}}) = EXTRACTOR_INFO[call.args[1]]
+      local key::Tuple{ExtractorWhole, Vector{Any}} = (whole, call.args[2:end])
+      local v::Union{Nothing, Symbol} = get(wholes, key, nothing)
       if v === nothing
         v = gensym(:whole)
-        wholes[(whole, args)] = v
-        push!(statements, :($v = $whole($(Expr(:tuple, args...)))))
+        wholes[key] = v
+        push!(statements, :($v = $whole($(Expr(:tuple, key[2]...)))))
       end
       st = Expr(:(=), st.args[1], Expr(:call, GlobalRef(@__MODULE__, pick), v, indices...))
-      changed = true
     end
     push!(statements, st)
   end
-  changed && (block.args = statements)
+  block.args = statements
   return block
 end
 
@@ -976,12 +983,14 @@ function _hoistCallPartialsInBlock!(block::Expr)::Expr
       local (whole::ExtractorWhole, pick::Symbol, indices::Tuple{Vararg{Int}}) = EXTRACTOR_INFO[p.f]
       local key::Tuple{ExtractorWhole, Vector{Any}} = (whole, call.args[2:end])
       local is::Vector{Int} = needed[key]
-      if !haskey(groups, key)
-        groups[key] = (gensym(:args), gensym(:partials))
-        push!(statements, :($(groups[key][1]) = $(Expr(:tuple, key[2]...))))
-        push!(statements, :($(groups[key][2]) = $(WholePartials{length(is), typeof(whole)}(whole, Tuple(is)))($(groups[key][1]))))
+      local group::Union{Nothing, Tuple{Symbol, Symbol}} = get(groups, key, nothing)
+      if group === nothing
+        group = (gensym(:args), gensym(:partials))
+        groups[key] = group
+        push!(statements, :($(group[1]) = $(Expr(:tuple, key[2]...))))
+        push!(statements, :($(group[2]) = $(WholePartials{length(is), typeof(whole)}(whole, Tuple(is)))($(group[1]))))
       end
-      local (argsVar::Symbol, partialsVar::Symbol) = groups[key]
+      local (argsVar::Symbol, partialsVar::Symbol) = group
       st = Expr(:(=), st.args[1], Expr(:call, GlobalRef(@__MODULE__, :_pickPartial), :($partialsVar[$(findfirst(==(p.idx[1]), is))]),
                                        whole, argsVar, GlobalRef(@__MODULE__, pick), indices...))
     end
@@ -1000,9 +1009,8 @@ result, or a linear index) or two (a matrix).
 """
 function getOrCreateElemFunc(funcName::Symbol, indices::Union{Tuple{Int}, Tuple{Int, Int}}, nArgs::Int)
   local key = (funcName, indices, nArgs)
-  if haskey(ELEM_FUNC_CACHE, key)
-    return ELEM_FUNC_CACHE[key]
-  end
+  local known::Any = get(ELEM_FUNC_CACHE, key, nothing)
+  known === nothing || return known
   local fnQuote = QuoteNode(funcName)
   local argNames = [Symbol("a", k) for k in 1:nArgs]
   local implCall = Expr(:call, :_memoizedCall, fnQuote, :impl, argNames...)
@@ -1056,30 +1064,26 @@ elements in column-major order). The flat element extractors use shapes to
 reassemble arrays before calling the real implementation.
 """
 function _flattenSymArgs(uwArgs::Vector{Any})
-  flatArgs = Any[]
-  shapes = Tuple[]
-  for a in uwArgs
+  local flatArgs::Vector{Any} = sizehint!(Any[], length(uwArgs))
+  local shapes::Vector{Tuple} = Vector{Tuple}(undef, length(uwArgs))
+  for (k, a) in enumerate(uwArgs)
     if a isa AbstractArray && ndims(a) >= 2
-      push!(shapes, size(a))
-      for el in vec(a)
-        push!(flatArgs, el)
-      end
+      shapes[k] = size(a)
+      append!(flatArgs, vec(a))
     elseif a isa AbstractVector && !isempty(a) && first(a) isa AbstractVector
       #= Nested vectors: a Modelica array stored as Vector{Vector{...}}. Its elements in column-major order, as the
          extractors reshape them (a row-major order transposed a matrix that is not square). =#
       local dims = _nestedDims(a)
-      push!(shapes, dims)
+      shapes[k] = dims
       for I in CartesianIndices(dims)
         push!(flatArgs, foldl((x, i) -> x[i], Tuple(I); init = a))
       end
     elseif a isa AbstractVector
-      push!(shapes, (length(a),))
-      for el in a
-        push!(flatArgs, el)
-      end
+      shapes[k] = (length(a),)
+      append!(flatArgs, a)
     else
       #= Scalar: pass through as-is. =#
-      push!(shapes, ())
+      shapes[k] = ()
       push!(flatArgs, a)
     end
   end
@@ -1095,9 +1099,8 @@ Pantelides index reduction cannot differentiate. `indices` as `getOrCreateElemFu
 function _getOrCreateFlatElemFunc(funcName::Symbol, indices::Union{Tuple{Int}, Tuple{Int, Int}}, nFlat::Int,
                                   shapes::Tuple)
   local key = (funcName, :flat, indices, nFlat, shapes)
-  if haskey(TUPLE_ELEM_FUNC_CACHE, key)
-    return TUPLE_ELEM_FUNC_CACHE[key]
-  end
+  local known::Any = get(TUPLE_ELEM_FUNC_CACHE, key, nothing)
+  known === nothing || return known
   local fnQuote = QuoteNode(funcName)
   local flatArgNames = [Symbol("f", k) for k in 1:nFlat]
 
@@ -1294,9 +1297,8 @@ extracts the tuple element at tupleIdx, then extracts the array element at array
 """
 function getOrCreateTupleElemFunc(funcName::Symbol, tupleIdx::Int, arrayIndices::Tuple{Vararg{Int}}, nArgs::Int)
   local key = (funcName, :tsub, tupleIdx, arrayIndices, nArgs)
-  if haskey(TUPLE_ELEM_FUNC_CACHE, key)
-    return TUPLE_ELEM_FUNC_CACHE[key]
-  end
+  local known::Any = get(TUPLE_ELEM_FUNC_CACHE, key, nothing)
+  known === nothing || return known
   local fnQuote = QuoteNode(funcName)
   local argNames = [Symbol("a", k) for k in 1:nArgs]
   local implCall = Expr(:call, :_memoizedCall, fnQuote, :impl, argNames...)
@@ -1343,9 +1345,8 @@ This avoids array_literal in Term arguments, which Pantelides cannot differentia
 """
 function _getOrCreateFlatTupleElemFunc(funcName::Symbol, tupleIdx::Int, arrayIndices::Tuple{Vararg{Int}}, nFlat::Int, shapes::Tuple)
   local key = (funcName, :flat_tsub, tupleIdx, arrayIndices, nFlat, shapes)
-  if haskey(TUPLE_ELEM_FUNC_CACHE, key)
-    return TUPLE_ELEM_FUNC_CACHE[key]
-  end
+  local known::Any = get(TUPLE_ELEM_FUNC_CACHE, key, nothing)
+  known === nothing || return known
   local fnQuote = QuoteNode(funcName)
   local flatArgNames = [Symbol("f", k) for k in 1:nFlat]
 
@@ -1530,9 +1531,8 @@ functions that have array input arguments.
 """
 function _getOrCreateFlatScalarFunc(funcName::Symbol, nFlat::Int, shapes::Tuple)
   local key = (funcName, :flat_scalar, nFlat, shapes)
-  if haskey(TUPLE_ELEM_FUNC_CACHE, key)
-    return TUPLE_ELEM_FUNC_CACHE[key]
-  end
+  local known::Any = get(TUPLE_ELEM_FUNC_CACHE, key, nothing)
+  known === nothing || return known
   local fnQuote = QuoteNode(funcName)
   local flatArgNames = [Symbol("f", k) for k in 1:nFlat]
 
@@ -1708,14 +1708,13 @@ w.r.t. the index (the returned table entry carries no partials). Dependency-free
 so OMBackend need not depend on ForwardDiff; `Dual` exposes a `.value` field.
 """
 function _primalValue(@nospecialize(v))
-  v isa Integer && return v
-  v isa AbstractFloat && return v
   hasproperty(v, :value) && return _primalValue(getproperty(v, :value))
   return Float64(v)
 end
+_primalValue(v::Union{Integer, AbstractFloat}) = v
 
-function (c::ConstTableLookupFn)(rt_idxs...)
-  local resolved = ntuple(length(rt_idxs)) do k
+function (c::ConstTableLookupFn)(rt_idxs::Vararg{Any, N}) where {N}
+  local resolved = ntuple(Val(N)) do k
     local v = rt_idxs[k]
     local raw = v isa Integer ? Int(v) : Int(round(_primalValue(v)))
     clamp(raw, 1, size(c.table, k))
@@ -1754,11 +1753,11 @@ unwieldy ifelse chain).
 
 Vararg subscripts to support both vectors and N-dimensional arrays.
 """
-function constTableLookup(table::AbstractArray, idxs...)
+function constTableLookup(table::AbstractArray, idxs::Vararg{Any, N}) where {N}
   if hasSymbolicArgs(idxs...)
     return makeSymbolicTerm(ConstTableLookupFn(table), Any[idxs...])
   else
-    return table[ntuple(k -> _tableIndex(idxs[k], size(table, k)), length(idxs))...]
+    return table[ntuple(k -> _tableIndex(idxs[k], size(table, k)), Val(N))...]
   end
 end
 
@@ -1971,11 +1970,11 @@ function _compilableCode(ex)
     local unpack = Any[:(local $(it.args[1]) = $t[$i]) for (i, it) in enumerate(iters)]
     return :(Base.Generator($(Expr(:->, t, Expr(:block, unpack..., body))), Base.Iterators.product($(ranges...))))
   end
-  local args = Any[]
-  for a in ex.args
+  local args::Vector{Any} = Vector{Any}(undef, length(ex.args))
+  for (i, a) in enumerate(ex.args)
     local c = _compilableCode(a)
     c === _NOT_COMPILABLE && return c
-    push!(args, c)
+    args[i] = c
   end
   return Expr(ex.head, args...)
 end
@@ -2074,7 +2073,7 @@ BranchingDynamicPipes and RoomCO2WithControls 4.1.0). A copy.
 function _modelNamesFrom(ex::Expr, mod::Module)::Expr
   local code = deepcopy(ex)
   local own = _ownNames(code)
-  local worklist = Any[code]
+  local worklist::Vector{Expr} = Expr[code]
   while !isempty(worklist)
     local e = pop!(worklist)
     for i in eachindex(e.args)
@@ -2095,16 +2094,16 @@ comprehensions' variables, its closures' arguments.
 """
 function _ownNames(ex::Expr)::Set{Symbol}
   local own::Set{Symbol} = Set{Symbol}()
-  local add! = (@nospecialize(x)) -> _addOwnNames!(own, x)
-  ex.head === :-> && add!(ex.args[1])
   local worklist = Any[ex]
   while !isempty(worklist)
     local e = pop!(worklist)
     e isa Expr || continue
-    if e.head === :(=) || e.head === :local
-      e.head === :(=) ? add!(e.args[1]) : foreach(add!, e.args)
-    elseif e.head === :->
-      add!(e.args[1])
+    if e.head === :(=) || e.head === :->
+      _addOwnNames!(own, e.args[1])
+    elseif e.head === :local
+      for a in e.args
+        _addOwnNames!(own, a)
+      end
     end
     append!(worklist, e.args)
   end
@@ -2130,7 +2129,8 @@ end
 
 "Whether `e.args[i]` is a name that is not read: `end` and `begin` in an index, a macro's name, a keyword's name."
 _isNotRead(e::Expr, i::Int)::Bool =
-  (e.head === :ref && e.args[i] in (:end, :begin)) || (e.head === :macrocall && i == 1) || (e.head === :kw && i == 1)
+  (e.head === :ref && (e.args[i] === :end || e.args[i] === :begin)) || (e.head === :macrocall && i == 1) ||
+  (e.head === :kw && i == 1)
 
 "The function of a compiled Modelica function's body (compiledFunction)."
 _compiledBodyName(name::Symbol)::Symbol = Symbol("#omjl_body#", name)
@@ -2158,8 +2158,9 @@ function _entryCalls!(ex::Expr, callees::Tuple{Vararg{Symbol}})::Expr
     e isa Expr || continue
     e in visited && continue
     push!(visited, e)
-    if e.head === :call && !isempty(e.args) && e.args[1] isa Symbol && e.args[1] in callees
-      e.args[1] = _compiledEntryName(e.args[1])
+    if e.head === :call && !isempty(e.args)
+      local f::Any = e.args[1]
+      f isa Symbol && f in callees && (e.args[1] = _compiledEntryName(f))
     end
     append!(worklist, e.args)
   end
@@ -2235,21 +2236,15 @@ function wrapWithInvokelatest(expr::Expr)
   if expr.head === :call
     func = expr.args[1]
     #= Check if the function is a qualified call to OMBackend.CodeGeneration =#
-    if func isa Expr && _isOMBackendQualifiedCall(func)
-      #= Wrap with Base.invokelatest =#
-      local newArgs = Any[:(Base.invokelatest), func]
-      for a in expr.args[2:end]
-        push!(newArgs, wrapWithInvokelatest(a))
+    #= or a bare symbol that is a registered dynamic function: wrapped with Base.invokelatest =#
+    if (func isa Expr && _isOMBackendQualifiedCall(func)) || (func isa Symbol && isDynamicModelicaFunction(func))
+      local wrapped::Vector{Any} = Vector{Any}(undef, length(expr.args) + 1)
+      wrapped[1] = :(Base.invokelatest)
+      wrapped[2] = func
+      for i in 2:length(expr.args)
+        wrapped[i + 1] = wrapWithInvokelatest(expr.args[i])
       end
-      return Expr(:call, newArgs...)
-    #= Check if the function is a bare symbol that is a registered dynamic function =#
-    elseif func isa Symbol && isDynamicModelicaFunction(func)
-      #= Wrap with Base.invokelatest =#
-      local newArgs = Any[:(Base.invokelatest), func]
-      for a in expr.args[2:end]
-        push!(newArgs, wrapWithInvokelatest(a))
-      end
-      return Expr(:call, newArgs...)
+      return Expr(:call, wrapped...)
     end
     #= Recursively process arguments; allocate a new args vector only when a
        child actually changes, else return the original Expr unchanged. =#
@@ -2284,9 +2279,7 @@ wrapWithInvokelatest(x) = x  #= For non-Expr types, return as-is =#
 """
 function filterConstantEquations(eqs::AbstractVector)
   filtered = filter(eqs) do eq
-    lhs_vars = Symbolics.get_variables(eq.lhs)
-    rhs_vars = Symbolics.get_variables(eq.rhs)
-    !isempty(lhs_vars) || !isempty(rhs_vars)
+    !isempty(Symbolics.get_variables(eq.lhs)) || !isempty(Symbolics.get_variables(eq.rhs))
   end
   local n_removed = length(eqs) - length(filtered)
   if n_removed > 0
@@ -2341,12 +2334,21 @@ model's equations pass through _hasExpressionDerivative).
 function _differentials(ex)
   local out = OrderedSet{Any}()
   for e in (ex isa Union{AbstractArray, Tuple} ? ex : (ex,)), v in Symbolics.get_variables(e)
-    SymbolicUtils.iscall(v) && SymbolicUtils.operation(v) isa ModelingToolkit.Differential && push!(out, v)
+    _isDifferentialTerm(v) && push!(out, v)
   end
   return out
 end
 
-_hasExpressionDerivative(ex) = any(v -> !_isDifferentiableUnknown(v), _differentials(ex))
+"Whether `v` is a Differential term."
+_isDifferentialTerm(v)::Bool = SymbolicUtils.iscall(v) && SymbolicUtils.operation(v) isa ModelingToolkit.Differential
+
+"Whether a Differential term of `ex` (`_differentials`) is of an expression, not of an unknown."
+function _hasExpressionDerivative(ex)::Bool
+  for e in (ex isa Union{AbstractArray, Tuple} ? ex : (ex,)), v in Symbolics.get_variables(e)
+    _isDifferentialTerm(v) && !_isDifferentiableUnknown(v) && return true
+  end
+  return false
+end
 
 """
 x => f for the equations `x ~ f` with x a variable: f neither reads x nor
@@ -2371,7 +2373,7 @@ function _explicitDefinitions(eqs)
     push!(seen, x)
     x in differentiated && continue
     local f = Symbolics.unwrap(eq.rhs)
-    (!isempty(_differentials(f)) || any(v -> isequal(v, x), Symbolics.get_variables(f))) && continue
+    any(v -> _isDifferentialTerm(v) || isequal(v, x), Symbolics.get_variables(f)) && continue
     out[x] = f
   end
   return out
@@ -2388,11 +2390,12 @@ function _derivativesByDefinitions(ex, definitions, memo, open::Set{Any})
   local subs = Dict{Any, Any}()
   for d in _differentials(ex)
     local x = Symbolics.unwrap(SymbolicUtils.arguments(d)[1])
-    (haskey(definitions, x) && !(x in open) && length(open) < _MAX_DEFINITION_CHAIN) || continue
+    local definition::Any = get(definitions, x, nothing)
+    (definition !== nothing && !(x in open) && length(open) < _MAX_DEFINITION_CHAIN) || continue
     local dx = get(memo, x, nothing)
     if dx === nothing
       dx = try
-        local inner = _expandDerivatives(SymbolicUtils.operation(d)(definitions[x]))
+        local inner = _expandDerivatives(SymbolicUtils.operation(d)(definition))
         local e = _derivativesByDefinitions(inner, definitions, memo, union(open, Set{Any}([x])))
         _hasExpressionDerivative(e) ? d : e
       catch err
@@ -2435,7 +2438,7 @@ function _derivativesAsSystemTerms(sys, exprs)
   local rhsOf = Dict{Any, Any}()
   for eq in ModelingToolkit.equations(sys)
     local l = Symbolics.unwrap(eq.lhs)
-    SymbolicUtils.iscall(l) && SymbolicUtils.operation(l) isa ModelingToolkit.Differential && (rhsOf[l] = eq.rhs)
+    _isDifferentialTerm(l) && (rhsOf[l] = eq.rhs)
   end
   local byName = Dict{Symbol, Any}()
   for x in ModelingToolkit.unknowns(sys)
@@ -2470,26 +2473,27 @@ struct AliasEqIndex
 end
 
 function buildAliasEqIndex(eqs)::AliasEqIndex
-  local exprs = Any[]
-  local varCounts = Int[]
+  local exprs::Vector{Any} = Vector{Any}(undef, length(eqs))
+  local varCounts::Vector{Int} = Vector{Int}(undef, length(eqs))
+  local i::Int = 0
   local byVar = OrderedDict{String, Vector{Int}}()
   for eq in eqs
     local lhsV = Symbolics.value(eq.lhs)
     #= Differential equations are dynamics, not algebraic alias candidates. =#
-    if SymbolicUtils.iscall(lhsV) && (SymbolicUtils.operation(lhsV) isa ModelingToolkit.Differential)
+    if _isDifferentialTerm(lhsV)
       continue
     end
     local expr = eq.lhs - eq.rhs
     local vs = Symbolics.get_variables(expr)
-    push!(exprs, expr)
-    push!(varCounts, length(vs))
-    local i = length(exprs)
+    i += 1
+    exprs[i] = expr
+    varCounts[i] = length(vs)
     for v in vs
       local name::Union{Nothing, String} = variableName(v)
       name === nothing || push!(get!(() -> Int[], byVar, name), i)
     end
   end
-  return AliasEqIndex(exprs, varCounts, byVar)
+  return AliasEqIndex(resize!(exprs, i), resize!(varCounts, i), byVar)
 end
 
 """
@@ -2624,6 +2628,15 @@ function explicitPinnedInitialValueKeys(reducedSystem, hardInitialValues)::Order
              _EXPLICIT_PINNED_INITIAL_VALUE_KEYS, _pinnedSidecarKey(reducedSystem))
 end
 
+"The names (`variableName`) of the variables among `xs` into `out`, in order; anything else (a derivative, a number) has none."
+function _addVariableNames!(out::OrderedSet{String}, xs)::OrderedSet{String}
+  for x in xs
+    local name::Union{Nothing, String} = variableName(x)
+    name === nothing || push!(out, name)
+  end
+  return out
+end
+
 """
 Names (`variableName`) of variables that appear in an algebraic (non-differential)
 equation of `sys`, including observed equations: structural_simplify moves
@@ -2639,14 +2652,14 @@ function _algebraicCoupledVarStrs(sys)::OrderedSet{String}
   local eqs = equations(sys)
   for eq in eqs
     local lhs = Symbolics.value(eq.lhs)
-    local isDiff = SymbolicUtils.iscall(lhs) && (SymbolicUtils.operation(lhs) isa ModelingToolkit.Differential)
-    isDiff && continue
-    union!(out, _variableNames(Symbolics.get_variables(eq.lhs)), _variableNames(Symbolics.get_variables(eq.rhs)))
+    _isDifferentialTerm(lhs) && continue
+    _addVariableNames!(out, Symbolics.get_variables(eq.lhs))
+    _addVariableNames!(out, Symbolics.get_variables(eq.rhs))
   end
   local obsEqs = observed(sys)
   for eq in obsEqs
     #= An observed lhs is the eliminated variable itself; only the rhs couples. =#
-    union!(out, _variableNames(Symbolics.get_variables(eq.rhs)))
+    _addVariableNames!(out, Symbolics.get_variables(eq.rhs))
   end
   return out
 end
@@ -2704,7 +2717,9 @@ function _initializationVarStrs!(out::OrderedSet{String}, @nospecialize(ex), isL
   if op isa ModelingToolkit.Differential
     #= D(x), or D(expr): an observed variable the backend replaced by its
        definition; every variable in it. =#
-    foreach(a -> union!(out, _variableNames(Symbolics.get_variables(a))), SymbolicUtils.arguments(v))
+    for a in SymbolicUtils.arguments(v)
+      _addVariableNames!(out, Symbolics.get_variables(a))
+    end
     return nothing
   end
   #= x(t) is a call of x on t: a variable, not an expression. =#
@@ -2743,7 +2758,8 @@ function mergeSoftGuesses(reducedSystem, pairs::AbstractVector; force::Bool = fa
   local changed = false
   for p in pairs
     local nm::String = String(first(p)::Union{Symbol, AbstractString})
-    haskey(unkByStr, nm) || continue
+    local unk::Any = get(unkByStr, nm, nothing)
+    unk === nothing && continue
     local named::Vector{Any} = get(keysByName, nm, Any[])
     local cur = nothing
     if length(named) == 1
@@ -2760,8 +2776,8 @@ function mergeSoftGuesses(reducedSystem, pairs::AbstractVector; force::Bool = fa
     local curv = cur === nothing ? nothing : Symbolics.value(cur)
     if force || curv === nothing || (curv isa Number && iszero(curv))
       foreach(k -> delete!(gs, k), named)
-      gs[unkByStr[nm]] = last(p)
-      keysByName[nm] = Any[unkByStr[nm]]
+      gs[unk] = last(p)
+      keysByName[nm] = Any[unk]
       changed = true
     end
   end
@@ -2827,10 +2843,9 @@ function splitInitialValues(reducedSystem, finalInitialValues::AbstractVector,
   end
   #= By name (`variableName`): finalInitialValues keys are Num-wrapped while
      diffStateSet contains unwrapped BasicSymbolic values. =#
-  local hardInitialValues = Pair{Any, Any}[pair for pair in finalInitialValues
-                                           if variableName(pair.first) in diffStateStrSet]
-  local softInitialValues = Pair{Any, Any}[pair for pair in finalInitialValues
-                                           if !(variableName(pair.first) in diffStateStrSet)]
+  local isHard::Vector{Bool} = Bool[variableName(pair.first) in diffStateStrSet for pair in finalInitialValues]
+  local hardInitialValues = Pair{Any, Any}[pair for (pair, hard) in zip(finalInitialValues, isHard) if hard]
+  local softInitialValues = Pair{Any, Any}[pair for (pair, hard) in zip(finalInitialValues, isHard) if !hard]
   #= When a DAE has only algebraic vars with explicit starts and no differential
      state has one, pin the algebraic starts as hard u0. MTK's DAE initializer
      then has a well-determined system (algebraic-pin + residuals) and converges
@@ -2866,7 +2881,7 @@ function splitInitialValues(reducedSystem, finalInitialValues::AbstractVector,
   if hasInitConstraints
     local hardKeyStrSet::OrderedSet{String} = _variableNames(first(p) for p in hardInitialValues)
     local reducedUnkStrSet::OrderedSet{String} = _variableNames(reducedUnks)
-    local promoted = 0
+    local promoted::OrderedSet{String} = OrderedSet{String}()
     for eq in initEqs
       local rhsVal = Symbolics.value(eq.rhs)
       rhsVal isa Number || continue
@@ -2875,11 +2890,11 @@ function splitInitialValues(reducedSystem, finalInitialValues::AbstractVector,
       lhsStr in hardKeyStrSet && continue
       push!(hardInitialValues, eq.lhs => Float64(rhsVal))
       push!(hardKeyStrSet, lhsStr)
-      softInitialValues = filter(p -> variableName(p.first) != lhsStr, softInitialValues)
-      promoted += 1
+      push!(promoted, lhsStr)
     end
-    if promoted > 0
-      @debug "[MTK GEN: init] Promoted $(promoted) initialization_eqs literal constraints to hard u0"
+    if !isempty(promoted)
+      softInitialValues = filter(p -> !(variableName(p.first) in promoted), softInitialValues)
+      @debug "[MTK GEN: init] Promoted $(length(promoted)) initialization_eqs literal constraints to hard u0"
     end
     #= Demote hard u0 entries that came from `fixed=false` defaults.
        Modelica spec: only `fixed=true` vars get hard initial conditions; vars
@@ -2947,12 +2962,10 @@ function splitInitialValues(reducedSystem, finalInitialValues::AbstractVector,
      reducedUnks/diffStateSet BasicSymbolic. =#
   local hardSymStrSet::OrderedSet{String} = _variableNames(first(iv) for iv in hardInitialValues)
   local mtkDerivatives::Set{Any} = mtkDerivativeVariables(reducedSystem)
-  #= Only feed user-explicit start values (hard + soft, both filtered through
-     `skipDefaultsForStates`) to the alias resolver. `allInitialValues` carries
-     default 0.0 entries for non-explicit vars; substituting those lets a
-     trivial-zero alias win over a non-zero user-explicit one. =#
-  local explicitIVMap = Dict{Any, Any}(iv.first => iv.second
-                                       for iv in vcat(hardInitialValues, softInitialValues))
+  #= Only the hard starts feed the alias resolver (set in each round of the propagation
+     below). `allInitialValues` carries default 0.0 entries for non-explicit vars;
+     substituting those lets a trivial-zero alias win over a non-zero user-explicit one. =#
+  local explicitIVMap::Dict{Any, Any} = Dict{Any, Any}()
   local fullEqs = ModelingToolkit.full_equations(reducedSystem)
   local aliasIdx = buildAliasEqIndex(fullEqs)
   #= Propagate hard u0 entries through algebraic alias chains in the reduced
@@ -3665,13 +3678,13 @@ end
 "`namedStateLookups` of the expression `e` (its subexpressions too) onto `names`."
 function _namedStateLookups!(names::OrderedSet{String}, @nospecialize(e), simCode::SC.SIM_CODE)::Nothing
   e isa Expr || return nothing
-  if e.head === :call && length(e.args) == 3 && e.args[1] == :(OMBackend.CodeGeneration.WhenCondition) &&
-     e.args[2] isa Vector{String}
+  if e.head === :call && length(e.args) == 3 && e.args[2] isa Vector{String} &&
+     e.args[1] == :(OMBackend.CodeGeneration.WhenCondition)
     union!(names, Iterators.filter(n -> !SC.isScalarParameter(last(simCode.stringToSimVarHT[n])), e.args[2]))
   end
   local key = if e.head === :ref && length(e.args) == 2 && e.args[1] === :lookuptableStates
     e.args[2]
-  elseif e.head === :call && length(e.args) == 3 && e.args[1] in (:getindex, getindex) && e.args[2] === :lookuptableStates
+  elseif e.head === :call && length(e.args) == 3 && e.args[2] === :lookuptableStates && e.args[1] in (:getindex, getindex)
     e.args[3]
   else
     nothing

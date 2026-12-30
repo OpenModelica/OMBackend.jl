@@ -722,8 +722,9 @@ function _literalValues(sc::SimCode.SIM_CODE, model::OMJLIR.Model)::Dict{Symbol,
     local e = eq.exp
     (e isa SimCode.BINARY && e.op === SimCode.OP_SUB && e.exp1 isa SimCode.EXP_CREF && e.exp2 isa SimCode.RCONST) || continue
     local n::String = SimCode.crefName(e.exp1.cref)
-    haskey(byName, n) || continue
-    out[byName[n]] = OMJLIR.REAL(e.exp2.value)
+    local name::Union{Nothing, Symbol} = get(byName, n, nothing)
+    name === nothing && continue
+    out[name] = OMJLIR.REAL(e.exp2.value)
   end
   return out
 end
@@ -1739,10 +1740,10 @@ function MTK_evaluateAllObserved(sol, obs_eqs, modelName::String)
   local sys_t = ModelingToolkit.get_iv(mod.LATEST_REDUCED_SYSTEM)
   local result = Dict{String, Vector{Float64}}()
   local warnedUnresolved = OrderedSet{String}()
+  local lhsNames::Vector{String} = String[string(eq.lhs) for eq in obs_eqs]
   for (i, ti) in enumerate(sol.t)
     local subst = Dict{Any,Any}(sys_t => ti)
-    for eq in obs_eqs
-      local lhsStr = string(eq.lhs)
+    for (eq, lhsStr) in zip(obs_eqs, lhsNames)
       local substituted = Symbolics.substitute(eq.rhs, subst)
       local raw = Symbolics.value(substituted)
       if !(raw isa Number)
@@ -1754,10 +1755,12 @@ function MTK_evaluateAllObserved(sol, obs_eqs, modelName::String)
       end
       local val = Float64(raw)
       subst[eq.lhs] = val
-      if !haskey(result, lhsStr)
-        result[lhsStr] = Vector{Float64}(undef, length(sol.t))
+      local values::Union{Nothing, Vector{Float64}} = get(result, lhsStr, nothing)
+      if values === nothing
+        values = Vector{Float64}(undef, length(sol.t))
+        result[lhsStr] = values
       end
-      result[lhsStr][i] = val
+      values[i] = val
     end
   end
   return result

@@ -49,12 +49,7 @@ function _parameterBindingExpr(@nospecialize(bindExp::SC.Exp), simCode::SC.SIM_C
   local e = Base.ScopedValues.@with(MTK_CodeGenerationUtil.IFELSE_CALL_BRANCHES => true, expToJuliaExpMTK(bindExp, simCode))
   _isLiteralCallElement(bindExp) || return e
   #= the indexing, inside the quote blocks of the translation =#
-  local ref = e
-  while ref isa Expr && ref.head === :block
-    local stmts = filter(a -> !(a isa LineNumberNode), ref.args)
-    length(stmts) == 1 || return e
-    ref = only(stmts)
-  end
+  local ref = _singleBlockPayload(e)
   (ref isa Expr && ref.head === :ref && ref.args[1] isa Expr) || return e
   local callExpr = ref.args[1]
   ref.args[1] = :(get!(() -> $callExpr, _parameterCalls, $(hash((bindExp::SC.ASUB).exp))))
@@ -86,10 +81,11 @@ without the left wrap MTK failed `convert(Pair{Num}, Pair{BasicSymbolicImpl{SymR
 Float64})` where the parameter symbol resolves to a bare `BasicSymbolic` (SpeedControlledDCPM);
 `Symbolics.wrap` is a no-op on a `Num`. An Integer or Boolean value as a float.
 """
-function createParameterEquationsMTK(parameters::Vector, simCode::SC.SIM_CODE)::Vector{Expr}
-  local parameterEquations = Expr[]
-  local ht = simCode.stringToSimVarHT
-  for param in parameters
+function createParameterEquationsMTK(parameters::Vector{String}, simCode::SC.SIM_CODE)::Vector{Expr}
+  local parameterEquations::Vector{Expr} = Vector{Expr}(undef, length(parameters))
+  local n::Int = 0
+  local ht::SC.HT = simCode.stringToSimVarHT
+  for param::String in parameters
     local simVar = last(ht[param])
     if simVar.varKind isa SC.STRING
       @warn "String parameter $(param) found in numeric parameter list; skipping."
@@ -98,16 +94,17 @@ function createParameterEquationsMTK(parameters::Vector, simCode::SC.SIM_CODE)::
     simVar.varKind isa SC.PARAMETER ||
       throw(ErrorException("Unknown SimVarType for parameter: " * string(param) * " of type: " * string(simVar.varKind)))
     local bindExp = _parameterValueExp(simVar)
-    push!(parameterEquations, if isIntOrBool(bindExp)
+    n += 1
+    parameterEquations[n] = if isIntOrBool(bindExp)
       quote
         $(LineNumberNode(@__LINE__, "$param eq"))
         Symbolics.wrap($(Symbol(simVar.name))) => Symbolics.wrap(float($(_parameterBindingExpr(bindExp, simCode))))
       end
     else
       :(Symbolics.wrap($(Symbol(simVar.name))) => Symbolics.wrap($(_parameterBindingExpr(bindExp, simCode))))
-    end)
+    end
   end
-  return parameterEquations
+  return resize!(parameterEquations, n)
 end
 
 """
@@ -116,15 +113,17 @@ end
   concrete Julia arrays assigned to their symbol names, so that the generated
   algorithmic functions can subscript into them.
 """
-function createArrayParametersMTK(arrayParameters::Vector, simCode::SC.SIM_CODE)::Vector{Expr}
-  local exprs = Expr[]
-  local ht = simCode.stringToSimVarHT
-  for param in arrayParameters
-    local simVar = last(ht[param])
-    local vk = simVar.varKind
+function createArrayParametersMTK(arrayParameters::Vector{String}, simCode::SC.SIM_CODE)::Vector{Expr}
+  local exprs::Vector{Expr} = Vector{Expr}(undef, length(arrayParameters))
+  local n::Int = 0
+  local ht::SC.HT = simCode.stringToSimVarHT
+  for param::String in arrayParameters
+    local simVar::SC.SIMVAR = last(ht[param])
     SC.isArrayParameter(simVar) || continue
-    if vk.bindExp !== nothing
-      push!(exprs, :($(Symbol(simVar.name)) = $(expToJuliaExpMTK(vk.bindExp, simCode))))
+    n += 1
+    local bindExp::Union{Nothing, SC.Exp} = (simVar.varKind::SC.PARAMETER).bindExp
+    if bindExp !== nothing
+      exprs[n] = :($(Symbol(simVar.name)) = $(expToJuliaExpMTK(bindExp, simCode)))
       continue
     end
     #= AUDIT (ombackend-bug-audit-2026-06-05 #12): no binding expression. Mirror the scalar
@@ -136,13 +135,13 @@ function createArrayParametersMTK(arrayParameters::Vector, simCode::SC.SIM_CODE)
        gap is attributable. =#
     local start = simVar.attributes.start
     if start isa SC.ARRAY_EXP
-      push!(exprs, :($(Symbol(simVar.name)) = $(expToJuliaExpMTK(start, simCode))))
+      exprs[n] = :($(Symbol(simVar.name)) = $(expToJuliaExpMTK(start, simCode)))
     else
       @warn "[MTK GEN: createArrayParametersMTK] array parameter $(simVar.name): no binding and no array-literal start; materializing as zeros($(simVar.dims)). Any function subscripting it computes with zeros."
-      push!(exprs, :($(Symbol(simVar.name)) = zeros(Float64, $(simVar.dims...))))
+      exprs[n] = :($(Symbol(simVar.name)) = zeros(Float64, $(simVar.dims...)))
     end
   end
-  return _shareIndexedCalls(exprs, "sharedArrayCall#")
+  return _shareIndexedCalls(resize!(exprs, n), "sharedArrayCall#")
 end
 
 """
@@ -152,26 +151,27 @@ bound to it (`rate = 3 * k`) then lowers to a symbolic expression, so changing k
 changes rate too. One without a binding (a free parameter, fixed = false) is
 computed by the initialization.
 """
-function _assignedBinding(param::String, ht::AbstractDict)::Union{Nothing, SC.Exp}
+function _assignedBinding(param::String, ht::SC.HT)::Union{Nothing, SC.Exp}
   OMBackend.isTunableParameter(param) && return nothing
-  local k = last(ht[param]).varKind
-  return SC.isScalarParameter(last(ht[param])) ? k.bindExp : nothing
+  local simVar::SC.SIMVAR = last(ht[param])
+  return SC.isScalarParameter(simVar) ? (simVar.varKind::SC.PARAMETER).bindExp : nothing
 end
 
 """
 The parameters the model function assigns no value: the equations and the other
 parameters' bindings refer to them by name, as the symbolic parameters.
 """
-unassignedParameters(parameters::Vector, simCode::SC.SIM_CODE)::Set{Symbol} =
+unassignedParameters(parameters::Vector{String}, simCode::SC.SIM_CODE)::Set{Symbol} =
   Set{Symbol}(Symbol(p) for p in parameters if _assignedBinding(p, simCode.stringToSimVarHT) === nothing)
 
 """
   Creates parameters assignments *(:=) on a MTK parameters compatible format.
 """
-function createParameterAssignmentsMTK(parameters::Vector, simCode::SC.SIM_CODE)::Vector{Expr}
-  local parameterEquations = Expr[]
-  local ht = simCode.stringToSimVarHT
-  for param in parameters
+function createParameterAssignmentsMTK(parameters::Vector{String}, simCode::SC.SIM_CODE)::Vector{Expr}
+  local parameterEquations::Vector{Expr} = Vector{Expr}(undef, length(parameters))
+  local n::Int = 0
+  local ht::SC.HT = simCode.stringToSimVarHT
+  for param::String in parameters
     local bindExp = _assignedBinding(param, ht)
     bindExp === nothing && continue
     local simVar = last(ht[param])
@@ -188,19 +188,10 @@ function createParameterAssignmentsMTK(parameters::Vector, simCode::SC.SIM_CODE)
         $(Symbol(simVar.name)) = $(_parameterBindingExpr(bindExp, simCode))
       end
     end
-    push!(parameterEquations, expr)
+    n += 1
+    parameterEquations[n] = expr
   end
-  return _shareIndexedCalls(parameterEquations, "sharedCall#")
-end
-
-"`x` without the quote blocks of the translation around it: the one statement inside them."
-function _unquoted(@nospecialize(x::Any))
-  while x isa Expr && x.head === :block
-    local stmts = filter(s -> !(s isa LineNumberNode), x.args)
-    length(stmts) == 1 || return x
-    x = only(stmts)
-  end
-  return x
+  return _shareIndexedCalls(resize!(parameterEquations, n), "sharedCall#")
 end
 
 "Heads whose parts are evaluated conditionally, repeatedly, later or in a scope of their own: a call inside them is not
@@ -211,21 +202,26 @@ const _UNSHARED_HEADS = (:if, :elseif, :&&, :||, :->, :function, :let, :for, :wh
 "Whether a call inside `x` is not shared: `x` has a head of `_UNSHARED_HEADS` or defines a function (`f(x) = ...`)."
 _unshared(x::Expr)::Bool = x.head in _UNSHARED_HEADS || (x.head === :(=) && x.args[1] isa Expr && (x.args[1]::Expr).head === :call)
 
-"The names that `x` reads or assigns."
-function _namesIn!(names::Set{Symbol}, @nospecialize(x::Any))::Set{Symbol}
-  x isa Symbol && push!(names, x)
-  x isa Expr && foreach(a -> _namesIn!(names, a), x.args)
-  return names
+"Whether `x` reads or assigns one of `names`."
+function _mentionsAny(@nospecialize(x::Any), names::Set{Symbol})::Bool
+  x isa Symbol && return x in names
+  x isa Expr || return false
+  for a in x.args
+    _mentionsAny(a, names) && return true
+  end
+  return false
 end
 
 "`counts` of the calls that `x` indexes (`f(...)[i, ...]`), outside the parts in `_UNSHARED_HEADS`."
 function _countIndexedCalls!(counts::Dict{Expr, Int}, @nospecialize(x::Any))::Nothing
   (x isa Expr && !_unshared(x)) || return nothing
   if x.head === :ref
-    local c = _unquoted(x.args[1])
+    local c = _singleBlockPayload(x.args[1])
     c isa Expr && c.head === :call && (counts[c] = get(counts, c, 0) + 1)
   end
-  foreach(a -> _countIndexedCalls!(counts, a), x.args)
+  for a in x.args
+    _countIndexedCalls!(counts, a)
+  end
   return nothing
 end
 
@@ -238,7 +234,7 @@ function _replaceIndexedCalls(@nospecialize(x::Any), counts::Dict{Expr, Int}, lo
   (x isa Expr && !_unshared(x)) || return x
   local args = Any[_replaceIndexedCalls(a, counts, locals, hoisted, prefix, number) for a in x.args]
   if x.head === :ref
-    local c = _unquoted(x.args[1])
+    local c = _singleBlockPayload(x.args[1])
     if c isa Expr && c.head === :call && get(counts, c, 0) >= 2
       local v = get(locals, c, nothing)
       if v === nothing
@@ -248,7 +244,7 @@ function _replaceIndexedCalls(@nospecialize(x::Any), counts::Dict{Expr, Int}, lo
       args[1] = v
     end
   end
-  return Expr(x.head, args...)
+  return _exprOfArgs(x.head, args)
 end
 
 """
@@ -265,16 +261,17 @@ function _shareIndexedCalls(statements::Vector{Expr}, prefix::String)::Vector{Ex
   any(>(1), values(counts)) || return statements
   local locals = Dict{Expr, Symbol}()
   local out = Expr[]
+  sizehint!(out, length(statements))
   local number = Base.RefValue{Int}(0)
   for s in statements
-    local hoisted = Expr[]
-    local r = _replaceIndexedCalls(s, counts, locals, hoisted, prefix, number)
-    append!(out, hoisted)
+    #= the assignments of the new locals onto `out`, before the statement =#
+    local r = _replaceIndexedCalls(s, counts, locals, out, prefix, number)
     push!(out, r)
+    isempty(locals) && continue
     #= a statement that assigns a name a shared call reads ends that share: the calls after it read the new value (the
        assignments are not in the order of their dependencies) =#
     local assigned = _assignedNames(s)
-    isempty(assigned) || filter!(p -> isdisjoint(_namesIn!(Set{Symbol}(), first(p)), assigned), locals)
+    isempty(assigned) || filter!(p -> !_mentionsAny(first(p), assigned), locals)
   end
   return out
 end
@@ -290,7 +287,9 @@ function _assignedInBlocks!(names::Set{Symbol}, @nospecialize(x::Any))::Set{Symb
   if x.head === :(=) && x.args[1] isa Symbol
     push!(names, x.args[1]::Symbol)
   elseif x.head === :block
-    foreach(a::Any -> _assignedInBlocks!(names, a), x.args)
+    for a in x.args
+      _assignedInBlocks!(names, a)
+    end
   end
   return names
 end
@@ -315,10 +314,10 @@ function createStringParameterAssignments(simCode::SC.SIM_CODE)::Vector{Expr}
   local funcNames = OrderedSet{Symbol}(Symbol(f.name) for f in simCode.functions)
   #= the parameters that cannot be computed at module level (_emitDataStructureParameter!) =#
   local failed = Set{String}()
-  for varName in keys(simCode.stringToSimVarHT)
+  for (varName::String, entry::Tuple{Int, SC.SIMVAR}) in simCode.stringToSimVarHT
     varName in emitted && continue
     OMBackend.isTunableParameter(varName) && continue
-    local simVar = last(simCode.stringToSimVarHT[varName])
+    local simVar::SC.SIMVAR = last(entry)
     local k = simVar.varKind
     local bindExp = k isa SC.STRING ? k.bindExp :
       (SC.hasBindingExp(simVar) && _isLiteralBind(k.bindExp)) ? k.bindExp : nothing
@@ -435,8 +434,11 @@ function _emitDataStructureParameter!(out::Vector{Expr}, nm::String, simCode::SC
   local b = sv.varKind.bindExp
   b === nothing && return false
   push!(visiting, nm)
-  local ok::Bool = all((r::String) -> _emitDataStructureParameter!(out, r, simCode, emitted, visiting, failed, funcNames),
-                       SC.allCrefNames(b))
+  local ok::Bool = true
+  for r::String in SC.allCrefNames(b)
+    ok = _emitDataStructureParameter!(out, r, simCode, emitted, visiting, failed, funcNames)
+    ok || break
+  end
   local rhs = ok ? OMBackend._tryOr(() -> expToJuliaExpMTK(b, simCode), nothing, :dataStructureParameterPrelude;
                                    only = UnsupportedLowering, impact = :result) : nothing
   delete!(visiting, nm)
@@ -563,7 +565,7 @@ function createArrayParameterPrelude(simCode::SC.SIM_CODE)::Vector{Expr}
     local b = SC.isScalarParameter(simVar) ? simVar.varKind.bindExp : nothing
     local val = b === nothing ? nothing : b isa SC.NumberLiteral ? b.value : SC.valueAtBuildStart(b, simCode)
     val === nothing && continue
-    push!(get!(scalarGroups, baseName, Tuple{Vector{Int}, Any, Int}[]),
+    push!(get!(() -> Tuple{Vector{Int}, Any, Int}[], scalarGroups, baseName),
           (indices, val, length(indices)))
   end
 
@@ -623,7 +625,7 @@ frees it (a structural mode's are its model's).
 """
 function createDataStructureAssignments(dataStructureVariables::Vector{String}, simCode::SC.SIM_CODE;
                                         owner::String = simCode.name)::Vector{Expr}
-  local dsAssignments::Vector = Expr[]
+  local dsAssignments::Vector{Expr} = Expr[]
   #= Same Modelica-function name set used by rewriteEquations: needed to qualify
      bare calls (e.g. Modelica_Blocks_Types_ExternalCombiTimeTable_constructor)
      so they resolve to the OMBackend.CodeGeneration wrapper rather than failing
@@ -679,7 +681,7 @@ scaled by `QHeaDes_flow_nominal` over the capacity another table gives at the no
 `getTable2DValue` of that table's object; its constructor read `table[1][1]`, not defined at module load). Its other
 reads are the prelude's.
 """
-function _assignReadingParameter!(out::Vector, nm::String, simCode::SC.SIM_CODE, order::_DataStructureOrder,
+function _assignReadingParameter!(out::Vector{Expr}, nm::String, simCode::SC.SIM_CODE, order::_DataStructureOrder,
                                   funcNames::OrderedSet{Symbol}, owner::String)::Nothing
   (nm in order.parameters || nm in order.failed) && return nothing
   push!(order.parameters, nm)
@@ -704,11 +706,11 @@ end
 The assignment of the data structure `ds` onto `out` (`createDataStructureAssignments`), once, after the parameters
 reading a data structure that its binding reads.
 """
-function _assignDataStructure!(out::Vector, ds::String, simCode::SC.SIM_CODE, order::_DataStructureOrder,
+function _assignDataStructure!(out::Vector{Expr}, ds::String, simCode::SC.SIM_CODE, order::_DataStructureOrder,
                                funcNames::OrderedSet{Symbol}, owner::String)::Nothing
   ds in order.assigned && return nothing
   push!(order.assigned, ds)
-  local dsAssignments::Vector = out
+  local dsAssignments::Vector{Expr} = out
   local simVar = last(simCode.stringToSimVarHT[ds])
   #= An unbound DATA_STRUCTURE is a dead/eliminated record field with no remaining reference
      (a Medium `data` field whose uses were constant-folded away); emit nothing rather than
@@ -775,7 +777,7 @@ function _recordArrayFieldArrays(dataStructureVariables::Vector{String}, simCode
     local index::Union{Nothing, Int} = isempty(subscripts) ? nothing : SC.IR.literalIndex(last(subscripts))
     index === nothing && continue
     local array::SC.IR.ComponentRef = SC.IR.withLastSubscripts(ref, subscripts[1:end - 1])
-    get!(elements, array, Dict{Int, Vector{String}}())[index] = bindExp.fieldNames
+    get!(() -> Dict{Int, Vector{String}}(), elements, array)[index] = bindExp.fieldNames
   end
   local out::Vector{Expr} = Expr[]
   for (array::SC.IR.ComponentRef, byIndex::Dict{Int, Vector{String}}) in elements
@@ -821,9 +823,9 @@ function _foldParameterBindStatic(@nospecialize(exp::SC.Exp), simCode::SC.SIM_CO
     exp.cref.sym === :time && return nothing
     local entry = get(simCode.stringToSimVarHT, SC.crefName(exp.cref), nothing)
     entry === nothing && return nothing
-    local k = last(entry).varKind
-    SC.hasBindingExp(last(entry)) || return nothing
-    return _foldParameterBindStatic(k.bindExp, simCode; depth = depth + 1)
+    local simVar::SC.SIMVAR = last(entry)
+    SC.hasBindingExp(simVar) || return nothing
+    return _foldParameterBindStatic((simVar.varKind::SC.PARAMETER).bindExp::SC.Exp, simCode; depth = depth + 1)
   end
   return nothing
 end
@@ -834,10 +836,10 @@ end
   The index here is the index assigned by the code generator earlier in the lowering
   of the hybrid DAE.
 """
-function createParameterArray(parameters::Vector, simCode::SC.SIM_CODE)
-  local paramArray = Union{Float64, Symbol}[]
-  local hT = simCode.stringToSimVarHT
-  for param in parameters
+function createParameterArray(parameters::Vector{String}, simCode::SC.SIM_CODE)::Vector{Union{Float64, Symbol}}
+  local paramArray::Vector{Union{Float64, Symbol}} = Vector{Union{Float64, Symbol}}(undef, length(parameters))
+  local hT::SC.HT = simCode.stringToSimVarHT
+  for (i::Int, param::String) in enumerate(parameters)
     local simVar = last(hT[param])
     simVar.varKind isa SC.PARAMETER ||
       throw(ErrorException("createParameterArray: parameter $(param) has no bound expression (got $(simVar.varKind))."))
@@ -846,7 +848,7 @@ function createParameterArray(parameters::Vector, simCode::SC.SIM_CODE)
     #= Fold statically; a codegen-time module-scope eval can read stale
        same-named symbols left behind by previously translated models. =#
     local folded = _foldParameterBindStatic(bindExp, simCode)
-    local parValue
+    local parValue::Union{Float64, Symbol}
     if folded !== nothing
       parValue = :($(folded))
     elseif hasBind
@@ -857,7 +859,7 @@ function createParameterArray(parameters::Vector, simCode::SC.SIM_CODE)
       @warn "[MTK GEN: createParameterArray] parameter $(param): no bind and non-literal start; substituting 0 in the legacy parameter array. Any event-driven read of this parameter via the aux[1] mirror will be wrong (the modern MTK path is unaffected)."
       parValue = :(0.0)
     end
-    push!(paramArray, parValue)
+    paramArray[i] = parValue
   end
   return paramArray
 end

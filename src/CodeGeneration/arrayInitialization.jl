@@ -111,11 +111,11 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
   #= the state derivatives at the last evaluation (`_steadyRows`) =#
   local derivatives::Base.RefValue{Union{Nothing, AbstractVector}} = Base.RefValue{Union{Nothing, AbstractVector}}(nothing)
   #= the initial equations' instances and the loops' residuals; the relations keep their values during a solve =#
+  local uz::Vector{Float64} = Vector{Float64}(undef, length(u0))
+  local duz::Vector{Float64} = similar(uz); local az::Vector{Float64} = similar(uz, nAlg)
   local everyResidual::Function = function (res::AbstractVector, z::AbstractVector)
-    local uz::AbstractVector = similar(z, length(u0))
     uz .= u0
     setUnknowns!(uz, z)
-    local duz::AbstractVector = similar(uz); local az::AbstractVector = similar(uz, nAlg)
     p.pass.x .= view(z, (nR + 1):length(z))
     p.pass.on = true
     try
@@ -140,9 +140,10 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     return nothing
   end
   #= those of the square system: without the redundant ones =#
+  local every::Vector{Float64} =
+    Vector{Float64}(undef, isempty(c.initRedundant) ? 0 : nR + length(guesses) + length(c.initRedundant))
   local residual::Function = function (res::AbstractVector, z::AbstractVector, _)
     isempty(c.initRedundant) && return everyResidual(res, z)
-    local every::AbstractVector = similar(res, length(res) + length(c.initRedundant))
     everyResidual(every, z)
     view(res, 1:nR) .= view(every, c.initRows)
     view(res, (nR + 1):length(res)) .= view(every, (c.nInit + 1):length(every))

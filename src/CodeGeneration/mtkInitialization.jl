@@ -45,7 +45,7 @@
   final-guess pass when an explicit user start is already pinned elsewhere).
   The initial equations are placed last.
 """
-function createStartConditionsEquationsMTK(states::Vector, algebraics::Vector, simCode::SC.SIM_CODE;
+function createStartConditionsEquationsMTK(states::Vector{String}, algebraics::Vector{String}, simCode::SC.SIM_CODE;
                                            skipDefaultStateStarts::Bool = false)::Vector{Expr}
   local algInit = getStartConditionsMTK(algebraics, simCode; skipDefaultStarts = true)
   local stateInit = getStartConditionsMTK(states, simCode; skipDefaultStarts = skipDefaultStateStarts)
@@ -71,9 +71,7 @@ end
 
 "Whether `e` calls `initial()`."
 function _callsInitial(@nospecialize(e::SC.Exp))::Bool
-  local found::Base.RefValue{Bool} = Ref(false)
-  SC.foreachExp(x -> (SC.isBuiltin(x, :initial) && (found[] = true); nothing), e)
-  return found[]
+  return SC.anyExp((@nospecialize(x::SC.Exp)) -> SC.isBuiltin(x, :initial), e)
 end
 
 """
@@ -205,13 +203,16 @@ Whether an equation reads a parameter without a binding (a fixed=false one the b
 not solve).
 """
 function _readsUnboundParameter(ieq::SC.Equation, simCode::SC.SIM_CODE)::Bool
-  local ht = simCode.stringToSimVarHT
-  return any(equationSides(ieq)) do side
-    any(SC.allCrefNames(side)) do c
-      local entry = get(ht, c, nothing)
-      entry !== nothing && SC.isScalarParameter(last(entry)) && !SC.hasBindingExp(last(entry))
-    end
-  end
+  local ht::SC.HT = simCode.stringToSimVarHT
+  local unbound = (@nospecialize(x::SC.Exp)) -> x isa SC.CrefExp && _isUnboundParameterName(SC.crefName(x.cref), ht)
+  local (lhs, rhs) = equationSides(ieq)
+  return SC.anyExp(unbound, lhs) || SC.anyExp(unbound, rhs)
+end
+
+"Whether `name` is a scalar parameter of `ht` without a binding."
+function _isUnboundParameterName(name::String, ht::SC.HT)::Bool
+  local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, name, nothing)
+  return entry !== nothing && SC.isScalarParameter(last(entry)) && !SC.hasBindingExp(last(entry))
 end
 
 """
@@ -219,11 +220,15 @@ Whether `e` reads a state, an algebraic or a discrete variable, or one the passe
 (in no table).
 """
 function _readsUnknown(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE)::Bool
-  local ht = simCode.stringToSimVarHT
-  return any(SC.allCrefNames(e)) do name
-    local entry = get(ht, name, nothing)
-    entry === nothing ? name != "time" : (SC.isStateOrAlgebraic(last(entry)) || SC.isDiscrete(last(entry)))
-  end
+  local ht::SC.HT = simCode.stringToSimVarHT
+  return SC.anyExp((@nospecialize(x::SC.Exp)) -> x isa SC.CrefExp && _isUnknownName(SC.crefName(x.cref), ht), e)
+end
+
+"Whether `name` is a state, an algebraic or a discrete variable of `ht`, or in it not at all (but `time`)."
+function _isUnknownName(name::String, ht::SC.HT)::Bool
+  local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, name, nothing)
+  entry === nothing && return name != "time"
+  return SC.isStateOrAlgebraic(last(entry)) || SC.isDiscrete(last(entry))
 end
 
 """
@@ -261,8 +266,8 @@ literal still. Unchanged as an equation (`parameterAssignment = false`).
 """
 function _guessOrientation(eq::SC.EQUATION, parameterAssignment::Bool)::Union{Nothing, SC.EQUATION}
   parameterAssignment || return eq
-  local isRef = (e::SC.Exp) -> e isa SC.EXP_CREF || e isa SC.PRE || e isa SC.DER
-  local oriented = !isRef(eq.lhs) && eq.rhs isa SC.EXP_CREF ? SC.EQUATION(eq.rhs, eq.lhs, eq.source, eq.attr) : eq
+  local oriented::SC.EQUATION = !(eq.lhs isa SC.CrefExp) && eq.rhs isa SC.EXP_CREF ?
+    SC.EQUATION(eq.rhs, eq.lhs, eq.source, eq.attr) : eq
   oriented.lhs isa Union{SC.ICONST, SC.RCONST, SC.BCONST, SC.SCONST} && return nothing
   return oriented
 end
@@ -276,9 +281,11 @@ When false, variables without start values get default 0.0 initialization; with
 `fixed = true` and no start, 0.0 in either case (it pins the variable there). A variable without
 attributes of its own (attributesGiven: compiler-generated ones) defaults without a warning.
 """
-function getStartConditionsMTK(vars::Vector, simCode::SC.SIM_CODE; skipDefaultStarts::Bool = false)::Vector{Expr}
+function getStartConditionsMTK(vars::Vector{String}, simCode::SC.SIM_CODE; skipDefaultStarts::Bool = false)::Vector{Expr}
   local startExprs = Expr[]
   isempty(vars) && return startExprs
+  #= without the skipping each variable gives one =#
+  skipDefaultStarts || sizehint!(startExprs, length(vars))
   local ht = simCode.stringToSimVarHT
   local missingStartWarnings = OrderedSet{String}()
   for var in vars
@@ -294,7 +301,7 @@ function getStartConditionsMTK(vars::Vector, simCode::SC.SIM_CODE; skipDefaultSt
     elseif a.start !== nothing
       push!(startExprs, quote $(Symbol(varName)) => $(expToJuliaExpMTK(a.start, simCode)) end)
     elseif a.fixed !== nothing
-      (skipDefaultStarts && a.fixed != SC.BCONST(true)) && continue
+      (skipDefaultStarts && !SC.isTrueLiteral(a.fixed)) && continue
       push!(startExprs, :($(Symbol(varName)) => 0.0))
     elseif !skipDefaultStarts
       push!(missingStartWarnings, varName)
@@ -321,23 +328,29 @@ rhs`, `rhs + d`, `-d`, `d`), or one lifted into a when-equation on the change of
 it reads (`liftedDiscreteNames`).
 """
 function equationDefinedDiscreteNames(simCode::SC.SIM_CODE)::Set{String}
-  local ht = simCode.stringToSimVarHT
-  local discreteName = function (e::SC.Exp)
-    e isa SC.EXP_CREF || return nothing
-    local entry = get(ht, SC.crefName(e.cref), nothing)
-    return entry !== nothing && last(entry).varKind isa SC.DISCRETE ? SC.crefName(e.cref) : nothing
-  end
+  local ht::SC.HT = simCode.stringToSimVarHT
   local defined = Set{String}(liftedDiscreteNames(simCode))
   for eq in simCode.residualEquations
-    local e = eq.exp
-    local operands = e isa SC.BINARY && e.op in (SC.OP_SUB, SC.OP_ADD) ? (e.exp1, e.exp2) :
-                     e isa SC.UNARY && e.op === SC.OP_UMINUS ? (e.exp,) : (e,)
-    for o in operands
-      local nm = discreteName(o)
-      nm === nothing || push!(defined, nm)
+    local e::SC.Exp = eq.exp
+    if e isa SC.BINARY && (e.op === SC.OP_SUB || e.op === SC.OP_ADD)
+      _addDiscreteName!(defined, e.exp1, ht)
+      _addDiscreteName!(defined, e.exp2, ht)
+    elseif e isa SC.UNARY && e.op === SC.OP_UMINUS
+      _addDiscreteName!(defined, e.exp, ht)
+    else
+      _addDiscreteName!(defined, e, ht)
     end
   end
   return defined
+end
+
+"The name of `e` into `names` where it is a reference to a discrete variable of `ht`."
+function _addDiscreteName!(names::Set{String}, @nospecialize(e::SC.Exp), ht::SC.HT)::Nothing
+  e isa SC.EXP_CREF || return nothing
+  local name::String = SC.crefName(e.cref)
+  local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, name, nothing)
+  (entry !== nothing && last(entry).varKind isa SC.DISCRETE) && push!(names, name)
+  return nothing
 end
 
 """
@@ -347,7 +360,7 @@ end
   `guesses` the iteration may override. A `v(fixed = true)` without a start was
   left out: v = xa + 1 started at 1, not 0 (OpenModelica: xa(0) = -1).
 """
-function getFixedStartConstraintsMTK(vars::Vector, simCode::SC.SIM_CODE)::Vector{Expr}
+function getFixedStartConstraintsMTK(vars::Vector{String}, simCode::SC.SIM_CODE)::Vector{Expr}
   local result = Expr[]
   local ht = simCode.stringToSimVarHT
   #= a discrete an equation defines: its fixed start is its pre() at the initialization (MLS
@@ -356,7 +369,7 @@ function getFixedStartConstraintsMTK(vars::Vector, simCode::SC.SIM_CODE)::Vector
   local defined = equationDefinedDiscreteNames(simCode)
   for var in vars
     local simVar = last(ht[var])
-    simVar.attributes.fixed == SC.BCONST(true) || continue
+    SC.isTrueLiteral(simVar.attributes.fixed) || continue
     simVar.name in defined && continue
     local startExp = something(simVar.attributes.start, SC.RCONST(0.0))
     push!(result, :($(Symbol(simVar.name)) ~ $(expToJuliaExpMTK(startExp, simCode))))
@@ -371,40 +384,60 @@ The names an initial algorithm's statement assigns (`lhs`; a for loop's iterator
 reads (`rhs`).
 """
 function _collectInitAlgNames!(lhs::OrderedSet{String}, rhs::OrderedSet{String}, s::SC.Statement)
-  local reads = (@nospecialize(e::SC.Exp)) -> union!(rhs, SC.allCrefNames(e))
-  local assigns = e::SC.Exp -> e isa SC.EXP_CREF && push!(lhs, SC.crefName(e.cref))
   if s isa SC.ASSIGN
-    s.left isa SC.TUPLE ? foreach(assigns, s.left.elements) : assigns(s.left)
-    reads(s.right)
+    if s.left isa SC.TUPLE
+      for e::SC.Exp in s.left.elements
+        _addAssignedName!(lhs, e)
+      end
+    else
+      _addAssignedName!(lhs, s.left)
+    end
+    _addReadNames!(rhs, s.right)
   elseif s isa SC.REINIT
     push!(lhs, SC.crefName(s.stateVar))
-    reads(s.value)
+    _addReadNames!(rhs, s.value)
   elseif s isa SC.NORETCALL
-    reads(s.exp)
+    _addReadNames!(rhs, s.exp)
   elseif s isa SC.ASSERT
-    reads(s.condition); reads(s.message); reads(s.level)
+    _addReadNames!(rhs, s.condition)
+    _addReadNames!(rhs, s.message)
+    _addReadNames!(rhs, s.level)
   elseif s isa SC.TERMINATE
-    reads(s.message)
+    _addReadNames!(rhs, s.message)
   elseif s isa SC.IF
     for b in s.branches
-      reads(b.condition)
-      foreach(x -> _collectInitAlgNames!(lhs, rhs, x), b.body)
+      _addReadNames!(rhs, b.condition)
+      _collectInitAlgNames!(lhs, rhs, b.body)
     end
-    foreach(x -> _collectInitAlgNames!(lhs, rhs, x), s.elseBody)
+    _collectInitAlgNames!(lhs, rhs, s.elseBody)
   elseif s isa SC.FOR
-    reads(s.iterator.range)
+    _addReadNames!(rhs, s.iterator.range)
     push!(lhs, String(s.iterator.name))
-    foreach(x -> _collectInitAlgNames!(lhs, rhs, x), s.body)
+    _collectInitAlgNames!(lhs, rhs, s.body)
   elseif s isa SC.WHILE
-    reads(s.condition)
-    foreach(x -> _collectInitAlgNames!(lhs, rhs, x), s.body)
+    _addReadNames!(rhs, s.condition)
+    _collectInitAlgNames!(lhs, rhs, s.body)
   end
   return lhs
 end
 
-function _collectInitAlgNames!(lhs::OrderedSet{String}, rhs::OrderedSet{String}, ia::SC.INITIAL_ALGORITHM)
-  foreach(s -> _collectInitAlgNames!(lhs, rhs, s), ia.statements)
+function _collectInitAlgNames!(lhs::OrderedSet{String}, rhs::OrderedSet{String}, body::Vector{SC.Statement})
+  for s::SC.Statement in body
+    _collectInitAlgNames!(lhs, rhs, s)
+  end
   return lhs
+end
+
+_collectInitAlgNames!(lhs::OrderedSet{String}, rhs::OrderedSet{String}, ia::SC.INITIAL_ALGORITHM) =
+  _collectInitAlgNames!(lhs, rhs, ia.statements)
+
+"The names `e` reads into `rhs`."
+_addReadNames!(rhs::OrderedSet{String}, @nospecialize(e::SC.Exp))::Nothing = (union!(rhs, SC.allCrefNames(e)); nothing)
+
+"The name the target `e` of an assignment is into `lhs`; nothing for a discarded output."
+function _addAssignedName!(lhs::OrderedSet{String}, @nospecialize(e::SC.Exp))::Nothing
+  e isa SC.EXP_CREF && push!(lhs, SC.crefName(e.cref))
+  return nothing
 end
 
 """
@@ -493,14 +526,24 @@ function _lateSections(simCode::SC.SIM_CODE)::Vector{SC.INITIAL_ALGORITHM}
     (ia.section && all(st -> st isa SC.ASSIGN, ia.statements) && !_readsDerivative(ia)) || continue
     local (lhs, rhs) = (OrderedSet{String}(), OrderedSet{String}())
     _collectInitAlgNames!(lhs, rhs, ia)
-    local determined = name -> begin
-      (name == "time" || name in lhs || !haskey(ht, name)) && return false
-      local sv = last(ht[name])
-      return !(sv.varKind isa Union{SC.PARAMETER, SC.STRING, SC.DATA_STRUCTURE}) && !_isFixedStart(sv)
-    end
-    any(determined, rhs) && push!(late, ia)
+    _readsDetermined(rhs, lhs, ht) && push!(late, ia)
   end
   return late
+end
+
+"""
+Whether one of the names `reads`, not in `assigned`, is of a variable of `ht` that the initialization determines
+(`_lateSections`).
+"""
+function _readsDetermined(reads::OrderedSet{String}, assigned::OrderedSet{String}, ht::SC.HT)::Bool
+  for name::String in reads
+    (name == "time" || name in assigned) && continue
+    local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, name, nothing)
+    entry === nothing && continue
+    local sv::SC.SIMVAR = last(entry)
+    (sv.varKind isa Union{SC.PARAMETER, SC.STRING, SC.DATA_STRUCTURE} || _isFixedStart(sv)) || return true
+  end
+  return false
 end
 
 """
@@ -525,16 +568,18 @@ end
   entries during splitInitialValues).
 """
 function emitInitAlgU0Appends(simCode::SC.SIM_CODE)::Vector{Expr}
-  local appends = Expr[]
-  isempty(simCode.initialAlgorithms) && return appends
+  isempty(simCode.initialAlgorithms) && return Expr[]
+  local early::Vector{SC.INITIAL_ALGORITHM} = _earlyInitialAlgorithms(simCode)
   local lhsNames = OrderedSet{String}()
   local rhsNames = OrderedSet{String}()
-  foreach(ia -> _collectInitAlgNames!(lhsNames, rhsNames, ia), _earlyInitialAlgorithms(simCode))
-  for (_, el, _) in _initAlgTargets(lhsNames, simCode, _initAlgIterators(simCode))
+  foreach(ia -> _collectInitAlgNames!(lhsNames, rhsNames, ia), early)
+  local targets::Vector{InitAlgTarget} = _initAlgTargets(lhsNames, simCode, _initAlgIterators(early))
+  local appends = Vector{Expr}(undef, length(targets))
+  for (i, (_, el, _)) in enumerate(targets)
     local qn = QuoteNode(Symbol(el))
-    push!(appends, :(if haskey(_algResults, $(qn))
+    appends[i] = :(if haskey(_algResults, $(qn))
                        OMBackend.CodeGeneration._replaceInitialValue!(fiv, $(Symbol(el)), _algResults[$(qn)])
-                     end))
+                     end)
   end
   return appends
 end
@@ -591,6 +636,9 @@ end
 "The element variables of one-dimensional arrays by the arrays' identifiers (`_arrayElementIndex`)."
 const ArrayElements = Dict{String, Vector{Tuple{String, Int}}}
 
+"A target of an initial algorithm (`_initAlgTargets`): the assigned name, the variable, its index into the assigned value."
+const InitAlgTarget = Tuple{String, String, Union{Nothing, Int}}
+
 """
     _arrayElementIndex(simCode) -> ArrayElements
 
@@ -621,35 +669,44 @@ its element variables by one index (`_arrayElementIndex`, made at the first arra
 also among the assigned names) is no variable, even where an array of its name is. An array
 parameter is refused (captured as one number; none in MSL 3.2.3: 14 initial algorithms).
 """
-function _initAlgTargets(lhsNames, simCode::SC.SIM_CODE, iterators::Set{String} = Set{String}();
-                         parameters::Bool = false, elements::Union{Nothing, ArrayElements} = nothing)::Vector{Tuple{String, String, Union{Nothing, Int}}}
-  local ht = simCode.stringToSimVarHT
-  local out = Tuple{String, String, Union{Nothing, Int}}[]
-  for name in lhsNames
-    local elems = if haskey(ht, name)
-      Tuple{String, Union{Nothing, Int}}[(name, nothing)]
-    elseif name in iterators
-      Tuple{String, Union{Nothing, Int}}[]
-    else
+function _initAlgTargets(lhsNames::Union{OrderedSet{String}, Vector{String}}, simCode::SC.SIM_CODE,
+                         iterators::Set{String} = Set{String}(); parameters::Bool = false,
+                         elements::Union{Nothing, ArrayElements} = nothing)::Vector{InitAlgTarget}
+  local ht::SC.HT = simCode.stringToSimVarHT
+  local out = InitAlgTarget[]
+  for name::String in lhsNames
+    local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, name, nothing)
+    if entry !== nothing
+      _addInitAlgTarget!(out, (name, name, nothing), last(entry), parameters)
+    elseif !(name in iterators)
       elements === nothing && (elements = _arrayElementIndex(simCode))
-      Tuple{String, Union{Nothing, Int}}[(key, k) for (key, k) in get(elements, name, Tuple{String, Int}[])]
-    end
-    for (el, k) in elems
-      local sv = last(ht[el])
-      parameters || !(sv.varKind isa SC.PARAMETER) || continue
-      SC.isArrayParameter(sv) && OMBackend.unsupported("an initial algorithm assigning an array parameter", name)
-      push!(out, (name, el, k))
+      local ofArray::Union{Nothing, Vector{Tuple{String, Int}}} = get(elements, name, nothing)
+      ofArray === nothing && continue
+      for (el, k) in ofArray
+        _addInitAlgTarget!(out, (name, el, k), last(ht[el]), parameters)
+      end
     end
   end
   return out
 end
 
 """
-The iterators of the for loops of the early initial algorithms.
+The `target` of the variable `sv` into `out`: not a parameter's unless `parameters`; an array parameter is refused
+(`_initAlgTargets`).
 """
-function _initAlgIterators(simCode::SC.SIM_CODE)::Set{String}
+function _addInitAlgTarget!(out::Vector{InitAlgTarget}, target::InitAlgTarget, sv::SC.SIMVAR, parameters::Bool)::Nothing
+  parameters || !(sv.varKind isa SC.PARAMETER) || return nothing
+  SC.isArrayParameter(sv) && OMBackend.unsupported("an initial algorithm assigning an array parameter", first(target))
+  push!(out, target)
+  return nothing
+end
+
+"""
+The iterators of the for loops of the initial algorithms `early` (`_earlyInitialAlgorithms`).
+"""
+function _initAlgIterators(early::Vector{SC.INITIAL_ALGORITHM})::Set{String}
   local out::Set{String} = Set{String}()
-  for ia in _earlyInitialAlgorithms(simCode)
+  for ia in early
     _forIterators!(out, ia.statements)
   end
   return out
@@ -679,15 +736,17 @@ end
   looks like `haskey(_algResults, :T_start) && push!(_eqs, T_start ~ _algResults[:T_start])`.
 """
 function emitInitAlgConstraintAppends(simCode::SC.SIM_CODE)::Vector{Expr}
-  local appends = Expr[]
-  isempty(simCode.initialAlgorithms) && return appends
+  isempty(simCode.initialAlgorithms) && return Expr[]
+  local early::Vector{SC.INITIAL_ALGORITHM} = _earlyInitialAlgorithms(simCode)
   local lhsNames = OrderedSet{String}()
   local rhsNames = OrderedSet{String}()
-  foreach(ia -> _collectInitAlgNames!(lhsNames, rhsNames, ia), _earlyInitialAlgorithms(simCode))
-  for (_, el, _) in _initAlgTargets(lhsNames, simCode, _initAlgIterators(simCode); parameters = true)
+  foreach(ia -> _collectInitAlgNames!(lhsNames, rhsNames, ia), early)
+  local targets::Vector{InitAlgTarget} = _initAlgTargets(lhsNames, simCode, _initAlgIterators(early); parameters = true)
+  local appends = Vector{Expr}(undef, length(targets))
+  for (i, (_, el, _)) in enumerate(targets)
     local qn = QuoteNode(Symbol(el))
-    push!(appends, :(haskey(_algResults, $(qn)) &&
-                     push!(_eqs, $(Symbol(el)) ~ _algResults[$(qn)])))
+    appends[i] = :(haskey(_algResults, $(qn)) &&
+                     push!(_eqs, $(Symbol(el)) ~ _algResults[$(qn)]))
   end
   return appends
 end
@@ -745,7 +804,8 @@ function _preAtInitialization(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE, gi
   return SC.mapExp(e) do @nospecialize(x::SC.Exp)
     local name = _preReadName(x)
     name === nothing && return x
-    haskey(given, name) && return given[name]
+    local value::Union{Nothing, SC.Exp} = get(given, name, nothing)
+    value === nothing || return value
     local entry = get(simCode.stringToSimVarHT, name, nothing)
     entry === nothing ? x : SC.RCONST(_readStartAttributeAsLiteral(last(entry)))
   end
@@ -754,7 +814,7 @@ end
 "pre(v) where an initial equation `pre(v) = e` gives it (`given`, `_initialPreValues`): that `e`."
 _preGivenAtInitialization(@nospecialize(e::SC.Exp), given::Dict{String, SC.Exp})::SC.Exp =
   isempty(given) ? e : SC.mapExp((@nospecialize(x::SC.Exp)) -> (local n = _preReadName(x);
-                                                               n !== nothing && haskey(given, n) ? given[n] : x), e)
+                                                               n === nothing ? x : get(given, n, x)), e)
 
 """
 The initial equations `pre(v) = e` whose `e`, its parameters folded, reads nothing but time: v => e. A `when initial()`
@@ -798,7 +858,7 @@ states. An assert of level error stops the simulation, as an equation's does (on
 initialization's values).
 """
 function _initialWhenOpToJulia(wStmt::SC.Statement, simCode::SC.SIM_CODE,
-                               renamedNames::OrderedSet{String}, given::Dict{String, SC.Exp})
+                               renamedNames::OrderedSet{String}, given::Dict{String, SC.Exp})::Expr
   local sub = (@nospecialize(e::SC.Exp)) ->
                 _substituteBoundParameters(_preAtInitialization(_initialIsTrue(_derAsCall(e)), simCode, given), simCode)
   local lowerAlg = (@nospecialize(e::SC.Exp)) -> _initialDerivativeReads(_renameAlgIdentifiers(
@@ -898,7 +958,7 @@ UndefVarError, swallowed, and success1..4 stayed false.)
 function _qualifyInvokedFunctions(@nospecialize(ex))
   ex isa Expr || return ex
   local args = map(_qualifyInvokedFunctions, ex.args)
-  if ex.head === :call && length(args) >= 2 && args[1] == :(Base.invokelatest) && args[2] isa Symbol
+  if ex.head === :call && length(args) >= 2 && _isInvokeLatest(args[1]) && args[2] isa Symbol
     args[2] = Expr(:., Expr(:., :OMBackend, QuoteNode(:CodeGeneration)), QuoteNode(args[2]))
   end
   return Expr(ex.head, args...)
@@ -952,7 +1012,8 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
   local ht = simCode.stringToSimVarHT
   local renamedNames = union(lhsNames, rhsNames)
   push!(renamedNames, "time")
-  local prefetches = Expr[]
+  #= one per name read or assigned, less the parameters without a value =#
+  local prefetches = sizehint!(Expr[], length(renamedNames))
   local unfoldedParameter = false
   for name in setdiff(rhsNames, lhsNames)
     name == "time" && continue
@@ -961,12 +1022,13 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
        (OpenModelica 12 and 2). None in MSL 3.2.3, whose initial algorithms read parameters and
        time. =#
     local inSection = name in sectionReads
-    if !haskey(ht, name)
+    local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, name, nothing)
+    if entry === nothing
       inSection && OMBackend.unsupported("an initial algorithm reading a variable the backend eliminated", name)
       push!(prefetches, :(local $(Symbol("_alg_" * name)) = 0.0))
       continue
     end
-    local sv = last(ht[name])
+    local sv::SC.SIMVAR = last(entry)
     if sv.varKind isa SC.PARAMETER
       local paramLit = SC.hasBindingExp(sv) ?
         _foldParameterBindStatic(sv.varKind.bindExp, simCode) : nothing
@@ -1017,11 +1079,12 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
   #= An assigned variable starts at its start value: read before it is assigned, and what an
      untaken branch leaves (an initial algorithm determines all its left-hand sides). An array,
      the vector of its elements' starts. =#
-  local iterators = _initAlgIterators(simCode)
+  local iterators::Set{String} = _initAlgIterators(early)
   local elements::Union{Nothing, ArrayElements} = nothing
   for name in lhsNames
-    local start = if haskey(ht, name)
-      _initAlgStartValue(last(ht[name]), simCode)
+    local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, name, nothing)
+    local start = if entry !== nothing
+      _initAlgStartValue(last(entry), simCode)
     else
       elements === nothing && (elements = _arrayElementIndex(simCode))
       local elems = _initAlgTargets([name], simCode, iterators; elements)
@@ -1055,11 +1118,13 @@ function generateInitialAlgorithmEarlyFunction(simCode::SC.SIM_CODE)::Expr
      reads the problem, which the early pass runs before; the other statements alone would
      make wrong initialization constraints). =#
   any(_callsDer, stmts) && return noEarlyPass
-  local captures = Expr[]
-  for (name, el, k) in _initAlgTargets(lhsNames, simCode, iterators; parameters = true)
+  #= with the array elements' index where the starts above made it =#
+  local targets::Vector{InitAlgTarget} = _initAlgTargets(lhsNames, simCode, iterators; parameters = true, elements)
+  local captures = Vector{Expr}(undef, length(targets))
+  for (i, (name, el, k)) in enumerate(targets)
     local algSym = Symbol("_alg_" * name)
     local qn = QuoteNode(Symbol(el))
-    push!(captures, :(try; _results[$(qn)] = Float64($(k === nothing ? algSym : :($(algSym)[$(k)]))); catch _e; OMBackend._fallback(_e, :initAlgEarlyCapture); nothing; end))
+    captures[i] = :(try; _results[$(qn)] = Float64($(k === nothing ? algSym : :($(algSym)[$(k)]))); catch _e; OMBackend._fallback(_e, :initAlgEarlyCapture); nothing; end)
   end
   return quote
     function __runInitialAlgorithmEarly!(t0::Float64 = $(SC.BUILD_START_TIME[]))
@@ -1149,12 +1214,13 @@ function generateInitialAlgorithmFunction(simCode::SC.SIM_CODE)::Expr
      UndefVarError. Self-referential if-expressions come from the algorithm lifter when a
      non-when algorithm contains an if/elseif chain whose else-branches keep a discrete left
      side's previous value. =#
-  local fetches = Expr[]
+  local fetches = sizehint!(Expr[], length(rhsNames))
   local ht = simCode.stringToSimVarHT
   for name in rhsNames
     name == "time" && continue
-    if haskey(ht, name)
-      local sv = last(ht[name])
+    local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, name, nothing)
+    if entry !== nothing
+      local sv::SC.SIMVAR = last(entry)
       if name in selfRead && !(sv.varKind isa Union{SC.PARAMETER, SC.DATA_STRUCTURE, SC.STRING}) &&
          sv.attributes.start isa Union{Nothing, SC.NumberLiteral}
         #= a target an arm reads itself reads its pre() value, at the initialization its start (MLS 11.1.2): the

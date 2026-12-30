@@ -243,7 +243,7 @@ function _sourceNode(e::Any, lines::Bool)::Any
   if e.head === :try
     return Expr(:try, Any[i == 2 || a === false || (a isa Expr && a.head === :block) ? a : Expr(:block, a)
                           for (i::Int, a::Any) in enumerate(e.args)]...)
-  elseif e == CodeGeneration.ArrayPreserveDE._noUnroll()
+  elseif e.head === :loopinfo && e == CodeGeneration.ArrayPreserveDE._noUnroll()
     return _NO_UNROLL_SOURCE
   elseif e.head === :comprehension && length(e.args) > 1
     return Expr(:comprehension, Expr(:generator, e.args...))
@@ -453,9 +453,10 @@ function _hoistedConstants(m::Expr, count::Base.RefValue{Int}, inherited::IdDict
   end
   #= the values in the order the functions are visited: the same names each time =#
   local inFunctions::Vector{Any} = Any[]
+  local found::Base.IdSet{Any} = Base.IdSet{Any}()
   local quoted::Base.IdSet{Any} = Base.IdSet{Any}()
   for s::Any in statements
-    s isa Expr && s.head !== :module && _functionValues!(inFunctions, quoted, s)
+    s isa Expr && s.head !== :module && _functionValues!(inFunctions, found, quoted, s)
   end
   local hoisted::Base.IdSet{Any} = Base.IdSet{Any}()
   local definitions::Vector{Any} = Any[]
@@ -517,11 +518,10 @@ _bindsValue(s::Any)::Bool =
 
 """
 The values (`_hoistable`) in the function definitions (`function`, `f(x) = ...`, `x -> ...`) of the top-level
-statement `s` into `inFunctions` (each once, in the order visited), those in quoted expressions into `quoted`.
+statement `s` into `inFunctions` (once each, as visited; `found`: the same), those in quoted expressions into `quoted`.
 Iterative: generated bodies are deep. A shared expression is visited once in and once outside a function.
 """
-function _functionValues!(inFunctions::Vector{Any}, quoted::Base.IdSet{Any}, s::Expr)::Nothing
-  local found::Base.IdSet{Any} = Base.IdSet{Any}(inFunctions)
+function _functionValues!(inFunctions::Vector{Any}, found::Base.IdSet{Any}, quoted::Base.IdSet{Any}, s::Expr)::Nothing
   local todo::Vector{Tuple{Any, Bool, Bool}} = Tuple{Any, Bool, Bool}[(s, false, false)]
   local seenIn::Base.IdSet{Any} = Base.IdSet{Any}()
   local seenOut::Base.IdSet{Any} = Base.IdSet{Any}()

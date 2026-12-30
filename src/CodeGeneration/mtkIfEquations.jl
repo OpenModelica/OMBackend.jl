@@ -54,48 +54,49 @@
    t = 1e5). Each callback substitutes every other condition, n(n - 1) in all. =#
 const _TIME_EVENT_AHEAD = 1.0e-10
 
-function _buildTimeEventRefreshCallbacks(allPT::Vector)
-  local n = length(allPT)
-  local cbs = Expr[]
+function _buildTimeEventRefreshCallbacks(allPT::Vector{Tuple{Symbol, Any, Any, Float64}})::Vector{Expr}
+  local n::Int = length(allPT)
+  #= per event, for all callbacks: its ifCond, its crossing function read just after t, its ifCond by that one's sign =#
+  local modKws::Vector{Expr} = Vector{Expr}(undef, n)
+  local observedKws::Vector{Expr} = Vector{Expr}(undef, n)
+  local refreshKws::Vector{Expr} = Vector{Expr}(undef, n)
+  for j in 1:n
+    local symJ::Symbol = allPT[j][1]
+    local zcName::Symbol = Symbol("_zc", j)
+    local ahead::Expr = :(t + $(_TIME_EVENT_AHEAD) * (1 + abs(t)))
+    modKws[j] = Expr(:kw, symJ, symJ)
+    observedKws[j] = Expr(:kw, zcName, :(Symbolics.substitute($(allPT[j][2]), Dict(t => $(ahead)))))
+    refreshKws[j] = Expr(:kw, symJ, :((observed.$(zcName) < 0) ? 1.0 : 0.0))
+  end
+  local cbs::Vector{Expr} = Vector{Expr}(undef, n)
   for k in 1:n
     local mtkCondK = allPT[k][3]
-    local obsKws = Expr[]
-    local modKws = Expr[]
-    local retKwsBy = Dict(0.0 => Expr[], 1.0 => Expr[])     # own value after a rising / falling crossing
-    for j in 1:n
-      local symJ = allPT[j][1]
-      push!(modKws, Expr(:kw, symJ, symJ))
-      if j == k
-        push!(retKwsBy[0.0], Expr(:kw, symJ, 0.0))
-        push!(retKwsBy[1.0], Expr(:kw, symJ, 1.0))
-      else
-        local zcName = Symbol("_zc", j)
-        local ahead = :(t + $(_TIME_EVENT_AHEAD) * (1 + abs(t)))
-        push!(obsKws, Expr(:kw, zcName, :(Symbolics.substitute($(allPT[j][2]), Dict(t => $(ahead))))))
-        local refresh = Expr(:kw, symJ, :((observed.$(zcName) < 0) ? 1.0 : 0.0))
-        push!(retKwsBy[0.0], refresh)
-        push!(retKwsBy[1.0], refresh)
-      end
-    end
-    local affectFor = function (ownVal::Float64)
-      local retKws = retKwsBy[ownVal]
-      local modNT = Expr(:tuple, Expr(:parameters, modKws...))
-      local retNT = Expr(:tuple, Expr(:parameters, retKws...))
-      local fExpr = :((modified, observed, ctx, integrator) -> $(retNT))
-      if isempty(obsKws)
-        return :(ModelingToolkit.ImperativeAffect($(fExpr), $(modNT); skip_checks = true))
-      end
-      local obsNT = Expr(:tuple, Expr(:parameters, obsKws...))
-      return :(ModelingToolkit.ImperativeAffect($(fExpr), $(modNT);
-                                                observed = $(obsNT), skip_checks = true))
-    end
-    push!(cbs, :(ModelingToolkit.SymbolicContinuousCallback(
-      ($(mtkCondK)) => $(affectFor(0.0));
-      affect_neg = $(affectFor(1.0)),
+    local obsKws::Vector{Expr} = deleteat!(copy(observedKws), k)
+    #= its own value after a rising / falling crossing =#
+    local risingKws::Vector{Expr} = copy(refreshKws)
+    risingKws[k] = Expr(:kw, allPT[k][1], 0.0)
+    local fallingKws::Vector{Expr} = copy(refreshKws)
+    fallingKws[k] = Expr(:kw, allPT[k][1], 1.0)
+    cbs[k] = :(ModelingToolkit.SymbolicContinuousCallback(
+      ($(mtkCondK)) => $(_refreshAffect(modKws, obsKws, risingKws));
+      affect_neg = $(_refreshAffect(modKws, obsKws, fallingKws)),
       reinitializealg = SciMLBase.NoInit()
-    )))
+    ))
   end
   return cbs
+end
+
+"A time event's affect (`_buildTimeEventRefreshCallbacks`): the ifConds `modKws` set to `retKws`, which read `obsKws`."
+function _refreshAffect(modKws::Vector{Expr}, obsKws::Vector{Expr}, retKws::Vector{Expr})::Expr
+  local modNT::Expr = Expr(:tuple, Expr(:parameters, modKws...))
+  local retNT::Expr = Expr(:tuple, Expr(:parameters, retKws...))
+  local fExpr::Expr = :((modified, observed, ctx, integrator) -> $(retNT))
+  if isempty(obsKws)
+    return :(ModelingToolkit.ImperativeAffect($(fExpr), $(modNT); skip_checks = true))
+  end
+  local obsNT::Expr = Expr(:tuple, Expr(:parameters, obsKws...))
+  return :(ModelingToolkit.ImperativeAffect($(fExpr), $(modNT);
+                                            observed = $(obsNT), skip_checks = true))
 end
 
 """
@@ -104,19 +105,20 @@ Each if equation is marked by the identifier.
 So the first will have 1 and so on.
 """
 function createIfEquations(stateVariables::Vector, algebraicVariables::Vector, simCode::SC.SIM_CODE)
-  local ifEquations = IfEquationComponent[]
   local sortedIfEquations = _sortedIfEquations(simCode)
   #= Shared relay-t0 map: targets computed by earlier if-equations feed the
      condition initial values of later ones. =#
   local relayT0 = OrderedDict{Symbol, Float64}()
   #= The identifier is increased by 1 in each iteration. =#
+  local ifEquations::Vector{IfEquationComponent} = Vector{IfEquationComponent}(undef, length(sortedIfEquations))
   for (identifier, ifEq) in enumerate(sortedIfEquations)
-    push!(ifEquations, createIfEquation(stateVariables, algebraicVariables, ifEq, identifier, simCode, relayT0))
+    ifEquations[identifier] = createIfEquation(stateVariables, algebraicVariables, ifEq, identifier, simCode, relayT0)
   end
   #= Pure-time-event branches deferred their callbacks (see createIfEquation);
      build the model-level refresh callbacks now that every if-equation's
      pure-time conditions are known. =#
-  local allPT = collect(Iterators.flatten(c.pureTimeEvents for c in ifEquations))
+  local allPT::Vector{Tuple{Symbol, Any, Any, Float64}} =
+    Tuple{Symbol, Any, Any, Float64}[event for c in ifEquations for event in c.pureTimeEvents]
   if !isempty(allPT)
     local refreshCbs = _buildTimeEventRefreshCallbacks(allPT)
     push!(ifEquations, IfEquationComponent(refreshCbs, Expr[], Symbol[],
@@ -131,32 +133,21 @@ The if-equations in the order of their sort keys, each key computed once
 (`sort(by = ...)` computed it, lowering residuals, at every comparison).
 """
 function _sortedIfEquations(simCode::SC.SIM_CODE)::Vector{SC.IF_EQUATION}
-  local ifEqs = collect(simCode.ifEquations)
-  return ifEqs[sortperm([_ifEquationSortKey(e, simCode) for e in ifEqs])]
+  local ifEqs::Vector{SC.IF_EQUATION} = simCode.ifEquations
+  return ifEqs[sortperm(String[_ifEquationSortKey(e, simCode) for e in ifEqs])]
 end
 
 function _ifEquationSortKey(ifEq::SC.IF_EQUATION, simCode::SC.SIM_CODE)::String
-  local targets = String[]
   for branch in ifEq.branches
-    for resEq in branch.residualEquations
-      push!(targets, string(last(deCausalize(resEq, simCode))))
-    end
-    isempty(targets) || break
+    isempty(branch.residualEquations) && continue
+    return join(sort!(String[string(last(deCausalize(r, simCode))) for r in branch.residualEquations]), "|")
   end
-  if isempty(targets)
-    for branch in ifEq.branches
-      push!(targets, string(branch.condition))
-    end
-  end
-  sort!(targets)
-  return join(targets, "|")
+  return join(sort!(String[string(branch.condition) for branch in ifEq.branches]), "|")
 end
 
-function _ifConditionDependsOnTime(condition::SC.Exp)::Bool
-  local refs::OrderedSet{String} = OrderedSet{String}()
-  SC.identifierNames!(refs, condition)
-  return "time" in refs
-end
+"Whether `condition` reads `time`."
+_ifConditionDependsOnTime(condition::SC.Exp)::Bool =
+  SC.anyExp(x -> x isa SC.CrefExp && x.cref.sym === :time && isempty(x.cref.subs), condition)
 
 """
     _ifConditionIsPureTimeEvent(condition, simCode) -> Bool
@@ -169,9 +160,9 @@ Conservative: any non-parameter reference returns false, keeping the default
 per-branch continuous callback.
 """
 function _ifConditionIsPureTimeEvent(condition::SC.Exp, simCode::SC.SIM_CODE)::Bool
+  _ifConditionDependsOnTime(condition) || return false
   local refs::OrderedSet{String} = OrderedSet{String}()
   SC.identifierNames!(refs, condition)
-  ("time" in refs) || return false
   local ht = simCode.stringToSimVarHT
   for name in refs
     name == "time" && continue
@@ -212,12 +203,9 @@ function _fixedPointInitialConditions(ifEq::SC.IF_EQUATION, simCode::SC.SIM_CODE
   for b in ifEq.branches
     b.identifier == -1 && (elseBranch = b)
   end
-  local conds = Any[]
-  local closed = Bool[]
-  for b in condBranches
-    push!(conds, transformToMTKContinuousConditionEquation(b.condition, simCode; atInitial = true))
-    push!(closed, MTK_CodeGenerationUtil.condClosedAtBoundary(b.condition))
-  end
+  local conds::Vector{Expr} = Expr[transformToMTKContinuousConditionEquation(b.condition, simCode; atInitial = true)
+                                   for b in condBranches]
+  local closed::Vector{Bool} = Bool[MTK_CodeGenerationUtil.condClosedAtBoundary(b.condition) for b in condBranches]
   #= the cached t0 map and its explicit names, read only: each round reads them with rT0 over them (`T0Overlay`), not
      copies of them =#
   local valMap::Dict{Symbol, Float64} = MTK_CodeGenerationUtil._t0ValueMapShared(simCode)
@@ -248,7 +236,7 @@ function _fixedPointInitialConditions(ifEq::SC.IF_EQUATION, simCode::SC.SIM_CODE
           OMBackend._fallback(_e, :fixedPointT0Eval; only = UnsupportedLowering)
           nothing
         end
-        if gv !== nothing && (!haskey(rT0, gv.first) || rT0[gv.first] != gv.second)
+        if gv !== nothing && get(rT0, gv.first, nothing) != gv.second
           rT0[gv.first] = gv.second
           rT0Changed = true
         end
@@ -336,14 +324,10 @@ function createIfEquation(::Vector,
   local ivPre = _fixedPointInitialConditions(ifEq, simCode, _rT0)
   #= Zero crossings of every conditional branch, for the live sibling
      re-evaluation affect of multi-branch chains. =#
-  local allZcs = Any[]
-  local allClosed = Bool[]
-  for b in ifEq.branches
-    b.identifier == -1 && continue
-    local mc = transformToMTKContinuousConditionEquation(b.condition, simCode)
-    push!(allZcs, _extractZeroCrossingLHS(mc))
-    push!(allClosed, MTK_CodeGenerationUtil.condClosedAtBoundary(b.condition))
-  end
+  local conditional::Vector{SC.BRANCH} = SC.BRANCH[b for b in ifEq.branches if b.identifier != -1]
+  local allConds::Vector{Expr} = Expr[transformToMTKContinuousConditionEquation(b.condition, simCode) for b in conditional]
+  local allZcs::Vector{Any} = Any[_extractZeroCrossingLHS(c) for c in allConds]
+  local allClosed::Vector{Bool} = Bool[MTK_CodeGenerationUtil.condClosedAtBoundary(b.condition) for b in conditional]
   #= Collect all ifCond symbols for this if-equation.
      These are parameters modified by imperative affects. =#
   local allIfCondSyms = [Symbol(string("ifCond", identifier, j)) for j in 1:branchesWithConds]
@@ -371,10 +355,10 @@ function createIfEquation(::Vector,
     i += 1
     branch.identifier == -1 && continue
     condIdx += 1
-    local mtkCond = transformToMTKContinuousConditionEquation(branch.condition, simCode)
+    local mtkCond::Expr = allConds[condIdx]
     #= Evaluate the initial value condition; the original operator decides
        the zc == 0 boundary. Precomputed via the relay-aware fixed point. =#
-    local _closedB = MTK_CodeGenerationUtil.condClosedAtBoundary(branch.condition)
+    local _closedB::Bool = allClosed[condIdx]
     local ivCond = condIdx <= length(ivPre) ? ivPre[condIdx] :
                    evalInitialCondition(transformToMTKContinuousConditionEquation(branch.condition, simCode;
                                                                                   atInitial = true),
@@ -517,7 +501,7 @@ function createIfEquation(::Vector,
         #= Settled by the initialization too (MLS 8.6: a relation takes its
            literal value at the initial solution), unless it reads pre(),
            an event operator or time (the init solve is at t = 0). =#
-        if !_conditionHasCall(branch.condition, ("pre", "initial", "terminal", "sample", "edge", "change", "delay")) &&
+        if !_conditionHasCall(branch.condition, (:pre, :initial, :terminal, :sample, :edge, :change, :delay)) &&
            !_ifConditionDependsOnTime(branch.condition)
           local obsNames = Symbol[kw.args[1] for kw in litObsInit]
           push!(initLiterals, :(($(QuoteNode(thisSym)), $(QuoteNode(obsNames)), Any[$([kw.args[2] for kw in litObsInit]...)],
@@ -544,14 +528,14 @@ function createIfEquation(::Vector,
   ifEq = SC.IF_EQUATION(SC.BRANCH[_branchDefinitionsInCalls(b) for b in ifEq.branches])
   local target = 1
   local resEqs = ifEq.branches[target].residualEquations
-  local ifExpressions = Expr[]
   #= The number of residuals is the same for both branches. =#
-  local nResEqsInTarget = length(resEqs)
+  local nResEqsInTarget::Int = length(resEqs)
+  local ifExpressions::Vector{Expr} = Vector{Expr}(undef, nResEqsInTarget)
   #= t0-selected branch: first conditional branch whose condition is TRUE at
      t0 (ivCond stores the negation), else the else branch. Its causalized RHS
      evaluated at the t0 value map seeds soft guesses for the targets; zero
      default guesses put guarded denominators at 0/0 before the init solve. =#
-  local condBranches = Any[]
+  local condBranches = SC.BRANCH[]
   local elseBranch = nothing
   for branch in ifEq.branches
     if branch.identifier == -1
@@ -582,13 +566,13 @@ function createIfEquation(::Vector,
      branch's variable (i = Ron*i). =#
   local branchKeys = [Set{String}(MTK_CodeGenerationUtil._causalLhsKey(last(deCausalize(r, simCode)))
                                   for r in b.residualEquations) for b in ifEq.branches]
-  local causal = all(r -> all(ks -> MTK_CodeGenerationUtil._causalLhsKey(last(deCausalize(r, simCode))) in ks,
-                              branchKeys), resEqs)
+  #= every variable of the target branch defined by each branch =#
+  local causal::Bool = all(Base.Fix1(issubset, branchKeys[target]), branchKeys)
   for resEqIdx in 1:nResEqsInTarget
     local resEq = resEqs[resEqIdx]
     local lhsExpr = last(deCausalize(resEq, simCode))
     local lhsKey = MTK_CodeGenerationUtil._causalLhsKey(lhsExpr)
-    push!(ifExpressions,
+    ifExpressions[resEqIdx] =
           :($(causal ? lhsExpr : 0) ~ $(generateIfExpressions(ifEq.branches,
                                                               target,
                                                               resEqIdx,
@@ -596,7 +580,7 @@ function createIfEquation(::Vector,
                                                               simCode;
                                                               subIdentifier = 1,
                                                               lhsKey = lhsKey,
-                                                              residualForm = !causal))))
+                                                              residualForm = !causal)))
     if causal && _t0ValMap !== nothing && !isempty(selBranch.residualEquations)
       local gv = try
         local selEq = MTK_CodeGenerationUtil._branchResidualForLhs(selBranch, lhsKey, resEqIdx, simCode)
@@ -612,12 +596,9 @@ function createIfEquation(::Vector,
   #= ifCond variables are discrete parameters (not ODE unknowns), so they do
      not need der() ~ 0 equations. Collect their names and initial values for
      parameter declaration. =#
-  local conditionVariables = Symbol[]
-  local conditionVariableNames = Tuple{String, Bool}[]
-  for i in 1:length(ivConditions)
-    push!(conditionVariables, Symbol(string("ifCond", identifier, i)))
-    push!(conditionVariableNames, (string("ifCond", identifier, i), !(ivConditions[i])))
-  end
+  local conditionVariableNames::Vector{Tuple{String, Bool}} =
+    Tuple{String, Bool}[(string("ifCond", identifier, k), !holds) for (k, holds) in enumerate(ivConditions)]
+  local conditionVariables::Vector{Symbol} = Symbol[Symbol(first(c)) for c in conditionVariableNames]
   return IfEquationComponent(conditions, ifExpressions,
                              conditionVariables, conditionVariableNames, pureTimeEvents,
                              relayGuesses, relations, initLiterals)
@@ -630,6 +611,7 @@ the iterates of the unknowns it defines (the initialization's guesses, the value
 the call can fail (MSL `Vectors.interpolate` of a zero abscissa vector).
 """
 function _branchDefinitionsInCalls(branch::SC.BRANCH)::SC.BRANCH
+  any(r -> _callsFunction(r.exp), branch.residualEquations) || return branch
   local defs = Dict{String, SC.Exp}()
   for r in branch.residualEquations
     local e = r.exp
@@ -638,18 +620,18 @@ function _branchDefinitionsInCalls(branch::SC.BRANCH)::SC.BRANCH
   end
   isempty(defs) && return branch
   local changed::Bool = false
-  local eqs = SC.RESIDUAL_EQUATION[]
-  for r in branch.residualEquations
+  local eqs::Vector{SC.RESIDUAL_EQUATION} = branch.residualEquations
+  for (k, r) in enumerate(branch.residualEquations)
     local e = r.exp
     if e isa SC.BINARY && e.op == SC.OP_SUB && e.exp1 isa SC.EXP_CREF && _callsFunction(e.exp2)
       local budget = Ref(_SUBSTITUTION_BUDGET)
       local rhs = _substituteDefinitions(e.exp2, defs, Set{String}([SC.crefName(e.exp1.cref)]), budget)
       if rhs !== e.exp2 && budget[] >= 0
-        r = SC.RESIDUAL_EQUATION(SC.BINARY(e.exp1, e.op, rhs), r.source, r.attr)
+        changed || (eqs = copy(eqs))
+        eqs[k] = SC.RESIDUAL_EQUATION(SC.BINARY(e.exp1, e.op, rhs), r.source, r.attr)
         changed = true
       end
     end
-    push!(eqs, r)
   end
   return changed ? SC.BRANCH(branch.condition, eqs, branch.identifier, branch.targets) : branch
 end
@@ -694,8 +676,8 @@ end
 """
 Whether a condition calls one of the built-ins `names` (`pre` of a reference is a PRE).
 """
-function _conditionHasCall(cond::SC.Exp, names::Tuple{Vararg{String}})::Bool
+function _conditionHasCall(cond::SC.Exp, names::Tuple{Vararg{Symbol}})::Bool
   return SC.anyExp(cond) do x
-    (x isa SC.PRE && "pre" in names) || (x isa SC.CALL && x.kind === SC.CALL_BUILTIN && String(x.name) in names)
+    (x isa SC.PRE && :pre in names) || (x isa SC.CALL && x.kind === SC.CALL_BUILTIN && x.name in names)
   end
 end

@@ -49,13 +49,17 @@ flat annotation has the default IncludeDirectory before the declared one).
 """
 function _annotationStrings(ann::AbstractString, key::AbstractString)::Vector{String}
   local out = String[]
-  for m in eachmatch(Regex("\\b" * key * "\\s*=\\s*(\\{[^}]*\\}|\"(?:[^\"\\\\]|\\\\.)*\")"), ann)
+  for m in eachmatch(_ANNOTATION_VALUES[key], ann)
     for s in eachmatch(r"\"((?:[^\"\\]|\\.)*)\"", m.captures[1])
       push!(out, unescape_string(s.captures[1]))
     end
   end
   return out
 end
+
+"Per key of an annotation that is read (`_annotationStrings`): the pattern of its values, compiled once."
+const _ANNOTATION_VALUES = Dict{String, Regex}(
+  key => Regex("\\b" * key * "\\s*=\\s*(\\{[^}]*\\}|\"(?:[^\"\\\\]|\\\\.)*\")") for key in ("Library", "Include", "IncludeDirectory"))
 
 #= The declarations of ModelicaUtilities.h that the callbacks library defines. =#
 const _MODELICA_UTILITIES_H = """
@@ -246,12 +250,14 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)::Symbol
   end
   local vars = _externalVariables(func)
   local outputs = Set{Symbol}(_varSymbol(v) for v in func.outputs)
-  local params = Symbol[]; local types = Any[]; local args = Any[]; local prep = Expr[]; local back = Expr[]
-  for (k, a) in enumerate(callExpr.args[2:end])
+  local n::Int = length(callExpr.args) - 1
+  local params = Vector{Symbol}(undef, n); local types = Vector{Any}(undef, n); local args = Vector{Any}(undef, n)
+  local prep = Expr[]; local back = Expr[]
+  for (k, a) in enumerate(@view callExpr.args[2:end])
     local p = Symbol("a", k)
-    push!(params, p)
-    if a isa Symbol && haskey(vars, a)
-      local v = vars[a]
+    params[k] = p
+    local v = a isa Symbol ? get(vars, a, nothing) : nothing
+    if v !== nothing
       if _funcParamIsArray(v)
         local ct = _cScalarType(_funcParamElemType(v))
         (ct === nothing || ct == :(Ptr{Cvoid})) && CodeGeneration.unsupported("an external C function's array argument of this type", a)
@@ -262,7 +268,7 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)::Symbol
           #= the strings' pointers (a Julia String ends in a NUL); an output's set by the C function =#
           push!(prep, a in outputs ? :(local $c = fill(Ptr{UInt8}(C_NULL), length($p))) :
                                      :(local $c = Ptr{UInt8}[pointer(s) for s in $rowMajor]))
-          push!(types, :(Ptr{Ptr{UInt8}})); push!(args, c)
+          types[k] = :(Ptr{Ptr{UInt8}}); args[k] = c
           if a in outputs
             local s = Symbol("s", k)
             push!(back, :(local $s = String[x == C_NULL ? "" : unsafe_string(x) for x in $c]))
@@ -271,7 +277,7 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)::Symbol
         else
           local jt = ct === :Cdouble ? :Float64 : :Cint
           push!(prep, :(local $c = Array{$jt}($rowMajor)))
-          push!(types, :(Ptr{$jt})); push!(args, c)
+          types[k] = :(Ptr{$jt}); args[k] = c
           a in outputs && push!(back, :(ndims($p) > 1 ? ($p .= permutedims($c, ndims($c):-1:1)) : ($p .= $c)))
         end
       else
@@ -280,18 +286,18 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)::Symbol
         if a in outputs
           #= the caller's Ref (generateExternalOutputAllocations) =#
           ct == :(Ptr{Cvoid}) && CodeGeneration.unsupported("an external C function's scalar output argument", a)
-          push!(types, :(Ref{$ct})); push!(args, p)
+          types[k] = :(Ref{$ct}); args[k] = p
         else
-          push!(types, ct); push!(args, ct === :Cdouble ? :(Float64($p)) : ct === :Cint ? :(Cint($p)) : p)
+          types[k] = ct; args[k] = ct === :Cdouble ? :(Float64($p)) : ct === :Cint ? :(Cint($p)) : p
         end
       end
     elseif a isa AbstractString
-      push!(types, :Cstring); push!(args, p)
+      types[k] = :Cstring; args[k] = p
     elseif a isa AbstractFloat
-      push!(types, :Cdouble); push!(args, :(Float64($p)))
+      types[k] = :Cdouble; args[k] = :(Float64($p))
     else
       #= an Integer literal or size(x, k) =#
-      push!(types, :Cint); push!(args, :(Cint($p)))
+      types[k] = :Cint; args[k] = :(Cint($p))
     end
   end
   local rt = resultVar === nothing ? :Cvoid :

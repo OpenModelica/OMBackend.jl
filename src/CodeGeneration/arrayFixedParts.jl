@@ -81,30 +81,49 @@ of a table of integers at such subscripts.
 """
 function _indexValues(@nospecialize(x::Any), points::LoopPoints)::Tuple{Bool, Vector{Int}}
   x isa Int && return (true, fill(x, points.n))
-  x isa Symbol && return haskey(points.values, x) ? (true, points.values[x]) : (false, Int[])
+  if x isa Symbol
+    local kept::Union{Nothing, Vector{Int}} = get(points.values, x, nothing)
+    return kept === nothing ? (false, Int[]) : (true, kept)
+  end
   x isa Expr || return (false, Int[])
   local isTable::Bool = x.head === :ref && x.args[1] isa Array{Int}
   (isTable || _isIndexArithmetic(x)) || return (false, Int[])
-  local args::Vector{Vector{Int}} = Vector{Int}[]
-  for y in @view x.args[2:end]
-    local (known::Bool, v::Vector{Int}) = _indexValues(y, points)
+  local args::Vector{Vector{Int}} = Vector{Vector{Int}}(undef, length(x.args) - 1)
+  for d::Int in eachindex(args)
+    local (known::Bool, v::Vector{Int}) = _indexValues(x.args[d + 1], points)
     known || return (false, Int[])
-    push!(args, v)
+    args[d] = v
   end
   if isTable
-    local table::Array{Int} = x.args[1]
-    local out::Vector{Int} = Vector{Int}(undef, points.n)
-    for k::Int in 1:points.n
-      local at::Vector{Int} = Int[v[k] for v in args]
-      checkbounds(Bool, table, at...) || return (false, Int[])
-      out[k] = table[at...]
-    end
-    return (true, out)
+    return _tableValues(x.args[1]::Array{Int}, args, points.n)
   end
   local op::Symbol = x.args[1]
   op === :+ && return (true, reduce(.+, args))
   op === :* && return (true, reduce(.*, args))
   return length(args) == 1 ? (true, .-args[1]) : length(args) == 2 ? (true, args[1] .- args[2]) : (false, Int[])
+end
+
+"""
+    _tableValues(table, args, n) -> (known, values)
+
+The elements of `table` at `n` points, `args[d][k]` its subscript `d` at the point `k`; not known where one is outside.
+"""
+function _tableValues(table::Array{Int}, args::Vector{Vector{Int}}, n::Int)::Tuple{Bool, Vector{Int}}
+  local flat::Vector{Int} = vec(table)
+  #= one subscript counts through the whole table =#
+  local sizes::Vector{Int} = length(args) == 1 ? Int[length(flat)] : Int[size(table, d) for d in eachindex(args)]
+  (n == 0 || prod(sizes) == length(flat)) || return (false, Int[])
+  local out::Vector{Int} = Vector{Int}(undef, n)
+  for k::Int in 1:n
+    local at::Int = 0
+    for d::Int in length(args):-1:1
+      local i::Int = args[d][k]
+      1 <= i <= sizes[d] || return (false, Int[])
+      at = at * sizes[d] + (i - 1)
+    end
+    out[k] = flat[at + 1]
+  end
+  return (true, out)
 end
 
 """
@@ -163,9 +182,9 @@ function _leafClass(s::FixedSearch, @nospecialize(x::Any), points::LoopPoints)::
   x isa Symbol || return NOT_FIXED
   x === :t && return FixedClass(true, true, true, 0)
   (x in (:Int, :Float64, :Bool) || haskey(points.values, x)) && return FixedClass(true, false, true, 0)
-  local name::String = String(x)
-  haskey(s.parameters, x) && return FixedClass(true, s.parameters[x] === :real, true, 0)
-  return startswith(name, "OBJECT_") ? FixedClass(true, false, true, 0) : NOT_FIXED
+  local kind::Union{Nothing, Symbol} = get(s.parameters, x, nothing)
+  kind === nothing || return FixedClass(true, kind === :real, true, 0)
+  return startswith(String(x), "OBJECT_") ? FixedClass(true, false, true, 0) : NOT_FIXED
 end
 
 "Whether no statement of the block writes an element of `buffer` at `at`; the ones written later are read before that (`early`)."
@@ -180,11 +199,20 @@ function _isUnwritten(s::FixedSearch, buffer::Symbol, at::Vector{Int})::Bool
   return unwritten
 end
 
+"Whether the model's function `f` has one output, a Real (`FixedSearch.realOutputs`)."
+function _isOneReal(s::FixedSearch, f::Symbol)::Bool
+  local outputs::Union{Nothing, Vector{Bool}} = get(s.realOutputs, f, nothing)
+  return outputs !== nothing && length(outputs) == 1 && outputs[1]
+end
+
 "Whether the code `x`, an operand of arithmetic, is an array: `[...]`, a whole parameter array, a function's result that is not one Real."
 _isArrayValue(s::FixedSearch, @nospecialize(x::Any))::Bool =
   x isa Symbol ? get(s.parameters, x, :none) === :array :
   x isa Expr && (x.head === :vect || (x.head === :call && x.args[1] in s.pure && !(x.args[1] in _PURE_MATH) &&
-                                      get(s.realOutputs, x.args[1], Bool[]) != Bool[true]))
+                                      !_isOneReal(s, x.args[1]::Symbol)))
+
+"The buffers of values before an event or of the step's left end, which no evaluation writes."
+const _LEFT_VALUES = (:(p.dpre), :(p.upre), :(p.aleft))
 
 "The class of the element `x` (`a[...]`; `FixedClass`)."
 function _elementClass(s::FixedSearch, x::Expr, points::LoopPoints)::FixedClass
@@ -202,7 +230,7 @@ function _elementClass(s::FixedSearch, x::Expr, points::LoopPoints)::FixedClass
     local k::Any = x.args[2]
     local real::Bool = base.args[1] isa Symbol && k isa Int && get(get(s.realOutputs, base.args[1], Bool[]), k, false)
     return call.fixed && length(x.args) == 2 && k isa Int ? FixedClass(true, real, false, call.cost) : NOT_FIXED
-  elseif base in (:(p.dpre), :(p.upre), :(p.aleft))
+  elseif base in _LEFT_VALUES
     return first(_indexValues(x.args[2], points)) ? value : NOT_FIXED
   end
   local buffer::Symbol = _bufferOf(base)
@@ -229,7 +257,7 @@ function _callClass(s::FixedSearch, x::Expr, args::Vector{FixedClass})::FixedCla
     return FixedClass(true, real, total && f in _TOTAL_FUNCTIONS,
                       cost + _operationCost(f) * max(1, length(args) - 1))
   end
-  return f in s.pure ? FixedClass(true, get(s.realOutputs, f, Bool[]) == Bool[true], false, cost + 30) : NOT_FIXED
+  return f in s.pure ? FixedClass(true, _isOneReal(s, f), false, cost + 30) : NOT_FIXED
 end
 
 "The class of the code `x` at `points` (`FixedClass`), kept by node (`FixedSearch.classes`)."
@@ -264,7 +292,8 @@ its definition onto `defs` where the scope does not have the part already.
 """
 function _fixedPlace!(s::FixedSearch, defs::Vector{Any}, part::Expr, cost::Int, points::LoopPoints, scope::Int)::Any
   s.saved += points.n * cost
-  haskey(s.places, (scope, part)) && return copy(s.places[(scope, part)])
+  local kept::Union{Nothing, Expr} = get(s.places, (scope, part), nothing)
+  kept === nothing || return copy(kept)
   local index::AffineForm = AffineForm(s.size + 1, Pair{Symbol, Int}[])
   local stride::Int = 1
   for (counter::Symbol, from::Int, length::Int) in Iterators.reverse(points.loops)
@@ -306,10 +335,13 @@ function _withoutFixed(s::FixedSearch, defs::Vector{Any}, @nospecialize(x::Any),
     return Expr(:call, x.args[1], Any[_withoutFixed(s, defs, y, points, scope, conditions, reached) for y in @view x.args[2:end]]...)
   elseif x.head === :if || x.head === :elseif
     local fixedCondition::Bool = _fixedClass(s, x.args[1], points).fixed
-    local parts::Vector{Any} = Any[_withoutFixed(s, defs, x.args[1], points, scope, conditions, reached)]
+    local parts::Vector{Any} = Vector{Any}(undef, length(x.args))
+    parts[1] = _withoutFixed(s, defs, x.args[1], points, scope, conditions, reached)
     for k::Int in 2:length(x.args)
-      push!(parts, _withoutFixed(s, defs, x.args[k], points, scope, PartCondition[conditions; (x.args[1], k == 2)],
-                                 reached && fixedCondition))
+      #= the branch's condition for the branch alone =#
+      push!(conditions, (x.args[1], k == 2))
+      parts[k] = _withoutFixed(s, defs, x.args[k], points, scope, conditions, reached && fixedCondition)
+      pop!(conditions)
     end
     return Expr(x.head, parts...)
   elseif x.head === :&& || x.head === :||
@@ -397,7 +429,7 @@ values are fixed, to run once per solve; `rest`, the statements with those parts
 function _separateFixed!(s::FixedSearch, stmts::Vector{Any}, points::LoopPoints, scope::Int)::Tuple{Vector{Any}, Vector{Any}}
   local here::LoopPoints = LoopPoints(points.loops, copy(points.values), points.n)
   local fixed::Vector{Any} = Any[]
-  local rest::Vector{Any} = Any[]
+  local rest::Vector{Any} = sizehint!(Any[], length(stmts))
   for st in stmts
     if st isa Expr && (st.head === :block || _isOneColumn(st))
       local isLet::Bool = st.head === :let
@@ -419,9 +451,10 @@ function _separateFixed!(s::FixedSearch, stmts::Vector{Any}, points::LoopPoints,
       else
         push!(rest, st)
       end
-    elseif st isa Expr && first(_slotValues(st, here))
-      here.values[st.args[1].args[1]] = last(_slotValues(st, here))
-      push!(fixed, st); push!(rest, st)
+    elseif st isa Expr && st.head === :local
+      local (slot::Bool, name::Symbol, values::Vector{Int}) = _slotValues(st, here)
+      slot && (here.values[name] = values; push!(fixed, st))
+      push!(rest, st)
     elseif st isa Expr && st.head === :loopinfo
       push!(fixed, st); push!(rest, st)
     elseif st isa Expr && st.head === :(=) && st.args[1] isa Expr && (st.args[1]::Expr).head === :ref
@@ -439,7 +472,9 @@ _hasWork(stmts::Vector{Any})::Bool = any(x::Any -> x isa Expr && x.head !== :loc
 "The statements `stmts` without the index slots of `points` (`local s1 = ...`) that none of them reads."
 function _withUsedSlots(stmts::Vector{Any}, points::LoopPoints)::Vector{Any}
   local read::Set{Symbol} = Set{Symbol}()
-  local out::Vector{Any} = Any[]
+  local out::Vector{Any} = Vector{Any}(undef, length(stmts))
+  #= filled from the end: `at` is the first place taken =#
+  local at::Int = length(stmts) + 1
   for st in Iterators.reverse(stmts)
     if first(_slotValues(st, points))
       _localName(st) in read || continue
@@ -447,9 +482,10 @@ function _withUsedSlots(stmts::Vector{Any}, points::LoopPoints)::Vector{Any}
     else
       _symbolsIn!(read, st)
     end
-    pushfirst!(out, st)
+    at -= 1
+    out[at] = st
   end
-  return out
+  return deleteat!(out, 1:(at - 1))
 end
 
 "An assignment to an element of a block in its two parts (`_separateFixed!`)."

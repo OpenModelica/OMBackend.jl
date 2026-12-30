@@ -369,8 +369,7 @@ function parameterValues(table::ParameterTable, overrides::Dict{String, Any}, ti
     if !(sym in whole)
       local atStart::Bool = sym in table.startComputed
       local depChanged::Bool = any(in(changed), deps)
-      local opaqueOnly::Bool = all(d::Symbol -> !(d in changed) || d in table.startOpaque, deps)
-      if atStart || (depChanged && !(rule === nothing && opaqueOnly))
+      if atStart || (depChanged && !(rule === nothing && _opaqueOnly(deps, changed, table.startOpaque)))
         rule === nothing && error(string("array model: parameter ", sym, " depends on a changed parameter, but its binding cannot be computed here"))
         #= of the translated value's type (a Real array bound to Integers: {m, n}) =#
         vals[sym] = convert(typeof(table.values[sym]), rule(vals))
@@ -385,13 +384,26 @@ function parameterValues(table::ParameterTable, overrides::Dict{String, Any}, ti
       push!(changed, sym)
     end
     #= the external objects made at each start whose constructors read it last (`startObject!`) =#
-    haskey(table.startObjects, sym) && foreach(k::Int -> table.startObject!(k, vals), table.startObjects[sym])
+    local slots::Union{Nothing, Vector{Int}} = get(table.startObjects, sym, nothing)
+    if slots !== nothing
+      for k::Int in slots
+        table.startObject!(k, vals)
+      end
+    end
   end
   for sym::Symbol in table.fixed
     sym in changed && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions, ",
                                    "values in differentiated equations) and changes with the overrides; translate again"))
   end
   return vals
+end
+
+"Whether each of `deps` that is in `changed` is in `opaque` (`parameterValues`)."
+function _opaqueOnly(deps::Vector{Symbol}, changed::Set{Symbol}, opaque::Set{Symbol})::Bool
+  for d::Symbol in deps
+    (d in changed && !(d in opaque)) && return false
+  end
+  return true
 end
 
 "The parameter values `vals` (`parameterValues`) as the flat vector of the table's layout."
@@ -401,7 +413,7 @@ function flatParameters(table::ParameterTable, vals::Dict{Symbol, Any})::Vector{
   for (sym::Symbol, off::Int, len::Int, _) in table.layout
     local v::Any = vals[sym]
     if v isa AbstractArray
-      out[(off + 1):(off + len)] .= Float64.(vec(v))
+      out[(off + 1):(off + len)] .= vec(v)
     else
       out[off + 1] = Float64(v)
     end

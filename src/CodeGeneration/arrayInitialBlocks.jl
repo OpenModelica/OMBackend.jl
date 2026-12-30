@@ -93,13 +93,22 @@ end
 
 function ColumnGroups(n::Int, reads::RowReads, m::Int = n)::ColumnGroups
   reads === nothing && return ColumnGroups([[k] for k in 1:n], fill(collect(1:m), n))
-  local rows::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:n]
-  for (i::Int, columns::Vector{Int}) in enumerate(reads), k::Int in columns
-    push!(rows[k], i)
+  #= counted first: where each column's rows start in the sparse matrix =#
+  local counts::Vector{Int} = zeros(Int, n + 1)
+  counts[1] = 1
+  for columns::Vector{Int} in reads, k::Int in columns
+    counts[k + 1] += 1
   end
-  local starts::Vector{Int} = cumsum(vcat(1, length.(rows)))
+  local starts::Vector{Int} = cumsum(counts)
+  local place::Vector{Int} = starts[1:n]
+  local rowOf::Vector{Int} = Vector{Int}(undef, starts[end] - 1)
+  for (i::Int, columns::Vector{Int}) in enumerate(reads), k::Int in columns
+    rowOf[place[k]] = i
+    place[k] += 1
+  end
+  local rows::Vector{Vector{Int}} = Vector{Int}[rowOf[starts[k]:(starts[k + 1] - 1)] for k in 1:n]
   local pattern::_SPARSE.SparseMatrixCSC{Float64, Int} =
-    _SPARSE.SparseMatrixCSC(length(reads), n, starts, reduce(vcat, rows; init = Int[]), ones(starts[end] - 1))
+    _SPARSE.SparseMatrixCSC(length(reads), n, starts, rowOf, ones(starts[end] - 1))
   return ColumnGroups(columnGroups(pattern), rows)
 end
 
@@ -348,7 +357,7 @@ function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}
   local n::Int = length(z0)
   local scaled::_ScaledResidual = _ScaledResidual(residual!, scale, ones(m))
   local jacobian!::_ScaledJacobian = _ScaledJacobian(scaled, ColumnGroups(n, reads, m), n, m)
-  local (r::Vector{Float64}, J::Matrix{Float64}) = (zeros(m), zeros(m, n))
+  local (r::Vector{Float64}, J::Matrix{Float64}, A::Matrix{Float64}) = (zeros(m), zeros(m, n), zeros(m, n))
   local (w::Vector{Float64}, trial::Vector{Float64}) = (z0 ./ scale, zeros(n))
   scaled(r, w, nothing)
   all(isfinite, r) || return (false, z0)
@@ -357,7 +366,7 @@ function leastNormNewton(@nospecialize(residual!::Function), z0::Vector{Float64}
     jacobian!(J, w, nothing)
     all(isfinite, J) || return (false, z0)
     local rows::Vector{Float64} = Float64[x > 0 ? 1 / x : 1.0 for x in vec(maximum(abs, J; dims = 2))]
-    local A::Matrix{Float64} = rows .* J
+    A .= rows .* J
     #= the unknowns' own scales, all 1 for the least-norm step =#
     local columns::Vector{Float64} = scaledColumns ? Float64[x > 0 ? 1 / x : 1.0 for x in vec(maximum(abs, A; dims = 1))] : ones(n)
     scaledColumns && (A .*= columns')
@@ -539,10 +548,10 @@ function _sortedLeastNorm(@nospecialize(residual!::Function), z0::Vector{Float64
                           reads::RowReads, blocks::Vector{SystemBlock})::Tuple{Bool, Vector{Float64}}
   isempty(blocks) && return leastNormNewton(residual!, z0, scale, reads)
   local z::Vector{Float64} = copy(z0)
-  local full::Vector{Float64} = similar(z0)
+  local (full::Vector{Float64}, zz::Vector{Float64}) = (similar(z0), similar(z0))
   for (rows::Vector{Int}, cols::Vector{Int}) in blocks
     local blockResidual!::Function = function (res, w)
-      local zz::Vector{Float64} = copy(z)
+      copyto!(zz, z)
       zz[cols] .= w
       residual!(full, zz)
       res .= view(full, rows)
@@ -588,7 +597,7 @@ What the rows of a block read of its own unknowns, as positions in the block (`s
 function _blockReads(reads::RowReads, block::Tuple{Vector{Int}, Vector{Int}})::RowReads
   reads === nothing && return nothing
   local place::Dict{Int, Int} = Dict{Int, Int}(c => k for (k, c) in enumerate(block[2]))
-  return Vector{Int}[Int[place[c] for c in reads[i] if haskey(place, c)] for i in block[1]]
+  return Vector{Int}[Int[k for k in (get(place, c, 0) for c in reads[i]) if k != 0] for i in block[1]]
 end
 
 """
@@ -652,9 +661,9 @@ function _solveBlock!(z::Vector{Float64}, @nospecialize(residual!::Function), sc
                       block::Tuple{Vector{Int}, Vector{Int}}, steps::Int = INITIAL_SOLVE_STEPS,
                       reads::RowReads = nothing)::Bool
   local (rows::Vector{Int}, cols::Vector{Int}) = block
-  local full::Vector{Float64} = similar(z)
+  local (full::Vector{Float64}, zz::Vector{Float64}) = (similar(z), similar(z))
   local blockResidual::Function = function (res, w)
-    local zz::Vector{Float64} = copy(z)
+    copyto!(zz, z)
     zz[cols] .= w
     residual!(full, zz)
     res .= view(full, rows)
@@ -683,7 +692,7 @@ function _solveLockstep!(z::Vector{Float64}, @nospecialize(residual!::Function),
   length(blocks) == 1 && return _solveBlock!(z, residual!, scale, blocks[1], steps, reads)
   local m::Int = length(blocks)
   local zz::Vector{Float64} = copy(z)
-  local values::Vector{Any} = Vector{Any}(undef, m)
+  local values::Vector{Any} = Any[nothing for _ in 1:m]
   local solutions::Vector{Union{Nothing, Vector{Float64}}} = Union{Nothing, Vector{Float64}}[nothing for _ in 1:m]
   local errors::Vector{Any} = Any[nothing for _ in 1:m]
   local coordinator::Task = current_task()
@@ -695,7 +704,11 @@ function _solveLockstep!(z::Vector{Float64}, @nospecialize(residual!::Function),
   local full::Vector{Float64} = similar(z)
   while !isempty(waiting)
     _evaluateRound!(values, waiting, blocks, residual!, zz, z, full)
-    waiting = Int[k for k in waiting if yieldto(tasks[k]) === :wait]
+    local kept::Int = 0
+    for k::Int in waiting
+      yieldto(tasks[k]) === :wait && (waiting[kept += 1] = k)
+    end
+    resize!(waiting, kept)
   end
   for k::Int in 1:m
     errors[k] === nothing || throw(errors[k])
@@ -749,7 +762,13 @@ function _evaluateRound!(values::Vector{Any}, waiting::Vector{Int}, blocks::Vect
   try
     residual!(full, zz)
     for k::Int in waiting
-      values[k] = full[blocks[k][1]]
+      #= its block has copied the values of the round before (`_lockstepBlock!`): their vector again =#
+      local v::Any = values[k]
+      if v isa Vector{Float64}
+        copyto!(v, view(full, blocks[k][1]))
+      else
+        values[k] = full[blocks[k][1]]
+      end
     end
     return nothing
   catch err
@@ -790,8 +809,10 @@ function initialBlocks(@nospecialize(residual!::Function), z::Vector{Float64}, s
   reads === nothing && return nothing
   local colOfRow::Vector{Int} = zeros(Int, n)
   local rowOfCol::Vector{Int} = zeros(Int, n)
+  local visited::BitVector = falses(n)
   for i::Int in 1:n
-    _augment!(i, reads, colOfRow, rowOfCol, falses(n)) || return nothing
+    fill!(visited, false)
+    _augment!(i, reads, colOfRow, rowOfCol, visited) || return nothing
   end
   local after::Vector{Vector{Int}} = [Int[rowOfCol[c] for c in reads[i] if c != colOfRow[i]] for i in 1:n]
   local components::Vector{Vector{Int}} = _stronglyConnected(after)
@@ -820,8 +841,9 @@ function _initialIncidence(@nospecialize(residual!::Function), z::Vector{Float64
       residual!(r, g)
       local finite::BitVector = isfinite.(r)
       any(finite) || continue
+      local gp::Vector{Float64} = similar(g)
       for k::Int in 1:n
-        local gp::Vector{Float64} = copy(g)
+        copyto!(gp, g)
         gp[k] += 1.0e-4 * scale[k]
         residual!(rp, gp)
         for i::Int in 1:n
@@ -891,12 +913,12 @@ function _tarjan!(v::Int, after::Vector{Vector{Int}}, index::Vector{Int}, low::V
     end
   end
   if low[v] == index[v]
-    local component::Vector{Int} = Int[]
-    while true
-      local w::Int = pop!(stack)
+    #= the component: the stack from `v` on =#
+    local at::Int = something(findlast(==(v), stack))
+    local component::Vector{Int} = stack[at:end]
+    resize!(stack, at - 1)
+    for w::Int in component
       onStack[w] = false
-      push!(component, w)
-      w == v && break
     end
     push!(components, sort!(component))
   end

@@ -73,3 +73,17 @@ end
 function vectorDot(a, b)
   return sum(a .* b)
 end
+
+"""
+  The dot product of two Float64 vectors. `sum` adds fewer than 16 terms from left to right: so here, without the
+  vector of the products. From 16 on, and for two lengths, as `vectorDot(a, b)`.
+"""
+function vectorDot(a::Vector{Float64}, b::Vector{Float64})::Float64
+  local n::Int = length(a)
+  (0 < n < 16 && n == length(b)) || return sum(a .* b)
+  local s::Float64 = @inbounds a[1] * b[1]
+  for i in 2:n
+    s += @inbounds a[i] * b[i]
+  end
+  return s
+end

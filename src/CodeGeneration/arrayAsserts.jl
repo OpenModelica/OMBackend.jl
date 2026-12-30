@@ -177,12 +177,7 @@ function _assertPending!(integrator::DiffEqBase.DEIntegrator)::Nothing
     _violated!(um, p, tm) || return nothing
     _violated!(up, p, τp) && return (c.checkAsserts(up, p, τp); nothing)
     (within && integrator.tprev <= τp) || return (c.checkAsserts(um, p, tm); nothing)
-    local lo::Float64 = τp; local hi::Float64 = tm
-    for _ in 1:100
-      local mid::Float64 = (lo + hi) / 2
-      _violated!(integrator(mid), p, mid) ? (hi = mid) : (lo = mid)
-      hi - lo <= 1.0e-12 * max(1.0, abs(hi)) && break
-    end
+    local hi::Float64 = _firstViolation(integrator, p, τp, tm)
     c.checkAsserts(integrator(hi), p, hi)
     return nothing
   end

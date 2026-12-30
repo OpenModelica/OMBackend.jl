@@ -63,24 +63,28 @@ arguments in order, and the number of literal arguments. `nothing` for a call wi
 argument other than literals.
 """
 function _callTemplate(call::Expr)::Union{Nothing, Tuple{Expr, Vector{Any}, Int}}
-  local template::Expr = Expr(:call, call.args[1])
+  local args::Vector{Any} = Vector{Any}(undef, length(call.args))
+  args[1] = call.args[1]
   local values::Vector{Any} = Any[]
   local literals::Int = 0
-  local parameter = (@nospecialize(x::Any)) -> (push!(values, x); Symbol("_v", length(values)))
-  for a in @view call.args[2:end]
+  for i::Int in 2:length(args)
+    local a::Any = call.args[i]
     (a isa Expr && a.head in (:..., :parameters, :kw)) && return nothing
     if _literalArgument(a)
       literals += 1
-      push!(template.args, a)
+      args[i] = a
     elseif a isa Expr && a.head === :vect && !any(e -> e isa Expr && e.head === :..., a.args)
-      push!(template.args, Expr(:vect, Any[_literalArgument(e) ? e : parameter(e) for e in a.args]...))
+      args[i] = Expr(:vect, Any[_literalArgument(e) ? e : _templateParameter!(values, e) for e in a.args]...)
     else
-      push!(template.args, parameter(a))
+      args[i] = _templateParameter!(values, a)
     end
   end
   isempty(values) && return nothing
-  return (template, values, literals)
+  return (_exprOfArgs(:call, args), values, literals)
 end
+
+"The parameter (`_v1`, `_v2`, ...) that stands for the argument `x` in a template, `x` onto `values` (`_callTemplate`)."
+_templateParameter!(values::Vector{Any}, @nospecialize(x::Any))::Symbol = (push!(values, x); Symbol("_v", length(values)))
 
 "The names the definitions `defs` of a model's functions give them: `const f = (args...) -> ...` and `function f(args...)`."
 function _definedFunctionNames(defs::Vector{Any})::Set{Symbol}
@@ -159,13 +163,18 @@ end
 function _countTemplates!(sites::Dict{Expr, Int}, order::Vector{Expr}, @nospecialize(x::Any), functions::Set{Symbol})::Nothing
   x isa Expr || return nothing
   if x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in functions
-    local t = _callTemplate(x)
+    #= no template for a call of fewer arguments than the literals it needs =#
+    local t::Union{Nothing, Tuple{Expr, Vector{Any}, Int}} =
+      length(x.args) > SPECIALIZED_CALL_LITERALS ? _callTemplate(x) : nothing
     if t !== nothing && t[3] >= SPECIALIZED_CALL_LITERALS
-      haskey(sites, t[1]) || push!(order, t[1])
-      sites[t[1]] = get(sites, t[1], 0) + 1
+      local n::Int = get(sites, t[1], 0)
+      n == 0 && push!(order, t[1])
+      sites[t[1]] = n + 1
     end
   end
-  foreach(a::Any -> _countTemplates!(sites, order, a, functions), x.args)
+  for a::Any in x.args
+    _countTemplates!(sites, order, a, functions)
+  end
   return nothing
 end
 
@@ -175,10 +184,13 @@ function _callsSpecialized!(@nospecialize(x::Any), names::Dict{Expr, Symbol}, fu
   for i in eachindex(x.args)
     x.args[i] = _callsSpecialized!(x.args[i], names, functions)
   end
-  (x.head === :call && x.args[1] isa Symbol && (x.args[1]::Symbol) in functions) || return x
-  local t = _callTemplate(x)
-  (t === nothing || !haskey(names, t[1])) && return x
-  return Expr(:call, names[t[1]], t[2]...)
+  #= a template has at least `SPECIALIZED_CALL_LITERALS` arguments (`_countTemplates!`) =#
+  (x.head === :call && length(x.args) > SPECIALIZED_CALL_LITERALS && x.args[1] isa Symbol &&
+   (x.args[1]::Symbol) in functions) || return x
+  local t::Union{Nothing, Tuple{Expr, Vector{Any}, Int}} = _callTemplate(x)
+  t === nothing && return x
+  local name::Union{Nothing, Symbol} = get(names, t[1], nothing)
+  return name === nothing ? x : Expr(:call, name, t[2]...)
 end
 
 "The parameters `_v1`, `_v2`, ... of the template `t` (`_callTemplate`), in order."
@@ -370,7 +382,6 @@ Whether the code `x` only reads the array `s`: its elements (`s[i]`, not on the 
 write into it, another name for it, a return of it, an argument of another function) is not a read only.
 """
 function _onlyReads(x::Expr, s::Symbol, functions::Set{Symbol})::Bool
-  local assignment::Bool = endswith(String(x.head), "=")
   for i::Int in eachindex(x.args)
     local a::Any = x.args[i]
     if a === s
@@ -379,8 +390,8 @@ function _onlyReads(x::Expr, s::Symbol, functions::Set{Symbol})::Bool
                           ((x.args[1]::Symbol) in functions || x.args[1] === :size || x.args[1] === :length))
       read || return false
     elseif a isa Expr
-      (assignment && i == 1 && (a::Expr).head === :ref && !isempty((a::Expr).args) && (a::Expr).args[1] === s) &&
-        return false
+      (i == 1 && (a::Expr).head === :ref && !isempty((a::Expr).args) && (a::Expr).args[1] === s &&
+       endswith(String(x.head), "=")) && return false
       _onlyReads(a::Expr, s, functions) || return false
     end
   end
@@ -403,6 +414,9 @@ function _expandedVectorDots(code::Expr)::Expr
   return code
 end
 
+"The scalar product's function as the generated code names it (`_expandVectorDots!`)."
+const _VECTOR_DOT = :(OMBackend.CodeGeneration.vectorDot)
+
 "The scalar products in `x` written out (`_expandedVectorDots`)."
 function _expandVectorDots!(x::Expr)::Nothing
   for i::Int in eachindex(x.args)
@@ -410,7 +424,7 @@ function _expandVectorDots!(x::Expr)::Nothing
     a isa Expr || continue
     _expandVectorDots!(a::Expr)
     local c::Expr = a::Expr
-    if c.head === :call && length(c.args) == 3 && c.args[1] == :(OMBackend.CodeGeneration.vectorDot) &&
+    if c.head === :call && length(c.args) == 3 && c.args[1] isa Expr && c.args[1] == _VECTOR_DOT &&
        _writtenOutVector(c.args[2]) && _writtenOutVector(c.args[3]) &&
        length((c.args[2]::Expr).args) == length((c.args[3]::Expr).args) && length((c.args[2]::Expr).args) < 16
       local products::Vector{Any} = Any[Expr(:call, :*, l, r) for (l, r) in zip((c.args[2]::Expr).args, (c.args[3]::Expr).args)]

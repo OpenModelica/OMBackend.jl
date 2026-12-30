@@ -49,12 +49,14 @@ A single-valued block as its value: `quote \$int end` is `Expr(:block, int)`, wh
 `Expr(:ref, ...)` prints as `a[(1;)]`, invalid Julia.
 """
 function _unwrapSubscriptExpr(raw)
-  if raw isa Expr && raw.head === :block
-    local stripped = filter(a -> !(a isa LineNumberNode), raw.args)
-    length(stripped) == 1 ? stripped[1] : raw
-  else
-    raw
+  (raw isa Expr && raw.head === :block) || return raw
+  local at::Int = 0
+  for k::Int in eachindex(raw.args)
+    raw.args[k] isa LineNumberNode && continue
+    at == 0 || return raw
+    at = k
   end
+  return at == 0 ? raw : raw.args[at]
 end
 
 function ensureAlgArrayLength!(arr::Vector, idx)
@@ -232,6 +234,7 @@ end
 "The Julia names of the inputs (or outputs): a record's as its fields."
 function generateIOL(variables::Vector{SC.FunctionVariable})::Vector{Symbol}
   local names = Symbol[]
+  sizehint!(names, length(variables))
   for v in variables
     local flat = flattenRecordInput(v)
     isempty(flat) ? push!(names, _varSymbol(v)) : append!(names, flat)
@@ -255,25 +258,32 @@ The locals: from their defaults (an array as a copy: `Real Awork[n, n] = A` is w
 """
 function generateLocals(locals::Vector{SC.FunctionVariable})::Vector{Expr}
   local decls = Expr[]
+  sizehint!(decls, length(locals))
   for v in locals
-    local flat = flattenRecordInput(v)
-    if !isempty(flat)
-      append!(decls, _recordLocal(v, flat))
-      continue
-    end
-    local s = _varSymbol(v)
-    if v.default !== nothing
-      push!(decls, _defaultDeclaration(s, v))
-    elseif _funcParamIsArray(v)
-      #= `Real invMMX[size(X, 1)]` (MSL Media massToMoleFractions): an array, not the
-         scalar default of its element type. =#
-      push!(decls, :(local $s = $(_arrayDefault(v))))
-    else
-      local defaultVal = _scalarDefault(v.ty)
-      push!(decls, defaultVal === nothing ? Expr(:local, s) : :(local $s = $defaultVal))
-    end
+    _localDeclarations!(decls, v)
   end
   return decls
+end
+
+"The declarations of the local `v` (one, a record's one per field and its assignments: `generateLocals`) added to `decls`."
+function _localDeclarations!(decls::Vector{Expr}, v::SC.FunctionVariable)::Nothing
+  local flat::Vector{Symbol} = flattenRecordInput(v)
+  if !isempty(flat)
+    append!(decls, _recordLocal(v, flat))
+    return nothing
+  end
+  local s::Symbol = _varSymbol(v)
+  if v.default !== nothing
+    push!(decls, _defaultDeclaration(s, v))
+  elseif _funcParamIsArray(v)
+    #= `Real invMMX[size(X, 1)]` (MSL Media massToMoleFractions): an array, not the
+       scalar default of its element type. =#
+    push!(decls, :(local $s = $(_arrayDefault(v))))
+  else
+    local defaultVal = _scalarDefault(v.ty)
+    push!(decls, defaultVal === nothing ? Expr(:local, s) : :(local $s = $defaultVal))
+  end
+  return nothing
 end
 
 """
@@ -330,11 +340,12 @@ function _literalValue(@nospecialize(ex))
     return length(xs) == 1 ? _literalValue(xs[1]) : _NOT_LITERAL
   end
   (ex.head === :vect || ex.head === :call) || return _NOT_LITERAL
-  local args::Vector{Any} = Any[]
-  for a in (ex.head === :call ? @view(ex.args[2:end]) : ex.args)
-    local v = _literalValue(a)
+  local offset::Int = ex.head === :call ? 1 : 0   # a call's function
+  local args::Vector{Any} = Vector{Any}(undef, max(0, length(ex.args) - offset))
+  for k in eachindex(args)
+    local v = _literalValue(ex.args[k + offset])
     v === _NOT_LITERAL && return _NOT_LITERAL
-    push!(args, v)
+    args[k] = v
   end
   if ex.head === :vect
     local numbers::Bool = !isempty(args) && all(_isNumber, args)
@@ -369,8 +380,9 @@ function _recordLocal(v::SC.FunctionVariable, flat::Vector{Symbol})::Vector{Expr
   local defaults = Dict{String, SC.Exp}(v.fieldDefaults)
   local t = v.ty::SC.TYPE_COMPLEX
   for (fs, name, ft) in zip(flat, t.fieldNames, t.fieldTypes)
-    (haskey(defaults, name) && !(ft isa SC.TYPE_COMPLEX)) || continue
-    push!(decls, :($fs = $(expToJuliaExpAlg(defaults[name]))))
+    local default::Union{Nothing, SC.Exp} = get(defaults, name, nothing)
+    (default === nothing || ft isa SC.TYPE_COMPLEX) && continue
+    push!(decls, :($fs = $(expToJuliaExpAlg(default))))
   end
   return decls
 end
@@ -393,21 +405,24 @@ function _recordArrayLocal(v::SC.FunctionVariable, flat::Vector{Symbol})::Vector
   all(t -> t isa Union{SC.TYPE_REAL, SC.TYPE_INTEGER, SC.TYPE_BOOL}, fieldTys) || return decls
   local dimExprs = map(_daeDimToJulia, v.dimensions)
   (isempty(dimExprs) || any(d -> d isa Number && d <= 0, dimExprs)) && return decls
-  local jlTy = t -> t isa SC.TYPE_INTEGER ? :Int : t isa SC.TYPE_BOOL ? :Bool : :Float64
   local elements = v.default isa SC.ARRAY_EXP ? _recordArrayElementTuples(v.default.elements, length(flat)) : nothing
   if elements === nothing
     for (k, fs) in enumerate(flat)
-      push!(decls, :($fs = zeros($(jlTy(fieldTys[k])), $(dimExprs...))))
+      push!(decls, :($fs = zeros($(_juliaElementType(fieldTys[k])), $(dimExprs...))))
     end
     return decls
   end
   local tuples = Symbol("__omjl_", v.name, "_elements")
   push!(decls, :(local $tuples = ($(elements...),)))
   for (k, fs) in enumerate(flat)
-    push!(decls, :($fs = $(jlTy(fieldTys[k]))[e[$k] for e in $tuples]))
+    push!(decls, :($fs = $(_juliaElementType(fieldTys[k]))[e[$k] for e in $tuples]))
   end
   return decls
 end
+
+"The name of the Julia type of an array's elements of the scalar type `t` in a function's code."
+_juliaElementType(t::SC.SType)::Symbol =
+  t isa SC.TYPE_INTEGER ? :Int : t isa SC.TYPE_BOOL ? :Bool : t isa SC.TYPE_STRING ? :String : :Float64
 
 """
 The elements of a one-dimensional array of records, each as its fields' tuple: a record
@@ -415,12 +430,12 @@ literal's fields lowered, a record-valued call's result (`_recordTupleExpr`); no
 another element.
 """
 function _recordArrayElementTuples(elements::Vector{SC.Exp}, nFields::Int)::Union{Nothing, Vector{Any}}
-  local out = Any[]
-  for e in elements
+  local out = Vector{Any}(undef, length(elements))
+  for (k, e) in enumerate(elements)
     if e isa SC.RECORD && length(e.exps) == nFields
-      push!(out, Expr(:tuple, Any[expToJuliaExpAlg(x) for x in e.exps]...))
+      out[k] = Expr(:tuple, Any[expToJuliaExpAlg(x) for x in e.exps]...)
     elseif e isa SC.CALL && e.ty isa SC.TYPE_COMPLEX
-      push!(out, _recordTupleExpr(e))
+      out[k] = _recordTupleExpr(e)
     else
       return nothing
     end
@@ -435,7 +450,7 @@ Files.sortDirectory's `orderedNames`: a Float64 array took no String).
 """
 function _arrayDefault(v::SC.FunctionVariable)
   local t = _funcParamElemType(v)
-  local jlElemDefault = t isa SC.TYPE_INTEGER ? :Int : t isa SC.TYPE_BOOL ? :Bool : t isa SC.TYPE_STRING ? :String : :Float64
+  local jlElemDefault::Symbol = _juliaElementType(t)
   local dimExprs = map(_daeDimToJulia, v.dimensions)
   local unresolved = any(d -> d isa Number && d <= 0, dimExprs)
   local filled = jlElemDefault === :String ? :(fill("", $(dimExprs...))) : :(zeros($(jlElemDefault), $(dimExprs...)))
@@ -443,24 +458,17 @@ function _arrayDefault(v::SC.FunctionVariable)
 end
 
 """
-  The outputs' declarations: Modelica initializes an output (Real 0.0, Integer 0, Boolean
+  An output's declaration: Modelica initializes an output (Real 0.0, Integer 0, Boolean
   false; a variable assigned in one if-branch only is defined in the others), an output with
   a default starts at it (an array as a copy: the body or a FORTRAN 77 routine writes into it,
   not into the default; a Vector: a range's copy was a range, MSL Vectors.sort's `indices =
   1:size(v, 1)`).
 """
-function generateOutputDefaults(outputs::Vector{SC.FunctionVariable})::Vector{Expr}
-  local decls = Expr[]
-  for v in outputs
-    local s = _varSymbol(v)
-    if v.default !== nothing
-      push!(decls, _defaultDeclaration(s, v))
-      continue
-    end
-    local defaultVal = _funcParamIsArray(v) ? _arrayDefault(v) : _scalarDefault(v.ty; enumeration = 0, other = 0)
-    push!(decls, :(local $s = $defaultVal))
-  end
-  return decls
+function _outputDeclaration(v::SC.FunctionVariable)::Expr
+  local s::Symbol = _varSymbol(v)
+  v.default === nothing || return _defaultDeclaration(s, v)
+  local defaultVal = _funcParamIsArray(v) ? _arrayDefault(v) : _scalarDefault(v.ty; enumeration = 0, other = 0)
+  return :(local $s = $defaultVal)
 end
 
 """
@@ -479,30 +487,45 @@ function _declarationOrder(outputs::Vector{SC.FunctionVariable}, locals::Vector{
   for (i, (v, _)) in enumerate(vars)
     local names = SC.OrderedSet{String}()
     v.default === nothing || SC.crefNames!(names, v.default)
-    foreach(d -> SC.crefNames!(names, last(d)), v.fieldDefaults)
-    foreach(d -> SC.crefNames!(names, d), v.dimensions)
-    reads[i] = Int[index[n] for n in names if haskey(index, n) && index[n] != i]
+    for d in v.fieldDefaults
+      SC.crefNames!(names, last(d))
+    end
+    for d in v.dimensions
+      SC.crefNames!(names, d)
+    end
+    reads[i] = Int[j for j in (get(index, n, 0) for n in names) if j != 0 && j != i]
     forward |= any(>(i), reads[i])
   end
   forward || return vars
   local order = Int[]
-  local state = zeros(Int8, length(vars))
-  local visit = (visit::Function, i::Int) -> begin
-    state[i] == 0 || return nothing
-    state[i] = 1
-    foreach(j -> visit(visit, j), reads[i])
-    state[i] = 2
-    push!(order, i)
-    return nothing
+  sizehint!(order, length(vars))
+  local visited = falses(length(vars))
+  for i in eachindex(vars)
+    _visitDeclaration!(order, visited, reads, i)
   end
-  foreach(i -> visit(visit, i), eachindex(vars))
   return vars[order]
 end
 
+"Adds the variable `i` to `order` after the variables it reads (`reads[i]`), each once (`_declarationOrder`)."
+function _visitDeclaration!(order::Vector{Int}, visited::BitVector, reads::Vector{Vector{Int}}, i::Int)::Nothing
+  visited[i] && return nothing
+  visited[i] = true
+  for j in reads[i]
+    _visitDeclaration!(order, visited, reads, j)
+  end
+  push!(order, i)
+  return nothing
+end
+
 "The declarations of a Modelica function's outputs and locals, in `_declarationOrder`."
-_declarations(outputs::Vector{SC.FunctionVariable}, locals::Vector{SC.FunctionVariable})::Vector{Expr} =
-  Expr[d for (v, isOutput) in _declarationOrder(outputs, locals)
-       for d in (isOutput ? generateOutputDefaults([v]) : generateLocals([v]))]
+function _declarations(outputs::Vector{SC.FunctionVariable}, locals::Vector{SC.FunctionVariable})::Vector{Expr}
+  local decls = Expr[]
+  sizehint!(decls, length(outputs) + length(locals))
+  for (v, isOutput) in _declarationOrder(outputs, locals)
+    isOutput ? push!(decls, _outputDeclaration(v)) : _localDeclarations!(decls, v)
+  end
+  return decls
+end
 
 #= Functions =#
 
@@ -675,17 +698,18 @@ end
 """
 The names `ex` calls (`name(...)`, the first argument of a call when it is a Symbol).
 """
-function _calledNames(ex)::Set{Symbol}
+function _calledNames(ex::Expr)::Set{Symbol}
   local found = Set{Symbol}()
-  local worklist = Any[ex]
+  local worklist = Expr[ex]
   local visited = Base.IdSet{Any}()
   while !isempty(worklist)
-    local e = pop!(worklist)
-    e isa Expr || continue
+    local e::Expr = pop!(worklist)
     e in visited && continue
     push!(visited, e)
     e.head === :call && !isempty(e.args) && e.args[1] isa Symbol && push!(found, e.args[1])
-    append!(worklist, e.args)
+    for a in e.args
+      a isa Expr && push!(worklist, a)
+    end
   end
   return found
 end
@@ -701,14 +725,13 @@ hops to its 10 nested calls (drainCur's 139 arguments: 15 µs through the hop, 7
 A worklist with identity dedup, as qualifyModelicaFunctions!: bodies nest deeply.
 """
 function _directCalls!(body::Expr)::Expr
-  local worklist = Any[body]
+  local worklist = Expr[body]
   local visited = Base.IdSet{Any}()
   while !isempty(worklist)
-    local e = pop!(worklist)
-    e isa Expr || continue
+    local e::Expr = pop!(worklist)
     e in visited && continue
     push!(visited, e)
-    if e.head === :call && length(e.args) >= 2 && e.args[1] == :(Base.invokelatest) && e.args[2] isa Symbol
+    if e.head === :call && length(e.args) >= 2 && e.args[2] isa Symbol && _isInvokeLatest(e.args[1])
       popfirst!(e.args)
     end
     for a in e.args
@@ -763,7 +786,7 @@ function _isLengthGuard(e::Expr, name::Symbol)::Bool
   e.head === :call && length(e.args) == 3 && e.args[2] === name || return false
   local f::Any = e.args[1]
   return f === :ensureAlgArrayLength! ||
-    (f isa Expr && f.head === :. && last(f.args) == QuoteNode(:ensureAlgArrayLength!))
+    (f isa Expr && f.head === :. && last(f.args) === QuoteNode(:ensureAlgArrayLength!))
 end
 
 "The literal subscript `k` in 1:`n` of `e` (`x[k]`'s, a length guard's), else `nothing`."
@@ -781,7 +804,10 @@ function _onlyLiteralIndexed(@nospecialize(e), name::Symbol, n::Int, decl::Expr)
     return length(e.args) == 2 && _literalSubscript(e.args[2], n) !== nothing
   end
   _isLengthGuard(e, name) && return _literalSubscript(e.args[3], n) !== nothing
-  return all(a -> _onlyLiteralIndexed(a, name, n, decl), e.args)
+  for a in e.args
+    _onlyLiteralIndexed(a, name, n, decl) || return false
+  end
+  return true
 end
 
 """
@@ -822,11 +848,15 @@ function _functionDerivativeRuleExpr(func::SC.ModelicaFunction, functions::Vecto
   local d = func.derivative
   d === nothing && return nothing
   length(func.inputs) == d.nInputs || return nothing
-  local withDer = Int[]
+  local withDer = Vector{Int}(undef, length(func.inputs))
+  local nDer::Int = 0
   for (i, v) in enumerate(func.inputs)
     (_funcParamIsArray(v) || (v.ty isa SC.TYPE_COMPLEX && v.ty.isRecord)) && return nothing
-    v.ty isa SC.TYPE_REAL && !(i in d.excludedInputs) && push!(withDer, i)
+    (v.ty isa SC.TYPE_REAL && !(i in d.excludedInputs)) || continue
+    nDer += 1
+    withDer[nDer] = i
   end
+  resize!(withDer, nDer)
   local k = findfirst(g -> g.name == d.name, functions)
   (k === nothing || length(functions[k].inputs) != d.nInputs + length(withDer)) && return nothing
   local zeroInputs = Int[i for i in d.zeroInputs if func.inputs[i].ty isa SC.TYPE_REAL]
@@ -950,7 +980,7 @@ function _fortranExternalBody(func::SC.EXTERNAL_MODELICA_FUNCTION)::Expr
   local prep = Expr[]; local types = Any[]; local args = Any[]; local readBack = Expr[]
   local hiddenLengths = Any[]
   local refs = Dict{Symbol, Symbol}()
-  for a in callExpr.args[2:end]
+  for a in @view callExpr.args[2:end]
     if a isa String
       push!(types, :(Ref{UInt8})); push!(args, UInt8(first(a)))
       push!(hiddenLengths, 1)
@@ -1058,11 +1088,11 @@ its C object's event interval in step with the variables of the call.
 function _externalCall(callExpr::Expr)::Expr
   local name = callExpr.args[1]
   local f = _externalFunction(name)
-  local args = callExpr.args[2:end]
+  local args = @view callExpr.args[2:end]
   local nextName::Symbol = CodeGeneration._COMBI_TIME_TABLE_NEXT
   if !isempty(args) && (name in CodeGeneration._COMBI_TIME_TABLE_VALUES || name === nextName)
     local wrapper = name === nextName ? :_combiTimeTableNext : :_combiTimeTableGet
-    return Expr(:call, :(OMBackend.CodeGeneration.$wrapper), f, args[1], _externalPtrArgs(args[2:end])...)
+    return Expr(:call, :(OMBackend.CodeGeneration.$wrapper), f, args[1], _externalPtrArgs(@view(args[2:end]))...)
   end
   return Expr(:call, f, _externalPtrArgs(args)...)
 end
@@ -1196,10 +1226,13 @@ function _recordTupleExpr(@nospecialize(exp::SC.Exp))
   return expToJuliaExpAlg(exp)
 end
 
+"The field names of a type that is no record (`_recordFieldNames`): one vector for all, read only as a type's own."
+const NO_RECORD_FIELDS = String[]
+
 """
-The field names of a record type, in declaration order; empty for another type.
+The field names of a record type, in declaration order; empty for another type. Read only: the type's own vector.
 """
-_recordFieldNames(t::SC.SType)::Vector{String} = t isa SC.TYPE_COMPLEX && t.isRecord ? t.fieldNames : String[]
+_recordFieldNames(t::SC.SType)::Vector{String} = t isa SC.TYPE_COMPLEX && t.isRecord ? t.fieldNames : NO_RECORD_FIELDS
 
 """
 The types of a record type's fields; empty for another type.
@@ -1254,6 +1287,7 @@ once, bound in `shared`.
 """
 function _algCallArgs(argExps::Vector{SC.Exp}; builtin::Bool = false, shared::Vector{Expr} = Expr[])::Vector{Any}
   local out = Any[]
+  sizehint!(out, length(argExps))
   local fieldReads = Dict{SC.Exp, Int}()
   for arg in argExps
     arg isa SC.TSUB && arg.exp isa SC.CALL && (fieldReads[arg.exp] = get(fieldReads, arg.exp, 0) + 1)
@@ -1275,7 +1309,9 @@ function _algCallArgs(argExps::Vector{SC.Exp}; builtin::Bool = false, shared::Ve
     #= An element of a local array of records, `r[k]`: its fields' elements, r_re[k], r_im[k]. =#
     local element = builtin ? nothing : _recordElementFieldExps(arg)
     if element !== nothing
-      append!(out, Any[expToJuliaExpAlg(f) for f in element])
+      for f in element
+        push!(out, expToJuliaExpAlg(f))
+      end
       continue
     end
     local rec = _recordCrefFields(arg)
@@ -1288,7 +1324,9 @@ function _algCallArgs(argExps::Vector{SC.Exp}; builtin::Bool = false, shared::Ve
     elseif rec === nothing
       push!(out, expToJuliaExpAlg(arg))
     else
-      append!(out, [_flatFieldSymbol(rec[1], f) for f in rec[2]])
+      for f in rec[2]
+        push!(out, _flatFieldSymbol(rec[1], f))
+      end
     end
   end
   return out
@@ -1359,8 +1397,8 @@ function _recordIndexFieldSymbol(arrExp::SC.Exp, subs::Vector{SC.Exp})::Union{No
 end
 
 "The name of a reference without subscripts; `nothing` for another expression."
-_plainCrefName(exp::SC.Exp)::Union{Nothing, String} =
-  exp isa SC.EXP_CREF && isempty(exp.cref.subs) ? String(exp.cref.sym) : nothing
+_plainCrefName(exp::SC.Exp)::Union{Nothing, Symbol} =
+  exp isa SC.EXP_CREF && isempty(exp.cref.subs) ? exp.cref.sym : nothing
 
 """
 `(a, , b) := f(...)` as a Julia destructuring `(a, _, b) = f(...)`. A generated function
@@ -1388,7 +1426,7 @@ function _tupleAssignment(stmt::SC.ASSIGN)::Expr
     elseif !(target isa Union{SC.EXP_CREF, SC.ASUB}) || _recordCrefFields(target) !== nothing
       CodeGeneration.unsupported("this target of a tuple assignment", target)
     elseif _plainCrefName(target) !== nothing
-      push!(targets, Symbol(_plainCrefName(target)))
+      push!(targets, _plainCrefName(target))
     else
       local tmp = Symbol("#tupleTarget", k)  #= no Modelica name has a '#' =#
       push!(targets, tmp)
@@ -1576,11 +1614,11 @@ function expToJuliaExpAlg(e::SC.CALL)::Expr
   local builtin = e.kind === SC.CALL_BUILTIN
   builtin && e.name === :pre && return expToJuliaExpAlg(first(e.args))
   builtin && e.name === :String && return modelicaStringCall(e.args, expToJuliaExpAlg)
-  local name = String(e.name)
+  local implementation::Union{Nothing, Symbol} = builtin ? get(MODELICA_BUILTIN_FUNCTIONS, String(e.name), nothing) : nothing
   local callTarget = !builtin ? :(Base.invokelatest) :
-    haskey(MODELICA_BUILTIN_FUNCTIONS, name) ?
+    implementation === nothing ? e.name :
       Expr(:., Expr(:., Expr(:., :OMBackend, QuoteNode(:CodeGeneration)), QuoteNode(:AlgorithmicCodeGeneration)),
-           QuoteNode(MODELICA_BUILTIN_FUNCTIONS[name])) : e.name
+           QuoteNode(implementation))
   local expr = Expr(:call, callTarget)
   builtin || push!(expr.args, e.name)
   local shared = Expr[]

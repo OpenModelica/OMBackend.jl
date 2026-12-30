@@ -284,27 +284,12 @@ function withSpatialRecords(callbacks, problem, model::Symbol, args::Vector)
   local record = function (u, t, integrator)
     local states = spatialState(model)
     states === nothing && return false
-    local v = Base.invokelatest(values, u, integrator.p, t)
-    local o::Int = 0
-    for (k, d) in enumerate(states)
-      recordSpatial!(d, Float64(t), Float64(v[o + 3]), Float64(v[o + 1]), Float64(v[o + 2]))
-      o += sizes[k]
-    end
+    #= the values' type is known at run time only: a call per step, not one per value =#
+    _recordSpatialValues!(states, Base.invokelatest(values, u, integrator.p, t), sizes, Float64(t))
     return false
   end
   local start! = function (_, u, t, integrator)
-    local v = Base.invokelatest(values, u, integrator.p, t)
-    local states = SpatialDistribution[]
-    local o::Int = 0
-    for m in sizes
-      local n::Int = (m - 4) ÷ 2
-      local d = SpatialDistribution(Float64[v[o + 4 + i] for i in 1:n], Float64[v[o + 4 + n + i] for i in 1:n],
-                                    Float64(v[o + 3]), Float64[], Float64[], Float64[], Float64[], true)
-      recordSpatial!(d, Float64(t), Float64(v[o + 3]), Float64(v[o + 1]), Float64(v[o + 2]))
-      push!(states, d)
-      o += m
-    end
-    spatialStates()[model] = states
+    spatialStates()[model] = _startSpatialDistributions(Base.invokelatest(values, u, integrator.p, t), sizes, Float64(t))
     return nothing
   end
   local never! = _ -> nothing
@@ -312,4 +297,31 @@ function withSpatialRecords(callbacks, problem, model::Symbol, args::Vector)
   local cbAfterEvents = DiffEqBase.DiscreteCallback(NotAnEvent(record), never!; initialize = start!,
                                                     save_positions = (false, false))
   return _joinCallbacks(cbStepEnd, callbacks, cbAfterEvents)
+end
+
+"A point at `t` of each history of `states`, from `v`: the values of the calls' arguments, `sizes[k]` for call `k`."
+function _recordSpatialValues!(states::Vector{SpatialDistribution}, v::AbstractVector, sizes::Vector{Int},
+                               t::Float64)::Nothing
+  local o::Int = 0
+  for (k, d) in enumerate(states)
+    recordSpatial!(d, t, Float64(v[o + 3]), Float64(v[o + 1]), Float64(v[o + 2]))
+    o += sizes[k]
+  end
+  return nothing
+end
+
+"The histories at the start `t` of a solve, one per call, from `v` (as `_recordSpatialValues!`), with their first point."
+function _startSpatialDistributions(v::AbstractVector, sizes::Vector{Int}, t::Float64)::Vector{SpatialDistribution}
+  local states::Vector{SpatialDistribution} = Vector{SpatialDistribution}(undef, length(sizes))
+  local o::Int = 0
+  for (k, m) in enumerate(sizes)
+    local n::Int = (m - 4) ÷ 2
+    local d::SpatialDistribution =
+      SpatialDistribution(Float64[v[o + 4 + i] for i in 1:n], Float64[v[o + 4 + n + i] for i in 1:n],
+                          Float64(v[o + 3]), Float64[], Float64[], Float64[], Float64[], true)
+    recordSpatial!(d, t, Float64(v[o + 3]), Float64(v[o + 1]), Float64(v[o + 2]))
+    states[k] = d
+    o += m
+  end
+  return states
 end

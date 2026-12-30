@@ -78,14 +78,15 @@ function columnColors(S::_SPARSE.SparseMatrixCSC{Float64, Int})::Vector{Int}
   local colors::Vector{Int} = zeros(Int, size(S, 2))
   local used::Vector{BitVector} = BitVector[]
   for j in 1:size(S, 2)
-    local rows::Vector{Int} = S.rowval[S.colptr[j]:(S.colptr[j + 1] - 1)]
-    local c::Union{Nothing, Int} = findfirst(u::BitVector -> !any(r::Int -> u[r], rows), used)
-    if c === nothing
+    local rows::AbstractVector{Int} = @view S.rowval[S.colptr[j]:(S.colptr[j + 1] - 1)]
+    local c::Int = _firstFreeGroup(used, rows)
+    if c == 0
       push!(used, falses(size(S, 1)))
       c = length(used)
     end
+    local taken::BitVector = used[c]
     for r::Int in rows
-      used[c][r] = true
+      taken[r] = true
     end
     colors[j] = c
   end
@@ -176,12 +177,31 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
   return c
 end
 
+"""
+    _columnsByColor(colors, n) -> Vector{Vector{Int}}
+
+The columns `1:n` of each color of `colors` (`columnColors`), in order.
+"""
+function _columnsByColor(colors::Vector{Int}, n::Int)::Vector{Vector{Int}}
+  local filled::Vector{Int} = zeros(Int, maximum(colors; init = 0))
+  for j::Int in 1:n
+    filled[colors[j]] += 1
+  end
+  local groups::Vector{Vector{Int}} = Vector{Int}[Vector{Int}(undef, k) for k::Int in filled]
+  fill!(filled, 0)
+  for j::Int in 1:n
+    local c::Int = colors[j]
+    filled[c] += 1
+    groups[c][filled[c]] = j
+  end
+  return groups
+end
+
 function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vector{Int}, guess::Vector{Float64},
                      linear::Bool = false; nominal::Vector{Float64} = ones(length(guess)))::BlockSolver
   local n::Int = length(guess)
   length(nominal) == n || throw(DimensionMismatch("$(length(nominal)) nominal values for $(n) unknowns"))
-  local groups::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:maximum(colors; init = 0)]
-  foreach(j::Int -> push!(groups[colors[j]], j), 1:n)
+  local groups::Vector{Vector{Int}} = _columnsByColor(colors, n)
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),

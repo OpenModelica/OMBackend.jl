@@ -121,12 +121,17 @@ members, put back to their held values (`_putBack!`).
 function instantPre(integrator)
   ismutable(integrator) || return copy(integrator.u)
   local h::_InstantPre = get!(_InstantPre, _INSTANT_PRE, integrator)
-  if h.t != integrator.t
-    h.t = integrator.t
-    h.u = copy(integrator.u)
-    empty!(h.reinitialized)
-  end
+  _recordInstant!(h, integrator)
   return h.u
+end
+
+"The state of `integrator` into `h` where its time is not the record's: a new instant (`instantPre`); whether it is one."
+function _recordInstant!(h::_InstantPre, integrator)::Bool
+  h.t != integrator.t || return false
+  h.t = integrator.t
+  h.u = copy(integrator.u)
+  empty!(h.reinitialized)
+  return true
 end
 
 """
@@ -136,8 +141,9 @@ A reinit() of the state `k` at this instant, before it writes it (see `instantPr
 """
 function noteReinit!(integrator, k::Int)
   ismutable(integrator) || return nothing
-  instantPre(integrator)
-  push!(_INSTANT_PRE[integrator].reinitialized, k)
+  local h::_InstantPre = get!(_InstantPre, _INSTANT_PRE, integrator)
+  _recordInstant!(h, integrator)
+  push!(h.reinitialized, k)
   return nothing
 end
 
@@ -150,7 +156,7 @@ function _reinitializedSince(integrator, since::Int)::Vector{Int}
   ismutable(integrator) || return Int[]
   local h = get(_INSTANT_PRE, integrator, nothing)
   (h === nothing || h.t != integrator.t || length(h.reinitialized) <= since) && return Int[]
-  return unique(h.reinitialized[(since + 1):end])
+  return unique(@view h.reinitialized[(since + 1):end])
 end
 
 _reinitializedCount(integrator) =
@@ -163,7 +169,7 @@ ones in the first sweep), put back after.
 function _hidingReinit(f, integrator, pre, hidden::Vector{Int})
   isempty(hidden) && return f()
   local now = integrator.u[hidden]
-  integrator.u[hidden] = pre[hidden]
+  integrator.u[hidden] = @view pre[hidden]
   try
     return f()
   finally
@@ -215,10 +221,8 @@ the left limit, delay() of a pulse ramped down over the pulse (MSL 4 CompareLoss
 """
 function beginInstant!(integrator)
   ismutable(integrator) || return nothing
-  local h = get(_INSTANT_PRE, integrator, nothing)
-  local fresh = h === nothing || h.t != integrator.t
-  instantPre(integrator)
-  if fresh
+  local h::_InstantPre = get!(_InstantPre, _INSTANT_PRE, integrator)
+  if _recordInstant!(h, integrator)
     local record! = get(_AT_INSTANT_START, integrator, nothing)
     record! === nothing || record!(integrator)
   end

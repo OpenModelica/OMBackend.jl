@@ -81,7 +81,7 @@ module ArrayPreserveDE
 
 import ModelingToolkit
 import ..CodeGeneration: stripBeginBlocks, ModelicaAssertionError, solveStoppedAtStart, _autoDtReset!, _finiteFirstStep!,
-  ode_to_dae, _instantLength
+  ode_to_dae, _instantLength, _exprOfArgs, _firstFreeGroup
 import ..CodeGeneration: DelayState, DelayLimit, DELAY_LEFT, DELAY_RIGHT, delayedValue, emptyDelayHistories!,
   startDelayHistories!, recordDelayStepEnd!, recordDelayJumps!, delayJumpsDue!
 import ...Passes
@@ -944,7 +944,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
         elseif attempt > 1 && T === Float64
           #= singular where two unknowns whose product the equations take are both zero (`v = R_actual * i` at the
              starts, MSL's resistor with a heat port): the least-squares step of the smallest norm =#
-          copyto!(dx, _LINALG.pinv(J; rtol = RANK_TOLERANCE) * r)
+          _LINALG.mul!(dx, _LINALG.pinv(J; rtol = RANK_TOLERANCE), r)
           leastSquares = true
           (attempt == 3 && iteration == 1 && !linear) && (flat = _atStart(G, start, m, k))
         else
@@ -1563,6 +1563,10 @@ _ontoPastRoot!(p::ArrayModelParameters, of::Tuple{Int, Int})::Nothing =
 _distance(x::AbstractVector{Float64}, y::AbstractVector{Float64})::Float64 =
   maximum(k::Int -> abs(x[k] - y[k]), eachindex(x, y); init = 0.0)
 
+"Whether a loop's root `now` is nearer to the kept one `past` than half of what the one before was (`before`, from `first`)."
+_onKeptRoot(now::AbstractVector{Float64}, past::AbstractVector{Float64}, before::Vector{Float64}, first::Int)::Bool =
+  _distance(now, past) <= 0.5 * _distance(@view(before[first:(first + length(now) - 1)]), past)
+
 """
     _dropPastRoots!(p, o)
 
@@ -1572,8 +1576,6 @@ one root, cost evaluations (`_ontoCrossedBranch!`).
 """
 function _dropPastRoots!(p::ArrayModelParameters, o::Int)::Nothing
   local before::Vector{Float64} = p.state.rootLog.data
-  local reached::Function = (now, past, first::Int) ->
-    _distance(now, past) <= 0.5 * _distance(@view(before[first:(first + length(now) - 1)]), past)
   local left::Bool = false
   for (f::Int, G::Matrix{Float64}) in enumerate(p.loops)
     local k::Int = size(G, 1)
@@ -1581,14 +1583,14 @@ function _dropPastRoots!(p::ArrayModelParameters, o::Int)::Nothing
       for m::Int in axes(G, 2)
         local past = @view p.state.pastRoots[f][:, m]
         all(isfinite, past) || continue
-        reached(@view(G[:, m]), past, o + (m - 1) * k) ? fill!(past, NaN) : (left = true)
+        _onKeptRoot(@view(G[:, m]), past, before, o + (m - 1) * k) ? fill!(past, NaN) : (left = true)
       end
     end
     o += length(G)
   end
   left || empty!(p.state.pastRoots)
   for b in p.blocks
-    (!isempty(b.past) && reached(b.y, b.past, o)) && empty!(b.past)
+    (!isempty(b.past) && _onKeptRoot(b.y, b.past, before, o)) && empty!(b.past)
     o += length(b.y)
   end
   return nothing
@@ -1772,21 +1774,29 @@ function _jcKind(g::Gen, x::IR, held::Set{String})::Int
   #= a delay's history changes at its own time events, which the key does not see =#
   (x.op === :object || x.op === :delay) && return _JC_OTHER
   (x.op === :fcall && String((x.args[1]::Lit).v) in g.impure) && return _JC_OTHER
-  local kinds::Vector{Int} = Int[_jcKind(g, a, held) for a in x.args]
-  local top::Int = maximum(kinds; init = _JC_CONST)
-  (top == _JC_CONST || top == _JC_OTHER) && return top
+  #= the largest kind, the numbers of affine and of time-dependent arguments, the first three arguments' kinds =#
+  local (top::Int, affine::Int, timed::Int) = (_JC_CONST, 0, 0)
+  local kinds::NTuple{3, Int} = (_JC_CONST, _JC_CONST, _JC_CONST)
+  for (j::Int, a::IR) in enumerate(x.args)
+    local kind::Int = _jcKind(g, a, held)
+    kind == _JC_OTHER && return _JC_OTHER
+    top = max(top, kind)
+    affine += kind == _JC_AFFINE
+    timed += kind == _JC_TIME
+    j <= 3 && (kinds = Base.setindex(kinds, kind, j))
+  end
+  top == _JC_CONST && return top
   if x.op in (:+, :-, :neg, :noEvent, :homotopy) || (x.op === :reduce && (x.args[1]::Lit).v === :+)
     return top
   elseif x.op === :*
-    local affine::Int = count(==(_JC_AFFINE), kinds)
     affine == 0 && return top
-    return (affine == 1 && count(==(_JC_TIME), kinds) == 0) ? _JC_AFFINE : _JC_OTHER
+    return (affine == 1 && timed == 0) ? _JC_AFFINE : _JC_OTHER
   elseif x.op === :/
-    length(kinds) == 2 || return _JC_OTHER
+    length(x.args) == 2 || return _JC_OTHER
     kinds[2] == _JC_CONST && return kinds[1]
     return (kinds[2] == _JC_TIME && kinds[1] != _JC_AFFINE) ? _JC_TIME : _JC_OTHER
   elseif x.op === :if
-    length(kinds) == 3 || return _JC_OTHER
+    length(x.args) == 3 || return _JC_OTHER
     kinds[1] == _JC_CONST && return max(kinds[2], kinds[3])
     return top <= _JC_TIME ? _JC_TIME : _JC_OTHER
   end
@@ -1878,7 +1888,6 @@ function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int}; discr
       computed || push!(held, name)
     end
   end
-  local constant::Function = (x::IR) -> _jcKind(g, x, held) == _JC_CONST && !(discretes && _readsUnheldDiscrete(g, x, held))
   while true
     local defining::Dict{String, Bool} = Dict{String, Bool}()
     for r::Int in eachindex(matchRow)
@@ -1890,10 +1899,10 @@ function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int}; discr
       local ok::Bool = false
       if ci > 0
         local c::EqClass = g.classes[ci]
-        ok = (c.lhs isa Ref && (c.lhs::Ref).name == v && !(c.lhs::Ref).der && constant(c.rhs) &&
-              all(constant, (c.lhs::Ref).subs)) ||
-             (c.rhs isa Ref && (c.rhs::Ref).name == v && !(c.rhs::Ref).der && constant(c.lhs) &&
-              all(constant, (c.rhs::Ref).subs))
+        ok = (c.lhs isa Ref && (c.lhs::Ref).name == v && !(c.lhs::Ref).der && _heldConstant(g, c.rhs, held, discretes) &&
+              all(s::IR -> _heldConstant(g, s, held, discretes), (c.lhs::Ref).subs)) ||
+             (c.rhs isa Ref && (c.rhs::Ref).name == v && !(c.rhs::Ref).der && _heldConstant(g, c.lhs, held, discretes) &&
+              all(s::IR -> _heldConstant(g, s, held, discretes), (c.rhs::Ref).subs))
       end
       defining[v] = ok
     end
@@ -1904,6 +1913,10 @@ function _heldAlgebraics(g::Gen, el::InstanceTable, matchRow::Vector{Int}; discr
     added || return held
   end
 end
+
+"Whether `x` is constant between events given the variables `held`; `discretes`: a discrete one read must be in it too."
+_heldConstant(g::Gen, x::IR, held::Set{String}, discretes::Bool)::Bool =
+  _jcKind(g, x, held) == _JC_CONST && !(discretes && _readsUnheldDiscrete(g, x, held))
 
 """
 Whether `x` reads a discrete variable not in `held` (`_heldAlgebraics` with `discretes`), other than by its pre(), a
@@ -1955,9 +1968,7 @@ function _jacobianKey!(key::Vector{Float64}, p::ArrayModelParameters)::Nothing
     append!(key, part)
   end
   for part in (p.rel, p.sampleActive, p.initPhase)
-    for v in part
-      push!(key, Float64(v))
-    end
+    append!(key, part)
   end
   return nothing
 end
@@ -2111,14 +2122,7 @@ function columnGroups(pattern::_SPARSE.SparseMatrixCSC{Float64, Int})::Vector{Ve
   local groups::Vector{Vector{Int}} = Vector{Int}[]
   local taken::Vector{BitVector} = BitVector[]
   for j::Int in 1:size(pattern, 2)
-    local at::Int = 0
-    for k::Int in eachindex(taken)
-      local free::Bool = true
-      for i::Int in _SPARSE.nzrange(pattern, j)
-        taken[k][rows[i]] && (free = false; break)
-      end
-      free && (at = k; break)
-    end
+    local at::Int = _firstFreeGroup(taken, @view rows[_SPARSE.nzrange(pattern, j)])
     if at == 0
       push!(groups, Int[])
       push!(taken, falses(size(pattern, 1)))
@@ -2368,7 +2372,7 @@ function _coldRelations(@nospecialize(x::Any))::Any
   x === _rel && return _coldRel
   x === _timeRel && return _coldTimeRel
   x isa Expr || return x
-  return Expr(x.head, Any[_coldRelations(y) for y in x.args]...)
+  return _exprOfArgs(x.head, Any[_coldRelations(y) for y in x.args])
 end
 
 """
@@ -2408,7 +2412,7 @@ function _directAccess(@nospecialize(x::Any))::Any
   elseif _isBufferElement(x)
     return Expr(:call, _at, x.args[1], _directAccess(x.args[2]))
   end
-  return Expr(x.head, Any[_directAccess(y) for y in x.args]...)
+  return _exprOfArgs(x.head, Any[_directAccess(y) for y in x.args])
 end
 
 "The generated functions over the model's buffers (`_directAccess`); a Modelica function's `a` or `y` is its own."
@@ -2437,7 +2441,7 @@ function _evaluatedForm(@nospecialize(x::Any), direct::Bool)::Any
   if x.head === :function
     return direct && occursin(_BUFFER_FUNCTIONS, String(_functionName(x))) ? Expr(:function, x.args[1], _directAccess(x.args[2])) : x
   end
-  local form::Expr = Expr(x.head, Any[_evaluatedForm(y, direct) for y in x.args]...)
+  local form::Expr = _exprOfArgs(x.head, Any[_evaluatedForm(y, direct) for y in x.args])
   return x.head === :module && x.args[2] in (:ColdCode, :StartCode) ? _coldRelations(form) : form
 end
 
@@ -2711,29 +2715,36 @@ Other literals (an exponent, a function's argument) stay in the shape: their val
 function _indexShape!(ints::Vector{Int}, @nospecialize(x::Any), inIndex::Bool)::Any
   inIndex && x isa Int && (push!(ints, x); return :_INT)
   x isa Expr || return x
-  local args::Vector{Any} = Any[]
+  local n::Int = length(x.args)
+  local args::Vector{Any} = Vector{Any}(undef, n)
   if x.head === :ref
     if x.args[1] isa Matrix{Int}
       #= a column loop's table of slot values (`_loopCode`): its entries as literals =#
       local table::Matrix{Int} = x.args[1]
       append!(ints, vec(table))
-      push!(args, (:_TABLE, size(table)))
+      args[1] = (:_TABLE, size(table))
     else
-      push!(args, _indexShape!(ints, x.args[1], false))
+      args[1] = _indexShape!(ints, x.args[1], false)
     end
-    for y in @view x.args[2:end]; push!(args, _indexShape!(ints, y, true)); end
+    for j::Int in 2:n; args[j] = _indexShape!(ints, x.args[j], true); end
   elseif inIndex && _isIndexArithmetic(x)
-    push!(args, x.args[1])
-    for y in @view x.args[2:end]; push!(args, _indexShape!(ints, y, true)); end
+    args[1] = x.args[1]
+    for j::Int in 2:n; args[j] = _indexShape!(ints, x.args[j], true); end
   elseif _isComparison(x)
-    push!(args, x.args[1])
-    for y in @view x.args[2:end]; push!(args, _indexShape!(ints, y, y isa Int)); end
+    args[1] = x.args[1]
+    for j::Int in 2:n; args[j] = _indexShape!(ints, x.args[j], x.args[j] isa Int); end
   elseif _isRelationCall(x)
-    for (j, y) in enumerate(x.args); push!(args, _indexShape!(ints, y, j == 5)); end
+    for j::Int in 1:n; args[j] = _indexShape!(ints, x.args[j], j == 5); end
   else
-    for y in x.args; y isa LineNumberNode || push!(args, _indexShape!(ints, y, false)); end
+    local kept::Int = 0
+    for y in x.args
+      y isa LineNumberNode && continue
+      kept += 1
+      args[kept] = _indexShape!(ints, y, false)
+    end
+    resize!(args, kept)
   end
-  return Expr(x.head, args...)
+  return _exprOfArgs(x.head, args)
 end
 
 """
@@ -2751,16 +2762,23 @@ function _withIndexInts(@nospecialize(x::Any), subs::Vector{Any}, at::Base.RefVa
       at[] += length(table)
       return _tableRead(table, entries, Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]])
     end
-    return Expr(:ref, _withIndexInts(x.args[1], subs, at, false),
-                Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]]...)
-  elseif inIndex && _isIndexArithmetic(x)
-    return Expr(x.head, x.args[1], Any[_withIndexInts(y, subs, at, true) for y in @view x.args[2:end]]...)
-  elseif _isComparison(x)
-    return Expr(x.head, x.args[1], Any[_withIndexInts(y, subs, at, y isa Int) for y in @view x.args[2:end]]...)
-  elseif _isRelationCall(x)
-    return Expr(x.head, Any[_withIndexInts(y, subs, at, j == 5) for (j, y) in enumerate(x.args)]...)
   end
-  return Expr(x.head, Any[_withIndexInts(y, subs, at, false) for y in x.args]...)
+  local n::Int = length(x.args)
+  local args::Vector{Any} = Vector{Any}(undef, n)
+  if x.head === :ref
+    args[1] = _withIndexInts(x.args[1], subs, at, false)
+    for j::Int in 2:n; args[j] = _withIndexInts(x.args[j], subs, at, true); end
+  elseif inIndex && _isIndexArithmetic(x)
+    args[1] = x.args[1]
+    for j::Int in 2:n; args[j] = _withIndexInts(x.args[j], subs, at, true); end
+  elseif _isComparison(x)
+    args[1] = x.args[1]
+    for j::Int in 2:n; args[j] = _withIndexInts(x.args[j], subs, at, x.args[j] isa Int); end
+  else
+    local relation::Bool = _isRelationCall(x)
+    for j::Int in 1:n; args[j] = _withIndexInts(x.args[j], subs, at, relation && j == 5); end
+  end
+  return _exprOfArgs(x.head, args)
 end
 
 """
@@ -2817,19 +2835,22 @@ end
 
 "`f` plus `k * g`."
 function _addForm(f::AffineForm, g::AffineForm, k::Int)::AffineForm
-  local terms::Vector{Pair{Symbol, Int}} = copy(f.terms)
+  local n::Int = length(f.terms)
+  local terms::Vector{Pair{Symbol, Int}} = Vector{Pair{Symbol, Int}}(undef, n + length(g.terms))
+  copyto!(terms, f.terms)
   for (s::Symbol, c::Int) in g.terms
     local at::Int = 0
-    for j::Int in eachindex(terms)
+    for j::Int in 1:n
       first(terms[j]) === s && (at = j; break)
     end
     if at == 0
-      push!(terms, s => k * c)
+      n += 1
+      terms[n] = s => k * c
     else
       terms[at] = s => last(terms[at]) + k * c
     end
   end
-  return AffineForm(f.constant + k * g.constant, terms)
+  return AffineForm(f.constant + k * g.constant, resize!(terms, n))
 end
 
 """
@@ -2839,9 +2860,9 @@ Whether the index code `x` is integer literals and symbols under `+`, `-` and `*
 non-constant factor), and if so its `AffineForm`.
 """
 function _affineForm(@nospecialize(x::Any))::Tuple{Bool, AffineForm}
-  local none::AffineForm = AffineForm(0, Pair{Symbol, Int}[])
   x isa Int && return (true, AffineForm(x, Pair{Symbol, Int}[]))
   x isa Symbol && return (true, AffineForm(0, Pair{Symbol, Int}[x => 1]))
+  local none::AffineForm = AffineForm(0, Pair{Symbol, Int}[])
   (x isa Expr && _isIndexArithmetic(x)) || return (false, none)
   local args::Vector{Any} = (x::Expr).args
   local op::Any = args[1]
@@ -2875,14 +2896,21 @@ end
 
 "The code of `f`: the constant first (left out when 0), then `symbol` or `k * symbol` per term (none for `k == 0`)."
 function _formCode(f::AffineForm)::Any
-  local pieces::Vector{Any} = Any[]
-  f.constant == 0 || push!(pieces, f.constant)
+  #= the arguments of the sum: `+`, the constant, a piece per term =#
+  local args::Vector{Any} = Vector{Any}(undef, length(f.terms) + 2)
+  args[1] = :+
+  local n::Int = 1
+  if f.constant != 0
+    n += 1
+    args[n] = f.constant
+  end
   for (s::Symbol, k::Int) in f.terms
     k == 0 && continue
-    push!(pieces, k == 1 ? s : :($k * $s))
+    n += 1
+    args[n] = k == 1 ? s : :($k * $s)
   end
-  isempty(pieces) && return 0
-  return length(pieces) == 1 ? pieces[1] : Expr(:call, :+, pieces...)
+  n == 1 && return 0
+  return n == 2 ? args[2] : _exprOfArgs(:call, resize!(args, n))
 end
 
 """
@@ -2894,15 +2922,17 @@ where that is smaller: `a[529 + (1 - 1) + (s1 - 1) * 3]` is `a[526 + 3 * s1]`. T
 function _foldIndices(@nospecialize(x::Any))::Any
   x isa Expr || return x
   if x.head === :ref
-    local args::Vector{Any} = Any[_foldIndices(x.args[1])]
-    for y in @view x.args[2:end]
+    local args::Vector{Any} = Vector{Any}(undef, length(x.args))
+    args[1] = _foldIndices(x.args[1])
+    for j::Int in 2:length(x.args)
+      local y::Any = x.args[j]
       local (ok::Bool, f::AffineForm) = _affineForm(y)
       local code::Any = ok ? _formCode(f) : _foldIndices(y)
-      push!(args, ok && _nodeCount(code) >= _nodeCount(y) ? y : code)
+      args[j] = ok && _nodeCount(code) >= _nodeCount(y) ? y : code
     end
-    return Expr(:ref, args...)
+    return _exprOfArgs(:ref, args)
   end
-  return Expr(x.head, Any[_foldIndices(y) for y in x.args]...)
+  return _exprOfArgs(x.head, Any[_foldIndices(y) for y in x.args])
 end
 
 "The most statements a group of `_rollRuns` has (the longest period of a run it finds)."
@@ -3100,20 +3130,22 @@ end
 "The statements `stmts` with their runs as loops (`_bestRun`, `_runLoop`): `_rollRuns` in the statements' order."
 function _rolled(stmts::Vector{Any}, ids::Vector{Int}, ints::Vector{Vector{Int}}, nodes::Vector{Int},
                  tables::Bool)::Vector{Any}
-  local out::Vector{Any} = Any[]
+  local out::Vector{Any} = Vector{Any}(undef, length(stmts))
+  local n::Int = 0
   local reps::Matrix{Int} = _runLengths(ids, ints, !tables)
   local i::Int = 1
   while i <= length(stmts)
     local (p::Int, r::Int) = _bestRun(nodes, ids, ints, reps, i)
+    n += 1
     if p == 0
-      push!(out, stmts[i])
+      out[n] = stmts[i]
       i += 1
     else
-      push!(out, _foldIndices(_runLoop(stmts, ints, i, p, r)))
+      out[n] = _foldIndices(_runLoop(stmts, ints, i, p, r))
       i += p * r
     end
   end
-  return out
+  return resize!(out, n)
 end
 
 """
@@ -3191,10 +3223,10 @@ repetition, else read from a table of its values.
 """
 function _runLoop(stmts::Vector{Any}, ints::Vector{Vector{Int}}, i::Int, p::Int, r::Int)::Expr
   local counter::Symbol = _runCounter(stmts, i, p)
-  local body::Vector{Any} = Any[]
+  local body::Vector{Any} = Vector{Any}(undef, p)
   for k::Int in 0:(p - 1)
     local first::Vector{Int} = ints[i + k]
-    local subs::Vector{Any} = Any[]
+    local subs::Vector{Any} = Vector{Any}(undef, length(first))
     for row::Int in eachindex(first)
       local a::Int = first[row]
       local b::Int = ints[i + k + p][row] - a
@@ -3205,13 +3237,13 @@ function _runLoop(stmts::Vector{Any}, ints::Vector{Vector{Int}}, i::Int, p::Int,
           break
         end
       end
-      push!(subs, affine ? (b == 0 ? a : :($a + $b * $counter)) :
-                  :($(Int[ints[i + k + c * p][row] for c::Int in 0:(r - 1)])[$counter + 1]))
+      subs[row] = affine ? (b == 0 ? a : :($a + $b * $counter)) :
+                  :($(Int[ints[i + k + c * p][row] for c::Int in 0:(r - 1)])[$counter + 1])
     end
     local code::Any = _withIndexInts(_rollCode(stmts[i + k]::Expr), subs, Base.RefValue{Int}(0), false)
-    push!(body, p == 1 || _isColumnLoop(code) ? code : Expr(:let, Expr(:block), code))
+    body[k + 1] = p == 1 || _isColumnLoop(code) ? code : Expr(:let, Expr(:block), code)
   end
-  return Expr(:for, :($counter = 0:$(r - 1)), Expr(:block, body...))
+  return Expr(:for, :($counter = 0:$(r - 1)), _exprOfArgs(:block, body))
 end
 
 """
@@ -3311,14 +3343,14 @@ subscript that is no affine form of the counters stays a read of the local.
 function _flatParameters(@nospecialize(x::Any), places::ParameterPlaces)::Any
   x isa Expr || return x
   local args::Vector{Any} = Any[_flatParameters(y, places) for y in x.args]
-  (x.head === :ref && args[1] isa Symbol && haskey(places, args[1])) || return Expr(x.head, args...)
+  (x.head === :ref && args[1] isa Symbol && haskey(places, args[1])) || return _exprOfArgs(x.head, args)
   local (offset::Int, dims::Vector{Int}) = places[args[1]]
-  length(args) == length(dims) + 1 || return Expr(:ref, args...)
+  length(args) == length(dims) + 1 || return _exprOfArgs(:ref, args)
   local place::AffineForm = AffineForm(offset + 1, Pair{Symbol, Int}[])
   local stride::Int = 1
   for (k::Int, n::Int) in enumerate(dims)
     local (affine::Bool, subscript::AffineForm) = _affineForm(args[k + 1])
-    affine || return Expr(:ref, args...)
+    affine || return _exprOfArgs(:ref, args)
     place = _addForm(AffineForm(place.constant - stride, place.terms), subscript, stride)
     stride *= n
   end
@@ -3521,12 +3553,12 @@ The residual code of the initial equations' instances (`res[k] = lhs - rhs`, by 
 the rows of the causal level's `InitialMatching`) and their number.
 """
 function _initialResiduals(g::Gen)::Tuple{Vector{Any}, Int}
-  local body::Vector{Any} = Any[]
+  local body::Vector{Any} = Vector{Any}(undef, length(g.initClasses))
   local base::Int = 0
-  for c in g.initClasses
+  for (k::Int, c::EqClass) in enumerate(g.initClasses)
     g.relBase = 0; g.relCount = 0
     local assign::Expr = :(res[$base + _col] = $(jl(g, c.lhs)) - $(jl(g, c.rhs)))
-    push!(body, c.nslots == 0 ? _oneColumn(assign) : _loopCode(c.nslots, c.domain, collect(1:size(c.domain, 2)), assign))
+    body[k] = c.nslots == 0 ? _oneColumn(assign) : _loopCode(c.nslots, c.domain, collect(1:size(c.domain, 2)), assign)
     base += size(c.domain, 2)
   end
   return (body, base)
@@ -3747,15 +3779,21 @@ end
 
 #= ---------------------------------------------------------------- code =#
 
-function _linear(info::VarInfo, idx::Vector)
+"The position of the element at the subscripts `idx` (code) of a variable in its buffer, stored row-major, as code."
+function _linear(info::VarInfo, idx::Vector)::Union{Int, Expr}
   isempty(idx) && return info.codeOffset + 1
-  local terms = Any[]
-  local stride = 1
-  for k in length(idx):-1:1
-    push!(terms, stride == 1 ? :($(idx[k]) - 1) : :(($(idx[k]) - 1) * $stride))
+  local n::Int = length(idx)
+  #= the sum's arguments: `+`, the first element's position, a term per subscript from the last =#
+  local args::Vector{Any} = Vector{Any}(undef, n + 2)
+  args[1] = :+
+  args[2] = info.codeOffset + 1
+  local stride::Int = 1
+  for j::Int in 1:n
+    local k::Int = n - j + 1
+    args[j + 2] = stride == 1 ? :($(idx[k]) - 1) : :(($(idx[k]) - 1) * $stride)
     stride *= info.dims[k]
   end
-  return Expr(:call, :+, info.codeOffset + 1, terms...)
+  return _exprOfArgs(:call, args)
 end
 
 """
@@ -3812,13 +3850,12 @@ function _algebraicCodeLayout!(g::Gen, batches::Vector{Tuple{Tuple{Int, Int}, Ve
     fixed[matchRow[r] - nS] = true
   end
   #= the variables no statement gives (a loop's, a start's) after the others, in their own order =#
-  local keys::Vector{Tuple{Bool, Int, Int}} = Tuple{Bool, Int, Int}[]
-  sizehint!(keys, length(names))
-  for name::String in names
+  local keys::Vector{Tuple{Bool, Int, Int}} = Vector{Tuple{Bool, Int, Int}}(undef, length(names))
+  for (j::Int, name::String) in enumerate(names)
     local info::VarInfo = g.vars[name]
     local invariantName::Bool = all(@view fixed[(info.offset + 1):(info.offset + prod(info.dims; init = 1))])
     invariantName && push!(g.invariants, name)
-    push!(keys, (!invariantName, get(rank, name, (typemax(Int), info.offset))...))
+    keys[j] = (!invariantName, get(rank, name, (typemax(Int), info.offset))...)
   end
   names = names[sortperm(keys)]
   local slotOf::Vector{Int} = zeros(Int, g.nAlg)
@@ -3912,14 +3949,14 @@ discrete variable) is checked against its dimension (`_checkedSubscript`), as th
 `@inbounds`; a start outside the range read memory outside the buffer (MSL Digital BUF3S).
 """
 function _subscriptCode(g::Gen, info::VarInfo, name::String, subs::Vector{IR})::Vector{Any}
-  local idx::Vector{Any} = Any[]
+  local idx::Vector{Any} = Vector{Any}(undef, length(subs))
   for (k::Int, s::IR) in enumerate(subs)
     local code::Any = jl(g, s)
     if _staticSubscript(s)
-      push!(idx, code)
+      idx[k] = code
     else
       k <= length(info.dims) || ns("a subscript of $(name) beyond its dimensions")
-      push!(idx, Expr(:call, _checkedSubscript, code, info.dims[k], name))
+      idx[k] = Expr(:call, _checkedSubscript, code, info.dims[k], name)
     end
   end
   return idx
@@ -4031,14 +4068,18 @@ negated (a `-` whose left side is gone).
 """
 function _withoutTerms(@nospecialize(x::Any), removed::BitVector, at::Base.RefValue{Int})::Tuple{Any, Bool}
   if x isa Expr && x.head === :call && x.args[1] === :+
-    local args::Vector{Any} = Any[]
+    local args::Vector{Any} = Vector{Any}(undef, length(x.args))
+    args[1] = :+
+    local n::Int = 1
     for y in @view x.args[2:end]
       local (c::Any, s::Bool) = _withoutTerms(y, removed, at)
-      c === nothing || push!(args, s ? c : _negated(c))
+      c === nothing && continue
+      n += 1
+      args[n] = s ? c : _negated(c)
     end
-    isempty(args) && return (nothing, true)
-    length(args) == 1 && return (args[1], true)
-    return (Expr(:call, :+, args...), true)
+    n == 1 && return (nothing, true)
+    n == 2 && return (args[2], true)
+    return (_exprOfArgs(:call, resize!(args, n)), true)
   elseif x isa Expr && x.head === :call && x.args[1] === :- && length(x.args) == 3
     local (a::Any, sa::Bool) = _withoutTerms(x.args[2], removed, at)
     local (b::Any, sb::Bool) = _withoutTerms(x.args[3], removed, at)
@@ -4088,8 +4129,8 @@ function jl(g::Gen, x::IR)
       #= a parameter array as a whole (a function's argument, `_valueIRx`): its value =#
       isempty(x.subs) && return g.paramSyms[x.name]
       local (psym, pidx) = (g.paramSyms[x.name], Any[jl(g, s) for s in x.subs])
-      return _discreteRead(info, all(_staticSubscript, x.subs) ? Expr(:ref, psym, pidx...) :
-                                                                 Expr(:call, _checkedIndex, psym, pidx...))
+      return _discreteRead(info, all(_staticSubscript, x.subs) ? _exprOfArgs(:ref, pushfirst!(pidx, psym)) :
+                                                                 _exprOfArgs(:call, pushfirst!(pidx, _checkedIndex, psym)))
     end
     local idx = _subscriptCode(g, info, x.name, x.subs)
     if info.kind === :state
@@ -4138,18 +4179,17 @@ function jl(g::Gen, x::IR)
     #= a literal table: a subscript computed from variable values is checked (the code runs under @inbounds); an
        event function's value (`table[integer(delay(x, t))]`, MSL Digital's delays) is a number held as a Real =#
     if x.op === :index
-      all(_staticSubscript, @view x.args[2:end]) && return Expr(:ref, args...)
-      local subscripts::Vector{Any} = Any[]
+      all(_staticSubscript, @view x.args[2:end]) && return _exprOfArgs(:ref, args)
       for k::Int in 2:length(args)
-        push!(subscripts, x.args[k] isa EvFn ? :(round(Int, $(args[k]))) : args[k])
+        x.args[k] isa EvFn && (args[k] = :(round(Int, $(args[k]))))
       end
-      return Expr(:call, _checkedIndex, args[1], subscripts...)
+      return _exprOfArgs(:call, pushfirst!(args, _checkedIndex))
     end
     x.op === :startRelation && return :($(_startRelation)($(args[2]), $(args[3]), $(getfield(Base, x.args[1].v))))
-    x.op === :vect && return Expr(:vect, args...)
-    x.op === :if && return Expr(:if, args...)
-    x.op === :&& && return Expr(:&&, args...)
-    x.op === :|| && return Expr(:||, args...)
+    x.op === :vect && return _exprOfArgs(:vect, args)
+    x.op === :if && return _exprOfArgs(:if, args)
+    x.op === :&& && return _exprOfArgs(:&&, args)
+    x.op === :|| && return _exprOfArgs(:||, args)
     x.op === :sample && return :(p.sampleActive[$(g.sampleBase) + (_col - 1) * $(g.sampleCount) + $(x.args[3].v)])
     if x.op === :sampleof
       local wi = x.args[1].v
@@ -4158,7 +4198,7 @@ function jl(g::Gen, x::IR)
     x.op === :initial && return :(p.initPhase[1])
     x.op === :terminal && return :(p.state.terminal)
     x.op === :String && return Expr(:call, _modelicaString, args...)
-    x.op === :fcall && return Expr(:call, args...)
+    x.op === :fcall && return _exprOfArgs(:call, args)
     #= a call's outputs as arguments of an enclosing call (`_recordArrayCallIRx`) =#
     x.op === :splat && return Expr(:..., args[1])
     if x.op === :partial
@@ -4197,13 +4237,13 @@ function jl(g::Gen, x::IR)
     #= homotopy(actual, simplified): actual at λ = 1, the blend in the continuation (`homotopyStart!`) =#
     x.op === :homotopy &&
       return :(let _λ = p.homotopy[1]; _λ >= 1 ? $(args[1]) : _λ * $(args[1]) + (1 - _λ) * $(args[2]) end)
-    x.op === :arrayval && return length(args[1]) == 1 ? Expr(:vect, args[2:end]...) :
-                                :(reshape($(Expr(:vect, args[2:end]...)), $(args[1]...)))
+    x.op === :arrayval && return length(args[1]) == 1 ? _exprOfArgs(:vect, args[2:end]) :
+                                :(reshape($(_exprOfArgs(:vect, args[2:end])), $(args[1]...)))
     x.op === :Int && return :(round(Int, $(args[1])))
     x.op === :Bool && return :(($(args[1])) != 0)
     x.op === :^ && length(args) == 2 && return _power(args[1], args[2])
-    (x.op === :+ || (x.op === :- && length(args) == 2)) && return _cancelled(Expr(:call, x.op, args...))
-    return Expr(:call, x.op, args...)
+    local call::Expr = _exprOfArgs(:call, pushfirst!(args, x.op))
+    return (x.op === :+ || (x.op === :- && length(call.args) == 3)) ? _cancelled(call) : call
   end
   error("IR")
 end
@@ -4222,7 +4262,7 @@ function _algorithmCode(g::Gen, ai::Int, tables::AlgorithmTables, a0::Vector{Flo
     :(for _o in $(tables.outs[ai])[_col]; a[_o] = $(a0)[_o]; end),
     :(for _o in $(tables.dOuts[ai])[_col]; p.d[_o] = p.dpre[_o]; end)]
   append!(stmts, _stmtCode(g, alg.body, tables.condBases[ai], alg.nwhen))
-  return Expr(:block, stmts...)
+  return _exprOfArgs(:block, stmts)
 end
 
 "The discrete variables `x` reads, not in pre() (the value before the instant)."
@@ -4285,7 +4325,7 @@ function _whenDependencies(g::Gen)::Vector{Vector{Int}}
   local deps = [Int[] for _ in g.whens]
   for (wi, w) in enumerate(g.whens), (wj, v) in enumerate(g.whens)
     (wi == wj || w.everyEvent || v.everyEvent) && continue
-    (isempty(intersect(writes[wj], reached[wi])) || !isempty(intersect(writes[wi], reached[wj]))) && continue
+    (isdisjoint(writes[wj], reached[wi]) || !isdisjoint(writes[wi], reached[wj])) && continue
     push!(deps[wi], wj)
   end
   return deps
@@ -4320,7 +4360,7 @@ function _stmtCode(g::Gen, stmts::Vector{Stmt}, condBase::Int, nwhen::Int; inWhe
     elseif st isa SIf
       local ex = nothing
       for (c, body) in reverse(st.branches)
-        local blk = Expr(:block, _stmtCode(g, body, condBase, nwhen; inWhen)...)
+        local blk = _exprOfArgs(:block, _stmtCode(g, body, condBase, nwhen; inWhen))
         if ex === nothing && c isa Lit && c.v == true
           ex = blk
         else
@@ -4379,12 +4419,17 @@ function _foldSlots(x::Any, vals::Dict{Symbol, Int})::Any
   local args::Vector{Any} = Any[_foldSlots(y, vals) for y in x.args]
   if x.head === :call && length(args) >= 2 && args[1] in (:+, :-, :*) &&
      all(y -> y isa Int, @view args[2:end])
-    local ints::Vector{Int} = Int[y::Int for y in @view args[2:end]]
-    args[1] === :+ && return sum(ints)
-    args[1] === :* && return prod(ints)
-    return length(ints) == 1 ? -ints[1] : length(ints) == 2 ? ints[1] - ints[2] : Expr(x.head, args...)
+    local value::Int = args[2]
+    if args[1] === :-
+      return length(args) == 2 ? -value : length(args) == 3 ? value - args[3]::Int : _exprOfArgs(x.head, args)
+    end
+    local plus::Bool = args[1] === :+
+    for j::Int in 3:length(args)
+      value = plus ? value + args[j]::Int : value * args[j]::Int
+    end
+    return value
   end
-  return Expr(x.head, args...)
+  return _exprOfArgs(x.head, args)
 end
 
 "A class of one column (no slots): `body` with `_col` = 1 folded in (`_foldSlots`), in a scope of its own."
@@ -4438,12 +4483,17 @@ function _inlineIndexSlots(@nospecialize(x::Any), codes::Dict{Symbol, Any}, inIn
   inIndex && x isa Symbol && return get(codes, x, x)
   x isa Expr || return x
   if x.head === :ref
-    return Expr(:ref, _inlineIndexSlots(x.args[1], codes, false),
-                Any[_inlineIndexSlots(y, codes, true) for y in @view x.args[2:end]]...)
+    local read::Vector{Any} = Vector{Any}(undef, length(x.args))
+    read[1] = _inlineIndexSlots(x.args[1], codes, false)
+    for j::Int in 2:length(x.args); read[j] = _inlineIndexSlots(x.args[j], codes, true); end
+    return _exprOfArgs(:ref, read)
   elseif inIndex && _isIndexArithmetic(x)
-    return Expr(x.head, x.args[1], Any[_inlineIndexSlots(y, codes, true) for y in @view x.args[2:end]]...)
+    local operation::Vector{Any} = Vector{Any}(undef, length(x.args))
+    operation[1] = x.args[1]
+    for j::Int in 2:length(x.args); operation[j] = _inlineIndexSlots(x.args[j], codes, true); end
+    return _exprOfArgs(x.head, operation)
   end
-  return Expr(x.head, Any[_inlineIndexSlots(y, codes, false) for y in x.args]...)
+  return _exprOfArgs(x.head, Any[_inlineIndexSlots(y, codes, false) for y in x.args])
 end
 
 "`a + b * k` as code: `a + k` for `b == 1`, `k` for `a == 0` too."
@@ -4477,7 +4527,15 @@ class's columns and its boundary instances (`der(T[i])` for 2:N-1, then N and 1)
 of 1000 columns, an indirect read and write each, not vectorized: the right-hand side 389 ns; as one range 191 ns.
 """
 function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Expr, independent::Bool = false)
-  local given::Matrix{Int} = vcat(domain[:, cols], reshape(cols, 1, :))
+  #= the slots' values in the columns `cols`, the columns' numbers in the last row =#
+  local nrows::Int = size(domain, 1) + 1
+  local given::Matrix{Int} = Matrix{Int}(undef, nrows, length(cols))
+  for (j::Int, c::Int) in enumerate(cols)
+    for k::Int in 1:(nrows - 1)
+      given[k, j] = domain[k, c]
+    end
+    given[nrows, j] = c
+  end
   local m = size(given, 2)
   local syms = [[Symbol("s", k) for k in 1:nslots]; :_col]
   local rows = nslots + 1
@@ -4488,8 +4546,8 @@ function _loopCode(nslots::Int, domain::Matrix{Int}, cols::Vector{Int}, body::Ex
   local readRows::Vector{Int} = Int[k for k in 1:rows if syms[k] in read]
   local M::Matrix{Int} = independent ? _affineOrder(given, readRows) : given
   if _affineRows(M, readRows)
-    local a = M[:, 1]
-    local b = M[:, 2] .- M[:, 1]
+    local a = @view M[:, 1]
+    local b = @view(M[:, 2]) .- a
     local fixed::Dict{Symbol, Int} = Dict{Symbol, Int}(syms[k] => a[k] for k in readRows if b[k] == 0)
     local varying::Dict{Symbol, Any} = Dict{Symbol, Any}(syms[k] => _affineIndex(a[k], b[k], :_k)
                                                          for k in readRows if b[k] != 0)
@@ -4544,11 +4602,11 @@ function _withNoUnroll(loop::Expr)::Expr
   local last::Any = body.args[k]
   local args::Vector{Any} = copy(body.args)
   if last isa Expr && last.head === :block
-    args[k] = Expr(:block, last.args..., _noUnroll())
+    args[k] = _exprOfArgs(:block, push!(copy(last.args), _noUnroll()))
   else
     push!(args, _noUnroll())
   end
-  return Expr(:for, loop.args[1], Expr(:block, args...))
+  return Expr(:for, loop.args[1], _exprOfArgs(:block, args))
 end
 
 """
@@ -4730,23 +4788,25 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
     end
   end
   #= Relation numbering: per class (then per when) a block of nrel x instances. =#
-  local relBases = Int[]; local nRelTotal = 0
-  for c in g.classes
-    push!(relBases, nRelTotal)
+  local relBases::Vector{Int} = Vector{Int}(undef, length(g.classes)); local nRelTotal::Int = 0
+  for (ci, c) in enumerate(g.classes)
+    relBases[ci] = nRelTotal
     nRelTotal += c.nrel * size(c.domain, 2)
   end
-  local whenRelBases = Int[]; local whenCondBases = Int[]; local nWhenInst = 0
-  for w in g.whens
-    push!(whenRelBases, nRelTotal)
+  local whenRelBases::Vector{Int} = Vector{Int}(undef, length(g.whens))
+  local whenCondBases::Vector{Int} = Vector{Int}(undef, length(g.whens)); local nWhenInst::Int = 0
+  for (wi, w) in enumerate(g.whens)
+    whenRelBases[wi] = nRelTotal
     nRelTotal += w.nrel * size(w.domain, 2)
-    push!(whenCondBases, nWhenInst)
+    whenCondBases[wi] = nWhenInst
     nWhenInst += length(_condElements(w.cond)) * size(w.domain, 2)
   end
-  local algRelBases = Int[]; local algCondBases = Int[]
-  for a in g.algs
-    push!(algRelBases, nRelTotal)
+  local algRelBases::Vector{Int} = Vector{Int}(undef, length(g.algs))
+  local algCondBases::Vector{Int} = Vector{Int}(undef, length(g.algs))
+  for (ai, a) in enumerate(g.algs)
+    algRelBases[ai] = nRelTotal
     nRelTotal += a.nrel * size(a.domain, 2)
-    push!(algCondBases, nWhenInst)
+    algCondBases[ai] = nWhenInst
     nWhenInst += a.nwhen * size(a.domain, 2)
   end
   #= the outputs of each algorithm instance: algebraic and discrete buffer positions =#
@@ -4780,19 +4840,23 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local aliasClasses::Vector{Int} = Int[]
   #= the rows the asserts' checks during a solve compute (`assertRows!`, `_assertRows`) =#
   local assertRowBody = Any[]
-  local emit! = function (nslots, domain, batch, code, independent::Bool)
-    local checked = [r for r in batch if assertNeeded[r]]
-    isempty(checked) || push!(assertRowBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in checked], copy(code), independent))
-    local dynamic = [r for r in batch if !invariant[r]]
+  local emit! = function (nslots::Int, domain::Matrix{Int}, batch::Vector{Int}, code::Expr, independent::Bool)
+    local checked::Vector{Int} = Int[el.col[r] for r in batch if assertNeeded[r]]
+    isempty(checked) ||
+      push!(assertRowBody, nslots == 0 ? _oneColumn(copy(code)) :
+                                         _loopCode(nslots, domain, checked, copy(code), independent))
+    local dynamic::Vector{Int} = Int[el.col[r] for r in batch if !invariant[r]]
     isempty(dynamic) ||
-      push!(body, nslots == 0 ? _oneColumn(code) : _loopCode(nslots, domain, [el.col[r] for r in dynamic], code, independent))
-    local fixed = [r for r in batch if invariant[r]]
-    isempty(fixed) || push!(invariantBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in fixed], copy(code), independent))
-    local crossing = [r for r in batch if relNeeded[r] && !invariant[r]]
-    isempty(crossing) || push!(condBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in crossing], copy(code), independent))
-    local need = [r for r in batch if needed[r] && !invariant[r]]
+      push!(body, nslots == 0 ? _oneColumn(code) : _loopCode(nslots, domain, dynamic, code, independent))
+    local fixed::Vector{Int} = Int[el.col[r] for r in batch if invariant[r]]
+    isempty(fixed) ||
+      push!(invariantBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, fixed, copy(code), independent))
+    local crossing::Vector{Int} = Int[el.col[r] for r in batch if relNeeded[r] && !invariant[r]]
+    isempty(crossing) ||
+      push!(condBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, crossing, copy(code), independent))
+    local need::Vector{Int} = Int[el.col[r] for r in batch if needed[r] && !invariant[r]]
     isempty(need) && return
-    push!(rhsBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, [el.col[r] for r in need], copy(code), independent))
+    push!(rhsBody, nslots == 0 ? _oneColumn(copy(code)) : _loopCode(nslots, domain, need, copy(code), independent))
   end
   #= the loop families: the scheduled blocks' (LoopBlocks), then single instances an equation determines only
      implicitly (nonlinear in its unknown); their solves' code (_loopFamilyCode), the members of each call =#
@@ -5259,13 +5323,14 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local objectDefs::Vector{Any} = _objectDefinitions(g, modelName, owner, Symbol[rule[1]::Symbol for rule in rules])
   #= Layout of the flat parameter vector: (symbol, offset, length, dims), Julia (column-major)
      order inside an array. =#
-  local layout = Tuple{Symbol, Int, Int, Vector{Int}}[]
+  local layout::Vector{Tuple{Symbol, Int, Int, Vector{Int}}} =
+    Vector{Tuple{Symbol, Int, Int, Vector{Int}}}(undef, length(paramOrder))
   local layoutOf = Dict{String, Tuple{Int, Int}}()
   local poff = 0
-  for nm in paramOrder
+  for (k, nm) in enumerate(paramOrder)
     local v = g.params[nm]
     local len = v isa AbstractArray ? length(v) : 1
-    push!(layout, (g.paramSyms[nm], poff, len, v isa AbstractArray ? collect(size(v)) : Int[]))
+    layout[k] = (g.paramSyms[nm], poff, len, v isa AbstractArray ? collect(size(v)) : Int[])
     layoutOf[nm] = (poff, len)
     poff += len
   end
@@ -5333,19 +5398,19 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
       end))
     push!(initAlgCode, body)
   end
-  local paramLocals = Any[]
+  local paramLocals::Vector{Any} = Vector{Any}(undef, length(usedParams))
   local places::ParameterPlaces = ParameterPlaces()
-  for nm in usedParams
+  for (k, nm) in enumerate(usedParams)
     local info = g.vars[nm]
     local (off, len) = layoutOf[nm]
     local sym = g.paramSyms[nm]
     if g.params[nm] isa AbstractArray
       local dims = size(g.params[nm])
       places[sym] = (off, collect(Int, dims))
-      push!(paramLocals, length(dims) == 1 ? :(local $sym = view(p.values, $(off + 1):$(off + len))) :
-                                             :(local $sym = reshape(view(p.values, $(off + 1):$(off + len)), $(dims...))))
+      paramLocals[k] = length(dims) == 1 ? :(local $sym = view(p.values, $(off + 1):$(off + len))) :
+                                           :(local $sym = reshape(view(p.values, $(off + 1):$(off + len)), $(dims...)))
     else
-      push!(paramLocals, :(local $sym = $(_discreteRead(info, :(p.values[$(off + 1)])))))
+      paramLocals[k] = :(local $sym = $(_discreteRead(info, :(p.values[$(off + 1)]))))
     end
   end
   #= the parameters' locals by what they are: an array's view, a Float64 read as it is, a discrete one (`_discreteRead`) =#
@@ -5400,15 +5465,15 @@ function _emitModule(g::Gen, modelName::String, functionDefs::Vector{Any}, u0::V
   local ruleSymbols::Vector{Symbol} = Symbol[rule[1]::Symbol for rule in rules]
   local ruleDeps::Vector{Vector{Symbol}} = Vector{Symbol}[rule[2]::Vector{Symbol} for rule in rules]
   local ruleDefs::Vector{Expr} = Expr[]
-  local ruleFunctions::Vector{Any} = Any[]
+  local ruleFunctions::Vector{Any} = Vector{Any}(undef, length(rules))
   for (k::Int, rule) in enumerate(rules)
     local code::Union{Nothing, Expr} = rule[3]
     if code === nothing
-      push!(ruleFunctions, nothing)
+      ruleFunctions[k] = nothing
     else
       local ruleName::Symbol = Symbol("PARAMETER_RULE_", k)
       push!(ruleDefs, :(function $(ruleName)(vals) $(code.args[2]) end))
-      push!(ruleFunctions, ruleName)
+      ruleFunctions[k] = ruleName
     end
   end
   #= the Jacobian constant between events: kept by `ColoredJacobian` while the values it is fixed by stay =#

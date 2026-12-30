@@ -156,7 +156,8 @@ constant!(m::TapeMaker, v::Float64)::Int32 =
 function tapeIndex(m::TapeMaker, @nospecialize(x::Any))::AffineForm
   x isa Int && return AffineForm(x, Pair{Symbol, Int}[])
   if x isa Symbol
-    haskey(m.indices, x) && return m.indices[x]
+    local known::Union{Nothing, AffineForm} = get(m.indices, x, nothing)
+    known === nothing || return known
     x in m.levels && return AffineForm(0, Pair{Symbol, Int}[x => 1])
     throw(NoTape("the subscript $(x)"))
   end
@@ -246,15 +247,17 @@ function value!(m::TapeMaker, @nospecialize(x::Any))::Tuple{Int32, Symbol, Bool}
   x isa Int && return (constant!(m, Float64(x)), :I, false)
   x isa Bool && return (constant!(m, Float64(x)), :B, false)
   if x isa Symbol
-    if haskey(m.locals, x)
-      if m.locals[x][2] === :O
-        local kind::Symbol = _kindOf(m.objects[m.locals[x][1]])
+    local known::Union{Nothing, Tuple{Int32, Symbol}} = get(m.locals, x, nothing)
+    if known !== nothing
+      local (slot::Int32, type::Symbol) = known
+      if type === :O
+        local kind::Symbol = _kindOf(m.objects[slot])
         kind === :O && throw(NoTape("a result that is no number"))
         local whole::Int32 = register!(m)
-        emit!(m, T_ELEMENT, whole, m.locals[x][1], 0)
+        emit!(m, T_ELEMENT, whole, slot, 0)
         return (whole, kind, true)
       end
-      return (m.locals[x]..., false)
+      return (slot, type, false)
     end
     x === :t && return (Int32(1), :F, false)
     haskey(m.parameters, x) && return value!(m, m.parameters[x])
@@ -482,41 +485,41 @@ Julia infers for the result: the function runs on these types, so the inference 
 """
 function function!(m::TapeMaker, x::Expr, out::Integer, object::Bool)::Any
   local f::Function = m.constantOf(x.args[1])
-  local arguments::Vector{Tuple{Int32, Symbol, Any}} = Tuple{Int32, Symbol, Any}[]
-  local types::Vector{Any} = Any[]
+  local arguments::Vector{Tuple{Int32, Symbol, Any}} = Vector{Tuple{Int32, Symbol, Any}}(undef, length(x.args) - 1)
+  local types::Vector{Any} = Vector{Any}(undef, length(x.args) - 1)
   local given::Vector{Int32} = Int32[]
-  for y in @view x.args[2:end]
+  for (k::Int, y::Any) in enumerate(@view x.args[2:end])
     if y isa Vector{Float64}
-      push!(arguments, (Int32(0), :C, y))
-      push!(types, Vector{Float64})
+      arguments[k] = (Int32(0), :C, y)
+      types[k] = Vector{Float64}
     elseif y isa Symbol && startswith(String(y), "OBJECT")
-      push!(arguments, (Int32(0), :C, m.constantOf(y)))
-      push!(types, typeof(last(arguments)[3]))
+      arguments[k] = (Int32(0), :C, m.constantOf(y))
+      types[k] = typeof(arguments[k][3])
     elseif y isa Symbol && haskey(m.locals, y) && m.locals[y][2] === :O
-      push!(arguments, (m.locals[y][1], :O, nothing))
-      push!(types, m.objects[m.locals[y][1]])
+      arguments[k] = (m.locals[y][1], :O, nothing)
+      types[k] = m.objects[m.locals[y][1]]
     elseif y isa Expr && y.head === :vect
-      local registers::Vector{Int32} = Int32[]
-      for e in y.args
+      local registers::Vector{Int32} = Vector{Int32}(undef, length(y.args))
+      for (j::Int, e::Any) in enumerate(y.args)
         local ev::Tuple{Int32, Symbol, Bool} = value!(m, e)
         ev[2] === :F || throw(NoTape("a vector of Integers"))
-        push!(registers, ev[1]); ev[3] && push!(given, ev[1])
+        registers[j] = ev[1]; ev[3] && push!(given, ev[1])
       end
       isempty(registers) && throw(NoTape("an empty vector"))
-      push!(arguments, (Int32(0), :V, registers))
-      push!(types, Vector{Float64})
+      arguments[k] = (Int32(0), :V, registers)
+      types[k] = Vector{Float64}
     elseif _isModelFunction(m, y)
       #= its result as it is, a number or not =#
       push!(m.objects, Any)
       local number::Int = length(m.objects)
       m.objects[number] = function!(m, y, number, true)
-      push!(arguments, (Int32(number), :O, nothing))
-      push!(types, m.objects[number])
+      arguments[k] = (Int32(number), :O, nothing)
+      types[k] = m.objects[number]
     else
       local v::Tuple{Int32, Symbol, Bool} = value!(m, y)
       v[2] === :U && throw(NoTape("an argument of unknown type"))
-      push!(arguments, (v[1], v[2], nothing))
-      push!(types, TAPE_TYPES[v[2]])
+      arguments[k] = (v[1], v[2], nothing)
+      types[k] = TAPE_TYPES[v[2]]
       v[3] && push!(given, v[1])
     end
   end
@@ -627,32 +630,32 @@ function tapeCall(@nospecialize(x::Any), @nospecialize(constantOf::Function))::U
     return initial === nothing || other === nothing ? nothing : TapeCall(other.f, other.arguments, initial)
   end
   (x.head === :call && x.args[1] isa Function) || return nothing
-  local arguments::Vector{Any} = Any[]
-  for y in @view x.args[2:end]
+  local arguments::Vector{Any} = Vector{Any}(undef, length(x.args) - 1)
+  for (k::Int, y::Any) in enumerate(@view x.args[2:end])
     #= the residuals of a model on Float64 vectors: of the type every model has =#
     y isa Expr && y.head === :if && y.args[1] isa Expr && y.args[1].args[1] === _erasedCall && (y = y.args[2])
     y isa Expr && y.head === :block && length(y.args) == 1 && (y = y.args[1])
     if y isa Symbol
       local given::Any = y in (:du, :a, :u, :p, :t, :z, :mode, :fire) ? TapeArgument(y, 0) : constantOf(y)
       given === nothing && return nothing
-      push!(arguments, given)
+      arguments[k] = given
     elseif y isa Expr
       if y.head === :ref && y.args[1] == :(p.blocks) && y.args[2] isa Int
-        push!(arguments, TapeArgument(:block, y.args[2]))
+        arguments[k] = TapeArgument(:block, y.args[2])
       elseif y == :(p.values)
-        push!(arguments, TapeArgument(:values, 0))
+        arguments[k] = TapeArgument(:values, 0)
       elseif y == :(p.pass)
-        push!(arguments, TapeArgument(:pass, 0))
+        arguments[k] = TapeArgument(:pass, 0)
       elseif y.head === :ref && y.args[1] === :BLOCK_RESIDUALS && y.args[2] isa Int
         constantOf(:BLOCK_RESIDUALS) === nothing && return nothing
-        push!(arguments, constantOf(:BLOCK_RESIDUALS)[y.args[2]])
+        arguments[k] = constantOf(:BLOCK_RESIDUALS)[y.args[2]]
       elseif y.head === :vect && all(z -> z isa Int, y.args)
-        push!(arguments, Int[z for z in y.args])
+        arguments[k] = Int[z for z in y.args]
       else
         return nothing
       end
     else
-      push!(arguments, y)
+      arguments[k] = y
     end
   end
   return TapeCall(x.args[1], arguments, nothing)
@@ -687,7 +690,7 @@ function coldTape(stmts::Vector{Any}, parameters::Dict{Symbol, Any}, @nospeciali
   local m::TapeMaker = TapeMaker(parameters, constantOf)
   push!(m.registers, 0.0)   #= t =#
   #= each statement's operations made once, and put together after =#
-  local made::Vector{Vector{TapeInstruction}} = Vector{TapeInstruction}[TapeInstruction[] for _ in 1:n]
+  local made::Vector{Vector{TapeInstruction}} = fill(TapeInstruction[], n)   #= one empty vector, only replaced =#
   for (k::Int, s::Any) in enumerate(stmts)
     calls[k] === nothing || continue
     local (free::Vector{Int32}, locals, indices) = (copy(m.free), copy(m.locals), copy(m.indices))
