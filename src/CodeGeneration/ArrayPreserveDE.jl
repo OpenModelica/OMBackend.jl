@@ -737,7 +737,8 @@ families, `LOOPRES!`, a branch per family: this solve is compiled once per model
 algebraic variable in a after), the Jacobian by forward differences; the last solution kept as the next guess in
 `p.loops[f]` (in Float64 solves); residuals or a Jacobian not finite, or a singular Jacobian, make the unknowns NaN
 (the solver rejects the step); a solve that does not converge is made again with damped steps, from the last solution,
-from the start values `start`, from those varied by 0.1 of their size and from the root on another branch kept for it (`pastRoots`); where none converges, the unknowns NaN too,
+from the start values `start`, from those varied by 0.1 of their size, from the root on another branch kept for it (`pastRoots`) and,
+where the Jacobian was singular from the start values, from those varied to the other side; where none converges, the unknowns NaN too,
 or a stalled attempt's last iterate (steps within 1e-5, as `_blockNewton!`). The unknowns' sizes are at least their
 nominal values `nominal` (`SimCode._nominalValue`, per unknown and member), in the differences' steps, the varied
 starts and the convergence test, as omc's max(|x|, nominal) (omc's testsuite DAEModeNominal: x^2 + y^2 = 2 VBase^2
@@ -888,11 +889,18 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
        that one is left (MSL OpAmps.Multivibrator, its output at 15 V, past 7.499 V: -15 V), and Newton's method from this
        side cycles between two pieces =#
     local stalled::Bool = false
-    for attempt::Int in 1:5
-      (converged || (attempt == 5 && (linear || isempty(p.state.pastRoots) || isnan(p.state.pastRoots[f][1, m])))) && break
+    #= whether an attempt from the start values met a singular Jacobian =#
+    local flat::Bool = false
+    for attempt::Int in 1:6
+      converged && break
+      (attempt == 5 && (linear || isempty(p.state.pastRoots) || isnan(p.state.pastRoots[f][1, m]))) && continue
+      #= the start values varied to the other side: residuals that do not read the unknown on this one (a tank's port,
+         `if m_flow < 0 then m_flow^2 / (2 * d * A^2) else 0`, m_flow = 0 at the start, once the level reaches it: MSL
+         Fluid's TankWithTopPorts) =#
+      (attempt == 6 && (linear || !flat)) && break
       for j::Int in 1:k
-        x[j] = attempt <= 2 ? G[j, m] : attempt == 3 ? start[j, m] :
-               attempt == 4 ? start[j, m] + 0.1 * max(nominal[j, m], abs(start[j, m])) : p.state.pastRoots[f][j, m]
+        x[j] = attempt <= 2 ? G[j, m] : attempt == 3 ? start[j, m] : attempt == 5 ? p.state.pastRoots[f][j, m] :
+               start[j, m] + (attempt == 4 ? 0.1 : -0.1) * max(nominal[j, m], abs(start[j, m]))
       end
       #= from the start values too, of a member not solved yet (its last solution they): a density that starts at 0 in a
          pipe's friction, whose regFun3 asserts (MSL Fluid's laminar flow, ModelicaTest TestMixingVolumesPressureStates) =#
@@ -928,6 +936,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
              starts, MSL's resistor with a heat port): the least-squares step of the smallest norm =#
           copyto!(dx, _LINALG.pinv(J; rtol = RANK_TOLERANCE) * r)
           leastSquares = true
+          (attempt == 3 || attempt == 4) && (flat = true)
         else
           converged ? copyto!(x, xs) : fill!(x, NaN)
           break

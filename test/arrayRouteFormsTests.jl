@@ -265,6 +265,23 @@ const _ARRAY_ROUTE_FORMS = OMFrontend.OpenModelicaParser.Modelica"""
       der(x) = dp;
     end Domain;
 
+    model Port "a tank's ports, each an equation that reads the flow only where it flows out"
+      parameter Real height[2] = {0.5, 0.8};
+      Real level(start = 0, fixed = true);
+      Real m[2](each start = 0);
+      Boolean above[2];
+    equation
+      der(level) = 1;
+      for i in 1:2 loop
+        above[i] = level >= height[i];
+        if above[i] then
+          0 = level - height[i] + 0.1 - noEvent(if m[i] < 0 then m[i] ^ 2 else 0);
+        else
+          m[i] = 0;
+        end if;
+      end for;
+    end Port;
+
     model Always "polar coordinates of a mass whose position and velocity are the states"
       Real r[2](start = {1, 0}, each fixed = true, each stateSelect = StateSelect.always);
       Real v[2](start = {0, 1}, each fixed = true, each stateSelect = StateSelect.always);
@@ -334,6 +351,10 @@ end
     @test R ≈ 0.01 / (1.25663706212e-6 * 1e-4 * (1 + (499 + 24000 * N) / (1 + 9.38 * N + N^9.6))) rtol = 1e-7
     local (rho::Float64, mu::Float64, dp::Float64) = Tuple(_formValues("Domain", ["rho", "mu", "dp"], 1.0))
     @test rho ≈ 1000 + 1e-3 * dp && mu ≈ 1e-3 * sqrt(1 + 1e-6 * dp^2) * (rho / 1000)^2 && dp * rho / mu * 1e-6 ≈ 2.0
+  end
+  @testset "A loop whose residual does not read its unknown at the start value" begin
+    @test _formValues("Port", ["m[1]", "m[2]"], 0.7) ≈ [-sqrt(0.3), 0.0] rtol = 1e-8
+    @test _formValues("Port", ["m[1]", "m[2]"], 1.0) ≈ [-sqrt(0.6), -sqrt(0.3)] rtol = 1e-8
   end
   @testset "StateSelect.always" begin
     @test _formValues("Always", ["r[1]", "r[2]", "s"], 0.5) ≈ [cos(0.5), sin(0.5), 1.0] rtol = 1e-7
