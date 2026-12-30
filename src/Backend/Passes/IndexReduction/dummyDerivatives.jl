@@ -366,6 +366,17 @@ choiceClasses(s::Structure, columns::Vector{Int}, aliasClass::Vector{IR.StateSel
               natural::BitVector)::Dict{Int, Int} =
   Dict{Int, Int}(c => 2 * candidateClass(s, aliasClass, declared, c) + (natural[c] ? 1 : 0) for c in columns)
 
+"Whether the candidate `c` is the derivative of a StateSelect.always variable, by its class (`choiceClasses`)."
+isAlways(classes::Dict{Int, Int}, c::Int)::Bool = (classes[c] ÷ 2) % 10 == Int(IR.ALWAYS)
+
+"Whether the choice `chosen` makes the derivative of a StateSelect.always variable a dummy."
+function needsAlways(chosen::Vector{Int}, classes::Dict{Int, Int})::Bool
+  for c::Int in chosen
+    isAlways(classes, c) && return true
+  end
+  return false
+end
+
 """
     chooseDummies(s, rows, columns, ...) -> Vector{Int}
 
@@ -406,8 +417,7 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
   local undifferentiated::Base.RefValue{Bool} = Base.RefValue{Bool}(false)
   local atStart = numericChoice(s, rows, order, classes, partition, differentiated, functions, values; partial = true,
                                 undifferentiated)
-  local always::Function = (c::Int) -> (classes[c] ÷ 2) % 10 == Int(IR.ALWAYS)
-  (atStart !== nothing && length(atStart) == length(rows) && !any(always, atStart)) && return atStart
+  (atStart !== nothing && length(atStart) == length(rows) && !needsAlways(atStart, classes)) && return atStart
   #= a choice that needs an always variable's derivative: returned where no point gives another (`dummyDerivatives`
      refuses it), not a structural one whose Jacobian is singular =#
   local refused::Union{Nothing, Vector{Int}} = (atStart !== nothing && length(atStart) == length(rows)) ? atStart : nothing
@@ -425,17 +435,17 @@ function chooseDummies(s::Structure, rows::Vector{Int}, columns::Vector{Int}, pa
      values carried through the explicit relations (a variable without a start that an equation gives from those
      with one); a special start (all currents 0) is singular there too: then at a generic point that keeps the
      relations (`propagatedValues`), else at one that does not =#
-  local forced::Vector{Int} = atStart === nothing ? Int[] : filter(!always, atStart)
+  local forced::Vector{Int} = atStart === nothing ? Int[] : Int[c for c in atStart if !isAlways(classes, c)]
   start[] === nothing &&
     (start[] = propagatedValues(s, partition, differentiated, functions, values, natural; generic = false))
   local carried = numericChoice(s, rows, order, classes, partition, differentiated, functions, something(start[]);
                                 forced)
-  (carried === nothing || any(always, carried)) || return carried
+  (carried === nothing || needsAlways(carried, classes)) || return carried
   refused === nothing && (refused = carried)
   generic[] === nothing && (generic[] = propagatedValues(s, partition, differentiated, functions, values, natural))
   for point in (something(generic[]), genericValues(values))
     local numeric = numericChoice(s, rows, order, classes, partition, differentiated, functions, point; forced)
-    (numeric === nothing || any(always, numeric)) || return numeric
+    (numeric === nothing || needsAlways(numeric, classes)) || return numeric
     refused === nothing && (refused = numeric)
   end
   refused === nothing || return refused

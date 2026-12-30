@@ -185,12 +185,13 @@ const USERTAB_KINDS = Dict{String, Cint}("ModelicaStandardTables_CombiTimeTable"
                                          "ModelicaStandardTables_CombiTable2D" => 2)
 
 function (c::UsertabConstructor)(fileName::AbstractString, tableName::AbstractString, table, nRow::Integer, nColumn::Integer, rest...)
-  #= ModelicaStandardTables.c's isValidName =#
-  local given::Function = (name::AbstractString) -> name != "NoName" && !all(isspace, name)
-  (given(tableName) && !given(fileName)) || return c.constructor(fileName, tableName, table, nRow, nColumn, rest...)
+  (_isGivenName(tableName) && !_isGivenName(fileName)) || return c.constructor(fileName, tableName, table, nRow, nColumn, rest...)
   local values::Matrix{Float64} = _usertab(c.library, String(tableName), c.kind)
   return c.constructor("NoName", "NoName", values, size(values, 1), size(values, 2), rest...)
 end
+
+"Whether a table's or a file's name is given (ModelicaStandardTables.c's isValidName)."
+_isGivenName(name::AbstractString)::Bool = name != "NoName" && !all(isspace, name)
 
 "The table `name` of the function `usertab` in `library` (its interface: ModelicaStandardTables.c)."
 function _usertab(library::String, name::String, kind::Cint)::Matrix{Float64}

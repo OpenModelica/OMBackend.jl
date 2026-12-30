@@ -900,36 +900,70 @@ known (Fluid.Dissipation's `(_, _, Re, Nu[k], _) = kc_flatTube(con_k, var_k)` fo
 `var_k` is the unknown).
 """
 function splitTupleEquations!(model::IR.Model, names::Vector{Symbol} = Symbol[])::IR.Model
-  local isTuple::Function = (eq::IR.Equation) -> eq isa IR.SCALAR_EQUATION && eq.lhs isa IR.TUPLE && eq.rhs isa IR.CALL
   for p::IR.Partition in model.continuous
-    local count::Dict{Symbol, Int} = Dict{Symbol, Int}()
-    for eq::IR.Equation in p.equations
-      isTuple(eq) || continue
-      foreach(x -> x isa IR.CREF && (count[x.cref.name] = get(count, x.cref.name, 0) + 1), (eq.lhs::IR.TUPLE).elements)
-    end
-    isempty(names) && !any(>(1), values(count)) && continue
+    any(isTupleCall, p.equations) || continue
+    local count::Dict{Symbol, Int} = tupleTargetCounts(p.equations)
+    isempty(names) && all(<=(1), values(count)) && continue
     local equations::Vector{IR.Equation} = IR.Equation[]
+    sizehint!(equations, length(p.equations) + sum(values(count); init = 0))
     for eq::IR.Equation in p.equations
-      if isTuple(eq) && (eq.rhs.name in names || any(x -> x isa IR.CREF && count[x.cref.name] > 1, (eq.lhs::IR.TUPLE).elements))
-        local targets::IR.TUPLE = eq.lhs
-        #= an Integer or a Boolean output stays the call's (`(yi, iNew) = interpolate(x, y, xi)`): in an equation of
-           its own it is a discrete expression, computed at events only =#
-        local held::Function = (x::IR.Expression) -> x isa IR.CREF && !(IR.elementType(IR.typeOf(x)) isa Union{IR.T_REAL, IR.T_RECORD})
-        any(held, targets.elements) &&
-          push!(equations, IR.SCALAR_EQUATION(IR.TUPLE(IR.Expression[held(x) ? x : IR.WILD() for x in targets.elements], targets.ty),
-                                              eq.rhs, eq.ty, eq.source, eq.attributes))
-        for (target::IR.Expression, output::IR.Expression) in
-            tupleElements(IR.Expression[held(x) ? IR.WILD() : x for x in targets.elements], eq.rhs)
-          push!(equations, IR.SCALAR_EQUATION(target, output, IR.typeOf(target), eq.source, eq.attributes))
-        end
-      else
-        push!(equations, eq)
-      end
+      isTupleCall(eq) && (eq.rhs.name in names || sharesTarget(eq.lhs, count)) ? splitTupleEquation!(equations, eq) : push!(equations, eq)
     end
     p.equations = equations
   end
   return model
 end
+
+"Whether `eq` is `(a, b, ...) = f(...)`."
+isTupleCall(::IR.Equation)::Bool = false
+isTupleCall(eq::IR.SCALAR_EQUATION)::Bool = eq.lhs isa IR.TUPLE && eq.rhs isa IR.CALL
+
+"How many tuple equations each variable is a target of."
+function tupleTargetCounts(equations::Vector{IR.Equation})::Dict{Symbol, Int}
+  local count::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  for eq::IR.Equation in equations
+    isTupleCall(eq) || continue
+    for x::IR.Expression in (eq.lhs::IR.TUPLE).elements
+      x isa IR.CREF && (count[x.cref.name] = get(count, x.cref.name, 0) + 1)
+    end
+  end
+  return count
+end
+
+"Whether a target of `targets` is one of another tuple equation too (`tupleTargetCounts`)."
+function sharesTarget(targets::IR.TUPLE, count::Dict{Symbol, Int})::Bool
+  for x::IR.Expression in targets.elements
+    x isa IR.CREF && count[x.cref.name] > 1 && return true
+  end
+  return false
+end
+
+"""
+The equations of the tuple equation `eq`, one per Real output, into `equations`. An Integer or a Boolean output stays the call's
+(`(yi, iNew) = interpolate(x, y, xi)`): in an equation of its own it is a discrete expression, computed at events only.
+"""
+function splitTupleEquation!(equations::Vector{IR.Equation}, eq::IR.SCALAR_EQUATION)::Nothing
+  local targets::IR.TUPLE = eq.lhs
+  local n::Int = length(targets.elements)
+  local held::Vector{IR.Expression} = Vector{IR.Expression}(undef, n)
+  local split::Vector{IR.Expression} = Vector{IR.Expression}(undef, n)
+  local anyHeld::Bool = false
+  for (k::Int, x::IR.Expression) in enumerate(targets.elements)
+    local stays::Bool = isDiscreteTarget(x)
+    anyHeld |= stays
+    held[k] = stays ? x : IR.WILD()
+    split[k] = stays ? IR.WILD() : x
+  end
+  anyHeld && push!(equations, IR.SCALAR_EQUATION(IR.TUPLE(held, targets.ty), eq.rhs, eq.ty, eq.source, eq.attributes))
+  for (target::IR.Expression, output::IR.Expression) in tupleElements(split, eq.rhs)
+    push!(equations, IR.SCALAR_EQUATION(target, output, IR.typeOf(target), eq.source, eq.attributes))
+  end
+  return nothing
+end
+
+"Whether the target `x` of a tuple is a variable neither Real nor a record."
+isDiscreteTarget(::IR.Expression)::Bool = false
+isDiscreteTarget(x::IR.CREF)::Bool = !(IR.elementType(IR.typeOf(x)) isa Union{IR.T_REAL, IR.T_RECORD})
 
 """
 How the function of the tuple call `rhs` reads its targets (`tupleElements`): `:last` where one scalar at most, assigned last,

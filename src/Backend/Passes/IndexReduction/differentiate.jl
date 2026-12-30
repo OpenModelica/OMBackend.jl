@@ -320,18 +320,22 @@ of a polynomial's term k = 1).
 """
 function powerDerivative(e::IR.BINARY, da::IR.Expression, db::IR.Expression)::IR.Expression
   local (a::IR.Expression, b::IR.Expression) = (e.exp1, e.exp2)
-  local compare::Function = (x::IR.Expression, op::IR.Op, y::IR.Expression) -> IR.RELATION(x, op, y, 0)
-  local both::Function = (p::IR.Expression, q::IR.Expression) -> IR.LBINARY(p, IR.AND, q)
   local byBase::IR.Expression = times(times(b, power(a, minus(b, ONE))), da)
   if !isZero(da) && !(b isa Union{IR.REAL, IR.INTEGER} && b.value >= 1)
-    local outside::IR.Expression = both(compare(b, IR.LESS, ONE), both(compare(a, IR.EQUAL, ZERO), compare(da, IR.EQUAL, ZERO)))
-    byBase = ifThenElse(IR.LBINARY(compare(b, IR.EQUAL, ZERO), IR.OR, outside), ZERO, byBase, IR.T_REAL())
+    local outside::IR.Expression = both(compared(b, IR.LESS, ONE), both(compared(a, IR.EQUAL, ZERO), compared(da, IR.EQUAL, ZERO)))
+    byBase = ifThenElse(IR.LBINARY(compared(b, IR.EQUAL, ZERO), IR.OR, outside), ZERO, byBase, IR.T_REAL())
   end
   isZero(db) && return byBase
   local byExponent::IR.Expression =
-    ifThenElse(both(compare(a, IR.LESSEQ, ZERO), compare(db, IR.EQUAL, ZERO)), ZERO, times(e, times(db, builtin(:log, a))), IR.T_REAL())
+    ifThenElse(both(compared(a, IR.LESSEQ, ZERO), compared(db, IR.EQUAL, ZERO)), ZERO, times(e, times(db, builtin(:log, a))), IR.T_REAL())
   return plus(byBase, byExponent)
 end
+
+"The relation `x op y`, without an event."
+compared(x::IR.Expression, op::IR.Op, y::IR.Expression)::IR.RELATION = IR.RELATION(x, op, y, 0)
+
+"`p and q`."
+both(p::IR.Expression, q::IR.Expression)::IR.LBINARY = IR.LBINARY(p, IR.AND, q)
 
 "Additive operators: the derivative of `a op b` is `da op db`."
 const ADDITIVE = (IR.ADD, IR.SUB, IR.ADD_EW, IR.SUB_EW, IR.ADD_SCALAR_ARRAY, IR.ADD_ARRAY_SCALAR,
@@ -469,7 +473,7 @@ function derivativeOf(e::IR.CALL, seeds::Seeds)::IR.Expression
     local dx::IR.Expression = da()
     local slope::IR.Expression = divide(dx, times(real(2.0), e))
     (seeds.inFunction && !isZero(dx)) || return slope
-    return ifThenElse(IR.LBINARY(IR.RELATION(a, IR.EQUAL, ZERO, 0), IR.AND, IR.RELATION(dx, IR.EQUAL, ZERO, 0)),
+    return ifThenElse(both(compared(a, IR.EQUAL, ZERO), compared(dx, IR.EQUAL, ZERO)),
                       ZERO, slope, IR.T_REAL())
   end
   n === :abs && return times(builtin(:noEvent, builtin(:sign, a)), da())
@@ -570,6 +574,14 @@ function derivativeFunctionCall(call::IR.CALL, seeds::Seeds)::Union{Nothing, IR.
   return IR.CALL(call.name, arguments, call.ty, call.attributes)
 end
 
+"The position of `f`'s derivative annotation of order `order`, 0 where it has none."
+function annotationOfOrder(f::IR.ModelicaFunction, order::Int)::Int
+  for (k::Int, d::IR.FunctionDerivative) in enumerate(f.derivatives)
+    d.order == order && return k
+  end
+  return 0
+end
+
 """
     secondDerivativeCall(call, f, seeds) -> Union{Nothing, Expression}
 
@@ -580,7 +592,7 @@ read none of the leading inputs, `f` is linear in the others (`derivativeFunctio
 tables differentiated twice: 64 models of ModelicaTest's tables left the array route.
 """
 function secondDerivativeCall(call::IR.CALL, f::IR.ModelicaFunction, seeds::Seeds)::Union{Nothing, IR.Expression}
-  local annotation::IR.FunctionDerivative = f.derivatives[findfirst(d -> d.order == 2, f.derivatives)::Int]
+  local annotation::IR.FunctionDerivative = f.derivatives[annotationOfOrder(f, 2)]
   for g::IR.ModelicaFunction in values(seeds.functions)
     local k::Union{Nothing, Int} = findfirst(d -> d.order == 1 && d.derivative === call.name, g.derivatives)
     k === nothing && continue
@@ -652,7 +664,7 @@ function functionDerivative(call::IR.CALL, seeds::Seeds)::IR.Expression
   local linear = seeds.derivativeCalls ? derivativeFunctionCall(call, seeds) : nothing
   linear === nothing || return linear
   #= not in the choice of states (partial derivatives), as `derivativeCalls` =#
-  if (seeds.time != 0 || seeds.derivativeCalls || seeds.inFunction) && any(d -> d.order == 2, f.derivatives)
+  if (seeds.time != 0 || seeds.derivativeCalls || seeds.inFunction) && annotationOfOrder(f, 2) > 0
     local second::Union{Nothing, IR.Expression} = secondDerivativeCall(call, f, seeds)
     second === nothing || return second
   end

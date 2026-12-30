@@ -702,6 +702,14 @@ in `du` up to `nS`, an algebraic variable in `a` after.
   return nothing
 end
 
+"Whether the `k` unknowns of the member `m` have their start values in `G`: it is not solved yet."
+@inline function _atStart(G::Matrix{Float64}, start::Matrix{Float64}, m::Int, k::Int)::Bool
+  for j::Int in 1:k
+    @inbounds G[j, m] == start[j, m] || return false
+  end
+  return true
+end
+
 """
     _loopResidual!(residual!, guarded, f, r, du, a, u, p, t, z, mode, fire, m) -> Nothing
 
@@ -906,7 +914,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
       end
       #= from the start values too, of a member not solved yet (its last solution they): a density that starts at 0 in a
          pipe's friction, whose regFun3 asserts (MSL Fluid's laminar flow, ModelicaTest TestMixingVolumesPressureStates) =#
-      local guarded::Bool = attempt > 1 || all(j::Int -> G[j, m] == start[j, m], 1:k)
+      local guarded::Bool = attempt > 1 || _atStart(G, start, m, k)
       #= the steps in a row within 1e-5 of the unknowns' sizes, none a least-squares one =#
       local small::Int = 0
       for iteration::Int in 1:50
@@ -938,7 +946,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
              starts, MSL's resistor with a heat port): the least-squares step of the smallest norm =#
           copyto!(dx, _LINALG.pinv(J; rtol = RANK_TOLERANCE) * r)
           leastSquares = true
-          (attempt == 3 && iteration == 1 && !linear) && (flat = all(j::Int -> G[j, m] == start[j, m], 1:k))
+          (attempt == 3 && iteration == 1 && !linear) && (flat = _atStart(G, start, m, k))
         else
           converged ? copyto!(x, xs) : fill!(x, NaN)
           break
@@ -996,7 +1004,7 @@ function loopFamilySolve!(residual!::R, f::Int, ids::Matrix{Int}, start::Matrix{
     #= no attempt converged: NaN, the step rejected, as OpenModelica rejects a step at which a nonlinear system is not
        solved. The first attempt's last iterate went into the solution (omc's testsuite Tearing19 from t = 0.714:
        residuals up to 0.97, retcode Success; x + y = 1, x*y = time past t = 1/4) =#
-    if !converged && !stalled && all(j::Int -> G[j, m] == start[j, m], 1:k)
+    if !converged && !stalled && _atStart(G, start, m, k)
       #= an error of the equations at the start values, which the first attempt caught: the loop's failure, thrown as it was
          (a homotopy() continuation that fails so is given up, `homotopyStart!`) =#
       for j::Int in 1:k

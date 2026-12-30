@@ -314,33 +314,49 @@ function _steadyRows(@nospecialize(residual!::Function), derivatives::Base.RefVa
                      z::Vector{Float64}, scale::Vector{Float64}, unknowns::Vector{Int}, nRows::Int)::Vector{SteadyRow}
   local rows::Vector{SteadyRow} = SteadyRow[]
   isempty(unknowns) && return rows
-  local residuals::Vector{Vector{Float64}} = Vector{Float64}[]
-  local slopes::Vector{Vector{Float64}} = Vector{Float64}[]
-  for phase::Float64 in (0.0, 1.0)
-    local at::Vector{Float64} = Float64[z[k] + 1.0e-3 * scale[k] * (1.1 + sin(k + phase * k^2)) for k in eachindex(z)]
-    local r::Vector{Float64} = similar(z)
+  local residuals::Matrix{Float64} = Matrix{Float64}(undef, nRows, 2)
+  local slopes::Matrix{Float64} = Matrix{Float64}(undef, length(unknowns), 2)
+  local at::Vector{Float64} = similar(z)
+  local r::Vector{Float64} = similar(z)
+  local points::Int = 0
+  for phase::Int in 0:1
+    for k::Int in eachindex(z)
+      at[k] = z[k] + 1.0e-3 * scale[k] * (1.1 + sin(k + phase * k^2))
+    end
     try
       residual!(r, at)
     catch err
       err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
       break
     end
-    push!(residuals, r)
-    push!(slopes, derivatives[][unknowns])
+    points += 1
+    copyto!(view(residuals, :, points), view(r, 1:nRows))
+    copyto!(view(slopes, :, points), view(derivatives[], unknowns))
   end
-  isempty(residuals) && return rows
+  points == 0 && return rows
   local free::BitVector = trues(length(unknowns))
+  sizehint!(rows, min(nRows, length(unknowns)))
   for i::Int in 1:nRows
-    residuals[1][i] == 0 && continue
-    local k::Int = 0
-    for c::Int in eachindex(unknowns)
-      (free[c] && all(p::Int -> abs(slopes[p][c]) == abs(residuals[p][i]), eachindex(residuals))) && (k = c; break)
-    end
+    residuals[i, 1] == 0 && continue
+    local k::Int = _sameSize(residuals, i, slopes, free, points)
     k == 0 && continue
     free[k] = false
-    push!(rows, SteadyRow(i, k, sign(residuals[1][i] * slopes[1][k])))
+    push!(rows, SteadyRow(i, k, sign(residuals[i, 1] * slopes[k, 1])))
   end
   return rows
+end
+
+"The first `free` row of `slopes` that is row `i` of `residuals` but for the sign at each of the `points`; 0 for none."
+function _sameSize(residuals::Matrix{Float64}, i::Int, slopes::Matrix{Float64}, free::BitVector, points::Int)::Int
+  for c::Int in axes(slopes, 1)
+    free[c] || continue
+    local same::Bool = true
+    for p::Int in 1:points
+      same &= abs(slopes[c, p]) == abs(residuals[i, p])
+    end
+    same && return c
+  end
+  return 0
 end
 
 "The largest residual of a redundant initial equation that holds."
@@ -356,12 +372,20 @@ the round-off of the flows into its volume, is steady.
 """
 function _redundantHolds(r::Float64, steady::Bool, du::AbstractVector, u::AbstractVector)::Bool
   abs(r) <= REDUNDANT_RESIDUAL && return true
-  return steady && any(k::Int -> abs(du[k]) == abs(r) && abs(r) <= STEADY_RATE * abs(u[k]), eachindex(du))
+  steady || return false
+  for k::Int in eachindex(du, u)
+    abs(du[k]) == abs(r) && abs(r) <= STEADY_RATE * abs(u[k]) && return true
+  end
+  return false
 end
 
 "Whether every redundant initial equation of `c` holds (`_redundantHolds`), `rows` the initial equations' residuals."
-_redundantHold(rows::Vector{Float64}, c::ArrayModelCode, du::AbstractVector, u::AbstractVector)::Bool =
-  all(k::Int -> _redundantHolds(rows[c.initRedundant[k]], c.initRedundantSteady[k], du, u), eachindex(c.initRedundant))
+function _redundantHold(rows::Vector{Float64}, c::ArrayModelCode, du::AbstractVector, u::AbstractVector)::Bool
+  for (k::Int, r::Int) in enumerate(c.initRedundant)
+    _redundantHolds(rows[r], c.initRedundantSteady[k], du, u) || return false
+  end
+  return true
+end
 
 """
     checkRedundantInitial(u, p, t)

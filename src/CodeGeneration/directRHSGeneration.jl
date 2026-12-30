@@ -2154,13 +2154,12 @@ function _statements(exprs::AbstractVector, states::AbstractVector, params::Abst
   for (i, p) in enumerate(params)
     rewrites[Symbolics.unwrap(p)] = Expr(:ref, _PARAMETERS_ARGUMENT, i)
   end
-  local statements::Vector{Any} = Any[]
   #= no call in them: cse returns the values alone =#
-  bound isa SymbolicUtils.Code.Let || return (statements, Any[SymbolicUtils.Code.toexpr(v, state) for v in bound])
-  sizehint!(statements, length(bound.pairs))
+  bound isa SymbolicUtils.Code.Let || return (Any[], Any[SymbolicUtils.Code.toexpr(v, state) for v in bound])
+  local statements::Vector{Any} = Vector{Any}(undef, length(bound.pairs))
   for (k, assignment) in enumerate(bound.pairs)
     local name::Symbol = Symbol(_TEMPORARY_PREFIX, k)
-    push!(statements, Expr(:(=), name, SymbolicUtils.Code.toexpr(assignment.rhs, state)))
+    statements[k] = Expr(:(=), name, SymbolicUtils.Code.toexpr(assignment.rhs, state))
     rewrites[assignment.lhs] = name
   end
   return (statements, Any[SymbolicUtils.Code.toexpr(v, state) for v in bound.body])
@@ -2184,10 +2183,12 @@ their branches.
 """
 function _inPlaceFunctionCode(exprs::AbstractVector, states::AbstractVector, params::AbstractVector, iv::SymbolicUtils.BasicSymbolic)::Expr
   local (statements::Vector{Any}, results::Vector{Any}) = _statements(exprs, states, params, iv)
+  local n::Int = length(statements)
+  resize!(statements, n + length(results) + 1)
   for (i, v) in enumerate(results)
-    push!(statements, Expr(:(=), Expr(:ref, _OUT_ARGUMENT, i), v))
+    statements[n + i] = Expr(:(=), Expr(:ref, _OUT_ARGUMENT, i), v)
   end
-  push!(statements, _OUT_ARGUMENT)
+  statements[end] = _OUT_ARGUMENT
   return _sinkBranchAssignments!(_demoteWideNumericLiterals!(
     _functionCode(Any[_OUT_ARGUMENT, _STATES_ARGUMENT, _PARAMETERS_ARGUMENT, _TIME_ARGUMENT], statements)))
 end
