@@ -111,11 +111,11 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
   #= the state derivatives at the last evaluation (`_steadyRows`) =#
   local derivatives::Base.RefValue{Union{Nothing, AbstractVector}} = Base.RefValue{Union{Nothing, AbstractVector}}(nothing)
   #= the initial equations' instances and the loops' residuals; the relations keep their values during a solve =#
+  local uz::Vector{Float64} = Vector{Float64}(undef, length(u0))
+  local duz::Vector{Float64} = similar(uz); local az::Vector{Float64} = similar(uz, nAlg)
   local everyResidual::Function = function (res::AbstractVector, z::AbstractVector)
-    local uz::AbstractVector = similar(z, length(u0))
     uz .= u0
     setUnknowns!(uz, z)
-    local duz::AbstractVector = similar(uz); local az::AbstractVector = similar(uz, nAlg)
     p.pass.x .= view(z, (nR + 1):length(z))
     p.pass.on = true
     try
@@ -140,9 +140,10 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     return nothing
   end
   #= those of the square system: without the redundant ones =#
+  local every::Vector{Float64} =
+    Vector{Float64}(undef, isempty(c.initRedundant) ? 0 : nR + length(guesses) + length(c.initRedundant))
   local residual::Function = function (res::AbstractVector, z::AbstractVector, _)
     isempty(c.initRedundant) && return everyResidual(res, z)
-    local every::AbstractVector = similar(res, length(res) + length(c.initRedundant))
     everyResidual(every, z)
     view(res, 1:nR) .= view(every, c.initRows)
     view(res, (nR + 1):length(res)) .= view(every, (c.nInit + 1):length(every))
@@ -168,7 +169,7 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
         c.equations!(du, a, setUnknowns!(u, zOne), p, t, NO_CROSSINGS, true)
         local rowsOne::Vector{Float64} = zeros(c.nInit)
         c.initialResiduals!(rowsOne, du, a, u, p, t)
-        consistent = all(r::Int -> abs(rowsOne[r]) <= REDUNDANT_RESIDUAL, c.initRedundant)
+        consistent = _redundantHold(rowsOne, c, du, u)
       end
       consistent || (p.rel .= rel0; p.evv .= e0)
       c.equations!(du, a, setUnknowns!(u, consistent ? zOne : first), p, t, NO_CROSSINGS, true)
@@ -201,7 +202,7 @@ function initialize(u0::AbstractVector, p::ArrayModelParameters, t::Real,
     (isempty(c.initRedundant) || p.homotopy[1] < 1) && return u
     local rows::Vector{Float64} = zeros(c.nInit)
     c.initialResiduals!(rows, du, a, u, p, t)
-    all(r::Int -> abs(rows[r]) <= REDUNDANT_RESIDUAL, c.initRedundant) && return u
+    _redundantHold(rows, c, du, u) && return u
     #= the square system's rows are chosen by what they read; where a redundant equation does not hold at its solution, all
        the equations: with the currents of MSL ThreePhaseTransformerWithRectifier 0, the fixed field strengths of its three
        cores are one condition, and their flux densities' equations were left out =#
@@ -304,32 +305,88 @@ end
     _steadyRows(residual!, derivatives, z, scale, unknowns, nRows) -> Vector{SteadyRow}
 
 The rows `der(x) = 0` of a steady-state start among the first `nRows` of the initial system `residual!`, by their values
-at a generic point near `z`: a row that is, to the bit, the derivative of a state among the `unknowns` (`derivatives`:
-the state derivatives at `residual!`'s last evaluation). Which of two states with the same derivative a row is taken for
-changes the steps of `pseudoTransientSolve`, not what it solves in the end.
+at two generic points near `z`: a row that is, to the bit, the derivative of a state among the `unknowns` (`derivatives`:
+the state derivatives at `residual!`'s last evaluation) at both, each state for one row at most. Which of two states with
+the same derivative a row is taken for changes the steps of `pseudoTransientSolve`, not what it solves in the end; one
+state for several rows left the others no derivative (a network of pipes, volumes of one mass balance each: 21 rows for
+10 states, no step solved).
 """
 function _steadyRows(@nospecialize(residual!::Function), derivatives::Base.RefValue{Union{Nothing, AbstractVector}},
                      z::Vector{Float64}, scale::Vector{Float64}, unknowns::Vector{Int}, nRows::Int)::Vector{SteadyRow}
   local rows::Vector{SteadyRow} = SteadyRow[]
   isempty(unknowns) && return rows
-  local at::Vector{Float64} = Float64[z[k] + 1.0e-3 * scale[k] * (1.1 + sin(k)) for k in eachindex(z)]
+  local residuals::Matrix{Float64} = Matrix{Float64}(undef, nRows, 2)
+  local slopes::Matrix{Float64} = Matrix{Float64}(undef, length(unknowns), 2)
+  local at::Vector{Float64} = similar(z)
   local r::Vector{Float64} = similar(z)
-  try
-    residual!(r, at)
-  catch err
-    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
-    return rows
+  local points::Int = 0
+  for phase::Int in 0:1
+    for k::Int in eachindex(z)
+      at[k] = z[k] + 1.0e-3 * scale[k] * (1.1 + sin(k + phase * k^2))
+    end
+    try
+      residual!(r, at)
+    catch err
+      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+      break
+    end
+    points += 1
+    copyto!(view(residuals, :, points), view(r, 1:nRows))
+    copyto!(view(slopes, :, points), view(derivatives[], unknowns))
   end
-  local dx::Vector{Float64} = derivatives[][unknowns]
+  points == 0 && return rows
+  local free::BitVector = trues(length(unknowns))
+  sizehint!(rows, min(nRows, length(unknowns)))
   for i::Int in 1:nRows
-    local k::Union{Nothing, Int} = r[i] == 0 ? nothing : findfirst(d::Float64 -> abs(d) == abs(r[i]), dx)
-    k === nothing || push!(rows, SteadyRow(i, k, sign(r[i] * dx[k])))
+    residuals[i, 1] == 0 && continue
+    local k::Int = _sameSize(residuals, i, slopes, free, points)
+    k == 0 && continue
+    free[k] = false
+    push!(rows, SteadyRow(i, k, sign(residuals[i, 1] * slopes[k, 1])))
   end
   return rows
 end
 
+"The first `free` row of `slopes` that is row `i` of `residuals` but for the sign at each of the `points`; 0 for none."
+function _sameSize(residuals::Matrix{Float64}, i::Int, slopes::Matrix{Float64}, free::BitVector, points::Int)::Int
+  for c::Int in axes(slopes, 1)
+    free[c] || continue
+    local same::Bool = true
+    for p::Int in 1:points
+      same &= abs(slopes[c, p]) == abs(residuals[i, p])
+    end
+    same && return c
+  end
+  return 0
+end
+
 "The largest residual of a redundant initial equation that holds."
 const REDUNDANT_RESIDUAL = 1.0e-6
+
+"The size of a state's derivative, of the state's, a second, that is steady (`_redundantHolds`)."
+const STEADY_RATE = 1.0e-8
+
+"""
+Whether a redundant initial equation of residual `r` holds at the state `u` of derivatives `du`: within `REDUNDANT_RESIDUAL`,
+or where it is `der(x) = 0` (`steady`) within `STEADY_RATE` of the state's size: a pressure of 2e5 Pa that changes by 3e-5 Pa/s,
+the round-off of the flows into its volume, is steady.
+"""
+function _redundantHolds(r::Float64, steady::Bool, du::AbstractVector, u::AbstractVector)::Bool
+  abs(r) <= REDUNDANT_RESIDUAL && return true
+  steady || return false
+  for k::Int in eachindex(du, u)
+    abs(du[k]) == abs(r) && abs(r) <= STEADY_RATE * abs(u[k]) && return true
+  end
+  return false
+end
+
+"Whether every redundant initial equation of `c` holds (`_redundantHolds`), `rows` the initial equations' residuals."
+function _redundantHold(rows::Vector{Float64}, c::ArrayModelCode, du::AbstractVector, u::AbstractVector)::Bool
+  for (k::Int, r::Int) in enumerate(c.initRedundant)
+    _redundantHolds(rows[r], c.initRedundantSteady[k], du, u) || return false
+  end
+  return true
+end
 
 """
     checkRedundantInitial(u, p, t)
@@ -344,7 +401,7 @@ function checkRedundantInitial(u::AbstractVector, p::ArrayModelParameters, t::Re
   local res::Vector{Float64} = zeros(c.nInit)
   c.initialResiduals!(res, du, a, u, p, t)
   for (k::Int, r::Int) in enumerate(c.initRedundant)
-    abs(res[r]) <= REDUNDANT_RESIDUAL ||
+    _redundantHolds(res[r], c.initRedundantSteady[k], du, u) ||
       _OMBACKEND.unsupported("fixed start values or initial equations that the initialization cannot hold",
                              string("the initialization is over-determined: ", c.initRedundantTexts[k],
                                     " (residual ", res[r], ")"))

@@ -42,10 +42,16 @@ import OMBackend
   local r::Vector{Float64} = zeros(n)
   residual!(r, z)
   @test maximum(abs, r) < 1e-8
-  #= at most `steps` steps: a step of homotopy()'s continuation gives up early (CONTINUATION_SOLVE_STEPS) =#
-  local cubic! = (r, z) -> (r[1] = z[1]^3 + z[1] - 31; nothing)
-  @test AG.scaledTrustRegionSolve(cubic!, [0.0], [1.0])[1]
-  @test !AG.scaledTrustRegionSolve(cubic!, [0.0], [1.0], 1)[1]
+  #= rounds of `steps` steps while the residual shrinks (CONTINUATION_SOLVE_STEPS; DeltaRobot takes more than 100): the
+     root found all the same; without one, given up in the first rounds =#
+  local evaluations::Base.RefValue{Int} = Ref(0)
+  local decay! = (r, z) -> (evaluations[] += 1; r[1] = exp(z[1]) - 1.0e-9; nothing)
+  local (found::Bool, root::Vector{Float64}, _) = AG.scaledTrustRegionSolve(decay!, [5.0], [1.0], 2, nothing, 0)
+  @test found && exp(root[1]) < 1.0e-7
+  local rootless! = (r, z) -> (evaluations[] += 1; r[1] = z[1]^2 + 1; nothing)
+  evaluations[] = 0
+  @test !AG.scaledTrustRegionSolve(rootless!, [3.0], [1.0], 5, nothing, 0)[1]
+  @test evaluations[] < 100
 end
 
 @testset "An initial system's differences by groups of unknowns" begin
@@ -80,7 +86,7 @@ end
      equal pressures the flow is 0 and no row reads T1 =#
   local cells! = function (r::Vector{Float64}, z::Vector{Float64})
     local (p1, p2, T1, T2) = z
-    local flow::Float64 = 1e-3 * (p1 - p2)
+    local flow::Float64 = p1 - p2
     r[1] = 0.01 - flow
     r[2] = flow - 1e-5 * (p2 - 1e5)
     r[3] = 0.01 * 300 + 5 - flow * T1
@@ -89,11 +95,11 @@ end
   end
   local start::Vector{Float64} = [1.3e5, 1.3e5, 353.0, 353.0]
   local reads::Vector{Vector{Int}} = [[1, 2], [1, 2], [1, 2, 3], [1, 2, 3, 4]]
-  @test !AG.scaledTrustRegionSolve(cells!, start, start, 100, reads)[1]
+  @test !AG.scaledTrustRegionSolve(cells!, start, start, AG.INITIAL_SOLVE_STEPS, reads)[1]
   local (ok, z) = AG.leastNormNewton(cells!, start, start, reads)
   @test ok
-  @test z ≈ [101010.0, 101000.0, 800.0, 37.3 / 0.11] rtol = 1e-9
-  @test AG._solveInitial(cells!, start, start, 100, reads)[2] == z
+  @test z ≈ [101000.01, 101000.0, 800.0, 37.3 / 0.11] rtol = 1e-9
+  @test AG._solveInitial(cells!, start, start, AG.INITIAL_SOLVE_STEPS, reads)[2] == z
   #= singular at every point: no solution, although all points of a line are =#
   @test !AG.leastNormNewton((r, z) -> (r .= z[1] + z[2] - 3; nothing), [1.0, 1.0], [1.0, 1.0])[1]
   #= not singular: the second unknown is determined, by a coefficient far below the first one's =#

@@ -110,20 +110,19 @@ The subscripts of an array of dimensions `sizes`, the last subscript fastest (th
 array value's elements, and of the frontend's scalarized elements: `x[1,1]`, `x[1,2]`, ...).
 """
 function rowMajor(sizes::Vector{Int})::Vector{Vector{Int}}
-  local out = Vector{Int}[]
-  any(==(0), sizes) && return out
-  sizehint!(out, prod(sizes))
-  local index = ones(Int, length(sizes))
-  while true
-    push!(out, copy(index))
-    local d = length(sizes)
+  any(==(0), sizes) && return Vector{Int}[]
+  local out::Vector{Vector{Int}} = Vector{Vector{Int}}(undef, prod(sizes))
+  local index::Vector{Int} = ones(Int, length(sizes))
+  for i::Int in eachindex(out)
+    out[i] = copy(index)
+    local d::Int = length(sizes)
     while d > 0 && index[d] == sizes[d]
       index[d] = 1
       d -= 1
     end
-    d == 0 && return out
-    index[d] += 1
+    d == 0 || (index[d] += 1)
   end
+  return out
 end
 
 "The flat name of `cref` without its subscripts (`c[2].p.T` and `c.p.T[2]` are `c.p.T`; a slice's part keeps its inner ones, `T_SLICE`): the name of the variable it reads."
@@ -149,14 +148,20 @@ was `\$DER.c.x[3, 1]`, outside the dimensions [2, 3], and the array route declin
 function allSubscripts(cref::IR.ComponentRef)::Vector{IR.Subscript}
   local parts::Vector{IR.CrefPart} = cref.parts
   length(parts) == 1 && return IR.partSubscripts(parts[1])
-  local out::Vector{IR.Subscript} = IR.Subscript[s for p in parts for s in IR.partSubscripts(p)]
-  (!IR.isDerivativeCref(cref) && _wholeBeforeSubscripted(parts)) || return out
-  empty!(out)
+  local out::Vector{IR.Subscript} = IR.Subscript[]
+  if IR.isDerivativeCref(cref) || !_wholeBeforeSubscripted(parts)
+    for p::IR.CrefPart in parts
+      append!(out, IR.partSubscripts(p))
+    end
+    return out
+  end
   local pending::Int = 0
   for p::IR.CrefPart in parts
     local subs::Vector{IR.Subscript} = IR.partSubscripts(p)
     if !isempty(subs)
-      foreach(_ -> push!(out, IR.WHOLE()), 1:pending)
+      for _ in 1:pending
+        push!(out, IR.WHOLE())
+      end
       pending = 0
       append!(out, subs)
     end
@@ -195,7 +200,7 @@ frontend's element of a slice; `{1, 2, 2}[k]`, `{{1, 2, 2}}[1, k]`) and of a sum
 function foldInteger(e::IR.Expression)::Union{Nothing, Int}
   e isa IR.INTEGER && return e.value
   if e isa IR.SUBSCRIPTED && e.exp isa IR.RANGE && length(e.subscripts) == 1 && e.subscripts[1] isa IR.INDEX
-    local values::Union{Nothing, Vector{Int}} = rangeValues(e.exp)
+    local values::Union{Nothing, StepRange{Int, Int}} = literalRange(e.exp)
     local k::Union{Nothing, Int} = foldInteger(e.subscripts[1].exp)
     return (values === nothing || k === nothing || !(1 <= k <= length(values))) ? nothing : values[k]
   end
@@ -210,11 +215,13 @@ function foldInteger(e::IR.Expression)::Union{Nothing, Int}
     return foldInteger(x)
   end
   if e isa IR.REDUCTION && e.reducer === :sum && length(e.iterators) == 1
-    local over::Union{Nothing, Vector{Int}} = rangeValues(e.iterators[1].range)
+    local over::Union{Nothing, StepRange{Int, Int}} = literalRange(e.iterators[1].range)
     over === nothing && return nothing
     local total::Int = 0
+    local at::Dict{Symbol, Int} = Dict{Symbol, Int}()
     for v::Int in over
-      local x::Union{Nothing, Int} = foldInteger(substituteIterators(e.body, Dict{Symbol, Int}(e.iterators[1].name => v)))
+      at[e.iterators[1].name] = v
+      local x::Union{Nothing, Int} = foldInteger(substituteIterators(e.body, at))
       x === nothing && return nothing
       total += x
     end
@@ -244,8 +251,9 @@ function substituteIterators(e::IR.Expression, values::Dict{Symbol, Int})::IR.Ex
   local replace = (@nospecialize(x::IR.Expression)) -> begin
     x isa IR.CREF || return x
     IR.hasSubscripts(x.cref) && return subscriptsInBounds(x)
-    (length(x.cref.parts) == 1 && haskey(values, x.cref.name)) || return x
-    return IR.INTEGER(values[x.cref.name])
+    length(x.cref.parts) == 1 || return x
+    local value::Union{Nothing, Int} = get(values, x.cref.name, nothing)
+    return value === nothing ? x : IR.INTEGER(value)
   end
   return IR.mapExp(replace, e)
 end
@@ -261,14 +269,14 @@ eliminated elements of no variable (MSL BranchingDynamicPipes' `dps_fg` over
 a dimension of unknown size keeps the subscript.
 """
 function subscriptsInBounds(x::IR.CREF)::IR.CREF
-  local changed::Bool = false
-  local parts::Vector{IR.CrefPart} = IR.CrefPart[]
-  for p::IR.CrefPart in x.cref.parts
+  local parts::Vector{IR.CrefPart} = x.cref.parts
+  for (k::Int, p::IR.CrefPart) in enumerate(x.cref.parts)
     local subs::Vector{IR.Subscript} = subscriptsInBounds(p.subscripts, p.ty)
-    changed |= subs !== p.subscripts
-    push!(parts, IR.CrefPart(p.name, subs, p.ty))
+    subs === p.subscripts && continue
+    parts === x.cref.parts && (parts = copy(x.cref.parts))
+    parts[k] = IR.CrefPart(p.name, subs, p.ty)
   end
-  return changed ? IR.CREF(IR.ComponentRef(parts), x.ty) : x
+  return parts === x.cref.parts ? x : IR.CREF(IR.ComponentRef(parts), x.ty)
 end
 
 "The subscripts `subs` of a part of the type `ty`, each index in bounds folded; `subs` itself where none is."
@@ -299,14 +307,28 @@ subscriptWithIterators(s::IR.Subscript, ::Dict{Symbol, Int})::IR.Subscript = s
 
 "`cref` with its index subscripts folded to literals where they are integer constants."
 function foldSubscripts(cref::IR.ComponentRef)::IR.ComponentRef
-  local fold = s -> begin
-    s isa IR.INDEX || return s
-    s.exp isa IR.INTEGER && return s
-    local v = foldInteger(s.exp)
-    return v === nothing ? s : IR.INDEX(IR.INTEGER(v))
+  local parts::Vector{IR.CrefPart} = cref.parts
+  for (k::Int, p::IR.CrefPart) in enumerate(cref.parts)
+    local folded::Vector{IR.Subscript} = foldedSubscripts(p.subscripts)
+    folded === p.subscripts && continue
+    parts === cref.parts && (parts = copy(cref.parts))
+    parts[k] = IR.CrefPart(p.name, folded, p.ty)
   end
-  return IR.ComponentRef(IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[fold(s) for s in p.subscripts], p.ty)
-                                     for p in cref.parts])
+  #= the name is made anew only where a subscript changed =#
+  return parts === cref.parts ? cref : IR.ComponentRef(parts)
+end
+
+"The subscripts `subs`, each index that is an integer constant as its literal; `subs` itself where none changes."
+function foldedSubscripts(subs::Vector{IR.Subscript})::Vector{IR.Subscript}
+  local out::Vector{IR.Subscript} = subs
+  for (k::Int, s::IR.Subscript) in enumerate(subs)
+    (s isa IR.INDEX && !(s.exp isa IR.INTEGER)) || continue
+    local v::Union{Nothing, Int} = foldInteger(s.exp)
+    v === nothing && continue
+    out === subs && (out = copy(subs))
+    out[k] = IR.INDEX(IR.INTEGER(v))
+  end
+  return out
 end
 
 "`e` with `initial()` replaced by `value`."
@@ -314,16 +336,28 @@ replaceInitial(@nospecialize(e::IR.Expression), value::Bool)::IR.Expression =
   IR.mapExp((@nospecialize(x::IR.Expression)) -> isInitialCall(x) ? IR.BOOLEAN(value) : x, e)
 
 """
+    literalRange(e) -> Union{Nothing, StepRange{Int, Int}}
+
+The values of a range of Integer literals (`1:n - 1` once `n` is folded; `1:n` with a parameter `n` is not);
+`nothing` for another expression. `rangeValues` without the vector.
+"""
+function literalRange(@nospecialize(e::IR.Expression))::Union{Nothing, StepRange{Int, Int}}
+  e isa IR.RANGE || return nothing
+  local start::Union{Nothing, Int} = foldInteger(e.start)
+  local stop::Union{Nothing, Int} = foldInteger(e.stop)
+  local step::Union{Nothing, Int} = e.step === nothing ? 1 : foldInteger(e.step)
+  (start === nothing || stop === nothing || step === nothing || step == 0) && return nothing
+  return start:step:stop
+end
+
+"""
     rangeValues(range)
 
 The values of a range of Integer literals, `a:b` or `a:s:b`; `nothing` for another.
 """
 function rangeValues(range::IR.Expression)::Union{Nothing, Vector{Int}}
-  range isa IR.RANGE || return nothing
-  local (a, b) = (foldInteger(range.start), foldInteger(range.stop))
-  local s = range.step === nothing ? 1 : foldInteger(range.step)
-  (a === nothing || b === nothing || s === nothing || s == 0) && return nothing
-  return collect(a:s:b)
+  local values::Union{Nothing, StepRange{Int, Int}} = literalRange(range)
+  return values === nothing ? nothing : collect(values)
 end
 
 "The references `e` reads, those inside `pre()` (values before the event) left out."
@@ -385,7 +419,8 @@ function readsContinuousTime(e::IR.Expression, variables::IR.VariableSet, known:
   IR.mapExpTopDown(e) do x::IR.Expression
     IR.isBuiltinCall(x, :pre) && return (x, false)
     if x isa IR.CREF && isRealType(x.ty) && !(x.cref.name in known)
-      (haskey(variables, x.cref.name) && variables[x.cref.name].kind isa IR.DISCRETE) || (hit[] = true)
+      local v::Union{Nothing, IR.Variable} = get(variables, x.cref.name, nothing)
+      (v !== nothing && v.kind isa IR.DISCRETE) || (hit[] = true)
     end
     return (x, !hit[])
   end

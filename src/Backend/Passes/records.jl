@@ -56,7 +56,7 @@ end
 function decomposeRecordEquations(equations::Vector{IR.Equation})::Vector{IR.Equation}
   any(eq -> eq isa Union{IR.RECORD_EQUATION, IR.FOR_EQUATION, IR.IF_EQUATION} || isRecordArrayEquation(eq), equations) ||
     return equations
-  local out = IR.Equation[]
+  local out::Vector{IR.Equation} = sizehint!(IR.Equation[], length(equations))
   for eq in equations
     #= an equation of two arrays of records is lowered as a record equation (of the array type): an array equation =#
     (eq isa IR.RECORD_EQUATION && eq.ty isa IR.T_ARRAY && IR.elementType(eq.ty) isa IR.T_RECORD) &&
@@ -129,11 +129,11 @@ function recordArrayEquations(eq::IR.ARRAY_EQUATION)::Union{Nothing, Vector{IR.E
   local element::IR.ModelicaType = IR.elementType(eq.ty)
   (element isa IR.T_RECORD && eq.lhs isa IR.CREF && eq.rhs isa IR.CREF) || return nothing
   any(f -> f.ty isa Union{IR.T_RECORD, IR.T_ARRAY}, element.fields) && return nothing
-  local out::Vector{IR.Equation} = IR.Equation[]
-  for field in element.fields
+  local out::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(element.fields))
+  for (k::Int, field::IR.Field) in enumerate(element.fields)
     local ty::IR.ModelicaType = IR.T_ARRAY(field.ty, eq.ty.dimensions)
-    push!(out, IR.ARRAY_EQUATION(fieldExpression(eq.lhs, field.name, ty), fieldExpression(eq.rhs, field.name, ty), ty,
-                                 eq.source, eq.attributes))
+    out[k] = IR.ARRAY_EQUATION(fieldExpression(eq.lhs, field.name, ty), fieldExpression(eq.rhs, field.name, ty), ty,
+                               eq.source, eq.attributes)
   end
   return out
 end
@@ -181,7 +181,7 @@ function boundRecordParameter!(model::IR.Model, eq::IR.FOR_EQUATION)::Bool
   local elements::Union{Nothing, Vector{IR.Equation}} = unrolledElementBindings(eq)
   elements === nothing && return false
   local n::Int = length(elements)
-  local parts::Vector{NTuple{2, IR.Expression}} = NTuple{2, IR.Expression}[]
+  local parts::Vector{NTuple{2, IR.Expression}} = Vector{NTuple{2, IR.Expression}}(undef, n)
   local whole::Union{Nothing, IR.ComponentRef} = nothing
   for (k, element) in enumerate(elements)
     local lhs::IR.Expression = (element::IR.RECORD_EQUATION).lhs
@@ -194,7 +194,7 @@ function boundRecordParameter!(model::IR.Model, eq::IR.FOR_EQUATION)::Bool
     whole = array
     local value::Union{Nothing, NTuple{2, IR.Expression}} = complexParts(constantRecord(element.rhs))
     (value !== nothing && all(part::IR.Expression -> isOfKnownParameters(model, part), value)) || return false
-    push!(parts, value)
+    parts[k] = value
   end
   whole === nothing && return false
   local fields::Vector{IR.Variable} = freeComplexParts(model, whole)
@@ -213,7 +213,7 @@ end
 function freeComplexParts(model::IR.Model, c::IR.ComponentRef)::Vector{IR.Variable}
   local fields::Vector{IR.Variable} = IR.Variable[]
   for field in (:re, :im)
-    local name::Symbol = IR.ComponentRef(IR.CrefPart[c.parts..., IR.CrefPart(field, IR.Subscript[], IR.T_REAL())]).name
+    local name::Symbol = IR.withField(c, field, IR.T_REAL()).name
     local v::Union{Nothing, IR.Variable} = get(model.variables, name, nothing)
     (v !== nothing && v.kind isa IR.PARAMETER && v.binding === nothing) || return IR.Variable[]
     local fixed::Union{Nothing, IR.Expression} = v.attributes.fixed
@@ -297,13 +297,13 @@ function pairedElementEquations(eq::IR.ARRAY_EQUATION)::Union{Nothing, Vector{IR
   local r = rhs isa IR.CREF ? pairedIndices(rhs.cref, n) : nothing
   (l === nothing && r === nothing) && return nothing
   local element::IR.ModelicaType = IR.elementType(eq.ty)
-  local out::Vector{IR.Equation} = IR.Equation[]
+  local out::Vector{IR.Equation} = Vector{IR.Equation}(undef, n)
   for i in 1:n
     local a::IR.Expression = l === nothing ? elementOf(lhs, Int[i]) : pairedElement(lhs::IR.CREF, l, i, element)
     local b::IR.Expression = r === nothing ? elementOf(rhs, Int[i]) : pairedElement(rhs::IR.CREF, r, i, element)
-    push!(out, element isa IR.T_RECORD ?
-               IR.RECORD_EQUATION(a, b, element, length(element.fields), eq.source, eq.attributes) :
-               IR.SCALAR_EQUATION(a, b, element, eq.source, eq.attributes))
+    out[i] = element isa IR.T_RECORD ?
+             IR.RECORD_EQUATION(a, b, element, length(element.fields), eq.source, eq.attributes) :
+             IR.SCALAR_EQUATION(a, b, element, eq.source, eq.attributes)
   end
   return out
 end
@@ -335,13 +335,14 @@ function unrolledElementBindings(eq::IR.FOR_EQUATION)::Union{Nothing, Vector{IR.
   all((x::IR.Expression) -> IR.typeOf(x) isa IR.T_RECORD, rhs.elements) || return nothing
   local range::IR.Expression = eq.iterator.range
   range isa IR.RANGE || return nothing
-  local values = rangeValues(range)
-  (values !== nothing && collect(values) == collect(1:length(rhs.elements))) || return nothing
-  local out::Vector{IR.Equation} = IR.Equation[]
+  local values::Union{Nothing, Vector{Int}} = rangeValues(range)
+  (values !== nothing && values == 1:length(rhs.elements)) || return nothing
+  local out::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(values))
+  local at::Dict{Symbol, Int} = Dict{Symbol, Int}()
   for k in values
-    local at::Dict{Symbol, Int} = Dict{Symbol, Int}(eq.iterator.name => k)
-    push!(out, IR.RECORD_EQUATION(substituteIterators(lhs, at), substituteIterators(rhs.elements[k], at), body.ty,
-                                  body.size, body.source, body.attributes))
+    at[eq.iterator.name] = k
+    out[k] = IR.RECORD_EQUATION(substituteIterators(lhs, at), substituteIterators(rhs.elements[k], at), body.ty,
+                                body.size, body.source, body.attributes)
   end
   return out
 end
@@ -358,7 +359,7 @@ form of index reduction has no record equations (MSL QuasiStatic and Fundamental
 -pin_p.i else Complex(0)`, `V_m = (2.0/pi)*N*i`).
 """
 function bodyRecordEquations(body::Vector{IR.Equation})::Vector{IR.Equation}
-  local out::Vector{IR.Equation} = IR.Equation[]
+  local out::Vector{IR.Equation} = sizehint!(IR.Equation[], length(body))
   for eq in body
     if eq isa IR.RECORD_EQUATION
       local parts::Union{Nothing, Vector{IR.Equation}} = complexEquations(eq)
@@ -426,7 +427,11 @@ end
 The operation of an operator record's function: the last part of its name (`Complex.'*'.multiply`: `multiply`;
 `Complex.'+'`: `'+'`).
 """
-complexOperation(name::Symbol)::String = String(last(split(String(name), r"[._]")))
+function complexOperation(name::Symbol)::String
+  local s::String = String(name)
+  local k::Union{Nothing, Int} = findlast(c::Char -> c === '.' || c === '_', s)
+  return k === nothing ? s : s[k + 1:end]
+end
 
 """
     lowerComplexProjections!(model) -> Model
@@ -589,7 +594,7 @@ function recordEquations(lhs::IR.Expression, rhs::IR.Expression, source::IR.Sour
   ty === nothing && return IR.Equation[IR.RECORD_EQUATION(lhs, rhs, IR.typeOf(lhs), 1, source, IR.DEFAULT_ATTRIBUTES)]
   (lhs isa IR.CREF || lhs isa IR.RECORD) ||
     return IR.Equation[IR.RECORD_EQUATION(lhs, rhs, ty, length(ty.fields), source, IR.DEFAULT_ATTRIBUTES)]
-  local out = IR.Equation[]
+  local out::Vector{IR.Equation} = sizehint!(IR.Equation[], length(ty.fields))
   for field in ty.fields
     local l = fieldExpression(lhs, field.name, field.ty)
     local r = fieldExpression(rhs, field.name, field.ty)
@@ -640,7 +645,7 @@ each branch; of `Modelica.ComplexMath.conj(c)`, `c.re` and `-c.im`; of an inline
 """
 function fieldExpression(e::IR.Expression, name::Symbol, ty::IR.ModelicaType)::IR.Expression
   if e isa IR.CREF
-    return IR.CREF(IR.ComponentRef(IR.CrefPart[e.cref.parts..., IR.CrefPart(name, IR.Subscript[], ty)]), ty)
+    return IR.CREF(IR.withField(e.cref, name, ty), ty)
   elseif e isa IR.RECORD
     local k = findfirst(f -> f.name === name, e.ty.fields)
     k === nothing && unsupported("a record value without the field $(name)", IR.toString(e))

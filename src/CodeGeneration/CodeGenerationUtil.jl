@@ -47,6 +47,7 @@ using LinearAlgebra
 import ...SimCode
 import ...OMBackend
 import ..AlgorithmicCodeGeneration
+import ..CodeGeneration: _exprOfArgs, _isInvokeLatest
 
 import Symbolics
 import SymbolicUtils
@@ -212,7 +213,7 @@ _isSimCodeFunctionName(name::AbstractString, simCode::SC.SIM_CODE)::Bool =
   haskey(modelFunctionIndex(simCode), OMBackend.canonicalName(name))
 
 "The last model's functions (weakly) with their length and `modelFunctionIndex`."
-const FUNCTION_INDEX = Base.RefValue{Any}(nothing)
+const FUNCTION_INDEX = Base.RefValue{Union{Nothing, Tuple{WeakRef, Int, Dict{String, Int}}}}(nothing)
 
 """
     modelFunctionIndex(simCode) -> Dict(name => index)
@@ -222,8 +223,8 @@ vector (and length): a lookup per call or field access, not a scan of the functi
 """
 function modelFunctionIndex(simCode::SC.SIM_CODE)::Dict{String, Int}
   local functions::Vector{SC.ModelicaFunction} = simCode.functions
-  local cached::Any = FUNCTION_INDEX[]
-  if cached isa Tuple{WeakRef, Int, Dict{String, Int}} && cached[1].value === functions && cached[2] == length(functions)
+  local cached::Union{Nothing, Tuple{WeakRef, Int, Dict{String, Int}}} = FUNCTION_INDEX[]
+  if cached !== nothing && cached[1].value === functions && cached[2] == length(functions)
     return cached[3]
   end
   local index::Dict{String, Int} = Dict{String, Int}()
@@ -250,7 +251,7 @@ where the recursive form blows past Julia's runtime stack guard.
 """
 function _iterativePostwalk(f, root)
   isa(root, Expr) || return f(root)
-  local todo = Any[(root, false)]
+  local todo = Tuple{Any, Bool}[(root, false)]
   local newMap = Base.IdDict{Any,Any}()
   #= Dedup by object identity: generated ASTs are DAGs with shared sub-Expr
      nodes, so expanding every reference re-walks shared subtrees and blows up
@@ -275,15 +276,14 @@ function _iterativePostwalk(f, root)
          actually changed; otherwise pass the original node to `f`. `f` is a
          pure function of structure, so a structurally identical node yields
          the same result -> emitted code is unchanged. =#
-      local changed = false
-      for a in node.args
-        if get(newMap, a, a) !== a
-          changed = true
-          break
-        end
+      local rebuiltArgs::Union{Nothing, Vector{Any}} = nothing
+      for (i, a) in enumerate(node.args)
+        local mapped::Any = get(newMap, a, a)
+        mapped === a && continue
+        rebuiltArgs === nothing && (rebuiltArgs = copy(node.args))
+        rebuiltArgs[i] = mapped
       end
-      local rebuilt = changed ? Expr(node.head, Any[get(newMap, a, a) for a in node.args]...) : node
-      newMap[node] = f(rebuilt)
+      newMap[node] = f(rebuiltArgs === nothing ? node : _exprOfArgs(node.head, rebuiltArgs))
     end
   end
   return get(newMap, root, root)
@@ -503,14 +503,16 @@ end
     T0Overlay(top, base)
 
 The t0 values of `base` with those of `top` over them (`merge(base, top)` read without the copy): what
-`_substituteExprValues` reads (`haskey`, `getindex`).
+`_substituteExprValues` reads (`get`, `nothing` for a name of neither).
 """
 struct T0Overlay
   top::AbstractDict{Symbol, Float64}
   base::Dict{Symbol, Float64}
 end
-Base.haskey(o::T0Overlay, k::Symbol)::Bool = haskey(o.top, k) || haskey(o.base, k)
-Base.getindex(o::T0Overlay, k::Symbol)::Float64 = haskey(o.top, k) ? Float64(o.top[k]) : o.base[k]
+function Base.get(o::T0Overlay, k::Symbol, ::Nothing)::Union{Nothing, Float64}
+  local v::Union{Nothing, Float64} = get(o.top, k, nothing)
+  return v === nothing ? get(o.base, k, nothing) : v
+end
 
 "The names with an explicit t0 value: those of `base` and the keys of `top` (`T0Overlay`'s), read without the union."
 struct T0ExplicitOverlay
@@ -527,9 +529,8 @@ function _substituteExprValues(expr, valMap::Union{Dict{Symbol, Float64}, T0Over
     if expr === :t
       return 0.0
     end
-    if haskey(valMap, expr)
-      return valMap[expr]
-    end
+    local value::Union{Nothing, Float64} = get(valMap, expr, nothing)
+    value === nothing || return value
     #= Defensive fallback: a missing symbol would hit `eval` at module
        scope and raise `UndefVarError`. Returning 0.0 (which is `false`
        for boolean thresholds) keeps initial-condition evaluation
@@ -546,9 +547,8 @@ function _substituteExprValues(expr, valMap::Union{Dict{Symbol, Float64}, T0Over
     local fname = expr.args[1]
     #= Pattern: varName(t) -> substitute with value from valMap =#
     if fname isa Symbol && length(expr.args) == 2 && expr.args[2] === :t
-      if haskey(valMap, fname)
-        return valMap[fname]
-      end
+      local called::Union{Nothing, Float64} = get(valMap, fname, nothing)
+      called === nothing || return called
       #= `varName(t)` where `varName` is not in valMap: recursion below
          would rebuild `Expr(:call, :varName, 0.0)` and hit
          `UndefVarError` on final eval. Defensive fallback to 0.0, same
@@ -556,11 +556,11 @@ function _substituteExprValues(expr, valMap::Union{Dict{Symbol, Float64}, T0Over
       return 0.0
     end
     #= Recurse into call arguments =#
-    local newArgs = Any[fname]
-    for i in 2:length(expr.args)
-      push!(newArgs, _substituteExprValues(expr.args[i], valMap))
+    local newArgs::Vector{Any} = copy(expr.args)
+    for i in 2:length(newArgs)
+      newArgs[i] = _substituteExprValues(newArgs[i], valMap)
     end
-    return Expr(:call, newArgs...)
+    return _exprOfArgs(:call, newArgs)
   end
   #= Broadcast call `f.(args)`: the callee position is code, not a variable. =#
   if expr.head === :. && length(expr.args) == 2 && expr.args[2] isa Expr && expr.args[2].head === :tuple
@@ -571,11 +571,7 @@ function _substituteExprValues(expr, valMap::Union{Dict{Symbol, Float64}, T0Over
     return expr
   end
   #= Generic recursion for other Expr types =#
-  local newExpr = Expr(expr.head)
-  for arg in expr.args
-    push!(newExpr.args, _substituteExprValues(arg, valMap))
-  end
-  return newExpr
+  return _exprOfArgs(expr.head, Any[_substituteExprValues(arg, valMap) for arg in expr.args])
 end
 
 isIntOrBool(exp::SC.Exp)::Bool =
@@ -624,16 +620,14 @@ function isContinuousCondition(@nospecialize(cond::SC.Exp), simCode::SC.SIM_CODE
   local names = SC.allCrefNames(cond)
   (length(names) == 1 && only(names) == "time") && return true
   local ht = simCode.stringToSimVarHT
-  local continuous = false
   for n in _namesOutsideDiscreteOperators!(String[], cond)
-    if n == "time" || !haskey(ht, n)
-      continuous = true
-      continue
-    end
-    local v = last(ht[n])
-    continuous = continuous || (!SC.isDiscrete(v) && !SC.isScalarParameter(v))
+    n == "time" && return true
+    local entry = get(ht, n, nothing)
+    entry === nothing && return true
+    local v::SC.SIMVAR = last(entry)
+    SC.isDiscrete(v) || SC.isScalarParameter(v) || return true
   end
-  return continuous
+  return false
 end
 
 "The names `e` reads outside change(), edge() and pre() (`isContinuousCondition`), pushed onto `out`."
@@ -744,7 +738,7 @@ function extractCommonHvcats(equations::Vector)
     push!(preamble, :(local $varName = $(hvcatExprs[key])))
     idx += 1
   end
-  local modifiedEqs = [_replaceHvcats(deepcopy(eq), replacements) for eq in equations]
+  local modifiedEqs = [_replaceHvcats(eq, replacements) for eq in equations]
   return modifiedEqs, preamble
 end
 
@@ -805,17 +799,22 @@ function _collectHvcats!(expr, counts::OrderedDict{HvcatKey, Int}, exprs::Dict{H
   return nothing
 end
 
-"`expr` with each `hvcat` call of a key in `replacements` replaced by its local."
+"`expr` with each `hvcat` call of a key in `replacements` as its local: a new expression, itself where it has none."
 function _replaceHvcats(expr, replacements::Dict{HvcatKey, Symbol})
   expr isa Expr || return expr
   if _isHvcat(expr)
     local name::Union{Nothing, Symbol} = get(replacements, HvcatKey(expr), nothing)
     name === nothing || return name
   end
-  for i in eachindex(expr.args)
-    expr.args[i] = _replaceHvcats(expr.args[i], replacements)
+  local args::Vector{Any} = expr.args
+  local replaced::Union{Nothing, Vector{Any}} = nothing
+  for i in eachindex(args)
+    local arg::Any = _replaceHvcats(args[i], replacements)
+    arg === args[i] && continue
+    replaced === nothing && (replaced = copy(args))
+    replaced[i] = arg
   end
-  return expr
+  return replaced === nothing ? expr : _exprOfArgs(expr.head, replaced)
 end
 
 #= Utilities migrated out of mtkCodeGeneration.jl. These are pure
@@ -896,10 +895,16 @@ function hasExplicitStartValue(vars::Vector, simCode::SC.SIM_CODE)::Bool
   return any(v -> haskey(ht, v) && last(ht[v]).attributes.start !== nothing, vars)
 end
 
+"Whether the variable `name` of the table has `fixed = true`."
+function _hasFixedStart(name::String, simCode::SC.SIM_CODE)::Bool
+  local entry = get(simCode.stringToSimVarHT, name, nothing)
+  return entry !== nothing && SC.isTrueLiteral(last(entry).attributes.fixed)
+end
+
 "The names of `vars` of `fixed = true` (without a start too: the default start 0 is fixed, MLS 4.9.1)."
 function fixedStartVarNames(vars::Vector, simCode::SC.SIM_CODE)::Vector{String}
   local ht = simCode.stringToSimVarHT
-  return String[last(ht[v]).name for v in vars if haskey(ht, v) && SC.isTrueLiteral(last(ht[v]).attributes.fixed)]
+  return String[last(ht[v]).name for v in vars if _hasFixedStart(v, simCode)]
 end
 
 """
@@ -910,13 +915,12 @@ representative), one per representative without a fixed start of its own: their 
 substituted onto the representative, is an initialization constraint.
 """
 function relayFixedStarts(algebraicVariables::Vector{String}, aliases::Dict{Symbol, Symbol}, simCode::SC.SIM_CODE)::Vector{String}
-  local ht = simCode.stringToSimVarHT
-  local isFixed = name::String -> haskey(ht, name) && SC.isTrueLiteral(last(ht[name]).attributes.fixed)
   local constrained = Set{Symbol}()
   local out = String[]
   for name in algebraicVariables
     local rep = get(aliases, Symbol(name), nothing)
-    (rep === nothing || !isFixed(name) || isFixed(String(rep)) || rep in constrained) && continue
+    (rep === nothing || !_hasFixedStart(name, simCode) || _hasFixedStart(String(rep), simCode)) && continue
+    rep in constrained && continue
     push!(constrained, rep)
     push!(out, name)
   end
@@ -993,21 +997,23 @@ function _resolveModelicaCallTargets(expr)
     return expr
   end
   if expr.head === :call && length(expr.args) >= 2 &&
-     expr.args[1] == :(Base.invokelatest) && expr.args[2] isa Symbol
+     expr.args[2] isa Symbol && _isInvokeLatest(expr.args[1])
     local funcSym = expr.args[2]
     local registry = :(OMBackend.CodeGeneration.MODELICA_FUNCTION_IMPLS[$(QuoteNode(funcSym))])
     local rest = Any[_resolveModelicaCallTargets(a) for a in expr.args[3:end]]
     return Expr(:call, expr.args[1], registry, rest...)
   end
-  return Expr(expr.head, Any[_resolveModelicaCallTargets(a) for a in expr.args]...)
+  return _exprOfArgs(expr.head, Any[_resolveModelicaCallTargets(a) for a in expr.args])
 end
 
 function _literalRefName(expr::Expr)
   expr.head === :ref || return nothing
   isempty(expr.args) && return nothing
   expr.args[1] isa Symbol || return nothing
-  local parts = String[string(expr.args[1])]
-  for idx in expr.args[2:end]
+  local parts::Vector{String} = Vector{String}(undef, length(expr.args))
+  parts[1] = string(expr.args[1])
+  for i in 2:length(expr.args)
+    local idx::Any = expr.args[i]
     local v = if idx isa Integer
       idx
     elseif idx isa QuoteNode && idx.value isa Integer
@@ -1015,7 +1021,7 @@ function _literalRefName(expr::Expr)
     else
       return nothing
     end
-    push!(parts, string("[", v, "]"))
+    parts[i] = string("[", v, "]")
   end
   return join(parts)
 end
@@ -1029,7 +1035,7 @@ function _renameAlgIdentifiers(expr, names::OrderedSet{String}, prefix::String)
     #= The growth guard of an array whose elements are locals of their own
        here (x[1] := 1.0 is var"_alg_x[1]" = 1.0): no array to grow. =#
     if expr.head === :call && length(expr.args) >= 2 && expr.args[2] isa Symbol &&
-       endswith(string(expr.args[1]), "ensureAlgArrayLength!") && !(string(expr.args[2]) in names)
+       !(string(expr.args[2]) in names) && endswith(string(expr.args[1]), "ensureAlgArrayLength!")
       return nothing
     end
     if expr.head === :ref
@@ -1038,15 +1044,12 @@ function _renameAlgIdentifiers(expr, names::OrderedSet{String}, prefix::String)
         return Symbol(prefix * refName)
       end
     end
-    if expr.head === :call && length(expr.args) >= 1
-      local newArgs = Any[expr.args[1]]
-      for i in 2:length(expr.args)
-        push!(newArgs, _renameAlgIdentifiers(expr.args[i], names, prefix))
-      end
-      return Expr(:call, newArgs...)
-    else
-      return Expr(expr.head, map(a -> _renameAlgIdentifiers(a, names, prefix), expr.args)...)
+    #= the function a call names is no variable =#
+    local newArgs::Vector{Any} = copy(expr.args)
+    for i in (expr.head === :call ? 2 : 1):length(newArgs)
+      newArgs[i] = _renameAlgIdentifiers(newArgs[i], names, prefix)
     end
+    return _exprOfArgs(expr.head, newArgs)
   end
   return expr
 end

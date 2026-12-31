@@ -44,6 +44,17 @@ function zeroArray(sizes::Vector{Int}, element::IR.ModelicaType)::IR.Expression
   return IR.ARRAY(IR.Expression[zeroArray(inner, element) for _ in 1:sizes[1]], ty)
 end
 
+"The sizes of the dimensions `dims`; `nothing` where one is not known."
+function literalSizes(dims::Vector{IR.Dimension})::Union{Nothing, Vector{Int}}
+  local sizes::Vector{Int} = Vector{Int}(undef, length(dims))
+  for (k::Int, d::IR.Dimension) in enumerate(dims)
+    local n::Union{Nothing, Int} = IR.dimensionSize(d)
+    n === nothing && return nothing
+    sizes[k] = n
+  end
+  return sizes
+end
+
 """
     shapeOf(e) -> Union{Nothing, Vector{Int}}
 
@@ -55,12 +66,7 @@ scalar; `nothing` where not known.
 function shapeOf(@nospecialize(e::IR.Expression))::Union{Nothing, Vector{Int}}
   local ty = IR.typeOf(e)
   ty isa IR.T_ARRAY || return Int[]
-  local typed = Int[]
-  for d in IR.dimensions(ty)
-    local n = IR.dimensionSize(d)
-    n === nothing && (typed = nothing; break)
-    push!(typed, n)
-  end
+  local typed::Union{Nothing, Vector{Int}} = literalSizes(IR.dimensions(ty))
   typed === nothing || return typed
   if e isa IR.ARRAY
     isempty(e.elements) && return nothing
@@ -105,6 +111,17 @@ function zeroOf(e::IR.Expression)::Union{Nothing, IR.Expression}
   return zeroArray(shape, IR.T_REAL())
 end
 
+"The subscripts `own` with each whole dimension replaced by the next of `subscripts` (as many as `own` has whole ones)."
+function fillWhole(own::Vector{IR.Subscript}, subscripts::Vector{IR.Subscript})::Vector{IR.Subscript}
+  local out::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, length(own))
+  local next::Int = 0
+  for k in eachindex(own)
+    local s::IR.Subscript = own[k]
+    out[k] = s isa IR.WHOLE ? subscripts[next += 1] : s
+  end
+  return out
+end
+
 """
     selectElement(e, subscripts, ty) -> Expression
 
@@ -120,12 +137,7 @@ function selectElement(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Su
   isempty(subscripts) && return e
   if e isa IR.SUBSCRIPTED && count(s -> s isa IR.WHOLE, e.subscripts) == length(subscripts) &&
      all(s -> s isa Union{IR.INDEX, IR.WHOLE}, e.subscripts) && all(s -> s isa IR.INDEX, subscripts)
-    local merged::Vector{IR.Subscript} = IR.Subscript[]
-    local next::Int = 0
-    for s in e.subscripts
-      push!(merged, s isa IR.WHOLE ? subscripts[next += 1] : s)
-    end
-    return selectElement(e.exp, merged, ty)
+    return selectElement(e.exp, fillWhole(e.subscripts, subscripts), ty)
   end
   #= a reference of whole dimensions in its last part, the same (`val[idx, :][1]` is `val[idx, 1]`, as the frontend's
      scalarization writes it: a row of a parameter table by a discrete index, CDL's TimeTable; left subscripted, the
@@ -134,12 +146,8 @@ function selectElement(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Su
     local last::IR.CrefPart = e.cref.parts[end]
     if count(s -> s isa IR.WHOLE, last.subscripts) == length(subscripts) &&
        all(s -> s isa Union{IR.INDEX, IR.WHOLE}, last.subscripts) && all(s -> s isa IR.INDEX, subscripts)
-      local placed::Vector{IR.Subscript} = IR.Subscript[]
-      local taken::Int = 0
-      for s::IR.Subscript in last.subscripts
-        push!(placed, s isa IR.WHOLE ? subscripts[taken += 1] : s)
-      end
-      local parts::Vector{IR.CrefPart} = IR.CrefPart[e.cref.parts[1:end - 1]; IR.CrefPart(last.name, placed, last.ty)]
+      local parts::Vector{IR.CrefPart} = copy(e.cref.parts)
+      parts[end] = IR.CrefPart(last.name, fillWhole(last.subscripts, subscripts), last.ty)
       return IR.CREF(IR.ComponentRef(parts), ty)
     end
   end
@@ -153,13 +161,19 @@ function selectElement(@nospecialize(e::IR.Expression), subscripts::Vector{IR.Su
   end
   local k::Union{Nothing, Int} = IR.literalIndex(subscripts[1])
   if k !== nothing
-    local record = asRecord(e)
-    if record !== nothing && length(subscripts) == 1 && 1 <= k <= length(record.elements)
-      return record.elements[k]
+    local fields::Union{Nothing, Vector{IR.Expression}} = length(subscripts) == 1 ? recordElements(e) : nothing
+    if fields !== nothing && 1 <= k <= length(fields)
+      return fields[k]
     end
     if e isa IR.ARRAY && 1 <= k <= length(e.elements)
-      return selectElement(e.elements[k], subscripts[2:end], ty)
+      return length(subscripts) == 1 ? e.elements[k] : selectElement(e.elements[k], subscripts[2:end], ty)
     end
+  end
+  #= an element of a range of Reals (`T = 0:0.01:0.5`, MSL MultiBody's color maps) =#
+  if e isa IR.RANGE && ty isa IR.T_REAL && length(subscripts) == 1 && subscripts[1] isa IR.INDEX
+    local offset::IR.Expression = k === nothing ?
+      IR.BINARY(IR.CAST(subscripts[1].exp, IR.T_REAL()), IR.SUB, IR.REAL(1.0), IR.T_REAL()) : IR.REAL(k - 1.0)
+    return plus(e.start, times(offset, something(e.step, IR.REAL(1.0))))
   end
   #= pre(x)[k] is pre(x[k]), of any element type (a Boolean array's initial `pre(u) = {false, false}`) =#
   (IR.isBuiltinCall(e, :pre) && length(e.arguments) == 1) &&
@@ -208,12 +222,7 @@ function scalarElement(e::IR.Expression, subscripts::Vector{IR.Subscript}, ty::I
        `{1, 0.5, 2} .* w`) =#
     if e.op in (IR.MUL, IR.DIV) && e.ty isa IR.T_ARRAY
       local rank::Int = length(IR.dimensions(e.ty))
-      local operand::Function = (x::IR.Expression) -> begin
-        local t::IR.ModelicaType = IR.typeOf(x)
-        t isa IR.T_ARRAY || return x
-        return length(IR.dimensions(t)) == rank ? pick(x) : nothing
-      end
-      local (a, b) = (operand(e.exp1), operand(e.exp2))
+      local (a, b) = (operandElement(e.exp1, rank, subscripts, ty), operandElement(e.exp2, rank, subscripts, ty))
       (a === nothing || b === nothing) && return nothing
       return e.op === IR.MUL ? times(a, b) : divide(a, b)
     end
@@ -237,6 +246,14 @@ function scalarElement(e::IR.Expression, subscripts::Vector{IR.Subscript}, ty::I
   return nothing
 end
 
+"An operand of an element-wise operation of `rank` dimensions at `subscripts`: a scalar itself, `nothing` for another rank."
+function operandElement(@nospecialize(x::IR.Expression), rank::Int, subscripts::Vector{IR.Subscript},
+                        @nospecialize(ty::IR.ModelicaType))::Union{Nothing, IR.Expression}
+  local t::IR.ModelicaType = IR.typeOf(x)
+  t isa IR.T_ARRAY || return x
+  return length(IR.dimensions(t)) == rank ? selectElement(x, subscripts, ty) : nothing
+end
+
 """
     builtinElement(e, subscripts, ty) -> Union{Nothing, Expression}
 
@@ -254,7 +271,7 @@ function builtinElement(e::IR.CALL, subscripts::Vector{IR.Subscript}, ty::IR.Mod
     return index[1] == index[2] ? ONE : ZERO
   elseif e.name === :promote && length(e.arguments) == 2
     local k = length(IR.dimensions(IR.typeOf(e.arguments[1])))
-    (k <= length(index) && all(==(1), index[k + 1:end])) || return nothing
+    (k <= length(index) && all(==(1), @view(index[k + 1:end]))) || return nothing
     return selectElement(e.arguments[1], subscripts[1:k], ty)
   elseif e.name === :fill && length(index) >= length(e.arguments) - 1
     #= the filled value; where it is an array (an each-modifier over a component array, `fill({0, 0, 0}, 2)[1, 3]`),
@@ -274,7 +291,7 @@ function builtinElement(e::IR.CALL, subscripts::Vector{IR.Subscript}, ty::IR.Mod
     local d = e.arguments[1].value
     1 <= d <= length(index) || return nothing
     local offset = 0
-    for a in e.arguments[2:end]
+    for a in @view(e.arguments[2:end])
       local dims = IR.dimensions(IR.typeOf(a))
       local n = length(dims) >= d ? IR.dimensionSize(dims[d]) : nothing
       n === nothing && return nothing
@@ -300,17 +317,16 @@ function productElement(e::IR.BINARY, subscripts::Vector{IR.Subscript}, ty::IR.M
   local dims = IR.dimensions(IR.typeOf(e.exp1))
   local n = isempty(dims) ? nothing : IR.dimensionSize(last(dims))
   n === nothing && return nothing
-  local (left, right) = if e.op === IR.MATRIX_PRODUCT
-    length(subscripts) == 2 || return nothing
-    (subscripts[1:1], subscripts[2:2])
-  else
-    length(subscripts) == 1 || return nothing
-    e.op === IR.MUL_MATRIX_VECTOR ? (subscripts, IR.Subscript[]) : (IR.Subscript[], subscripts)
-  end
+  #= the row of a left matrix, the column of a right one =#
+  local hasRow::Bool = e.op in (IR.MATRIX_PRODUCT, IR.MUL_MATRIX_VECTOR)
+  local hasColumn::Bool = e.op !== IR.MUL_MATRIX_VECTOR
+  length(subscripts) == hasRow + hasColumn || return nothing
   local sum = ZERO
   for k in 1:n
-    local inner = IR.Subscript[IR.INDEX(IR.INTEGER(k))]
-    sum = plus(sum, times(selectElement(e.exp1, vcat(left, inner), ty), selectElement(e.exp2, vcat(inner, right), ty)))
+    local inner::IR.INDEX = IR.INDEX(IR.INTEGER(k))
+    local left::Vector{IR.Subscript} = hasRow ? IR.Subscript[subscripts[1], inner] : IR.Subscript[inner]
+    local right::Vector{IR.Subscript} = hasColumn ? IR.Subscript[inner, subscripts[end]] : IR.Subscript[inner]
+    sum = plus(sum, times(selectElement(e.exp1, left, ty), selectElement(e.exp2, right, ty)))
   end
   return sum
 end
@@ -329,25 +345,30 @@ function expandWhole(@nospecialize(e::IR.Expression))::IR.Expression
   if ty isa IR.T_RECORD
     return IR.RECORD(IR.Expression[expandWhole(fieldOf(e, f.name, f.ty)) for f in ty.fields], ty)
   elseif ty isa IR.T_ARRAY
-    local sizes = Int[]
-    for d in IR.dimensions(ty)
-      local n = IR.dimensionSize(d)
-      n === nothing && return e
-      push!(sizes, n)
-    end
-    return elementReferences(e, sizes, Int[], IR.elementType(ty))
+    local sizes::Union{Nothing, Vector{Int}} = literalSizes(IR.dimensions(ty))
+    sizes === nothing && return e
+    return elementReferences(e, sizes, Vector{Int}(undef, length(sizes)), 0, IR.elementType(ty))
   end
   return e
 end
 
-"The references to the elements of the array `e` (of `sizes`) under the subscripts `index` so far: an array literal of them, nested by dimension."
-function elementReferences(e::IR.CREF, sizes::Vector{Int}, index::Vector{Int}, element::IR.ModelicaType)::IR.Expression
-  if length(index) == length(sizes)
+"""
+The references to the elements of the array `e` (of `sizes`) under the first `depth` subscripts of `index`: an array
+literal of them, nested by dimension. `index` (as long as `sizes`) is written after `depth`.
+"""
+function elementReferences(e::IR.CREF, sizes::Vector{Int}, index::Vector{Int}, depth::Int,
+                           element::IR.ModelicaType)::IR.Expression
+  if depth == length(sizes)
     return expandWhole(subscripted(e, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index], element))
   end
-  local rest = sizes[length(index) + 1:end]
-  local ty = IR.T_ARRAY(element, IR.Dimension[IR.DIM_SIZE(n) for n in rest])
-  return IR.ARRAY(IR.Expression[elementReferences(e, sizes, vcat(index, k), element) for k in 1:rest[1]], ty)
+  local at::Int = depth + 1
+  local ty = IR.T_ARRAY(element, IR.Dimension[IR.DIM_SIZE(sizes[k]) for k in at:length(sizes)])
+  local elements::Vector{IR.Expression} = Vector{IR.Expression}(undef, max(0, sizes[at]))
+  for k in eachindex(elements)
+    index[at] = k
+    elements[k] = elementReferences(e, sizes, index, at, element)
+  end
+  return IR.ARRAY(elements, ty)
 end
 
 "`e[subscripts]`: a reference with the subscripts appended (its flat name), else a subscripted expression."
@@ -366,16 +387,18 @@ function fieldOf(@nospecialize(e::IR.Expression), name::Symbol,
      each of a mixture's gases, MSL MixtureGases) =#
   (e isa IR.SUBSCRIPTED && e.exp isa IR.ARRAY) && (e = selectElement(e.exp, e.subscripts, e.ty))
   if e isa IR.CREF
-    local parts = copy(e.cref.parts)
-    push!(parts, IR.CrefPart(name, IR.Subscript[], ty))
+    local own::Vector{IR.CrefPart} = e.cref.parts
+    local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(own) + 1)
+    copyto!(parts, own)
+    parts[end] = IR.CrefPart(name, IR.Subscript[], ty)
     return IR.CREF(IR.ComponentRef(parts), ty)
   end
   local rty = IR.typeOf(e)
   rty isa IR.T_RECORD || return nothing
   local index = findfirst(fl -> fl.name === name, rty.fields)
   index === nothing && return nothing
-  local record = asRecord(e)
-  record === nothing || return record.elements[index]
+  local elements::Union{Nothing, Vector{IR.Expression}} = recordElements(e)
+  elements === nothing || return elements[index]
   return IR.RECORD_ELEMENT(e, index, name, ty)
 end
 
@@ -387,6 +410,14 @@ end
 """
 function asRecord(@nospecialize(e::IR.Expression))::Union{Nothing, IR.RECORD}
   e isa IR.RECORD && return e
-  (e isa IR.CALL && e.ty isa IR.T_RECORD && e.name === e.ty.name && length(e.arguments) == length(e.ty.fields)) || return nothing
-  return IR.RECORD(copy(e.arguments), e.ty)
+  local elements::Union{Nothing, Vector{IR.Expression}} = recordElements(e)
+  return elements === nothing ? nothing : IR.RECORD(copy(elements), IR.typeOf(e)::IR.T_RECORD)
+end
+
+"The elements of `e` as a record expression (`asRecord`), to read only: its own vector, no copy; `nothing` for another."
+function recordElements(@nospecialize(e::IR.Expression))::Union{Nothing, Vector{IR.Expression}}
+  e isa IR.RECORD && return e.elements
+  (e isa IR.CALL && e.ty isa IR.T_RECORD && e.name === e.ty.name &&
+   length(e.arguments) == length(e.ty.fields)) || return nothing
+  return e.arguments
 end

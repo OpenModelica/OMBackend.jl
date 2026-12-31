@@ -39,18 +39,23 @@
 """
     NotHandled(reason)
     NotHandled(reason, arrays, equations)
+    NotHandled(reason, underived)
 
 What index reduction does not handle (yet): the model is left to the MTK path. With arrays kept, the arrays whose
 elements a plan treats differently and the for-equations (by index in the partition) whose iterations it
-differentiates differently: the array form takes the plan once those are split (`splitArrays!`).
+differentiates differently: the array form takes the plan once those are split (`splitArrays!`). `underived`: the function whose derivative is missing,
+which may have one from its algorithm (`withAlgorithmDerivatives!`).
 """
 struct NotHandled <: Exception
   reason::String
   arrays::Vector{Symbol}
   equations::Vector{Int}
+  underived::Union{Nothing, Symbol}
 end
 
-NotHandled(reason::String) = NotHandled(reason, Symbol[], Int[])
+NotHandled(reason::String) = NotHandled(reason, Symbol[], Int[], nothing)
+NotHandled(reason::String, arrays::Vector{Symbol}, equations::Vector{Int}) = NotHandled(reason, arrays, equations, nothing)
+NotHandled(reason::String, underived::Symbol) = NotHandled(reason, Symbol[], Int[], underived)
 
 "Whether `e` names arrays or for-equations whose splitting would let the array form take the plan (slicing)."
 needsSplit(e::NotHandled)::Bool = !(isempty(e.arrays) && isempty(e.equations))
@@ -135,8 +140,7 @@ function inlinedByShape(shapes::EquationShapes, @nospecialize(e::IR.Equation), f
   local shape::Union{Nothing, EquationShape} = shapeOf!(shapes, e)
   shape === nothing && return nothing
   local class::ShapeClass = shape.class
-  haskey(shapes.inlined, class) || (shapes.inlined[class] = inlinedShape(shapes, class, functions))
-  local template::Union{Nothing, InlinedShape} = shapes.inlined[class]
+  local template::Union{Nothing, InlinedShape} = get!(() -> inlinedShape(shapes, class, functions), shapes.inlined, class)
   template === nothing && return nothing
   local eq::IR.SCALAR_EQUATION = e::IR.SCALAR_EQUATION
   template.same && return eq
@@ -164,9 +168,9 @@ function inlinedShape(shapes::EquationShapes, class::ShapeClass, functions::Dict
   made === nothing && return nothing
   local references::Union{Nothing, Vector{IR.Expression}} = ownReferences(inlined, made.names)
   references === nothing && return nothing
-  local from::Vector{Int} = Int[]
-  local parts::Vector{Vector{IR.CrefPart}} = Vector{IR.CrefPart}[]
-  for reference::IR.Expression in references
+  local from::Vector{Int} = Vector{Int}(undef, length(references))
+  local parts::Vector{Vector{IR.CrefPart}} = Vector{Vector{IR.CrefPart}}(undef, length(references))
+  for (j::Int, reference::IR.Expression) in enumerate(references)
     local result::Vector{IR.CrefPart} = (reference::IR.CREF).cref.parts
     #= a subscript that is no literal reads a reference of its own: not told by the parts =#
     isempty(IR.openSubscripts(reference.cref)) || return nothing
@@ -181,8 +185,8 @@ function inlinedShape(shapes::EquationShapes, class::ShapeClass, functions::Dict
     best == 0 && return nothing
     #= the same reference: the equation's own node, of its type =#
     (length_ == length(result) && !isequal((own[best]::IR.CREF).ty, reference.ty)) && return nothing
-    push!(from, best)
-    push!(parts, result[(length_ + 1):end])
+    from[j] = best
+    parts[j] = result[(length_ + 1):end]
   end
   return InlinedShape(false, inlined.lhs, inlined.rhs, made.names, references, from, parts)
 end
@@ -347,9 +351,12 @@ end
 "`continuousReads!` without dropping the repeated reads."
 function _continuousReads!(out::Vector{Symbol}, @nospecialize(e::IR.Expression), resolve::F)::Vector{Symbol} where {F}
   if e isa IR.CREF
-    append!(out, resolve(e.cref.name))
-    for c in IR.children(e)
-      _continuousReads!(out, c, resolve)
+    appendReads!(out, resolve, e.cref.name)
+    #= a reference's children are its subscripts' expressions: no vector of them for one without =#
+    if IR.hasSubscripts(e.cref)
+      for c in IR.children(e)
+        _continuousReads!(out, c, resolve)
+      end
     end
     return out
   end
@@ -365,7 +372,9 @@ function _continuousReads!(out::Vector{Symbol}, @nospecialize(e::IR.Expression),
     #= the body for each value of its iterator (`x[i]` is `x[2]`: a variable), over a literal 1:n =#
     local range = length(e.iterators) == 1 ? e.iterators[1].range : nothing
     if range isa IR.RANGE && isOne(range.start) && range.step === nothing && range.stop isa IR.INTEGER
-      foreach(k -> _continuousReads!(out, withIterator(e.body, e.iterators[1].name, k), resolve), 1:range.stop.value)
+      for k::Int in 1:range.stop.value
+        _continuousReads!(out, withIterator(e.body, e.iterators[1].name, k), resolve)
+      end
       return out
     end
     readsIterated(e) && throw(NotHandled("an array constructor reading variables by its iterator over a range that is not constant"))
@@ -397,7 +406,7 @@ function expandDerivatives!(equations::Vector{IR.Equation}, continuous::Set{Symb
   local variable = (name::Symbol) -> begin
     name in continuous || return nothing
     name in seen || (push!(seen, name); push!(derived, name))
-    (recording[] && !(name in asked)) && push!(asked, name)
+    recording[] && push!(asked, name)
     return IR.CREF(IR.derivativeCref(variables[name].cref), IR.T_REAL())
   end
   local seeds = Seeds(variable, 1.0, functions)
@@ -425,6 +434,7 @@ function expandDerivatives!(equations::Vector{IR.Equation}, continuous::Set{Symb
         recording[] = true
         IR.mapEquation!(expand, made)
         recording[] = false
+        unique!(asked)
         keepExpansion!(templates, row, shapeOf!(shapes::EquationShapes, made), asked, continuous, variables, shapes::EquationShapes)
         continue
       end
@@ -489,18 +499,20 @@ function keepExpansion!(templates::DerivativeTemplates, row::EquationShape, expa
   haskey(byKey, key) && return nothing
   byKey[key] = nothing
   expanded === nothing && return nothing
-  local asks::Vector{Int} = Int[IR.shapePosition(row.names, n) for n in asked]
+  #= many names by their table (`IR.ShapeNames`), not a walk per name =#
+  local own::IR.ShapeNameList = IR.indexedNames(row.names)
+  local asks::Vector{Int} = Int[IR.shapePosition(own, n) for n in asked]
   all(>(0), asks) || return nothing
-  local positions::Vector{Int} = Int[]
-  for n::Symbol in expanded.names
-    local k::Int = IR.shapePosition(row.names, n)
+  local positions::Vector{Int} = Vector{Int}(undef, length(expanded.names))
+  for (j::Int, n::Symbol) in enumerate(expanded.names)
+    local k::Int = IR.shapePosition(own, n)
     if k == 0
       for a::Int in asks
         derivativeName!(shapes, row.names[a], variables) === n && (k = -a; break)
       end
     end
     k == 0 && return nothing
-    push!(positions, k)
+    positions[j] = k
   end
   byKey[key] = (expanded.class, positions, asks)
   return nothing
@@ -549,6 +561,17 @@ function (r::Resolver)(name::Symbol)
   return get(r.under, name, ())
 end
 
+"The variables `r` gives for `name`, onto `out`: `append!(out, r(name))` without the Union it returns."
+function appendReads!(out::Vector{Symbol}, r::Resolver, name::Symbol)::Nothing
+  if name in r.variables
+    push!(out, name)
+    return nothing
+  end
+  local under::Union{Nothing, Vector{Symbol}} = get(r.under, name, nothing)
+  under === nothing || append!(out, under)
+  return nothing
+end
+
 """
     equationReads(eq, resolve, functions) -> Vector{Vector{Symbol}}
 
@@ -587,7 +610,10 @@ function equationReads(@nospecialize(eq::IR.Equation), resolve::F, functions::Di
       local reads = equationReads(e, resolve, functions)
       any(r -> r !== nothing, reads) || continue
       rows[k] === nothing && (rows[k] = Symbol[])
-      foreach(r -> r === nothing || append!(rows[k], r), reads)
+      local row::Vector{Symbol} = rows[k]::Vector{Symbol}
+      for r::Union{Nothing, Vector{Symbol}} in reads
+        r === nothing || append!(row, r)
+      end
     end
     return Union{Nothing, Vector{Symbol}}[r === nothing ? nothing : unique!(r) for r in rows]
   elseif eq isa IR.ALGORITHM
@@ -608,9 +634,9 @@ struct RecordingResolver
   asked::Vector{Symbol}
 end
 
-function (r::RecordingResolver)(name::Symbol)
+function appendReads!(out::Vector{Symbol}, r::RecordingResolver, name::Symbol)::Nothing
   push!(r.asked, name)
-  return r.resolve(name)
+  return appendReads!(out, r.resolve, name)
 end
 
 """
@@ -620,14 +646,14 @@ The names `asked` each as one of `names` and the text after it (a field or subsc
 `nothing` where one is named after none of them, or after several.
 """
 function referencesByName(asked::Vector{Symbol}, names::Vector{Symbol})::Union{Nothing, Vector{Tuple{Int, String}}}
-  local out::Vector{Tuple{Int, String}} = Tuple{Int, String}[]
+  local out::Vector{Tuple{Int, String}} = Vector{Tuple{Int, String}}(undef, length(asked))
   local texts::Vector{String} = String[String(n) for n in names]
   #= many names by their table (`IR.ShapeNames`), not a walk per name =#
   local table::IR.ShapeNameList = IR.indexedNames(names)
-  for q::Symbol in asked
+  for (j::Int, q::Symbol) in enumerate(asked)
     local own::Int = IR.shapePosition(table, q)
     if own != 0
-      push!(out, (own, ""))
+      out[j] = (own, "")
       continue
     end
     local text::String = String(q)
@@ -639,7 +665,7 @@ function referencesByName(asked::Vector{Symbol}, names::Vector{Symbol})::Union{N
       found = k
     end
     found == 0 && return nothing
-    push!(out, (found, text[(ncodeunits(texts[found]) + 1):end]))
+    out[j] = (found, text[(ncodeunits(texts[found]) + 1):end])
   end
   return out
 end
@@ -683,10 +709,10 @@ function shapeReads!(shape::EquationShape, resolve::Resolver, functions::Dict{Sy
   end
   local references::Union{Nothing, Vector{Tuple{Int, String}}} = class.reads
   references === nothing && return nothing
-  local reads::Vector{Symbol} = Symbol[]
+  local reads::Vector{Symbol} = sizehint!(Symbol[], length(references))
   for (k::Int, after::String) in references
     local name::Symbol = isempty(after) ? shape.names[k] : Symbol(shape.names[k], after)
-    append!(reads, resolve(name))
+    appendReads!(reads, resolve, name)
   end
   return unique!(reads)
 end
@@ -711,15 +737,23 @@ function Structure(variables::IR.VariableSet, partition::IR.Partition, functions
     isContinuousVariable(v, discretes) && addVariable!(s, v.cref)
   end
   for v in variables
-    v.kind isa IR.STATE && v.kind.derivative !== nothing && haskey(s.index, v.name) || continue
-    local x = s.index[v.name]
-    local d = get(s.index, v.kind.derivative, 0)
-    d == 0 && continue
+    local kind::IR.VariableKind = v.kind
+    (kind isa IR.STATE && kind.derivative !== nothing) || continue
+    local x::Int = get(s.index, v.name, 0)
+    local d::Int = get(s.index, kind.derivative::Symbol, 0)
+    (x == 0 || d == 0) && continue
     s.derivative[x] = d
     s.antiderivative[d] = x
   end
-  foreach(name -> haskey(s.index, name) && addDerivative!(s, s.index[name]), derived)
-  local resolve = Resolver(copy(s.variables))
+  for name::Symbol in derived
+    local base::Int = get(s.index, name, 0)
+    base == 0 || addDerivative!(s, base)
+  end
+  local resolve::Resolver = Resolver(s.variables)
+  #= most equations are one row =#
+  local nEquations::Int = length(partition.equations)
+  sizehint!(s.rows, nEquations); sizehint!(s.incidence, nEquations)
+  sizehint!(s.differentiated, nEquations); sizehint!(s.origin, nEquations)
   #= the reads of an equation made once per shape (`sharedReads!`, with the caller's `shapes`: the equations' shapes
      and their reads kept from an earlier structure); `shared` false: each equation's own, as before (the tests
      compare the two) =#
@@ -749,8 +783,7 @@ function Structure(variables::IR.VariableSet, partition::IR.Partition, functions
   end
   #= a state whose derivative no equation reads (a fold took it out: Spice3's `capbx * der(vbx)`, capbx 0) is no
      state, as SimCode's demoteDeadStates makes it =#
-  local read = falses(length(s.variables))
-  foreach(row -> read[row] .= true, s.incidence)
+  local read::BitVector = variablesRead(s)
   for v in eachindex(s.variables)
     local d = s.derivative[v]
     (d != 0 && !read[d]) || continue
@@ -768,9 +801,17 @@ The unknowns of the continuous system: its highest derivatives that a row reads.
 function unknownCount(s::Structure)::Int
   #= a derivative a fold took out of every equation (`0 * der(x)`: MSL Spice3's capbx 0, a rotor's nJ[2] 0) is no
      unknown: its state was demoted (the constructor) and no row reads it =#
-  local read = falses(length(s.variables))
-  foreach(row -> read[row] .= true, s.incidence)
+  local read::BitVector = variablesRead(s)
   return count(v -> isHighest(s, v) && read[v], eachindex(s.variables))
+end
+
+"Per variable of `s` whether a row reads it."
+function variablesRead(s::Structure)::BitVector
+  local read::BitVector = falses(length(s.variables))
+  for row::Vector{Int} in s.incidence, v::Int in row
+    read[v] = true
+  end
+  return read
 end
 
 """
@@ -845,13 +886,11 @@ _generatesEvents(@nospecialize(x::IR.Expression))::Bool =
 
 "Whether `f`'s statements or its variables' bindings hold an expression that generates events (`_generatesEvents`)."
 function _bodyGeneratesEvents(f::IR.ModelicaFunction)::Bool
-  local found::Base.RefValue{Bool} = Ref(false)
-  local note::Function = (@nospecialize(x::IR.Expression)) -> (found[] |= _generatesEvents(x); x)
-  IR.mapStatements(note, f.body)
+  any(s::IR.Statement -> IR.anyExp(_generatesEvents, s), f.body) && return true
   for v in Iterators.flatten((f.inputs, f.outputs, f.locals))
     v.binding === nothing || IR.anyExp(_generatesEvents, v.binding) && return true
   end
-  return found[]
+  return false
 end
 
 """
@@ -945,7 +984,11 @@ The equations of an if-equation at position `k`: the k-th of each branch and the
 k-th from the end (the lowering reverses the else-branch, OMBackendOMFrontendExt's LowerFlatModel).
 """
 function positionEquations(eq::IR.IF_EQUATION, k::Int)::Vector{IR.Equation}
-  local out = IR.Equation[b.equations[k] for b in eq.branches]
-  push!(out, eq.elseEquations[length(eq.elseEquations) + 1 - k])
+  local n::Int = length(eq.branches)
+  local out::Vector{IR.Equation} = Vector{IR.Equation}(undef, n + 1)
+  for j::Int in 1:n
+    out[j] = eq.branches[j].equations[k]
+  end
+  out[n + 1] = eq.elseEquations[length(eq.elseEquations) + 1 - k]
   return out
 end

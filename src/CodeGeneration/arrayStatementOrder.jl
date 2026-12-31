@@ -71,27 +71,38 @@ function _evalIndex(@nospecialize(x::Any), env::Dict{Symbol, Int})::Tuple{Bool, 
   x isa Symbol && return haskey(env, x) ? (true, env[x]) : (false, 0)
   x isa Expr || return (false, 0)
   if x.head === :ref && x.args[1] isa Array{Int}
-    local table::Array{Int} = x.args[1]
-    local at::Vector{Int} = Int[]
-    for y in @view x.args[2:end]
-      local (ok::Bool, v::Int) = _evalIndex(y, env)
-      ok || return (false, 0)
-      push!(at, v)
-    end
-    checkbounds(Bool, table, at...) || return (false, 0)
-    return (true, table[at...])
+    return _tableElement(x.args[1], x, env)
   end
   _isIndexArithmetic(x) || return (false, 0)
-  local values::Vector{Int} = Int[]
-  for y in @view x.args[2:end]
-    local (ok::Bool, v::Int) = _evalIndex(y, env)
+  local op::Symbol = x.args[1]
+  local n::Int = length(x.args) - 1
+  local value::Int = op === :* ? 1 : 0
+  for k::Int in 1:n
+    local (ok::Bool, v::Int) = _evalIndex(x.args[k + 1], env)
     ok || return (false, 0)
-    push!(values, v)
+    #= `a - b`: the first operand added, the second subtracted; `-a`: subtracted from 0 =#
+    value = op === :* ? value * v : (op === :+ || (k == 1 && n > 1)) ? value + v : value - v
   end
-  local op::Any = x.args[1]
-  op === :+ && return (true, sum(values))
-  op === :* && return (true, prod(values))
-  return length(values) == 1 ? (true, -values[1]) : length(values) == 2 ? (true, values[1] - values[2]) : (false, 0)
+  return op === :- && n > 2 ? (false, 0) : (true, value)
+end
+
+"""
+The element of `table` at the subscripts of `x` (`table[i, j]`, `_evalIndex`): its linear index counted as they are
+evaluated; not known for a subscript not known or outside the table.
+"""
+function _tableElement(table::Array{Int}, x::Expr, env::Dict{Symbol, Int})::Tuple{Bool, Int}
+  local n::Int = length(x.args) - 1
+  local at::Int = 1
+  local stride::Int = 1
+  for d::Int in 1:n
+    local (ok::Bool, v::Int) = _evalIndex(x.args[d + 1], env)
+    local extent::Int = n == 1 ? length(table) : size(table, d)
+    (ok && 1 <= v <= extent) || return (false, 0)
+    at += (v - 1) * stride
+    stride *= extent
+  end
+  #= fewer subscripts than dimensions: only where the dimensions left out have one element =#
+  return stride == length(table) ? (true, table[at]) : (false, 0)
 end
 
 """
@@ -234,7 +245,9 @@ function _dependencies(stmts::Vector{Any})::Vector{Vector{Int}}
     for w::StateRead in acc.writes
       local last::Int = get(lastWrite, w, 0)
       (last == 0 || last == k) || push!(preds[k], last)
-      for r::Int in get(readers, w, Int[])
+      local since::Union{Nothing, Vector{Int}} = get(readers, w, nothing)
+      since === nothing && continue
+      for r::Int in since
         r == k || push!(preds[k], r)
       end
     end
@@ -243,7 +256,7 @@ function _dependencies(stmts::Vector{Any})::Vector{Vector{Int}}
       delete!(readers, w)
     end
     for r::StateRead in acc.reads
-      push!(get!(readers, r, Int[]), k)
+      push!(get!(Vector{Int}, readers, r), k)
     end
     push!(sinceBarrier, k)
   end
@@ -287,15 +300,17 @@ function _groupedOrder(stmts::Vector{Any}, ids::Vector{Int})::Vector{Int}
     push!(get!(DataStructures.BinaryMinHeap{Int}, readyOf, ids[k]), k)
   end
   local taken::BitVector = falses(n)
-  local order::Vector{Int} = Int[]
-  sizehint!(order, n)
+  local order::Vector{Int} = Vector{Int}(undef, n)
+  local nTaken::Int = 0
   local shape::Int = 0
   while true
-    local k::Int = shape == 0 || !haskey(readyOf, shape) ? 0 : _firstReady!(readyOf[shape], taken)
+    local group::Union{Nothing, DataStructures.BinaryMinHeap{Int}} = shape == 0 ? nothing : get(readyOf, shape, nothing)
+    local k::Int = group === nothing ? 0 : _firstReady!(group, taken)
     k == 0 && (k = _firstReady!(ready, taken))
     k == 0 && break
     taken[k] = true
-    push!(order, k)
+    nTaken += 1
+    order[nTaken] = k
     shape = ids[k]
     for s::Int in succs[k]
       waiting[s] -= 1
@@ -304,6 +319,6 @@ function _groupedOrder(stmts::Vector{Any}, ids::Vector{Int})::Vector{Int}
       ids[s] == 0 || push!(get!(DataStructures.BinaryMinHeap{Int}, readyOf, ids[s]), s)
     end
   end
-  length(order) == n || error("the statements' dependencies have a cycle")
+  nTaken == n || error("the statements' dependencies have a cycle")
   return order
 end

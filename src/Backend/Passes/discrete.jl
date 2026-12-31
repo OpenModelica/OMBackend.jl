@@ -335,11 +335,12 @@ preArgument(e::IR.Expression)::Union{Nothing, Symbol} =
 function aliasSets(aliases::Vector{Tuple{Symbol, Symbol}})::Vector{Vector{Symbol}}
   local names = Symbol[]
   local adjacent = Dict{Symbol, Vector{Symbol}}()
-  local add = (a, b) -> (local l = get!(adjacent, a, Symbol[]); b in l || push!(l, b))
   for (a, b) in aliases
-    a in names || push!(names, a)
-    b in names || push!(names, b)
-    add(a, b); add(b, a)
+    #= a name is in `names` once it is a key of `adjacent` =#
+    local nextToA::Vector{Symbol} = get!(() -> (push!(names, a); Symbol[]), adjacent, a)
+    local nextToB::Vector{Symbol} = get!(() -> (push!(names, b); Symbol[]), adjacent, b)
+    b in nextToA || push!(nextToA, b)
+    a in nextToB || push!(nextToB, a)
   end
   return connectedComponents(names, adjacent)
 end
@@ -356,7 +357,9 @@ function connectedComponents(names::Vector{Symbol}, adjacent::Dict{Symbol, Vecto
     while !isempty(stack)
       local n = pop!(stack)
       push!(component, n)
-      for m in get(adjacent, n, Symbol[])
+      local next::Union{Nothing, Vector{Symbol}} = get(adjacent, n, nothing)
+      next === nothing && continue
+      for m in next
         m in seen || (push!(seen, m); push!(stack, m))
       end
     end
@@ -486,7 +489,10 @@ right-hand side: `pre(sibling)` keeps reading the value before the event, and `e
 inlineSiblings(e::IR.Expression, subst::Dict{Symbol, IR.Expression})::IR.Expression =
   IR.mapExpTopDown(e) do @nospecialize(x::IR.Expression)
     isBuiltinCallOf(x, (:pre, :edge, :change)) && return (x, false)
-    (x isa IR.CREF && haskey(subst, x.cref.name)) && return (subst[x.cref.name], false)
+    if x isa IR.CREF
+      local value::Union{Nothing, IR.Expression} = get(subst, x.cref.name, nothing)
+      value === nothing || return (value, false)
+    end
     return (x, true)
   end
 
@@ -500,7 +506,10 @@ members' own right-hand sides, not on the inlined trees.
 """
 function inlinedSize(@nospecialize(e::IR.Expression), sizes::Dict{Symbol, Int})::Int
   isBuiltinCallOf(e, (:pre, :edge, :change)) && return 1
-  (e isa IR.CREF && haskey(sizes, e.cref.name)) && return sizes[e.cref.name]
+  if e isa IR.CREF
+    local size::Int = get(sizes, e.cref.name, 0)
+    size == 0 || return size
+  end
   local n::Int = 1
   for c::IR.Expression in IR.children(e)
     n = min(n + inlinedSize(c, sizes), MAX_INLINED_CLUSTER + 1)
@@ -537,6 +546,8 @@ members it reads), the names ready at each step in the previous backend's name o
 `nothing` for a cycle (the cluster is left as equations).
 """
 function topologicalOrder(cluster::Vector{Symbol}, candidates::Dict{Symbol, Candidate})::Union{Nothing, Vector{Symbol}}
+  #= one member: its reads of itself are no edges =#
+  length(cluster) == 1 && return cluster
   local members = Set{Symbol}(cluster)
   local indegree = Dict{Symbol, Int}(n => 0 for n in cluster)
   local successors = Dict{Symbol, Vector{Symbol}}(n => Symbol[] for n in cluster)
@@ -550,21 +561,25 @@ function topologicalOrder(cluster::Vector{Symbol}, candidates::Dict{Symbol, Cand
   local key = Dict{Symbol, String}(n => legacyName(candidates[n].lhs.cref) for n in cluster)
   local queue = sort!([n for n in cluster if indegree[n] == 0]; by = n -> key[n])
   local queueKeys = String[key[n] for n in queue]
-  local order = Symbol[]
+  local order::Vector{Symbol} = Vector{Symbol}(undef, length(cluster))
+  local ordered::Int = 0
   while !isempty(queue)
     local n = popfirst!(queue)
     popfirst!(queueKeys)
-    push!(order, n)
+    ordered += 1
+    order[ordered] = n
     for m in successors[n]
-      indegree[m] -= 1
-      if indegree[m] == 0
-        local at::Int = searchsortedlast(queueKeys, key[m]) + 1
+      local left::Int = indegree[m] - 1
+      indegree[m] = left
+      if left == 0
+        local keyOfM::String = key[m]
+        local at::Int = searchsortedlast(queueKeys, keyOfM) + 1
         insert!(queue, at, m)
-        insert!(queueKeys, at, key[m])
+        insert!(queueKeys, at, keyOfM)
       end
     end
   end
-  return length(order) == length(cluster) ? order : nothing
+  return ordered == length(cluster) ? order : nothing
 end
 
 "The variables a body reads through `pre()`, `edge()` or `change()`, once each."
@@ -598,10 +613,24 @@ function preReadsCloseLoop(held::Vector{IR.CREF}, members::Set{Symbol}, candidat
   for h in held
     local n = canon(h.cref.name)
     if n in members
-      isempty(namesReferencedOutsidePre(candidates[n].rhs, members)) || return true
+      referencesOutsidePre(candidates[n].rhs, members) && return true
     else
-      any(refs -> any(m -> m in refs, members), get(otherRefs(), n, Set{Symbol}[])) && return true
+      local readers::Union{Nothing, Vector{Set{Symbol}}} = get(otherRefs(), n, nothing)
+      readers === nothing && continue
+      for refs in readers
+        isdisjoint(refs, members) || return true
+      end
     end
+  end
+  return false
+end
+
+"Whether `e` references a name of `restrict` outside any `pre()` (`namesReferencedOutsidePre`: not empty)."
+function referencesOutsidePre(@nospecialize(e::IR.Expression), restrict::Set{Symbol})::Bool
+  IR.isBuiltinCall(e, :pre) && return false
+  e isa IR.CREF && e.cref.name in restrict && return true
+  for c::IR.Expression in IR.children(e)
+    referencesOutsidePre(c, restrict) && return true
   end
   return false
 end
@@ -683,12 +712,12 @@ function emitCluster!(out::Vector{IR.Equation}, cluster::Vector{Symbol}, candida
     end
   end
   local subst = Dict{Symbol, IR.Expression}()
-  local body = Tuple{IR.CREF, IR.Expression, IR.Source}[]
-  for n in order
+  local body = Vector{Tuple{IR.CREF, IR.Expression, IR.Source}}(undef, length(order))
+  for (k::Int, n::Symbol) in enumerate(order)
     local c = candidates[n]
     local inlined = isempty(subst) ? c.rhs : inlineSiblings(c.rhs, subst)
     subst[n] = inlined
-    push!(body, (c.lhs, inlined, c.source))
+    body[k] = (c.lhs, inlined, c.source)
   end
   local relations = IR.Expression[]
   for (_, r, _) in body, rel in relationsIn(r)
@@ -749,7 +778,7 @@ their order, then the clusters. With the names lifted.
 """
 function liftDiscreteEquations(equations::Vector{IR.Equation}, known::Set{Symbol}, starts::Dict{Symbol, IR.Expression},
                                constants::InitialConstants, variables::IR.VariableSet)::Tuple{Vector{IR.Equation}, Vector{Symbol}}
-  local out = IR.Equation[]
+  local out = sizehint!(IR.Equation[], length(equations))
   local candidates = Candidate[]
   local aliases = Tuple{Symbol, Symbol}[]
   local reads = Ref{Union{Nothing, Dict{Symbol, Int}}}(nothing)
@@ -782,15 +811,18 @@ function liftDiscreteEquations(equations::Vector{IR.Equation}, known::Set{Symbol
   local definitions = Dict{Symbol, Int}()
   foreach(c -> definitions[c.name] = get(definitions, c.name, 0) + 1, candidates)
   local byName = Dict{Symbol, Candidate}()
-  local names = Symbol[]
+  local names = Vector{Symbol}(undef, length(candidates))
+  local defined::Int = 0
   for c in candidates
     if definitions[c.name] > 1
       push!(out, c.equation)
     else
       byName[c.name] = c
-      push!(names, c.name)
+      defined += 1
+      names[defined] = c.name
     end
   end
+  resize!(names, defined)
   isempty(names) && return (equations, Symbol[])
   local sets = aliasSets(aliases)
   local definitionOf = aliasDefinitions(byName, sets)
@@ -813,10 +845,14 @@ function liftDiscreteEquations(equations::Vector{IR.Equation}, known::Set{Symbol
   end
   local nameSet = Set{Symbol}(names)
   local adjacent = Dict{Symbol, Vector{Symbol}}(n => Symbol[] for n in names)
-  for n in names, r in namesReferenced(byName[n].rhs, nameSet)
-    r === n && continue
-    r in adjacent[n] || push!(adjacent[n], r)
-    n in adjacent[r] || push!(adjacent[r], n)
+  for n in names
+    local nextToN::Vector{Symbol} = adjacent[n]
+    for r in namesReferenced(byName[n].rhs, nameSet)
+      r === n && continue
+      local nextToR::Vector{Symbol} = adjacent[r]
+      r in nextToN || push!(nextToN, r)
+      n in nextToR || push!(nextToR, n)
+    end
   end
   local lifted = Symbol[]
   local representative = Dict{Symbol, Symbol}()
@@ -888,15 +924,16 @@ The variables equations `v = e` define from `NOT_AT_EVENTS` (`delay()`, `der()`)
 variables.
 """
 function delayedNames(equations::Vector{IR.Equation})::Set{Symbol}
-  local out::Set{Symbol} = Set{Symbol}()
   local definitions::Vector{Tuple{Symbol, IR.Expression}} = Tuple{Symbol, IR.Expression}[
     (eq.lhs.cref.name, eq.rhs) for eq in equations if eq isa IR.SCALAR_EQUATION && eq.lhs isa IR.CREF]
-  local grown::Bool = true
+  local out::Set{Symbol} = Set{Symbol}(name for (name, rhs) in definitions if callsAnyOf(rhs, NOT_AT_EVENTS))
+  #= none calls one: none reads one that does =#
+  local grown::Bool = !isempty(out)
   while grown
     grown = false
     for (name, rhs) in definitions
       name in out && continue
-      (callsAnyOf(rhs, NOT_AT_EVENTS) || IR.anyExp(x -> x isa IR.CREF && x.cref.name in out, rhs)) || continue
+      IR.anyExp(x -> x isa IR.CREF && x.cref.name in out, rhs) || continue
       push!(out, name)
       grown = true
     end
@@ -912,27 +949,26 @@ liftable(l::EventFunctionLifter, args::Vector{IR.Expression})::Bool =
 function liftEventFunctions!(variables::IR.VariableSet, partition::IR.Partition)::Nothing
   local lifter::EventFunctionLifter = EventFunctionLifter(variables, knownNames(variables), delayedNames(partition.equations),
                                                           Dict{IR.Expression, IR.CREF}(), IR.Equation[])
-  local kept::Vector{IR.Equation} = IR.Equation[]
+  local kept::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(partition.equations))
+  local n::Int = 0
   for eq in partition.equations
-    if eq isa Union{IR.WHEN_EQUATION, IR.ASSERT_EQUATION}
-      push!(kept, eq)
-    elseif isStepDefinition(lifter, eq)
+    if isStepDefinition(lifter, eq)
       local definition::IR.SCALAR_EQUATION = eq
       local q::IR.Expression = liftEvents(lifter, only(definition.rhs.arguments))
       if liftable(lifter, IR.Expression[q])
         push!(lifter.equations, stepWhen(definition.lhs, q, definition.source))
-      else
-        #= of an inner event function's step variable only: an equation of it (`liftEvents`) =#
-        definition.rhs = IR.CALL(definition.rhs.name, IR.Expression[q], definition.rhs.ty, definition.rhs.attributes)
-        push!(kept, eq)
+        continue
       end
-    else
+      #= of an inner event function's step variable only: an equation of it (`liftEvents`) =#
+      definition.rhs = IR.CALL(definition.rhs.name, IR.Expression[q], definition.rhs.ty, definition.rhs.attributes)
+    elseif !(eq isa Union{IR.WHEN_EQUATION, IR.ASSERT_EQUATION})
       mapRoots!(e -> liftEvents(lifter, e), eq)
-      push!(kept, eq)
     end
+    n += 1
+    kept[n] = eq
   end
   isempty(lifter.equations) && return nothing
-  partition.equations = append!(kept, lifter.equations)
+  partition.equations = append!(resize!(kept, n), lifter.equations)
   return nothing
 end
 

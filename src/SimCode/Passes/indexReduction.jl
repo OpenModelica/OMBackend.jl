@@ -45,24 +45,11 @@ variable's alias representative (negated where the alias is). A state's `der` st
 with no derivative variable stays too (the code generators report it).
 """
 function derivativesOfDummyStates(simCode::SIM_CODE)::SIM_CODE
-  local ht = simCode.stringToSimVarHT
   local aliases = Dict{String, Tuple{String, Bool}}(e.eliminatedName => (e.representativeName, e.negated) for e in simCode.aliasMap)
-  local reference::Function = (name::String) -> EXP_CREF(SimCref(Symbol(name), Int[], referenceOf(simCode, name)), TYPE_REAL())
-  local derivativeOf = name -> begin
-    haskey(ht, name) || return nothing
-    local kind::Union{Nothing, IR.VariableKind} = last(ht[name]).irKind
-    kind isa IR.DUMMY_STATE || return nothing
-    local d::String = String(kind.dummyDerivative)
-    haskey(ht, d) && return reference(d)
-    local alias = get(aliases, d, nothing)
-    alias === nothing && return nothing
-    local (representative, negated) = alias
-    return negated ? UNARY(OP_UMINUS, reference(representative)) : reference(representative)
-  end
   local replaced = Ref(0)
   local f = (@nospecialize(e::Exp)) -> begin
     e isa DER || return e
-    local d = derivativeOf(crefName(e.cref))
+    local d = dummyDerivativeExp(simCode, aliases, crefName(e.cref))
     d === nothing && return e
     replaced[] += 1
     return d
@@ -72,6 +59,29 @@ function derivativesOfDummyStates(simCode::SIM_CODE)::SIM_CODE
   @debug "[SIMCODE: $(simCode.name): derivativesOfDummyStates] $(replaced[]) der() of non-states replaced"
   return update(simCode; initialEquations)
 end
+
+"""
+The derivative variable of the dummy state `name`, or its alias representative by `aliases` (negated where the alias
+is); nothing for a variable that is no dummy state or has none (`derivativesOfDummyStates`).
+"""
+function dummyDerivativeExp(simCode::SIM_CODE, aliases::Dict{String, Tuple{String, Bool}}, name::String)::Union{Nothing, Exp}
+  local ht::HT = simCode.stringToSimVarHT
+  local entry::Union{Nothing, Tuple{Int, SIMVAR}} = get(ht, name, nothing)
+  entry === nothing && return nothing
+  local kind::Union{Nothing, IR.VariableKind} = last(entry).irKind
+  kind isa IR.DUMMY_STATE || return nothing
+  local d::String = String(kind.dummyDerivative)
+  haskey(ht, d) && return derivativeReference(simCode, d)
+  local alias::Union{Nothing, Tuple{String, Bool}} = get(aliases, d, nothing)
+  alias === nothing && return nothing
+  local (representative, negated) = alias
+  local reference::EXP_CREF = derivativeReference(simCode, representative)
+  return negated ? UNARY(OP_UMINUS, reference) : reference
+end
+
+"The reference of the derivative variable `name`."
+derivativeReference(simCode::SIM_CODE, name::String)::EXP_CREF =
+  EXP_CREF(SimCref(Symbol(name), Int[], referenceOf(simCode, name)), TYPE_REAL())
 
 """
     unnegatedInitialEquations(simCode) -> SIM_CODE
@@ -100,32 +110,42 @@ dead (`demoteDeadStates`), as without index reduction.
 """
 function unlinkUnreadStateDerivatives(simCode::SIM_CODE)::SIM_CODE
   local ht = simCode.stringToSimVarHT
-  local link = eq::RESIDUAL_EQUATION -> begin
-    local e = eq.exp
-    (e isa BINARY && e.op === OP_SUB && e.exp1 isa DER && e.exp2 isa EXP_CREF) || return nothing
-    local d = crefName(e.exp2.cref)
-    (haskey(ht, d) && last(ht[d]).varKind isa ALG_VARIABLE && last(ht[d]).irKind isa Union{IR.ALGEBRAIC_DER, IR.DUMMY_DER}) ||
-      return nothing
-    return d
-  end
   local links = Dict{Int, String}()
   for (i, eq) in enumerate(simCode.residualEquations)
-    local d = link(eq)
+    local d = linkedDerivative(ht, eq)
     d === nothing || (links[i] = d)
   end
   isempty(links) && return simCode
-  local reads = Dict{String, Int}()
-  local visit::Function = (e::Exp) -> foreachExp(x::Exp -> (x isa Union{EXP_CREF, PRE} && (reads[crefName(x.cref)] = get(reads, crefName(x.cref), 0) + 1)), e)
-  #= every equation's reads but the links' own =#
+  #= the links' derivative variables less those that every equation but the links' own reads =#
+  local unreadNames = Set{String}(values(links))
   foreachEquationExp(simCode; eliminated = true) do place::Tuple{Symbol, Int}, @nospecialize(e::Exp)
-    (place[1] === :residualEquations && haskey(links, place[2])) || visit(e)
+    (place[1] === :residualEquations && haskey(links, place[2])) || dropReadNames!(unreadNames, e)
   end
-  foreach(e -> (reads[e.representativeName] = get(reads, e.representativeName, 0) + 1), simCode.aliasMap)
-  local unread = Set{Int}(i for (i, d) in links if get(reads, d, 0) == 0)
+  for e in simCode.aliasMap
+    delete!(unreadNames, e.representativeName)
+  end
+  local unread = Set{Int}(i for (i, d) in links if d in unreadNames)
   isempty(unread) && return simCode
   local newHT = copy(ht)
   foreach(i -> delete!(newHT, links[i]), unread)
   @debug "[SIMCODE: $(simCode.name): unlinkUnreadStateDerivatives] $(sort([links[i] for i in unread]))"
   return update(simCode; stringToSimVarHT = newHT,
                 residualEquations = RESIDUAL_EQUATION[eq for (i, eq) in enumerate(simCode.residualEquations) if !(i in unread)])
+end
+
+"The derivative variable of a residual `der(x) - \$DER_x` (`unlinkUnreadStateDerivatives`); nothing for another residual."
+function linkedDerivative(ht::HT, eq::RESIDUAL_EQUATION)::Union{Nothing, String}
+  local e = eq.exp
+  (e isa BINARY && e.op === OP_SUB && e.exp1 isa DER && e.exp2 isa EXP_CREF) || return nothing
+  local d::String = crefName(e.exp2.cref)
+  local entry::Union{Nothing, Tuple{Int, SIMVAR}} = get(ht, d, nothing)
+  entry === nothing && return nothing
+  local v::SIMVAR = last(entry)
+  return (v.varKind isa ALG_VARIABLE && v.irKind isa Union{IR.ALGEBRAIC_DER, IR.DUMMY_DER}) ? d : nothing
+end
+
+"The names of the references and `pre()` variables of `e` struck from `names`; nothing to do where none is left."
+function dropReadNames!(names::Set{String}, @nospecialize(e::Exp))::Nothing
+  isempty(names) && return nothing
+  return foreachExp((@nospecialize(x::Exp)) -> x isa Union{EXP_CREF, PRE} && delete!(names, crefName(x.cref)), e)
 end

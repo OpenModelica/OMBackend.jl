@@ -631,6 +631,10 @@ import .ExampleModels
 
     #= ── 20z4. The forms of omc's flat model of an array of components ── =#
     include("componentArrayTests.jl")
+    include("secondDerivativeTests.jl")
+
+    #= ── 20z5. Forms that left the arrays-kept route ── =#
+    include("arrayRouteFormsTests.jl")
 
     #= ── 21. The backend reads the frontend's flat model only ──────── =#
     @testset "No DAE in the backend" begin

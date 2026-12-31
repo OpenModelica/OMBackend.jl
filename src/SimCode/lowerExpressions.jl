@@ -66,6 +66,12 @@ simName(names::Names, cref::IR.ComponentRef)::String = names.model ? refKey(cref
 "The key of the model variable the IR reference `ref` names in the simulation code: its flat name."
 refKey(ref::IR.ComponentRef)::String = String(ref.name)
 
+"The key of `cref` (`simName`) as a Symbol: a model variable's its flat name itself, no String made of it."
+simSymbol(names::Names, cref::IR.ComponentRef)::Symbol = names.model ? cref.name : Symbol(derivedKey(cref))
+
+"`simSymbol(names, cref)` where its key `key` is made already."
+simSymbol(names::Names, cref::IR.ComponentRef, key::String)::Symbol = names.model ? cref.name : Symbol(key)
+
 """
     derivedKey(ref) -> String
 
@@ -223,9 +229,9 @@ by its flat name.
 """
 function simCrefExp(names::Names, cref::IR.ComponentRef, @nospecialize(ty::IR.ModelicaType))::Exp
   local state = get(names.stateOf, cref.name, nothing)
-  state === nothing || return DER(SimCref(Symbol(simName(names, state)), Int[], state))
-  local full = simName(names, cref)
-  full in names.known && return EXP_CREF(SimCref(Symbol(full), Int[], cref), simType(ty))
+  state === nothing || return DER(SimCref(simSymbol(names, state), Int[], state))
+  local full::String = simName(names, cref)
+  full in names.known && return EXP_CREF(SimCref(simSymbol(names, cref, full), Int[], cref), simType(ty))
   if any(p::IR.CrefPart -> !all(IR.isLiteralSubscript, p.subscripts), @view cref.parts[1:end-1])
     local selected = variablesBySubscript(names, cref, ty)
     selected === nothing || return selected
@@ -233,31 +239,31 @@ function simCrefExp(names::Names, cref::IR.ComponentRef, @nospecialize(ty::IR.Mo
   local last = cref.parts[end]
   local baseCref::IR.ComponentRef = IR.withoutLastSubscripts(cref)
   local base::String = simName(names, baseCref)
-  if !(base in names.known)
+  local baseKnown::Bool = base in names.known
+  if !baseKnown
     local field = recordFieldExp(names, cref)
     field === nothing || return field
-  end
-  if isempty(last.subscripts) && !(base in names.known)
-    return something(variablesBySubscript(names, cref, ty), Some(EXP_CREF(SimCref(Symbol(full), Int[], cref), simType(ty))))
+    isempty(last.subscripts) && return EXP_CREF(SimCref(simSymbol(names, cref, full), Int[], cref), simType(ty))
   end
   #= a scalar subscripted by ones is the scalar: the frontend's equations of expandable
      connectors' scalar signals (`bus2.y1[1] = two.bus.y1[1]`, Buildings' Templates) =#
   (base in names.scalars && !any(IR.isSubscripted, @view cref.parts[1:end-1]) &&
    all(s -> IR.literalIndex(s) == 1, last.subscripts)) &&
-    return EXP_CREF(SimCref(Symbol(base), Int[], baseCref), simType(ty))
+    return EXP_CREF(SimCref(simSymbol(names, baseCref, base), Int[], baseCref), simType(ty))
   #= a field of a component array subscripted on its own dimensions (`generator.T_s_b[1]`, `generator[4]`): the
      subscripts by the parts' dimensions, the component's whole (`allSubscripts`: `[:, 1]`), not the field's first =#
-  local placed::Bool = base in names.known && !any(IR.isSubscripted, @view cref.parts[1:end-1]) &&
-                       length(allSubscripts(cref)) > length(last.subscripts)
-  if placed
-    return ASUB(EXP_CREF(SimCref(Symbol(base), Int[], baseCref), simType(last.ty)),
-                Exp[subscriptExp(names, s) for s in allSubscripts(cref)])
+  if baseKnown && !any(IR.isSubscripted, @view cref.parts[1:end-1])
+    local placed::Vector{IR.Subscript} = allSubscripts(cref)
+    length(placed) > length(last.subscripts) &&
+      return ASUB(EXP_CREF(SimCref(simSymbol(names, baseCref, base), Int[], baseCref), simType(last.ty)),
+                  Exp[subscriptExp(names, s) for s in placed])
   end
   local index::Union{Nothing, Vector{Int}} = IR.literalIndices(last.subscripts)
-  index === nothing || return EXP_CREF(SimCref(Symbol(base), index, cref), simType(ty))
+  index === nothing || return EXP_CREF(SimCref(simSymbol(names, baseCref, base), index, cref), simType(ty))
   all(IR.isLiteralSubscript, last.subscripts) &&
-    return EXP_CREF(SimCref(Symbol(full), Int[], cref), simType(ty))
-  return ASUB(EXP_CREF(SimCref(Symbol(base), Int[], baseCref), simType(last.ty)), Exp[subscriptExp(names, s) for s in last.subscripts])
+    return EXP_CREF(SimCref(simSymbol(names, cref, full), Int[], cref), simType(ty))
+  return ASUB(EXP_CREF(SimCref(simSymbol(names, baseCref, base), Int[], baseCref), simType(last.ty)),
+              Exp[subscriptExp(names, s) for s in last.subscripts])
 end
 
 """
@@ -278,7 +284,7 @@ function recordFieldExp(names::Names, cref::IR.ComponentRef)::Union{Nothing, Exp
     local recordCref::IR.ComponentRef = IR.ComponentRef(cref.parts[1:k])
     local name::String = simName(names, recordCref)
     name in names.scalars || continue
-    local exp::Exp = EXP_CREF(SimCref(Symbol(name), Int[], recordCref), simType(ty))
+    local exp::Exp = EXP_CREF(SimCref(simSymbol(names, recordCref, name), Int[], recordCref), simType(ty))
     for p in @view cref.parts[k + 1:end]
       ty isa IR.T_RECORD || return nothing
       local i = findfirst(f -> f.name === p.name, ty.fields)
@@ -296,7 +302,7 @@ function recordFieldExp(names::Names, cref::IR.ComponentRef)::Union{Nothing, Exp
 end
 
 "The SimCref of a reference (a variable's name)."
-simCref(names::Names, cref::IR.ComponentRef)::SimCref = SimCref(Symbol(simName(names, cref)), Int[], cref)
+simCref(names::Names, cref::IR.ComponentRef)::SimCref = SimCref(simSymbol(names, cref), Int[], cref)
 
 """
     variablesBySubscript(names, cref, ty)
@@ -310,17 +316,24 @@ function variablesBySubscript(names::Names, cref::IR.ComponentRef, ty::IR.Modeli
   length(positions) == 1 || return nothing
   local (p, k) = only(positions)
   local index = cref.parts[p].subscripts[k].exp
-  local elementRef::Function = (i::Int) -> IR.ComponentRef(IR.CrefPart[q == p ?
-    IR.CrefPart(part.name, IR.Subscript[j == k ? IR.INDEX(IR.INTEGER(i)) : s for (j, s) in enumerate(part.subscripts)], part.ty) :
-    part for (q, part) in enumerate(cref.parts)])
   local elementTy::SType = simType(ty)
   local elements::Vector{Exp} = Exp[]
   while true
-    local ref::IR.ComponentRef = elementRef(length(elements) + 1)
+    local ref::IR.ComponentRef = withLiteralSubscript(cref, p, k, length(elements) + 1)
     local key::String = simName(names, ref)
     key in names.known || break
-    push!(elements, EXP_CREF(SimCref(Symbol(key), Int[], ref), elementTy))
+    push!(elements, EXP_CREF(SimCref(simSymbol(names, ref, key), Int[], ref), elementTy))
   end
   isempty(elements) && return nothing
-  return ASUB(ARRAY_EXP(TYPE_ARRAY(simType(ty), Int[length(elements)]), true, elements), Exp[simExp(names, index)])
+  return ASUB(ARRAY_EXP(TYPE_ARRAY(elementTy, Int[length(elements)]), true, elements), Exp[simExp(names, index)])
+end
+
+"The reference `cref` with the literal index `i` as the subscript `k` of its part `p`."
+function withLiteralSubscript(cref::IR.ComponentRef, p::Int, k::Int, i::Int)::IR.ComponentRef
+  local part::IR.CrefPart = cref.parts[p]
+  local subscripts::Vector{IR.Subscript} = copy(part.subscripts)
+  subscripts[k] = IR.INDEX(IR.INTEGER(i))
+  local parts::Vector{IR.CrefPart} = copy(cref.parts)
+  parts[p] = IR.CrefPart(part.name, subscripts, part.ty)
+  return IR.ComponentRef(parts)
 end

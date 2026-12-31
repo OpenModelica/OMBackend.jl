@@ -459,16 +459,48 @@ const _SEARCH_LIMIT = 8
 """
 The values of the members that are unknowns: in the state, or of the body.
 """
-_memberValues(c::DiscreteCluster, integrator) = Float64[integrator.u[k] for k in c.memberIndex if k != 0]
-_memberValues(c::DiscreteCluster, values::Tuple) =
-  Float64[values[i] for i in eachindex(c.memberIndex) if c.memberIndex[i] != 0]
+function _memberValues(c::DiscreteCluster, integrator)::Vector{Float64}
+  local out::Vector{Float64} = Vector{Float64}(undef, length(c.memberIndex))
+  local n::Int = 0
+  for k in c.memberIndex
+    k == 0 && continue
+    n += 1
+    out[n] = integrator.u[k]
+  end
+  return resize!(out, n)
+end
+function _memberValues(c::DiscreteCluster, values::Tuple)::Vector{Float64}
+  local out::Vector{Float64} = Vector{Float64}(undef, length(c.memberIndex))
+  local n::Int = 0
+  for (i, k) in enumerate(c.memberIndex)
+    k == 0 && continue
+    n += 1
+    out[n] = values[i]
+  end
+  return resize!(out, n)
+end
 
 """
 Whether the body's values equal the state's (members that are unknowns).
 """
-_settled(c::DiscreteCluster, integrator, values) =
-  values === nothing || all(i -> c.memberIndex[i] == 0 || integrator.u[c.memberIndex[i]] == values[i],
-                            eachindex(c.memberIndex))
+function _settled(c::DiscreteCluster, integrator, values)::Bool
+  values === nothing && return true
+  for (i, k) in enumerate(c.memberIndex)
+    (k == 0 || integrator.u[k] == values[i]) || return false
+  end
+  return true
+end
+
+"""
+The body's values on the state now, or nothing where the when does not fire (`_runBody`), printed where asked
+(`_eventTrace`).
+"""
+function _clusterValues(c::DiscreteCluster, integrator, pre, relPre)
+  local v = _readValues(c, integrator)
+  local values = _runBody(c, integrator, v, pre, relPre, false)
+  _eventTrace() && _traceBody(c, integrator, pre, relPre, values, v)
+  return values
+end
 
 function _traceBody(c::DiscreteCluster, integrator, pre, relPre, values, v)
   println("[events] t=", integrator.t, " ", first(c.names), " pre=", pre, " rel=", Int.(c.rel),
@@ -497,27 +529,26 @@ stuck state is never tried), the relations that flipped are searched
 (`_search!`), as OpenModelica's nonlinear solver finds the consistent branch
 of the residual that contains the discrete equations.
 """
-function _solveMixedSystem!(c::DiscreteCluster, integrator, pre, relPre, reinit)
-  local changed = false
+function _solveMixedSystem!(c::DiscreteCluster, integrator, pre, relPre, reinit)::Bool
+  local values = _clusterValues(c, integrator, pre, relPre)
+  #= settled at once, as in most sweeps: nothing to keep for a search =#
+  _settled(c, integrator, values) && return false
   local relStart = copy(c.rel)
+  local before = similar(c.rel)
   local flipped = fill(false, length(c.rel))
   local tried = Vector{Vector{Float64}}()
-  for _ in 1:_MIXED_SYSTEM_LIMIT
-    local v = _readValues(c, integrator)
-    local values = _runBody(c, integrator, v, pre, relPre, false)
-    _eventTrace() && _traceBody(c, integrator, pre, relPre, values, v)
-    _settled(c, integrator, values) && return changed
+  for pass in 1:_MIXED_SYSTEM_LIMIT
     if _memberValues(c, values) in tried
-      return _search!(c, integrator, pre, relPre, reinit, relStart, flipped) || changed
+      _search!(c, integrator, pre, relPre, reinit, relStart, flipped)
+      return true
     end
     push!(tried, _memberValues(c, integrator))
     _write!(c, integrator, values)
-    changed = true
     #= Uncoupled: the event iteration solves once after the sweep. A failed solve puts the return code back
        (`_staleResolve!`): the sweep goes on, and an InitialFailure left here made every later solve of the instant
        fail. =#
-    c.coupled && (_staleResolve!(integrator, reinit) || return changed)
-    local before = copy(c.rel)
+    c.coupled && (_staleResolve!(integrator, reinit) || return true)
+    copyto!(before, c.rel)
     _update!(c, integrator)
     #= pre() of a member is fixed (MLS 8.6); its relation read the member just written: `u > pre(u)` turned false
        before a when read it (CDL Integers.Change's up, `when up` never fired). =#
@@ -525,10 +556,25 @@ function _solveMixedSystem!(c::DiscreteCluster, integrator, pre, relPre, reinit)
       c.preMember[k] && (c.rel[k] = before[k])
     end
     flipped .|= before .!= c.rel
+    pass == _MIXED_SYSTEM_LIMIT && break
+    values = _clusterValues(c, integrator, pre, relPre)
+    _settled(c, integrator, values) && return true
   end
   @warn "[events] the discretes $(join(c.names, ", ")) did not settle at t = $(integrator.t); " *
         "the event iteration goes on with their last values" _id = Symbol(:mixed_, first(c.names)) maxlog = 1
-  return changed
+  return true
+end
+
+"Whether the relation group `j` is true in the candidate `m` of a search (`_search!`): its bit."
+_inMask(m::Int, j::Int)::Bool = (m >> (j - 1)) & 1 == 1
+
+"In how many relation groups the candidate `m` differs from `relStart` (`_search!`)."
+function _changedGroups(m::Int, groups::Vector{Vector{Int}}, relStart::Vector{Bool})::Int
+  local n::Int = 0
+  for j in eachindex(groups)
+    n += _inMask(m, j) != relStart[first(groups[j])]
+  end
+  return n
 end
 
 """
@@ -569,18 +615,15 @@ function _search!(c::DiscreteCluster, integrator, pre, relPre, reinit, relStart,
   local u0 = copy(integrator.u)
   local rel0 = copy(c.rel)
   local retcode = integrator.sol.retcode
-  local bit(m, j) = (m >> (j - 1)) & 1 == 1
-  local distance(m) = count(j -> bit(m, j) != relStart[first(groups[j])], eachindex(groups))
-  for m in sort(0:(2^length(groups) - 1); by = m -> (distance(m), m))
+  #= the fewest changes first, then by the mask (sortperm is stable) =#
+  local changes::Vector{Int} = Int[_changedGroups(m, groups, relStart) for m in 0:(2^length(groups) - 1)]
+  for i in sortperm(changes)
     copyto!(integrator.u, u0)
     c.rel .= rel0
     for (j, g) in enumerate(groups), k in g
-      c.rel[k] = bit(m, j)
+      c.rel[k] = _inMask(i - 1, j)
     end
-    local v = _readValues(c, integrator)
-    local values = _runBody(c, integrator, v, pre, relPre, false)
-    _eventTrace() && _traceBody(c, integrator, pre, relPre, values, v)
-    _write!(c, integrator, values)
+    _write!(c, integrator, _clusterValues(c, integrator, pre, relPre))
     if !_resolveAlgebraics!(integrator, reinit)
       _restoreRetcode!(integrator, retcode)
       continue
@@ -653,15 +696,15 @@ problem is an error: its discretes would never change.
 """
 function withDiscreteClusters(callbacks, problem, clusters::Vector)
   isempty(clusters) && return callbacks
-  local added = Any[]
-  for c in clusters
+  local added = Vector{Any}(undef, length(clusters))
+  for (i, c) in enumerate(clusters)
     try
       _bind!(c, problem)
     catch err
       error("[events] the discretes $(join(c.names, ", ")) cannot be read from the problem: " *
             sprint(showerror, err))
     end
-    push!(added, _clusterCallback(c))
+    added[i] = _clusterCallback(c)
   end
   return _joinCallbacks(callbacks, added...)
 end

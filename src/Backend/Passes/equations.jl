@@ -124,7 +124,7 @@ function freeDependentParameters!(model::IR.Model)::IR.Model
      (v.ty isa IR.NumberType || (v.ty isa IR.T_ARRAY && v.ty.elementType isa IR.NumberType))) || continue
     local fixed::Union{Nothing, IR.Expression} = v.attributes.fixed
     (fixed === nothing || (fixed isa IR.BOOLEAN && fixed.value)) || continue
-    IndexReduction.readsFreeParameter(v.binding, model.variables, Set{Symbol}([v.name])) || continue
+    IndexReduction.readsFreeParameter(v.binding, model.variables, Set{Symbol}((v.name,))) || continue
     if v.ty isa IR.T_ARRAY
       push!(initial, IR.ARRAY_EQUATION(IR.CREF(v.cref, v.ty), v.binding, v.ty, IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
     else
@@ -301,15 +301,17 @@ copies kept (the frontend emits some equations of inner/outer components twice).
 """
 function deduplicateEquations!(model::IR.Model)::IR.Model
   for p in Iterators.flatten((model.continuous, (m.system for m in model.modes)))
-    local seen = Set{Tuple{UInt, UInt}}()
-    local unique = IR.Equation[]
+    local seen = sizehint!(Set{Tuple{UInt, UInt}}(), length(p.equations))
+    local unique = Vector{IR.Equation}(undef, length(p.equations))
+    local n::Int = 0
     for eq in p.equations
       #= two keys of independent seeds: a collision of one would drop an equation =#
       local k = (equationKey(eq), equationKey(eq, DEDUP_SEED))
       k in seen && continue
       push!(seen, k)
-      push!(unique, eq)
+      unique[n += 1] = eq
     end
+    resize!(unique, n)
     local removed = length(p.equations) - length(unique)
     removed > 0 && @debug "[OMJLIR: deduplicateEquations] $(length(p.equations)) -> $(length(unique)) equations ($(removed) duplicates removed)"
     p.equations = unique
@@ -425,18 +427,20 @@ The equations without the asserts (and `terminate()`) of their if-equations' bra
 arrays-kept route keeps for-equations).
 """
 function hoistedParts(equations::Vector{IR.Equation})::Tuple{Vector{IR.Equation}, Vector{IR.Equation}}
-  local out = IR.Equation[]
+  local out = Vector{IR.Equation}(undef, length(equations))
+  local n::Int = 0
   local asserts = IR.Equation[]
   for eq in equations
     if eq isa IR.FOR_EQUATION && hasBranchAssert(eq)
       local (body::Vector{IR.Equation}, hoisted::Vector{IR.Equation}) = hoistedParts(eq.body)
-      isempty(body) || push!(out, IR.FOR_EQUATION(eq.iterator, body, eq.source, eq.attributes))
+      isempty(body) || (out[n += 1] = IR.FOR_EQUATION(eq.iterator, body, eq.source, eq.attributes))
       push!(asserts, IR.FOR_EQUATION(eq.iterator, hoisted, eq.source, eq.attributes))
       continue
     end
     local h = hasBranchAssert(eq) ? hoistBranchAsserts!(asserts, eq, nothing) : eq
-    isEmptyIfEquation(h) || push!(out, h)
+    isEmptyIfEquation(h) || (out[n += 1] = h)
   end
+  resize!(out, n)
   return (out, asserts)
 end
 
@@ -484,7 +488,8 @@ end
 
 "A branch's equations without its asserts, which go to `asserts` under `guard`."
 function takeBranchAsserts!(asserts::Vector{IR.Equation}, body::Vector{IR.Equation}, guard::Union{Nothing, IR.Expression})::Vector{IR.Equation}
-  local kept = IR.Equation[]
+  local kept = Vector{IR.Equation}(undef, length(body))
+  local n::Int = 0
   for eq in body
     if eq isa IR.ASSERT_EQUATION
       if eq.condition isa IR.CALL && eq.condition.ty isa IR.T_NORETCALL
@@ -497,10 +502,10 @@ function takeBranchAsserts!(asserts::Vector{IR.Equation}, body::Vector{IR.Equati
       append!(asserts, guardedTerminate(eq, guard))
     elseif eq isa IR.IF_EQUATION
       local h = hoistBranchAsserts!(asserts, eq, guard)
-      isEmptyIfEquation(h) || push!(kept, h)
+      isEmptyIfEquation(h) || (kept[n += 1] = h)
     else
-      push!(kept, eq)
+      kept[n += 1] = eq
     end
   end
-  return kept
+  return resize!(kept, n)
 end

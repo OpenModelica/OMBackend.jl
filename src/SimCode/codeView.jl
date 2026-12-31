@@ -48,10 +48,10 @@ no variable (`time`, an iterator, a function's local) as it is. `codeNames` then
 """
 function codeView(sc::SIM_CODE)::SIM_CODE
   local rn::Renaming = Renaming(sc.referenceIndex.codeNames)
-  local name::Function = (k::String) -> get(rn.names, k, k)
   local ht::OrderedDict{String, Tuple{Int, SIMVAR}} = OrderedDict{String, Tuple{Int, SIMVAR}}()
+  sizehint!(ht, length(sc.stringToSimVarHT))
   for (k::String, entry::Tuple{Int, SIMVAR}) in sc.stringToSimVarHT
-    ht[name(k)] = (first(entry), renamed(rn, last(entry)))
+    ht[renamedName(rn, k)] = (first(entry), renamed(rn, last(entry)))
   end
   return update(sc; stringToSimVarHT = ht,
                 residualEquations = RESIDUAL_EQUATION[renamed(rn, eq) for eq in sc.residualEquations],
@@ -60,35 +60,54 @@ function codeView(sc::SIM_CODE)::SIM_CODE
                 ifEquations = IF_EQUATION[renamed(rn, eq) for eq in sc.ifEquations],
                 structuralTransitions = StructuralTransition[renamed(rn, t) for t in sc.structuralTransitions],
                 subModels = SIM_CODE[codeView(m) for m in sc.subModels],
-                sharedVariables = String[name(k) for k in sc.sharedVariables],
-                topVariables = String[name(k) for k in sc.topVariables],
+                sharedVariables = String[renamedName(rn, k) for k in sc.sharedVariables],
+                topVariables = String[renamedName(rn, k) for k in sc.topVariables],
                 sharedEquations = Equation[renamed(rn, eq) for eq in sc.sharedEquations],
-                irreducibleVariables = String[name(k) for k in sc.irreducibleVariables],
+                irreducibleVariables = String[renamedName(rn, k) for k in sc.irreducibleVariables],
                 eliminatedEquations = RESIDUAL_EQUATION[renamed(rn, eq) for eq in sc.eliminatedEquations],
-                eliminatedVariables = String[name(k) for k in sc.eliminatedVariables],
-                aliasMap = AliasEntry[AliasEntry(name(e.eliminatedName), name(e.representativeName), e.negated) for e in sc.aliasMap],
+                eliminatedVariables = String[renamedName(rn, k) for k in sc.eliminatedVariables],
+                aliasMap = AliasEntry[AliasEntry(renamedName(rn, e.eliminatedName), renamedName(rn, e.representativeName),
+                                                 e.negated) for e in sc.aliasMap],
                 initialAlgorithms = INITIAL_ALGORITHM[INITIAL_ALGORITHM(Statement[renamed(rn, s) for s in a.statements], a.section)
                                                       for a in sc.initialAlgorithms],
                 asserts = ASSERT_EQUATION[renamed(rn, a) for a in sc.asserts],
-                foldedVariables = String[name(k) for k in sc.foldedVariables],
+                foldedVariables = String[renamedName(rn, k) for k in sc.foldedVariables],
                 referenceIndex = renamed(rn, sc.referenceIndex))
 end
 
-"The identifiers of `codeView`, by the keys they rename; as a traversal's `recur`, an expression or statement renamed."
+"""
+The identifiers of `codeView`, by the keys they rename (`names`), and as symbols those of the references met
+(`symbols`, filled by `renamedSymbol`); as a traversal's `recur`, an expression or statement renamed; as a function
+of a symbol, its identifier, or itself for a name of no variable.
+"""
 struct Renaming
   names::Dict{String, String}
+  symbols::Dict{Symbol, Symbol}
 end
-(rn::Renaming)(e::Exp, a::Nothing) = (renamed(rn, e), a)
+Renaming(names::Dict{String, String}) = Renaming(names, Dict{Symbol, Symbol}())
+
+"The identifier of the key `k`; `k` itself for a name of no variable."
+renamedName(rn::Renaming, k::String)::String = get(rn.names, k, k)
+
+"The identifier of the key `s`, looked up as a String once per key; `nothing` for a name of no variable."
+function renamedSymbol(rn::Renaming, s::Symbol)::Union{Nothing, Symbol}
+  local kept::Union{Nothing, Symbol} = get(rn.symbols, s, nothing)
+  kept === nothing || return kept
+  local id::Union{Nothing, String} = get(rn.names, String(s), nothing)
+  return id === nothing ? nothing : (rn.symbols[s] = Symbol(id))
+end
+
+(rn::Renaming)(s::Symbol)::Symbol = something(renamedSymbol(rn, s), s)
+(rn::Renaming)(@nospecialize(e::Exp), a::Nothing) = (renamed(rn, e), a)
 (rn::Renaming)(s::Statement, a::Nothing) = (renamed(rn, s), a)
 
 "The reference index with its keys renamed to their identifiers (`codeView`); each identifier its own then."
 function renamed(rn::Renaming, ri::ReferenceIndex)::ReferenceIndex
-  local name::Function = (k::String) -> get(rn.names, k, k)
-  return ReferenceIndex(Dict{String, IR.ComponentRef}(name(k) => r for (k, r) in ri.references),
-                        Dict{Symbol, String}(r => name(k) for (r, k) in ri.keyByReference),
-                        Dict{String, Symbol}(name(k) => a for (k, a) in ri.arrayOf),
+  return ReferenceIndex(Dict{String, IR.ComponentRef}(renamedName(rn, k) => r for (k, r) in ri.references),
+                        Dict{Symbol, String}(r => renamedName(rn, k) for (r, k) in ri.keyByReference),
+                        Dict{String, Symbol}(renamedName(rn, k) => a for (k, a) in ri.arrayOf),
                         Dict{String, String}(id => id for id in values(ri.codeNames)),
-                        Dict{String, Vector{String}}(name(k) => n for (k, n) in ri.elementNames))
+                        Dict{String, Vector{String}}(renamedName(rn, k) => n for (k, n) in ri.elementNames))
 end
 
 """
@@ -99,13 +118,15 @@ variable's (`derivedKey`), an element of an array that is no variable (`subs`: a
 `simCrefExp`); one without (`time`, an iterator, a function's local) as it is.
 """
 function renamed(rn::Renaming, c::SimCref)::SimCref
-  local id::Union{Nothing, String} = get(rn.names, String(c.sym), nothing)
-  (id === nothing && c.ref !== nothing) && (id = derivedKey(isempty(c.subs) ? c.ref : IR.withoutLastSubscripts(c.ref)))
-  return id === nothing ? c : SimCref(Symbol(id), c.subs, c.ref)
+  local id::Union{Nothing, Symbol} = renamedSymbol(rn, c.sym)
+  if id === nothing && c.ref !== nothing
+    id = Symbol(derivedKey(isempty(c.subs) ? c.ref : IR.withoutLastSubscripts(c.ref)))
+  end
+  return id === nothing ? c : SimCref(id, c.subs, c.ref)
 end
 
 "An expression with its references renamed (`mapExp`)."
-renamed(rn::Renaming, e::Exp)::Exp = mapExp((@nospecialize(x::Exp)) -> _renamedNode(rn, x), e)
+renamed(rn::Renaming, @nospecialize(e::Exp))::Exp = mapExp((@nospecialize(x::Exp)) -> _renamedNode(rn, x), e)
 _renamedNode(rn::Renaming, e::EXP_CREF)::Exp = EXP_CREF(renamed(rn, e.cref), e.ty)
 _renamedNode(rn::Renaming, e::DER)::Exp = DER(renamed(rn, e.cref))
 _renamedNode(rn::Renaming, e::PRE)::Exp = PRE(renamed(rn, e.cref), e.ty)
@@ -126,14 +147,19 @@ end
 
 "A variable renamed: its key, its kind's names (a state's derivative's state), its binding and attributes, its IR kind's names."
 function renamed(rn::Renaming, v::SIMVAR)::SIMVAR
-  local name::Function = (k::String) -> get(rn.names, k, k)
   local a::SimVarAttributes = v.attributes
-  local e::Function = (@nospecialize(x::Union{Nothing, Exp})) -> x === nothing ? nothing : renamed(rn, x)
-  local attributes::SimVarAttributes = SimVarAttributes(e(a.start), e(a.fixed), e(a.nominal), e(a.min), e(a.max), e(a.unit),
-                                                        e(a.displayUnit), e(a.quantity), a.stateSelect, a.isProtected)
-  local irKind::Union{Nothing, IR.VariableKind} = v.irKind === nothing ? nothing : IR.mapKindNames((x::Symbol) -> Symbol(name(String(x))), v.irKind)
-  return SIMVAR(name(v.name), v.index, renamedKind(rn, v.varKind), attributes, v.elementType, v.dims, irKind, v.irOrigin, v.ref)
+  local attributes::SimVarAttributes =
+    SimVarAttributes(renamedAttribute(rn, a.start), renamedAttribute(rn, a.fixed), renamedAttribute(rn, a.nominal),
+                     renamedAttribute(rn, a.min), renamedAttribute(rn, a.max), renamedAttribute(rn, a.unit),
+                     renamedAttribute(rn, a.displayUnit), renamedAttribute(rn, a.quantity), a.stateSelect, a.isProtected)
+  local irKind::Union{Nothing, IR.VariableKind} = v.irKind === nothing ? nothing : IR.mapKindNames(rn, v.irKind)
+  return SIMVAR(renamedName(rn, v.name), v.index, renamedKind(rn, v.varKind), attributes, v.elementType, v.dims, irKind,
+                v.irOrigin, v.ref)
 end
+
+"An attribute's expression renamed; `nothing` for one not given."
+renamedAttribute(rn::Renaming, @nospecialize(x::Union{Nothing, Exp}))::Union{Nothing, Exp} =
+  x === nothing ? nothing : renamed(rn, x)
 
 "A variable's category with the names and expressions it holds renamed."
 renamedKind(rn::Renaming, k::STATE_DERIVATIVE)::SimVarType = STATE_DERIVATIVE(get(rn.names, k.varName, k.varName))

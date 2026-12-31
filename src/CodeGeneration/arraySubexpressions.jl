@@ -79,27 +79,27 @@ _SubexpressionTable() = _SubexpressionTable(IdDict{Expr, Int}(), Dict{Vector{Any
 function _subexpressionId!(t::_SubexpressionTable, x::Expr)::Int
   local known::Int = get(t.idOf, x, 0)
   known == 0 || return known
-  local key::Vector{Any} = Any[x.head]
+  local key::Vector{Any} = Vector{Any}(undef, length(x.args) + 1)
+  key[1] = x.head
   local size::Int = 1
   local reads::Bool = x.head === :ref
   for (k::Int, y::Any) in enumerate(x.args)
     if y isa Expr
       local id::Int = _subexpressionId!(t, y)
-      push!(key, _SubId(id))
+      key[k + 1] = _SubId(id)
       size += t.size[id]
       reads |= k >= 2 && t.reads[id]
     else
-      push!(key, _Leaf(y))
+      key[k + 1] = _Leaf(y)
       size += 1
     end
   end
-  local id::Int = get(t.ids, key, 0)
-  if id == 0
+  local next::Int = length(t.first) + 1
+  local id::Int = get!(t.ids, key, next)
+  if id == next
     push!(t.first, x)
     push!(t.size, x.head === :loopinfo ? 0 : size)
     push!(t.reads, reads)
-    id = length(t.first)
-    t.ids[key] = id
   end
   t.idOf[x] = id
   return id
@@ -147,7 +147,7 @@ function _replaceSubexpressions(@nospecialize(x::Any), names::Dict{Int, Symbol},
     local name::Union{Nothing, Symbol} = get(names, t.idOf[x], nothing)
     name === nothing || return name
   end
-  return Expr(x.head, Any[_replaceSubexpressions(y, names, t) for y in x.args]...)
+  return _exprOfArgs(x.head, Any[_replaceSubexpressions(y, names, t) for y in x.args])
 end
 
 """
@@ -174,24 +174,27 @@ function _sharedValues(@nospecialize(value::Any), counter::Base.RefValue{Int})::
   isempty(candidates) && return (Expr[], value)
   sort!(candidates; by = sub::Int -> t.size[sub], rev = true)
   local names::Dict{Int, Symbol} = Dict{Int, Symbol}()
-  local taken::Vector{Int} = Int[]
+  local taken::Vector{Int} = Vector{Int}(undef, length(candidates))
+  local n::Int = 0
   local inner::DataStructures.OrderedDict{Int, Int} = DataStructures.OrderedDict{Int, Int}()
   for best::Int in candidates
     local c::Int = counts[best]
     (c >= 2 && (c - 1) * (t.size[best] - 1) > 3) || continue
     counter[] += 1
     names[best] = Symbol("_e", counter[])
-    push!(taken, best)
+    n += 1
+    taken[n] = best
     empty!(inner)
     _countSubexpressions!(inner, t, t.first[best])
     for (sub, k) in inner
       counts[sub] -= (c - 1) * k
     end
   end
+  resize!(taken, n)
   isempty(taken) && return (Expr[], value)
   local defs::Vector{Pair{Symbol, Any}} =
-    Pair{Symbol, Any}[names[best] => Expr(t.first[best].head,
-                                          Any[_replaceSubexpressions(y, names, t) for y in t.first[best].args]...)
+    Pair{Symbol, Any}[names[best] => _exprOfArgs(t.first[best].head,
+                                             Any[_replaceSubexpressions(y, names, t) for y in t.first[best].args])
                       for best in taken]
   return (Expr[:(local $(first(d)) = $(last(d))) for d in _definitionOrder(defs)], _replaceSubexpressions(value, names, t))
 end
@@ -213,16 +216,18 @@ function _definitionOrder(defs::Vector{Pair{Symbol, Any}})::Vector{Pair{Symbol, 
     end
   end
   local ready::DataStructures.BinaryMinHeap{Int} = DataStructures.BinaryMinHeap{Int}(Int[k for k in eachindex(defs) if left[k] == 0])
-  local out::Vector{Pair{Symbol, Any}} = Pair{Symbol, Any}[]
+  local out::Vector{Pair{Symbol, Any}} = Vector{Pair{Symbol, Any}}(undef, length(defs))
+  local n::Int = 0
   while !isempty(ready)
     local k::Int = pop!(ready)
-    push!(out, defs[k])
+    n += 1
+    out[n] = defs[k]
     for r::Int in readers[k]
       left[r] -= 1
       left[r] == 0 && push!(ready, r)
     end
   end
-  length(out) == length(defs) || error("the shared subexpressions read each other")
+  n == length(defs) || error("the shared subexpressions read each other")
   return out
 end
 
@@ -247,7 +252,7 @@ function _sharedIn(@nospecialize(x::Any), counter::Base.RefValue{Int}, top::Bool
     local block::Expr = Expr(:block, locals..., Expr(:(=), x.args[1], value))
     return top ? Expr(:let, Expr(:block), block) : block
   elseif x.head === :block
-    local args::Vector{Any} = Any[]
+    local args::Vector{Any} = sizehint!(Any[], length(x.args))
     for y in x.args
       local z::Any = _sharedIn(y, counter, false)
       #= a block in a block: its locals in the enclosing scope, as `let` would not be needed there =#
@@ -257,7 +262,7 @@ function _sharedIn(@nospecialize(x::Any), counter::Base.RefValue{Int}, top::Bool
         push!(args, z)
       end
     end
-    return Expr(:block, args...)
+    return _exprOfArgs(:block, args)
   elseif x.head === :let || x.head === :for
     return Expr(x.head, x.args[1], _sharedIn(x.args[2], counter, false))
   elseif x.head === :if || x.head === :elseif

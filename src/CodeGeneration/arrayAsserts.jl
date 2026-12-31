@@ -177,12 +177,7 @@ function _assertPending!(integrator::DiffEqBase.DEIntegrator)::Nothing
     _violated!(um, p, tm) || return nothing
     _violated!(up, p, τp) && return (c.checkAsserts(up, p, τp); nothing)
     (within && integrator.tprev <= τp) || return (c.checkAsserts(um, p, tm); nothing)
-    local lo::Float64 = τp; local hi::Float64 = tm
-    for _ in 1:100
-      local mid::Float64 = (lo + hi) / 2
-      _violated!(integrator(mid), p, mid) ? (hi = mid) : (lo = mid)
-      hi - lo <= 1.0e-12 * max(1.0, abs(hi)) && break
-    end
+    local hi::Float64 = _firstViolation(integrator, p, τp, tm)
     c.checkAsserts(integrator(hi), p, hi)
     return nothing
   end
@@ -190,9 +185,41 @@ function _assertPending!(integrator::DiffEqBase.DEIntegrator)::Nothing
   return nothing
 end
 
+"""
+    AssertCrossings(f)
+
+The condition of the asserts' crossings, the entry's function `f` (`assertCrossings!`), with the sign after its crossing at the
+start of a step for a relation that crossed there or within the instant before it (`_instantLength`): one that hovers on its
+boundary by the round-off of a loop's solution had the sign before it again, and ended every step one ulp after the last
+(ModelicaTest TestInitialization: the flow through a pipe with a pressure drop of 1e-4 Pa at 1e5 Pa, 100000 steps at
+t = 0.0565). A crossing back within the step is found as any other.
+"""
+struct AssertCrossings{F} <: Function
+  f::F
+end
+
+"The part of a step its start is evaluated within: DiffEqBase searches after an event from `repeat_nudge`, 1/100 of the step, on."
+const STEP_START = 0.011
+
+function (c::AssertCrossings)(out::AbstractVector, u::AbstractVector, t::Real, integrator::DiffEqBase.DEIntegrator)::Nothing
+  c.f(out, u, t, integrator)
+  local (at::Vector{Float64}, sign::Vector{Int8}) = integrator.p.state.assertCrossed
+  local start::Float64 = integrator.tprev
+  (isempty(at) || t - start > STEP_START * (integrator.t - start)) && return nothing
+  for k::Int in eachindex(at)
+    start - at[k] <= _instantLength(start) && (out[k] = sign[k])
+  end
+  return nothing
+end
+
 "A crossing of the asserts' relations: pending (`_assertPending!`), decided at the next check."
-function affectAssertCrossing!(integrator::DiffEqBase.DEIntegrator, ::AbstractVector{Int8})::Nothing
+function affectAssertCrossing!(integrator::DiffEqBase.DEIntegrator, events::AbstractVector{Int8})::Nothing
   _ownRoots!(integrator.p, integrator.t)
+  local (at::Vector{Float64}, sign::Vector{Int8}) = integrator.p.state.assertCrossed
+  isempty(at) && ((at, sign) = integrator.p.state.assertCrossed = (fill(-Inf, length(events)), zeros(Int8, length(events))))
+  for k::Int in eachindex(events)
+    events[k] == 0 || ((at[k], sign[k]) = (Float64(integrator.t), Int8(events[k])))
+  end
   _assertPending!(integrator)
   isnan(integrator.p.state.pending[1]) && (integrator.p.state.pending = (Float64(integrator.t), copy(integrator.u)))
   DiffEqBase.derivative_discontinuity!(integrator, false)

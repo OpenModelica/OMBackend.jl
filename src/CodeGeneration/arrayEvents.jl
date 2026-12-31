@@ -194,9 +194,11 @@ function eventIteration!(u::AbstractVector, p::ArrayModelParameters, t::Real, fi
     c.equations!(du, a, u, p, t, NO_CROSSINGS, false)
     p.aleft .= a
   end
+  #= the relations and bands before each sweep, in buffers of this call (refilled per sweep) =#
+  local start::Tuple{Vector{Bool}, Vector{Float64}} = (similar(p.rel), similar(p.hyst))
   for _ in 1:50
     p.dpre .= p.d
-    local start::Tuple{Vector{Bool}, Vector{Float64}} = (copy(p.rel), copy(p.hyst))
+    copyto!(start[1], p.rel); copyto!(start[2], p.hyst)
     _settle!(du, a, u, p, t, fire) || _settleThroughPre!(du, a, u, p, t, fire, start) || return false
     sampleInstant && fill!(p.sampleActive, false)
     local moved::Bool = !p.initPhase[1] && p.ureinit != u
@@ -272,7 +274,9 @@ function _eventAt!(integrator::DiffEqBase.DEIntegrator, sampleInstant::Bool = fa
   p.code.nDelays == 0 || _delayLeft!(integrator)
   #= the state just before the event (a reinit moves it): the asserts' left limit =#
   p.state.leftLimit = (Float64(integrator.t), copy(integrator.u))
-  local relBefore::Vector{Bool} = copy(p.rel); local dBefore::Vector{Float64} = copy(p.d)
+  #= read at a sample instant only: no copies at another event =#
+  local relBefore::Vector{Bool} = sampleInstant ? copy(p.rel) : p.rel
+  local dBefore::Vector{Float64} = sampleInstant ? copy(p.d) : p.d
   if eventIteration!(integrator.u, p, t, true, sampleInstant; left)
     _takeGuesses!(p.state.eventRoots, p)
     (!sampleInstant || relBefore != p.rel || dBefore != p.d || p.state.leftLimit[2] != integrator.u) &&
@@ -389,8 +393,16 @@ end
 
 "The discrete values, the relations and the event-generating functions' values at `t`, logged where they changed."
 function _logDiscretes!(p::ArrayModelParameters, t::Real)::Nothing
-  local entry::Vector{Float64} = vcat(p.d, Float64.(p.rel), p.evv)
-  (isempty(p.dlog) || p.dlog[end][2] != entry) && push!(p.dlog, (Float64(t), entry))
+  local (nd::Int, nr::Int, ne::Int) = (length(p.d), length(p.rel), length(p.evv))
+  if !isempty(p.dlog)
+    #= compared in place: an entry is made only where a value changed =#
+    local logged::Vector{Float64} = p.dlog[end][2]
+    (length(logged) == nd + nr + ne && @view(logged[1:nd]) == p.d && @view(logged[(nd + 1):(nd + nr)]) == p.rel &&
+     @view(logged[(nd + nr + 1):end]) == p.evv) && return nothing
+  end
+  local entry::Vector{Float64} = Vector{Float64}(undef, nd + nr + ne)
+  copyto!(entry, p.d); copyto!(entry, nd + 1, p.rel, 1, nr); copyto!(entry, nd + nr + 1, p.evv, 1, ne)
+  push!(p.dlog, (Float64(t), entry))
   return nothing
 end
 
@@ -437,7 +449,6 @@ interval changes from 1 to 3 at t = 1, its angle 1 from the last tick there, tic
 """
 function _coincidentCrossings(integrator::DiffEqBase.DEIntegrator, events::AbstractVector{Int8}, tl::Float64,
                               ul::AbstractVector)::Vector{Int8}
-  local fired::Vector{Int8} = Vector{Int8}(events)
   local c::ArrayModelCode = integrator.p.code
   local t::Float64 = integrator.t
   local n::Int = length(events)
@@ -445,7 +456,8 @@ function _coincidentCrossings(integrator::DiffEqBase.DEIntegrator, events::Abstr
   for k::Int in 1:n
     open |= events[k] == 0 && c.relationSlot[k]
   end
-  (open && tl < t) || return fired
+  (open && tl < t) || return events   #= only read by the caller: no copy =#
+  local fired::Vector{Int8} = Vector{Int8}(events)
   local zl::Vector{Float64} = zeros(n); local z0::Vector{Float64} = zeros(n)
   conditions!(zl, ul, tl, integrator)
   conditions!(z0, integrator.u, t, integrator)
@@ -481,26 +493,21 @@ function _ontoCrossedBranch!(integrator::DiffEqBase.DEIntegrator, events::Abstra
   local (d::Vector{Float64}, hyst::Vector{Float64}, searchTime::Float64) = (copy(p.d), copy(p.hyst), p.state.searchTime)
   local left::Vector{Float64} = Float64[]
   _takeGuesses!(left, p)
-  local crossed::Function = function ()
-    try
-      _conditions!(z, integrator.u, integrator.t, p)
-    catch err
-      err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
-      return false
-    end
-    return all(k::Int -> events[k] == 0 || (events[k] > 0 ? z[k] >= 0 : z[k] <= 0), eachindex(events))
-  end
-  if !crossed()
+  if !_rootsPastCrossings!(z, integrator, p, events)
     #= one loop at a time, another one's branch need not end here; then all of them =#
     local loops::Vector{Tuple{Int, Int}} = _pastRootsOf(p)
     local onto::Bool = false
     for of::Tuple{Int, Int} in loops
       _putGuesses!(p, left); _ontoPastRoot!(p, of)
-      (onto = crossed()) && break
+      onto = _rootsPastCrossings!(z, integrator, p, events)
+      onto && break
     end
     if !onto && length(loops) > 1
-      _putGuesses!(p, left); foreach(of::Tuple{Int, Int} -> _ontoPastRoot!(p, of), loops)
-      onto = crossed()
+      _putGuesses!(p, left)
+      for of::Tuple{Int, Int} in loops
+        _ontoPastRoot!(p, of)
+      end
+      onto = _rootsPastCrossings!(z, integrator, p, events)
     end
     onto || _putGuesses!(p, left)
   else
@@ -509,6 +516,26 @@ function _ontoCrossedBranch!(integrator::DiffEqBase.DEIntegrator, events::Abstra
   copyto!(p.d, d); copyto!(p.hyst, hyst)
   p.state.searchTime = searchTime
   return nothing
+end
+
+"""
+    _rootsPastCrossings!(z, integrator, p, events) -> Bool
+
+Whether the crossing functions at the event (evaluated into `z`) with the loops' present roots have the sign after each
+crossing of `events` (`_ontoCrossedBranch!`); false where they throw there (`_RHS_STEP_ERRORS`).
+"""
+function _rootsPastCrossings!(z::Vector{Float64}, integrator::DiffEqBase.DEIntegrator, p::ArrayModelParameters,
+                              events::AbstractVector{Int8})::Bool
+  try
+    _conditions!(z, integrator.u, integrator.t, p)
+  catch err
+    err isa _OMBACKEND.CodeGeneration._RHS_STEP_ERRORS || rethrow()
+    return false
+  end
+  for k::Int in eachindex(events)
+    (events[k] == 0 || (events[k] > 0 ? z[k] >= 0 : z[k] <= 0)) || return false
+  end
+  return true
 end
 
 """
@@ -528,15 +555,26 @@ function _branchAtEvent!(integrator::DiffEqBase.DEIntegrator, tl::Float64)::Noth
   local t::Float64 = integrator.t
   local slope::AbstractVector = integrator(t, Val{1})
   local du::AbstractVector = similar(integrator.u)
-  local off::Function = function (roots::Vector{Float64})
-    _putGuesses!(p, roots)
-    integrator.f(du, integrator.u, p, t)
-    local e::Float64 = integrator.opts.internalnorm((du .- slope) ./ (integrator.opts.abstol .+ abs.(slope) .* integrator.opts.reltol), t)
-    return isnan(e) ? Inf : e
-  end
-  local (offPresent::Float64, offEnded::Float64) = (off(present), off(ended))
+  local offPresent::Float64 = _slopeError!(du, slope, present, integrator, p)
+  local offEnded::Float64 = _slopeError!(du, slope, ended, integrator, p)
   offEnded < offPresent ? _logRoots!(p, tl) : _putGuesses!(p, present)
   return nothing
+end
+
+"""
+    _slopeError!(du, slope, roots, integrator, p) -> Float64
+
+How far the right-hand side at the event with the loops' `roots` (left in place; evaluated into `du`) is from the step's
+own derivative `slope`, in the solver's norm (`_branchAtEvent!`); Inf for NaN.
+"""
+function _slopeError!(du::AbstractVector, slope::AbstractVector, roots::Vector{Float64}, integrator::DiffEqBase.DEIntegrator,
+                      p::ArrayModelParameters)::Float64
+  local t::Float64 = integrator.t
+  _putGuesses!(p, roots)
+  integrator.f(du, integrator.u, p, t)
+  local e::Float64 =
+    integrator.opts.internalnorm((du .- slope) ./ (integrator.opts.abstol .+ abs.(slope) .* integrator.opts.reltol), t)
+  return isnan(e) ? Inf : e
 end
 
 """

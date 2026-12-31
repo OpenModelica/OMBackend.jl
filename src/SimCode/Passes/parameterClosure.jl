@@ -64,7 +64,7 @@ function foldParameterClosure(simCode::SIM_CODE)::SIM_CODE
     local n = definedName(eq.exp, algNames)
     n === nothing && continue
     definitions[n] = get(definitions, n, 0) + 1
-    haskey(definingEquation, n) || (definingEquation[n] = i)
+    get!(definingEquation, n, i)
   end
   local folded = OrderedDict{String, Exp}()
   local removed = Set{Int}()

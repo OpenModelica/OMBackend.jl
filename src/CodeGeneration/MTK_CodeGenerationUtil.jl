@@ -51,7 +51,7 @@ import ...SimCode
 import ...OMBackend
 import ..AlgorithmicCodeGeneration
 using ..CodeGenerationUtil
-import ..CodeGeneration: lowerKnownSymbolicFunctionCall
+import ..CodeGeneration: lowerKnownSymbolicFunctionCall, _exprOfArgs
 import ..MTKDump: dumpPreStructuralSimplifyExpr
 
 import ...@BACKEND_LOGGING
@@ -413,7 +413,7 @@ function expToJuliaExpMTK(e::SC.EXP_CREF, simCode::SC.SIM_CODE)::Expr
 end
 
 "`der(x)`: `D(x)`."
-expToJuliaExpMTK(e::SC.DER, ::SC.SIM_CODE)::Expr = quote D($(Symbol(SC.crefName(e.cref)))) end
+expToJuliaExpMTK(e::SC.DER, ::SC.SIM_CODE)::Expr = quote D($(_crefSymbol(e.cref))) end
 
 """
 `pre(x)`: in a when body lowered with PRE_FROM_SNAPSHOT, the value of `x` before the event
@@ -739,17 +739,10 @@ function _unrolledReduction(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Union{Nothin
   (start === nothing || stop === nothing || step === nothing || step == 0) && return nothing
   local values = start:step:stop
   length(values) <= MAX_UNROLLED_TERMS || return nothing
-  local isIterator = (x::SC.Exp) -> x isa SC.EXP_CREF && x.cref.sym === it.name && isempty(x.cref.subs)
-  SC.anyExp(x -> x isa SC.ASUB && any(s -> SC.anyExp(isIterator, s), x.subs), e.body) || return nothing
-  local terms = Expr[]
-  for v in values
-    #= a nested reduction of an iterator of the same name keeps its own =#
-    local valued = first(SC.traverseExpTopDown(e.body, (x::SC.Exp, acc::Nothing) ->
-      isIterator(x) ? (SC.ICONST(v), false, acc) :
-      (x isa SC.REDUCTION && any(i::SC.Iterator -> i.name === it.name, x.iterators)) ? (x, false, acc) : (x, true, acc),
-      nothing))
-    push!(terms, expToJuliaExpMTK(valued, simCode))
-  end
+  local name::Symbol = it.name
+  SC.anyExp(x -> x isa SC.ASUB && any(s -> SC.anyExp(y -> _isIteratorReference(y, name), s), x.subs), e.body) ||
+    return nothing
+  local terms = Expr[_reductionTerm(e.body, name, v, simCode) for v in values]
   if isempty(terms)
     #= an Expr (a bare literal is not one); Integer for an Integer reduction; an array body's zero has its shape =#
     (e.reducer in (:sum, :product) && !(e.ty isa SC.TYPE_ARRAY)) || return nothing
@@ -760,6 +753,19 @@ function _unrolledReduction(e::SC.REDUCTION, simCode::SC.SIM_CODE)::Union{Nothin
   local op = e.reducer === :sum ? :+ : e.reducer === :product ? :* : e.reducer
   return Expr(:call, op, terms...)
 end
+
+"The term of a reduction's `body` for its iterator `name` at `v`; a nested reduction's iterator of that name is its own."
+function _reductionTerm(body::SC.Exp, name::Symbol, v::Int, simCode::SC.SIM_CODE)::Expr
+  local valued = first(SC.traverseExpTopDown(body, (x::SC.Exp, acc::Nothing) ->
+    _isIteratorReference(x, name) ? (SC.ICONST(v), false, acc) :
+    (x isa SC.REDUCTION && any(i::SC.Iterator -> i.name === name, x.iterators)) ? (x, false, acc) : (x, true, acc),
+    nothing))
+  return expToJuliaExpMTK(valued, simCode)
+end
+
+"Whether `x` is the reference of the iterator `name`."
+_isIteratorReference(@nospecialize(x::SC.Exp), name::Symbol)::Bool =
+  x isa SC.EXP_CREF && x.cref.sym === name && isempty(x.cref.subs)
 
 function expToJuliaExpMTK(e::SC.RANGE, simCode::SC.SIM_CODE)::Expr
   local start = expToJuliaExpMTK(e.start, simCode)
@@ -1063,14 +1069,16 @@ function _dynamicElementLookup(array::SC.IR.ComponentRef, index::Vector{DynamicI
   all(i -> i isa Int, index) && return nothing
   local ht::SC.HT = simCode.stringToSimVarHT
   #= the extent of each dimension: the elements along it from 1 =#
-  local dims::Vector{Int} = Int[]
+  local dims::Vector{Int} = Vector{Int}(undef, length(index))
+  #= the element probed: 1 in every dimension but the one measured =#
+  local probe::Vector{Int} = ones(Int, length(index))
   for d in eachindex(index)
-    local n::Int = 0
-    while haskey(ht, _elementIdentifier(simCode, array, Int[j == d ? n + 1 : 1 for j in eachindex(index)], fields))
-      n += 1
+    while haskey(ht, _elementIdentifier(simCode, array, probe, fields))
+      probe[d] += 1
     end
-    n == 0 && return nothing
-    push!(dims, n)
+    dims[d] = probe[d] - 1
+    dims[d] == 0 && return nothing
+    probe[d] = 1
   end
   local names::Array{String} = map(I::CartesianIndex -> _elementIdentifier(simCode, array, collect(Int, Tuple(I)), fields), CartesianIndices(Tuple(dims)))
   local table::Union{Nothing, Array{Float64}} = _knownValues(names, simCode)
@@ -1078,11 +1086,14 @@ function _dynamicElementLookup(array::SC.IR.ComponentRef, index::Vector{DynamicI
   local dynamic::Vector{Int} = findall(i -> !(i isa Int), index)
   length(dynamic) == 1 || return nothing
   local d::Int = only(dynamic)
-  local symbols::Vector{Symbol} = Symbol[]
-  for k in 1:dims[d]
-    local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, _elementIdentifier(simCode, array, Int[j == d ? k : index[j]::Int for j in eachindex(index)], fields), nothing)
+  local symbols::Vector{Symbol} = Vector{Symbol}(undef, dims[d])
+  local element::Vector{Int} = Int[i isa Int ? i : 0 for i in index]
+  for k in eachindex(symbols)
+    element[d] = k
+    local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} =
+      get(ht, _elementIdentifier(simCode, array, element, fields), nothing)
     entry === nothing && return nothing
-    push!(symbols, Symbol(last(entry).name))
+    symbols[k] = Symbol(last(entry).name)
   end
   return quote $(_selectionChain(symbols, index[d])) end
 end
@@ -1179,7 +1190,7 @@ end
 
 "`hvcat` of the elements of the first `steps` row literals in `rows`, `cols` each (`handleArrayExp`)."
 function _hvcatExpr(rows::Vector{SC.Exp}, steps::Int, cols::Int, simCode::SC.SIM_CODE)::Expr
-  local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in rows[1:steps] for x in (r::SC.ARRAY_EXP).elements]
+  local scalars = Expr[expToJuliaExpMTK(x, simCode) for r in @view(rows[1:steps]) for x in (r::SC.ARRAY_EXP).elements]
   return quote hvcat($(ntuple(_ -> cols, steps)), $(scalars...)) end
 end
 
@@ -1187,11 +1198,8 @@ end
 The value of a lowered constant: a number or array written as a literal (`quote 0.834 end`) as it is, else evaluated.
 """
 function _constantValue(@nospecialize(x::Any))::Any
-  if x isa Expr && x.head === :block
-    local values = Any[a for a in x.args if !(a isa LineNumberNode)]
-    length(values) == 1 && (only(values) isa Union{Number, AbstractArray}) && return only(values)
-  end
-  return _evalInCodeGeneration(x)
+  local value = _singleBlockPayload(x)
+  return value isa Union{Number, AbstractArray} ? value : _evalInCodeGeneration(x)
 end
 
 "The columns of a matrix literal built by `hvcat` (`handleArrayExp`): its rows' length; 0 if it is not a matrix of row literals."
@@ -1372,6 +1380,7 @@ outputs (`_expandComplexReturnArg`), another lowered.
 """
 function _modelicaFunctionCallArgs(args::Vector{SC.Exp}, simCode::SC.SIM_CODE)::Vector{Any}
   local out = Any[]
+  sizehint!(out, length(args))
   for arg in args
     local fields = flattenRecordCallArg(arg, simCode)
     isempty(fields) || (append!(out, fields); continue)
@@ -1507,6 +1516,7 @@ variables' values so far): the arithmetic, relations, Boolean operators, `intege
 function _evalNumeric(e::SC.Exp, valMap::Dict{Symbol, Float64})::Union{Float64, Nothing}
   e isa Union{SC.RCONST, SC.ICONST} && return Float64(e.value)
   e isa SC.BCONST && return e.value ? 1.0 : 0.0
+  (e isa SC.EXP_CREF && isempty(e.cref.subs)) && return e.cref.sym === :time ? 0.0 : get(valMap, e.cref.sym, nothing)
   if e isa Union{SC.EXP_CREF, SC.ASUB}
     local name = SC.scalarReferenceName(e)
     name === nothing && return nothing
@@ -1666,12 +1676,8 @@ function _t0Number(f::F)::Union{Float64, Nothing} where {F}
     OMBackend._fallback(err, :t0Number; only = OMBackend.UnsupportedLowering)
     return nothing
   end
-  while raw isa Expr && raw.head === :block
-    local body = filter(a -> !(a isa LineNumberNode), raw.args)
-    length(body) == 1 || return nothing
-    raw = body[1]
-  end
-  return raw isa Real ? Float64(raw) : nothing
+  local value = _singleBlockPayload(raw)
+  return value isa Real ? Float64(value) : nothing
 end
 
 """
@@ -1781,7 +1787,8 @@ function _exprSymbolsExplicit(@nospecialize(e), explicit::Union{Set{Symbol}, T0E
   e isa Symbol && return e in explicit
   e isa Expr || return true
   e.head === :. && return true
-  for a in (e.head === :call ? e.args[2:end] : e.args)
+  for k in (e.head === :call ? 2 : 1):length(e.args)
+    local a = e.args[k]
     a isa LineNumberNode && continue
     _exprSymbolsExplicit(a, explicit) || return false
   end
@@ -1796,14 +1803,27 @@ positions: a reference's subscripts, the output index of `tupleElementCall` and
 `tupleArrayElementAt(:planarRotation, 1.0, ...)` at t0).
 """
 _intifyFloatIndices(@nospecialize(x)) = x
-function _intifyFloatIndices(x::Expr)
-  if x.head === :ref && length(x.args) >= 2
-    return Expr(x.head, _intifyFloatIndices(x.args[1]), (_intIndex(i) for i in x.args[2:end])...)
+function _intifyFloatIndices(x::Expr)::Expr
+  local n::Int = length(x.args)
+  local args::Vector{Any} = Vector{Any}(undef, n)
+  if x.head === :ref && n >= 2
+    args[1] = _intifyFloatIndices(x.args[1])
+    for k in 2:n
+      args[k] = _intIndex(x.args[k])
+    end
+  elseif x.head === :call && n >= 3 && _takesOutputIndex(x.args[1])
+    args[1] = x.args[1]
+    args[2] = x.args[2]
+    args[3] = _intIndex(x.args[3])
+    for k in 4:n
+      args[k] = _intifyFloatIndices(x.args[k])
+    end
+  else
+    for k in 1:n
+      args[k] = _intifyFloatIndices(x.args[k])
+    end
   end
-  if x.head === :call && length(x.args) >= 3 && _takesOutputIndex(x.args[1])
-    return Expr(:call, x.args[1], x.args[2], _intIndex(x.args[3]), (_intifyFloatIndices(a) for a in x.args[4:end])...)
-  end
-  return Expr(x.head, (_intifyFloatIndices(a) for a in x.args)...)
+  return _exprOfArgs(x.head, args)
 end
 
 _intIndex(@nospecialize(i)) = i isa Float64 && isinteger(i) ? Int(i) : _intifyFloatIndices(i)
@@ -1838,7 +1858,8 @@ function evalCausalRHSAtT0(@nospecialize(rhsExpr), valMap::Union{Dict{Symbol, Fl
 end
 
 _t0ContainsDer(@nospecialize(_x)) = false
-_t0ContainsDer(x::Expr) = (x.head === :call && !isempty(x.args) && x.args[1] in (:der, :D)) || any(_t0ContainsDer, x.args)
+_t0ContainsDer(x::Expr)::Bool =
+  (x.head === :call && !isempty(x.args) && (x.args[1] === :der || x.args[1] === :D)) || any(_t0ContainsDer, x.args)
 
 """
 The explicit residuals `0 = x - rhs` evaluated forward at t0, extending the value map
@@ -1849,34 +1870,29 @@ filled-in entry.
 """
 function _forwardEvalT0!(valMap::Dict{Symbol, Float64}, explicit::Set{Symbol}, simCode::SC.SIM_CODE)::Nothing
   OMBackend.evaluationRejected(parentmodule(@__MODULE__)) && return nothing
-  local lowered = Dict{SC.Exp, Any}()
-  local pair = function (e::SC.Exp)
-    (e isa SC.BINARY && e.op === SC.OP_SUB && e.exp1 isa SC.EXP_CREF) || return nothing
-    local target = Symbol(SC.crefName(e.exp1.cref))
-    target in explicit && return nothing
-    local rhs = get!(lowered, e.exp2) do
-      try
-        expToJuliaExpMTK(e.exp2, simCode)
-      catch err
-        OMBackend._fallback(err, :forwardEvalT0Lowering; only = OMBackend.UnsupportedLowering)
-        nothing
-      end
+  local lowered = Dict{SC.Exp, Union{Nothing, Expr}}()
+  #= the values by name, for the if-equations' initial branches only: extended with `valMap` =#
+  local hasIfEquations::Bool = !isempty(simCode.ifEquations)
+  local env = Dict{String, Float64}()
+  if hasIfEquations
+    for k in explicit
+      haskey(valMap, k) && (env[String(k)] = valMap[k])
     end
-    (rhs === nothing || _t0ContainsDer(rhs)) && return nothing
-    return (target, rhs)
   end
+  #= The right-hand sides without a value though all they read is explicit: an explicit value does not change, so
+     they are not evaluated again (an exception each time in most cases). =#
+  local failed = Base.IdSet{Expr}()
   for _ in 1:3
-    local pairs = Tuple{Symbol, Any}[]
+    local pairs = Tuple{Symbol, Expr}[]
     for eq in simCode.residualEquations
-      local p = pair(eq.exp)
+      local p = _explicitResidual!(lowered, eq.exp, explicit, simCode)
       p === nothing || push!(pairs, p)
     end
-    local env = Dict{String, Float64}(string(k) => valMap[k] for k in explicit if haskey(valMap, k))
     for ifEq in simCode.ifEquations
       local branch = SC.activeInitialBranch(ifEq, env)
       branch === nothing && continue
       for r in branch.residualEquations
-        local p = pair(r.exp)
+        local p = _explicitResidual!(lowered, r.exp, explicit, simCode)
         p === nothing || push!(pairs, p)
       end
     end
@@ -1884,11 +1900,15 @@ function _forwardEvalT0!(valMap::Dict{Symbol, Float64}, explicit::Set{Symbol}, s
     for _ in 1:20
       local round = false
       for (target, rhs) in pairs
-        target in explicit && continue
+        (target in explicit || rhs in failed || !_exprSymbolsExplicit(rhs, explicit)) && continue
         local v = evalCausalRHSAtT0(rhs, valMap, explicit)
-        v === nothing && continue
+        if v === nothing
+          push!(failed, rhs)
+          continue
+        end
         valMap[target] = v
         push!(explicit, target)
+        hasIfEquations && (env[String(target)] = v)
         round = true
       end
       round || break
@@ -1897,6 +1917,31 @@ function _forwardEvalT0!(valMap::Dict{Symbol, Float64}, explicit::Set{Symbol}, s
     progressed || break
   end
   return nothing
+end
+
+"""
+The target and the lowered right-hand side of the explicit residual `x - rhs` (`_forwardEvalT0!`), its lowering kept in
+`lowered`; nothing for another residual, an `x` that has a value already, or an `rhs` with a derivative.
+"""
+function _explicitResidual!(lowered::Dict{SC.Exp, Union{Nothing, Expr}}, @nospecialize(e::SC.Exp), explicit::Set{Symbol},
+                            simCode::SC.SIM_CODE)::Union{Nothing, Tuple{Symbol, Expr}}
+  (e isa SC.BINARY && e.op === SC.OP_SUB && e.exp1 isa SC.EXP_CREF) || return nothing
+  local target::Symbol = _crefSymbol((e.exp1::SC.EXP_CREF).cref)
+  target in explicit && return nothing
+  local rhsExp::SC.Exp = e.exp2
+  local rhs::Union{Nothing, Expr} = get!(() -> _loweredWithoutDer(rhsExp, simCode), lowered, rhsExp)
+  return rhs === nothing ? nothing : (target, rhs)
+end
+
+"`e` lowered; nothing where that is not supported or the result has a derivative (`_explicitResidual!`)."
+function _loweredWithoutDer(@nospecialize(e::SC.Exp), simCode::SC.SIM_CODE)::Union{Nothing, Expr}
+  local code::Expr = try
+    expToJuliaExpMTK(e, simCode)
+  catch err
+    OMBackend._fallback(err, :forwardEvalT0Lowering; only = OMBackend.UnsupportedLowering)
+    return nothing
+  end
+  return _t0ContainsDer(code) ? nothing : code
 end
 
 """
@@ -2124,19 +2169,29 @@ end
 """
 Whether `e` reads the variable `name` (of Integer type, with `integer`).
 """
-_readsName(@nospecialize(e::SC.Exp), name::String; integer::Bool = false)::Bool =
-  SC.anyExp(x -> x isa SC.EXP_CREF && SC.crefName(x.cref) == name && (!integer || x.ty isa SC.TYPE_INTEGER), e)
+function _readsName(@nospecialize(e::SC.Exp), name::String; integer::Bool = false)::Bool
+  local sym::Symbol = Symbol(name)
+  return SC.anyExp(x -> x isa SC.EXP_CREF && _isNamed(x.cref, name, sym) && (!integer || x.ty isa SC.TYPE_INTEGER), e)
+end
+
+"Whether `crefName(c)` is `name` (`sym` its Symbol): without building the string where `c` has no subscripts."
+_isNamed(c::SC.SimCref, name::String, sym::Symbol)::Bool = isempty(c.subs) ? c.sym === sym : SC.crefName(c) == name
+
+"`crefName(c)` as a Symbol: the reference's own where it has no subscripts."
+_crefSymbol(c::SC.SimCref)::Symbol = isempty(c.subs) ? c.sym : Symbol(SC.crefName(c))
 
 """
 The other side of an equation `lhs = rhs` where the reference `name` is alone on one side and the other does not read
 it; else nothing.
 """
 function _aloneOnASide(lhs::SC.Exp, rhs::SC.Exp, name::String)::Union{Nothing, SC.Exp}
-  local isName = (e::SC.Exp) -> e isa SC.EXP_CREF && SC.crefName(e.cref) == name
-  local other::Union{Nothing, SC.Exp} = isName(lhs) ? rhs : isName(rhs) ? lhs : nothing
+  local other::Union{Nothing, SC.Exp} = _isReferenceTo(lhs, name) ? rhs : _isReferenceTo(rhs, name) ? lhs : nothing
   (other === nothing || _readsName(other, name)) && return nothing
   return other
 end
+
+"Whether `e` is the reference `name`."
+_isReferenceTo(e::SC.Exp, name::String)::Bool = e isa SC.EXP_CREF && SC.crefName(e.cref) == name
 
 """
 Whether every reference `subst` (an expression after `_substituteBoundParameters`) still reads is a String or data
@@ -2216,9 +2271,8 @@ function solveParametricInitialEquations!(simCode::SC.SIM_CODE)::Nothing
          and the initialization computes it for the run's values (`q * q = p`). As an unbound
          parameter alone on the right it was assigned nowhere: q = 0. =#
       if any(side -> _readsTunableParameter(side, simCode), (ieqLhs, ieqRhs))
-        local isFree = e::SC.Exp -> e isa SC.EXP_CREF && SC.crefName(e.cref) == freeName
-        local other = isFree(ieqLhs) ? ieqRhs : isFree(ieqRhs) ? ieqLhs : nothing
-        if other !== nothing && !_readsName(other, freeName) && !_readsExternalObject(other, simCode)
+        local other = _aloneOnASide(ieqLhs, ieqRhs, freeName)
+        if other !== nothing && !_readsExternalObject(other, simCode)
           _bindParameter!(simCode, freeName, other)
           push!(solvedNames, freeName)
           solvedThisPass = true
@@ -2371,22 +2425,30 @@ can be solved on its own.
 """
 function _parameterEquationGroups(equations::Vector{Tuple{SC.Exp, SC.Exp, OrderedSet{String}}})::Vector{Vector{Int}}
   local root = collect(1:length(equations))
-  local find = k -> (while root[k] != k; root[k] = root[root[k]]; k = root[k]; end; k)
   local firstReader = Dict{String, Int}()
   for (k, eq) in enumerate(equations), n in eq[3]
     local j = get!(firstReader, n, k)
-    root[find(k)] = find(j)
+    root[_groupRoot!(root, k)] = _groupRoot!(root, j)
   end
   local groups = Vector{Int}[]
   local groupOf = Dict{Int, Int}()
   for k in eachindex(equations)
-    local g = get!(groupOf, find(k)) do
+    local g = get!(groupOf, _groupRoot!(root, k)) do
       push!(groups, Int[])
       length(groups)
     end
     push!(groups[g], k)
   end
   return groups
+end
+
+"The root of `k` in the forest `root` (`_parameterEquationGroups`), the path to it shortened."
+function _groupRoot!(root::Vector{Int}, k::Int)::Int
+  while root[k] != k
+    root[k] = root[root[k]]
+    k = root[k]
+  end
+  return k
 end
 
 """
@@ -2497,11 +2559,17 @@ function _ifConditionAllDiscreteOrParameter(@nospecialize(condition::SC.Exp), si
   local ht = simCode.stringToSimVarHT
   for name in refs
     name == "time" && return false
-    local entry = get(ht, name, nothing)
-    entry === nothing && return false
-    (last(entry).varKind isa SC.DISCRETE || SC.isScalarParameter(last(entry))) || return false
+    _isDiscreteOrParameter(ht, name) || return false
   end
   return true
+end
+
+"Whether `name` is a discrete or a scalar parameter of the table."
+function _isDiscreteOrParameter(ht::SC.HT, name::String)::Bool
+  local entry::Union{Nothing, Tuple{Int, SC.SIMVAR}} = get(ht, name, nothing)
+  entry === nothing && return false
+  local sv::SC.SIMVAR = last(entry)
+  return sv.varKind isa SC.DISCRETE || SC.isScalarParameter(sv)
 end
 
 _hasInitialCall(condition::SC.Exp)::Bool = SC.anyExp(x -> SC.isBuiltin(x, :initial), condition)
@@ -2525,7 +2593,7 @@ function _ifConditionLiteral(condition::SC.Exp, simCode::SC.SIM_CODE)::Bool
   eventOperator && return false
   local outside::OrderedSet{String} = _crefNamesOutsideNoEvent!(OrderedSet{String}(), condition)
   local ht = simCode.stringToSimVarHT
-  return all(n -> haskey(ht, n) && (last(ht[n]).varKind isa SC.DISCRETE || SC.isScalarParameter(last(ht[n]))), outside)
+  return all(n -> _isDiscreteOrParameter(ht, n), outside)
 end
 
 "The names `e` reads outside noEvent() onto `out` (`_ifConditionLiteral`)."
@@ -2545,16 +2613,13 @@ positional index only as a fallback: source-order differences between sibling br
 variable.
 """
 function _causalLhsKey(@nospecialize(lhsExpr))::String
-  local e = lhsExpr isa Expr ? Base.remove_linenums!(copy(lhsExpr)) : lhsExpr
-  while e isa Expr && e.head === :block && length(e.args) == 1
-    e = e.args[1]
-  end
-  return string(e)
+  local e = _singleBlockPayload(lhsExpr)
+  return string(e isa Expr ? Base.remove_linenums!(copy(e)) : e)
 end
 
 function _branchResidualForLhs(branch::SC.BRANCH, lhsKey::String, fallbackIdx::Int, simCode::SC.SIM_CODE)::SC.RESIDUAL_EQUATION
   for r in branch.residualEquations
-    _causalLhsKey(last(deCausalize(r, simCode))) == lhsKey && return r
+    _causalLhsKey(_causalLhs(r, simCode)) == lhsKey && return r
   end
   return branch.residualEquations[min(fallbackIdx, length(branch.residualEquations))]
 end
@@ -2586,7 +2651,7 @@ function generateIfExpressions(branches::AbstractVector{<:SC.BRANCH}, target::In
                 branch.residualEquations[min(resEqIdx, length(branch.residualEquations))] :
                 _branchResidualForLhs(branch, lhsKey, resEqIdx, simCode)
   local value = _guardNonIntegerPowerBasesForEagerBranch(
-    residualForm ? expToJuliaExpMTK(selEq.exp, simCode) : first(deCausalize(selEq, simCode)))
+    residualForm ? expToJuliaExpMTK(selEq.exp, simCode) : _causalRhs(selEq, simCode))
   branch.targets == -1 && return :($(value))
   local cond = _ifConditionAllDiscreteOrParameter(branch.condition, simCode) ?
     :($(expToJuliaExpMTK(branch.condition, simCode)) > 0.5) :
@@ -2608,19 +2673,36 @@ The sides of a residual `a - b` (or `a + b`, ...) as `(b, a)`: the value and the
 the causal form the code generation gave the residuals of if-equations' branches. TODO: this
 assumes residuals in that form.
 """
-function deCausalize(eq::SC.RESIDUAL_EQUATION, simCode::SC.SIM_CODE)::Tuple{Any, Any}
+deCausalize(eq::SC.RESIDUAL_EQUATION, simCode::SC.SIM_CODE)::Tuple{Expr, Expr} =
+  (_causalRhs(eq, simCode), _causalLhs(eq, simCode))
+
+"The value of `deCausalize`, alone."
+function _causalRhs(eq::SC.RESIDUAL_EQUATION, simCode::SC.SIM_CODE)::Expr
   local e = eq.exp
   e isa SC.BINARY || OMBackend.unsupported("equation", eq)
-  return (expToJuliaExpMTK(e.exp2, simCode), expToJuliaExpMTK(e.exp1, simCode))
+  return expToJuliaExpMTK(e.exp2, simCode)
+end
+
+"The variable of `deCausalize`, alone."
+function _causalLhs(eq::SC.RESIDUAL_EQUATION, simCode::SC.SIM_CODE)::Expr
+  local e = eq.exp
+  e isa SC.BINARY || OMBackend.unsupported("equation", eq)
+  return expToJuliaExpMTK(e.exp1, simCode)
 end
 
 #= Eager branches =#
 
+"`e` without the blocks around it: the one statement inside them (and line numbers); a block of several, or of none, as it is."
 function _singleBlockPayload(@nospecialize(e))
   while e isa Expr && e.head === :block
-    local payload = Any[a for a in e.args if !(a isa LineNumberNode)]
-    length(payload) == 1 || return e
-    e = payload[1]
+    local payload::Int = 0
+    for k in eachindex(e.args)
+      e.args[k] isa LineNumberNode && continue
+      payload == 0 || return e
+      payload = k
+    end
+    payload == 0 && return e
+    e = e.args[payload]
   end
   return e
 end
@@ -2642,7 +2724,7 @@ function _guardNonIntegerPowerBasesForEagerBranch(@nospecialize(e))
   if e.head === :call && length(args) == 3 && args[1] === :^ && _isNonIntegerJuliaConstant(args[3])
     return :(max($(args[2]), 0.0) ^ $(args[3]))
   end
-  return Expr(e.head, args...)
+  return _exprOfArgs(e.head, args)
 end
 
 #= The system =#

@@ -169,6 +169,11 @@ function _factorBlock!(w::_EventNewtonWork{_SPARSE_JACOBIAN})::_SPARSE_FACTORS
 end
 "The algebraic block of a dense Jacobian factored (a new LU each time)."
 _factorBlock!(w::_EventNewtonWork)::LinearAlgebra.Factorization{Float64} = LinearAlgebra.lu(w.jac[w.rows, w.rows]; check = false)
+"The algebraic block of a `Matrix` factored in the slice's own memory (`lu` copies it once more)."
+function _factorBlock!(w::_EventNewtonWork{Matrix{Float64}})::LinearAlgebra.LU{Float64, Matrix{Float64},
+                                                                               Vector{LinearAlgebra.BlasInt}}
+  return LinearAlgebra.lu!(w.jac[w.rows, w.rows]; check = false)
+end
 
 """
     _eventNewton!(integrator; tol, maxiters, damped = false) -> Bool
@@ -200,13 +205,34 @@ function _eventNewton!(integrator::ModelingToolkit.SciMLBase.DEIntegrator; tol::
   (eltype(integrator.u) === Float64 && hasproperty(f, :jac) && f.jac !== nothing &&
    hasproperty(f, :jac_prototype) && f.jac_prototype !== nothing && ModelingToolkit.SciMLBase.isinplace(f)) || return false
   local w::_EventNewtonWork = _eventNewtonWork(integrator)
+  isempty(w.rows) && return false
+  return _eventNewtonIterations!(w, integrator, tol, maxiters, damped)
+end
+
+"""
+Whether each algebraic row's residual (`g`, by `rows`) is within `tol` plus its round-off floor, 1e3 eps times the
+size of its terms (`terms`, by the rows of the whole system).
+"""
+function _withinFloor(g::Vector{Float64}, terms::Vector{Float64}, rows::Vector{Int}, tol::Float64)::Bool
+  for (i, k) in enumerate(rows)
+    abs(g[i]) <= tol + 1e3 * eps() * terms[k] || return false
+  end
+  return true
+end
+
+"""
+The iterations of `_eventNewton!` in the work arrays `w`, compiled for the type of the Jacobian (`J`): its evaluation,
+its factorization and the solves with it are static calls.
+"""
+function _eventNewtonIterations!(w::_EventNewtonWork{J}, integrator::ModelingToolkit.SciMLBase.DEIntegrator, tol::Float64,
+                                 maxiters::Int, damped::Bool)::Bool where {J <: AbstractMatrix{Float64}}
+  local f = integrator.f
   local rows::Vector{Int} = w.rows
-  isempty(rows) && return false
   local (p, t) = (integrator.p, integrator.t)
   local u::Vector{Float64} = copyto!(w.u, integrator.u)
   local residual::Vector{Float64} = w.residual
   local g::Vector{Float64} = w.g
-  local jac::AbstractMatrix{Float64} = w.jac
+  local jac::J = w.jac
   local previous::Float64 = Inf
   for _ in 0:maxiters
     f(residual, u, p, t)
@@ -225,8 +251,7 @@ function _eventNewton!(integrator::ModelingToolkit.SciMLBase.DEIntegrator; tol::
     local stalled::Bool = size > previous / 2
     previous = size
     if stalled
-      local floor::Vector{Float64} = (abs.(jac) * abs.(u))[rows]
-      if all(k -> abs(g[k]) <= tol + 1e3 * eps() * floor[k], eachindex(g))
+      if _withinFloor(g, abs.(jac) * abs.(u), rows, tol)
         copyto!(integrator.u, u)
         return true
       end
@@ -238,7 +263,10 @@ function _eventNewton!(integrator::ModelingToolkit.SciMLBase.DEIntegrator; tol::
       copyto!(integrator.u, u)
       return true
     end
-    u[rows] .-= (damped ? _dampedFraction(f, residual, u, rows, step, p, t, size) : 1.0) .* step
+    local fraction::Float64 = damped ? _dampedFraction(f, residual, u, rows, step, p, t, size) : 1.0
+    for (i, k) in enumerate(rows)
+      u[k] -= fraction * step[i]
+    end
   end
   return false
 end
@@ -255,9 +283,11 @@ when the upper tank's level falls below its overflow port, the port's pressure j
 function _dampedFraction(f, residual::Vector{Float64}, u::Vector{Float64}, rows::Vector{Int}, step::Vector{Float64},
                          p, t::Float64, size::Float64)::Float64
   local trial = copy(u)
-  local λ = 1.0
+  local λ::Float64 = 1.0
   for _ in 0:10
-    trial[rows] .= u[rows] .- λ .* step
+    for (i, k) in enumerate(rows)
+      trial[k] = u[k] - λ * step[i]
+    end
     f(residual, trial, p, t)
     local r = maximum(k -> abs(residual[k]), rows)
     (isfinite(r) && r < size) && return λ
@@ -479,6 +509,14 @@ function _maxAlgebraicResidual(integrator, u)
   return maximum(k -> abs(r[k]), rows)
 end
 
+"Whether no diagonal entry of the mass matrix `mm` is zero: every row is a differential equation."
+function _allDifferential(mm::AbstractMatrix)::Bool
+  for i in axes(mm, 1)
+    iszero(mm[i, i]) && return false
+  end
+  return true
+end
+
 """
 Solve the algebraic unknowns again with `alg` (nothing: EventReinit),
 the differential states kept (a pure ODE has none). A DAEFunction (DFBDF,
@@ -489,7 +527,7 @@ function _resolveAlgebraics!(integrator, alg = nothing)
   local f = integrator.f
   if hasproperty(f, :mass_matrix)
     local mm = f.mass_matrix
-    (mm isa LinearAlgebra.UniformScaling || all(!iszero, LinearAlgebra.diag(mm))) && return true
+    (mm isa LinearAlgebra.UniformScaling || _allDifferential(mm)) && return true
   end
   alg === nothing ? DiffEqBase.initialize_dae!(integrator, EventReinit()) : _eventReinit!(integrator, alg)
   SciMLBase.derivative_discontinuity!(integrator, true)

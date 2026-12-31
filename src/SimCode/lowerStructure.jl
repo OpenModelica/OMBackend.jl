@@ -57,12 +57,13 @@ parameters:
 function irreducibleVariables(names::Names, ifEquations::Vector{IR.IF_EQUATION}, whens::Vector{WHEN_EQUATION},
                               vars::Vector{IR.Variable}, ht::HT)::Vector{String}
   local out = String[]
+  local reads::Bool = envSwitch("OMBACKEND_IF_READS_IRREDUCIBLE")
   for eq in ifEquations
     local target = liftedIfTarget(names, eq)
     if target !== nothing
       push!(out, target)
     else
-      append!(out, ifEquationVariables(names, eq, vars; reads = envSwitch("OMBACKEND_IF_READS_IRREDUCIBLE")))
+      append!(out, ifEquationVariables(names, eq, vars; reads))
       append!(out, ifEquationTargets(names, eq))
     end
   end
@@ -72,11 +73,13 @@ function irreducibleVariables(names::Names, ifEquations::Vector{IR.IF_EQUATION},
      solved from their own equations, not eliminated by MTK =#
   envSwitch("OMBACKEND_SOLVE_DERIVATIVES") ||
     append!(out, String[simName(names, v.cref) for v in vars if v.kind isa IR.DUMMY_DER])
-  filter!(n -> n == "time" || (haskey(ht, n) && !isScalarParameter(last(ht[n]))), out)
+  filter!(n -> n != "time" && (local entry = get(ht, n, nothing); entry !== nothing && !isScalarParameter(last(entry))), out)
   for w in whens, n in allCrefNames(w.whenEquation.condition)
-    (haskey(ht, n) && last(ht[n]).varKind isa DISCRETE) && push!(out, n)
+    n == "time" && continue
+    local entry = get(ht, n, nothing)
+    (entry !== nothing && last(entry).varKind isa DISCRETE) && push!(out, n)
   end
-  return filter(n -> n != "time", out)
+  return out
 end
 
 "The equations of an if-equation's branches (the else-branch's last)."
@@ -122,15 +125,17 @@ function ifEquationVariables(names::Names, eq::IR.IF_EQUATION, vars::Vector{IR.V
   local out = String[]
   if reads
     for b in eq.branches
-      append!(out, reverse(unique(referenceNames(names, b.condition))))
+      append!(out, reverse!(unique!(referenceNames(names, b.condition))))
     end
   end
   for e in branchEquations(eq)
     if e isa IR.IF_EQUATION
       append!(out, ifEquationVariables(names, e, vars; reads))
     elseif e isa IR.SCALAR_EQUATION
-      local read = reads ? Set{String}(vcat(referenceNames(names, e.lhs), referenceNames(names, e.rhs))) : Set{String}()
-      local differentiated = Set{String}(vcat(derivativeNames(names, e.lhs), derivativeNames(names, e.rhs)))
+      local read = Set{String}()
+      reads && union!(read, referenceNames(names, e.lhs), referenceNames(names, e.rhs))
+      local differentiated = union!(Set{String}(), derivativeNames(names, e.lhs), derivativeNames(names, e.rhs))
+      (isempty(read) && isempty(differentiated)) && continue
       for v in vars
         local n = simName(names, v.cref)
         ((v.kind isa Union{IR.ALGEBRAIC, IR.ALGEBRAIC_DER} && n in read) || n in differentiated) && push!(out, n)
@@ -170,18 +175,25 @@ arms included.
 """
 function statesUsedByWhens(whens::Vector{WHEN_EQUATION}, stateNames::Set{String})::Vector{String}
   local used = OrderedSet{String}()
-  local visit = (@nospecialize(e::Exp)) -> foreach(n -> n in stateNames && push!(used, n), allCrefNames(e))
   for w in whens
     local stmts = w.whenEquation
     while stmts !== nothing
-      visit(stmts.condition)
-      for s in stmts.body
-        foreach(visit, whenStatementExps(s))
+      addStatesRead!(used, stmts.condition, stateNames)
+      for s in stmts.body, e in whenStatementExps(s)
+        addStatesRead!(used, e, stateNames)
       end
       stmts = stmts.elsewhenPart
     end
   end
   return collect(used)
+end
+
+"The names of `stateNames` that `e` references, onto `used` (`statesUsedByWhens`)."
+function addStatesRead!(used::OrderedSet{String}, @nospecialize(e::Exp), stateNames::Set{String})::Nothing
+  for n in allCrefNames(e)
+    n in stateNames && push!(used, n)
+  end
+  return nothing
 end
 
 """
@@ -193,7 +205,7 @@ The names of the references in `e`, each once, in the reverse order of their fir
 function allCrefNames(@nospecialize(e::Exp))::Vector{String}
   local out = String[]
   foreachExp(x -> x isa CrefExp && push!(out, crefName(x.cref)), e)
-  return reverse(unique(out))
+  return reverse!(unique!(out))
 end
 
 "The expressions of a when-body's statement: an assignment's sides, a reinit's state and value, ..."
@@ -222,7 +234,8 @@ holds no equations (the asserts were hoisted) and is left out. A branch's equati
 a scalar equation is not supported.
 """
 function constructIfEquations(names::Names, ifEquations::Vector{IR.IF_EQUATION})::Vector{IF_EQUATION}
-  local out = IF_EQUATION[]
+  local out = Vector{IF_EQUATION}(undef, length(ifEquations))
+  local n::Int = 0
   for original in ifEquations
     local eq = flattenIfEquation(original)
     if isempty(eq.elseEquations)
@@ -230,19 +243,24 @@ function constructIfEquations(names::Names, ifEquations::Vector{IR.IF_EQUATION})
         unsupported("an if-equation without else whose branches have equations", IR.toString(eq.branches[1].condition))
       continue
     end
-    local branches = BRANCH[]
-    local arms = vcat([(simExp(names, b.condition), b.equations, k) for (k, b) in enumerate(eq.branches)],
-                      [(SCONST("ELSE_BRANCH"), eq.elseEquations, ELSE_BRANCH)])
-    for (condition, equations, identifier) in arms
-      local branchResiduals = RESIDUAL_EQUATION[]
-      for e in equations
-        e isa IR.SCALAR_EQUATION || unsupported("this equation in an if-equation's branch", IR.toString(e))
-        push!(branchResiduals, residual(names, e))
-      end
-      local target = identifier == ELSE_BRANCH ? ELSE_BRANCH : identifier + 1
-      push!(branches, BRANCH(condition, branchResiduals, identifier, target))
+    local conditions = Exp[simExp(names, b.condition) for b in eq.branches]
+    local branches = Vector{BRANCH}(undef, length(conditions) + 1)
+    for (k, b) in enumerate(eq.branches)
+      branches[k] = BRANCH(conditions[k], branchResiduals(names, b.equations), k, k + 1)
     end
-    push!(out, IF_EQUATION(branches))
+    branches[end] = BRANCH(SCONST("ELSE_BRANCH"), branchResiduals(names, eq.elseEquations), ELSE_BRANCH, ELSE_BRANCH)
+    n += 1
+    out[n] = IF_EQUATION(branches)
+  end
+  return resize!(out, n)
+end
+
+"The residuals of the equations of an if-equation's branch (`constructIfEquations`)."
+function branchResiduals(names::Names, equations::Vector{IR.Equation})::Vector{RESIDUAL_EQUATION}
+  local out = Vector{RESIDUAL_EQUATION}(undef, length(equations))
+  for (i, e) in enumerate(equations)
+    e isa IR.SCALAR_EQUATION || unsupported("this equation in an if-equation's branch", IR.toString(e))
+    out[i] = residual(names, e)
   end
   return out
 end
@@ -309,21 +327,25 @@ function expandBranchEquations(eqs::Vector{IR.Equation})::Vector{Tuple{Union{Not
   local inner = flattenIfEquation(eqs[at])
   local (before, after) = (eqs[1:at-1], eqs[at+1:end])
   local out = Tuple{Union{Nothing, IR.Expression}, Vector{IR.Equation}}[]
-  local push = (guard::IR.Expression, extra::Union{Nothing, IR.Expression}, sub::Vector{IR.Equation}) -> begin
-    length(out) < IF_BRANCH_LIMIT ||
-      unsupported("an if-equation of more than $(IF_BRANCH_LIMIT) branches with its nested ones flattened", IR.toString(guard))
-    push!(out, (extra === nothing ? guard : IR.LBINARY(guard, IR.AND, extra), sub))
-  end
   for b in inner.branches
     for (extra, sub) in expandBranchEquations(vcat(before, b.equations, after))
-      push(b.condition, extra, sub)
+      addBranch!(out, b.condition, extra, sub)
     end
   end
   local elseGuard = negateAll(IR.Expression[b.condition for b in inner.branches])
   for (extra, sub) in expandBranchEquations(vcat(before, inner.elseEquations, after))
-    push(elseGuard, extra, sub)
+    addBranch!(out, elseGuard, extra, sub)
   end
   return out
+end
+
+"The equations `sub` under `guard` and `extra`, onto `out` (`expandBranchEquations`); refused above `IF_BRANCH_LIMIT`."
+function addBranch!(out::Vector{Tuple{Union{Nothing, IR.Expression}, Vector{IR.Equation}}}, guard::IR.Expression,
+                    extra::Union{Nothing, IR.Expression}, sub::Vector{IR.Equation})::Nothing
+  length(out) < IF_BRANCH_LIMIT ||
+    unsupported("an if-equation of more than $(IF_BRANCH_LIMIT) branches with its nested ones flattened", IR.toString(guard))
+  push!(out, (extra === nothing ? guard : IR.LBINARY(guard, IR.AND, extra), sub))
+  return nothing
 end
 
 "The most branches an if-equation's flattening (`expandBranchEquations`) makes."

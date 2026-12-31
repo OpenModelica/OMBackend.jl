@@ -63,14 +63,20 @@ mapRoots!(::G, eq::IR.ALGORITHM) where {G} = eq
 function mapRoots!(g::G, eq::IR.IF_EQUATION)::IR.Equation where {G}
   eq.branches = IR.EquationBranch[IR.EquationBranch(g(b.condition), b.equations) for b in eq.branches]
   for b in eq.branches
-    foreach((@nospecialize(e::IR.Equation)) -> mapRoots!(g, e), b.equations)
+    for e::IR.Equation in b.equations
+      mapRoots!(g, e)
+    end
   end
-  foreach((@nospecialize(e::IR.Equation)) -> mapRoots!(g, e), eq.elseEquations)
+  for e::IR.Equation in eq.elseEquations
+    mapRoots!(g, e)
+  end
   return eq
 end
 function mapRoots!(g::G, eq::IR.FOR_EQUATION)::IR.Equation where {G}
   eq.iterator = IR.Iterator(eq.iterator.name, g(eq.iterator.range))
-  foreach((@nospecialize(e::IR.Equation)) -> mapRoots!(g, e), eq.body)
+  for e::IR.Equation in eq.body
+    mapRoots!(g, e)
+  end
   return eq
 end
 function mapRoots!(g::G, eq::IR.WHEN_EQUATION)::IR.Equation where {G}
@@ -136,7 +142,9 @@ function resolveIntegerVariables!(variables::IR.VariableSet, partition::IR.Parti
   local assigned = Set{Symbol}()
   for eq in partition.equations
     if eq isa IR.WHEN_EQUATION
-      foreach(b -> addAssignedNames!(assigned, b.body, namesAndBases; nested = false), eq.branches)
+      for b in eq.branches
+        addAssignedNames!(assigned, b.body, namesAndBases; nested = false)
+      end
     elseif eq isa IR.ALGORITHM
       addAssignedNames!(assigned, eq.statements, namesAndBases; nested = true)
     end
@@ -181,6 +189,11 @@ function resolveIntegerVariables!(variables::IR.VariableSet, partition::IR.Parti
     (v.name in assigned || base in assigned) && continue
     (v.name in defined || base in defined) || continue
     v.kind = IR.PARAMETER()
+    #= its value is known: a `fixed = false` of the variable (Media's `medium.phase(start = 1, fixed = false)`) would
+       make the parameter an unknown of the initialization =#
+    local a::IR.VariableAttributes = v.attributes
+    a.fixed === nothing ||
+      (v.attributes = IR.VariableAttributes(a.start, nothing, a.nominal, a.min, a.max, a.unit, a.displayUnit, a.quantity, a.stateSelect))
     v.ty isa Union{IR.T_INTEGER, IR.T_ENUMERATION} && (v.binding = get(values, v.name, IR.INTEGER(0)))
   end
   partition.equations = partition.equations[keep]
@@ -210,7 +223,9 @@ function addAssignedNames!(names::Set{Symbol}, body::Vector{IR.Statement}, candi
       local base = elementBase(s.lhs.cref)
       base in candidates && push!(names, base)
     elseif s isa IR.IF_STATEMENT
-      foreach(b -> addAssignedNames!(names, b.body, candidates; nested), s.branches)
+      for b in s.branches
+        addAssignedNames!(names, b.body, candidates; nested)
+      end
       addAssignedNames!(names, s.elseBody, candidates; nested)
     elseif nested && s isa Union{IR.FOR_STATEMENT, IR.WHILE_STATEMENT}
       addAssignedNames!(names, s.body, candidates; nested)
@@ -271,8 +286,8 @@ function lowerHigherOrderDerivatives!(model::IR.Model)::IR.Model
   for (variables, p) in partitionsWithVariables(model)
     local auxiliaries = Dict{IR.ComponentRef, IR.ComponentRef}()
     local equations = IR.Equation[]
-    local g = (@nospecialize(e::IR.Expression)) ->
-      IR.mapExp((@nospecialize(x::IR.Expression)) -> lowerNestedDer(x, variables, auxiliaries, equations), e)
+    local lower = (@nospecialize(x::IR.Expression)) -> lowerNestedDer(x, variables, auxiliaries, equations)
+    local g = (@nospecialize(e::IR.Expression)) -> IR.mapExp(lower, e)
     foreach(eq -> mapRoots!(g, eq), p.equations)
     append!(p.equations, equations)
   end
@@ -328,14 +343,16 @@ modes, and the variables' bindings.
 function chooseRuntimeIndices!(model::IR.Model)::IR.Model
   for (variables, p) in partitionsWithVariables(model)
     for eq in p.equations
+      IR.anyExp(isRuntimeIndexed, eq) || continue
       local iterators = iteratorNames(eq)
       mapRoots!((@nospecialize(e::IR.Expression)) ->
                 IR.mapExp((@nospecialize(x::IR.Expression)) -> runtimeIndexChoice(x, iterators), e), eq)
     end
     for v in variables
-      v.binding === nothing && continue
-      local iterators = iteratorNames(v.binding)
-      v.binding = IR.mapExp((@nospecialize(x::IR.Expression)) -> runtimeIndexChoice(x, iterators), v.binding)
+      local binding::Union{Nothing, IR.Expression} = v.binding
+      (binding === nothing || !IR.anyExp(isRuntimeIndexed, binding)) && continue
+      local iterators = iteratorNames(binding)
+      v.binding = IR.mapExp((@nospecialize(x::IR.Expression)) -> runtimeIndexChoice(x, iterators), binding)
     end
   end
   return model
@@ -361,20 +378,36 @@ addForIterators!(names::Set{Symbol}, eq::IR.IF_EQUATION) =
    foreach(e -> addForIterators!(names, e), eq.elseEquations))
 addForIterators!(::Set{Symbol}, ::IR.Equation) = nothing
 
+"""
+Whether `e` is a reference whose last part has one index that is itself a reference: a variable (known only at run
+time, `runtimeIndexChoice`) or an iterator.
+"""
+function isRuntimeIndexed(@nospecialize(e::IR.Expression))::Bool
+  e isa IR.CREF || return false
+  local subscripts::Vector{IR.Subscript} = e.cref.parts[end].subscripts
+  length(subscripts) == 1 || return false
+  local s::IR.Subscript = subscripts[1]
+  return s isa IR.INDEX && s.exp isa IR.CREF
+end
+
+"The element `k` of the vector `cref`, of type `ty`: the reference with `k` as its last part's subscript."
+elementAtIndex(cref::IR.ComponentRef, k::Int, ty::IR.ModelicaType)::IR.CREF =
+  IR.CREF(IR.withLastSubscripts(cref, IR.Subscript[IR.INDEX(IR.INTEGER(k))]), ty)
+
 function runtimeIndexChoice(e::IR.Expression, iterators::Set{Symbol})::IR.Expression
-  e isa IR.CREF || return e
-  local last = e.cref.parts[end]
-  (length(last.subscripts) == 1 && last.subscripts[1] isa IR.INDEX && last.subscripts[1].exp isa IR.CREF) || return e
-  local index = last.subscripts[1].exp
+  isRuntimeIndexed(e) || return e
+  local cref::IR.ComponentRef = (e::IR.CREF).cref
+  local last::IR.CrefPart = cref.parts[end]
+  local index::IR.CREF = (last.subscripts[1]::IR.INDEX).exp::IR.CREF
   (length(index.cref.parts) == 1 && index.cref.name in iterators) && return e
-  local ty = last.ty
+  local ty::IR.ModelicaType = last.ty
   (ty isa IR.T_ARRAY && length(ty.dimensions) == 1 && ty.dimensions[1] isa IR.DIM_SIZE) || return e
-  local n = ty.dimensions[1].size
+  local n::Int = (ty.dimensions[1]::IR.DIM_SIZE).size
   n > 0 || return e
-  local element::Function = (k::Int) -> IR.CREF(IR.withLastSubscripts(e.cref, IR.Subscript[IR.INDEX(IR.INTEGER(k))]), ty.elementType)
-  local choice::IR.Expression = element(n)
+  local choice::IR.Expression = elementAtIndex(cref, n, ty.elementType)
   for k in n-1:-1:1
-    choice = IR.IF_EXPRESSION(IR.RELATION(index, IR.EQUAL, IR.INTEGER(k), 0), element(k), choice, ty.elementType)
+    choice = IR.IF_EXPRESSION(IR.RELATION(index, IR.EQUAL, IR.INTEGER(k), 0), elementAtIndex(cref, k, ty.elementType),
+                              choice, ty.elementType)
   end
   return choice
 end
@@ -425,6 +458,9 @@ end
 
 #= If-expressions =#
 
+"Whether `e` is an if-expression."
+isIfExpression(e::IR.Expression)::Bool = e isa IR.IF_EXPRESSION
+
 """
     liftIfExpressions!(model)
 
@@ -450,8 +486,8 @@ function liftIfExpressions!(model::IR.Model; logical::Bool = false)::IR.Model
     local lifter = IfExpressionLifter(variables, logical)
     for eq in p.equations
       (eq isa IR.WHEN_EQUATION && eq.kind !== IR.STRUCTURAL_WHEN) && continue
-      eq isa IR.ASSERT_EQUATION && continue
-      liftRoots!(lifter, eq)
+      eq isa Union{IR.ASSERT_EQUATION, IR.ALGORITHM} && continue
+      IR.anyExp(isIfExpression, eq) && liftRoots!(lifter, eq)
     end
     append!(p.equations, lifter.equations)
   end
@@ -532,13 +568,19 @@ function liftRoots!(lifter::IfExpressionLifter, eq::IR.Equation)::Nothing
   if eq isa IR.FOR_EQUATION
     ifReadsIterator(eq) && return nothing
     eq.iterator = IR.Iterator(eq.iterator.name, g(eq.iterator.range))
-    foreach((@nospecialize(x::IR.Equation)) -> liftRoots!(lifter, x), eq.body)
+    for x::IR.Equation in eq.body
+      liftRoots!(lifter, x)
+    end
   elseif eq isa IR.IF_EQUATION
     eq.branches = IR.EquationBranch[IR.EquationBranch(g(lifter.logical ? logicalIfs(b.condition) : b.condition), b.equations) for b in eq.branches]
     for b in eq.branches
-      foreach((@nospecialize(x::IR.Equation)) -> liftRoots!(lifter, x), b.equations)
+      for x::IR.Equation in b.equations
+        liftRoots!(lifter, x)
+      end
     end
-    foreach((@nospecialize(x::IR.Equation)) -> liftRoots!(lifter, x), eq.elseEquations)
+    for x::IR.Equation in eq.elseEquations
+      liftRoots!(lifter, x)
+    end
   else
     mapRoots!(g, eq)
   end
@@ -585,20 +627,20 @@ function lift(lifter::IfExpressionLifter, @nospecialize(e::IR.Expression), timeD
   end
   e isa IR.IF_EXPRESSION || return IR.mapChildren((@nospecialize(x::IR.Expression)) ->
                                                     lift(lifter, x, timeDependentOnly), e)
-  local inner = x -> lift(lifter, x, true)
   if (timeDependentOnly && !dependsOnTime(e.condition)) || relationsAllInNoEvent(e.condition) ||
      isRecordValued(e.thenExp) || isRecordValued(e.elseExp) || isNoResultCall(e.thenExp) || isNoResultCall(e.elseExp)
-    return IR.IF_EXPRESSION(inner(e.condition), inner(e.thenExp), inner(e.elseExp), e.ty)
+    return IR.IF_EXPRESSION(lift(lifter, e.condition, true), lift(lifter, e.thenExp, true),
+                            lift(lifter, e.elseExp, true), e.ty)
   end
-  local conditions = IR.Expression[inner(e.condition)]
-  local values = IR.Expression[inner(e.thenExp)]
-  local rest = e.elseExp
+  local conditions = IR.Expression[lift(lifter, e.condition, true)]
+  local values = IR.Expression[lift(lifter, e.thenExp, true)]
+  local rest::IR.Expression = e.elseExp
   while rest isa IR.IF_EXPRESSION && !relationsAllInNoEvent(rest.condition)
-    push!(conditions, inner(rest.condition))
-    push!(values, inner(rest.thenExp))
+    push!(conditions, lift(lifter, rest.condition, true))
+    push!(values, lift(lifter, rest.thenExp, true))
     rest = rest.elseExp
   end
-  local elseValue = inner(rest)
+  local elseValue = lift(lifter, rest, true)
   local key = (conditions, values, elseValue)
   local existing = get(lifter.lifted, key, nothing)
   existing === nothing || return existing
@@ -609,12 +651,17 @@ function lift(lifter::IfExpressionLifter, @nospecialize(e::IR.Expression), timeD
   local v = IR.CREF(IR.ComponentRef(name, ty), ty)
   push!(lifter.variables, IR.Variable(name, ty, IR.ALGEBRAIC(), nothing, IR.NO_ATTRIBUTES, IR.NO_DIRECTION,
                                       false, IR.NOT_CONNECTOR, IR.NO_SOURCE, :liftIfExpressions))
-  local assign = x -> IR.Equation[ty isa IR.T_ARRAY ? IR.ARRAY_EQUATION(v, x, ty, IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES) :
-                                  IR.SCALAR_EQUATION(v, x, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES)]
-  push!(lifter.equations, IR.IF_EQUATION(IR.EquationBranch[IR.EquationBranch(c, assign(x)) for (c, x) in zip(conditions, values)],
-                                         assign(elseValue), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
+  local branches = IR.EquationBranch[IR.EquationBranch(c, liftedAssignment(v, x)) for (c, x) in zip(conditions, values)]
+  push!(lifter.equations, IR.IF_EQUATION(branches, liftedAssignment(v, elseValue), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
   lifter.lifted[key] = v
   return v
+end
+
+"The equation of a branch of a lifted if-expression, `v = x`, `v` its variable (`lift`): an array equation of an array."
+function liftedAssignment(v::IR.CREF, x::IR.Expression)::Vector{IR.Equation}
+  local ty::IR.ModelicaType = v.ty
+  return IR.Equation[ty isa IR.T_ARRAY ? IR.ARRAY_EQUATION(v, x, ty, IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES) :
+                     IR.SCALAR_EQUATION(v, x, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES)]
 end
 
 dependsOnTime(e::IR.Expression)::Bool = IR.anyExp(isTime, e)
@@ -673,15 +720,19 @@ function expandRecordFieldArrays!(variables::IR.VariableSet)::Nothing
       push!(out, v)
       local array::IR.ComponentRef = IR.withoutLastSubscripts(v.cref)
       (IR.isKnown(v) && all(d -> d isa IR.DIM_SIZE, array.parts[end].ty.dimensions)) || continue
-      local (_, _, elements) = get!(groups, legacyName(array), (array, v, Dict{Vector{Int}, IR.Expression}()))
+      local (_, _, elements) = get!(groups, legacyName(array)) do
+        (array, v, Dict{Vector{Int}, IR.Expression}())
+      end
       local index::Union{Nothing, Vector{Int}} = IR.literalIndices(v.cref.parts[end].subscripts)
       (index === nothing || v.binding === nothing) || (elements[index] = v.binding)
     else
       append!(out, recordFieldArrayElements(v))
     end
   end
+  local names::Set{Symbol} = isempty(groups) ? Set{Symbol}() : Set{Symbol}(v.name for v in out)
   for (name, (array, template, elements)) in groups
-    any(v -> v.name === array.name, out) && continue
+    array.name in names && continue
+    push!(names, array.name)
     local ty = array.parts[end].ty
     local sizes = Int[d.size for d in ty.dimensions]
     pushfirst!(out, IR.Variable(array, ty, template.kind, assembledBinding(sizes, elements, name), template.attributes,
@@ -717,17 +768,44 @@ give); `nothing` without any.
 """
 function assembledBinding(sizes::Vector{Int}, elements::Dict{Vector{Int}, IR.Expression}, name::String)::Union{Nothing, IR.Expression}
   isempty(elements) && return nothing
-  local missing = [collect(Tuple(i)) for i in CartesianIndices(Tuple(sizes)) if !haskey(elements, collect(Tuple(i)))]
+  local missing::Vector{Vector{Int}} = Vector{Int}[]
+  local index::Vector{Int} = ones(Int, length(sizes))
+  for _ in 1:prod(sizes)
+    haskey(elements, index) || push!(missing, copy(index))
+    nextIndex!(index, sizes)
+  end
   isempty(missing) || @warn "$(length(missing)) of $(prod(sizes)) element bindings missing for the array $(name); 0.0 for them" missing
-  return _assembledArray(sizes, elements, Int[])
+  return _assembledArray(sizes, elements, index, 1)
 end
 
-"The array of `assembledBinding` under the index `prefix`: its elements' bindings, 0.0 for a missing one."
-function _assembledArray(sizes::Vector{Int}, elements::Dict{Vector{Int}, IR.Expression}, prefix::Vector{Int})::IR.Expression
-  local k::Int = length(prefix) + 1
-  k > length(sizes) && return get(elements, prefix, IR.REAL(0.0))
-  return IR.ARRAY(IR.Expression[_assembledArray(sizes, elements, vcat(prefix, i)) for i in 1:sizes[k]],
-                  IR.T_ARRAY(IR.T_REAL(), IR.Dimension[IR.DIM_SIZE(s) for s in sizes[k:end]]))
+"""
+The array of `assembledBinding` under the first `k - 1` indices of `index` (the others are written here): its
+elements' bindings, 0.0 for a missing one.
+"""
+function _assembledArray(sizes::Vector{Int}, elements::Dict{Vector{Int}, IR.Expression}, index::Vector{Int},
+                         k::Int)::IR.Expression
+  k > length(sizes) && return get(elements, index, IR.REAL(0.0))
+  local out::Vector{IR.Expression} = Vector{IR.Expression}(undef, sizes[k])
+  for i in 1:sizes[k]
+    index[k] = i
+    out[i] = _assembledArray(sizes, elements, index, k + 1)
+  end
+  return IR.ARRAY(out, IR.T_ARRAY(IR.T_REAL(), IR.Dimension[IR.DIM_SIZE(s) for s in @view sizes[k:end]]))
+end
+
+"""
+The index after `index` in an array of dimensions `sizes`, written in place, the first fastest (`CartesianIndices`' order);
+after the last one the first.
+"""
+function nextIndex!(index::Vector{Int}, sizes::Vector{Int})::Nothing
+  for k in eachindex(index)
+    if index[k] < sizes[k]
+      index[k] += 1
+      return nothing
+    end
+    index[k] = 1
+  end
+  return nothing
 end
 
 """
@@ -745,9 +823,12 @@ function recordFieldArrayElements(v::IR.Variable)::Vector{IR.Variable}
     @warn "A record field array of a dimension that is not a size: $(v.name) stays an array"
     return IR.Variable[v]
   end
-  local out = IR.isKnown(v) ? IR.Variable[v] : IR.Variable[]
-  for i in CartesianIndices(Tuple(d.size for d in ty.dimensions))
-    local index = collect(Tuple(i))
+  local sizes::Vector{Int} = Int[(d::IR.DIM_SIZE).size for d in ty.dimensions]
+  local own::Int = IR.isKnown(v) ? 1 : 0
+  local out::Vector{IR.Variable} = Vector{IR.Variable}(undef, own + prod(sizes))
+  own == 1 && (out[1] = v)
+  local index::Vector{Int} = ones(Int, length(sizes))
+  for n in own + 1:length(out)
     local cref::IR.ComponentRef = IR.withLastSubscripts(v.cref, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index])
     local binding = v.binding === nothing ? nothing : bindingElement(v.binding, index)
     #= the element's own start, fixed, nominal, min and max: with the array's, `state.X[1]` had the start
@@ -757,8 +838,9 @@ function recordFieldArrayElements(v::IR.Variable)::Vector{IR.Variable}
       IR.VariableAttributes(attributeElement(a.start, index), attributeElement(a.fixed, index),
                             attributeElement(a.nominal, index), attributeElement(a.min, index),
                             attributeElement(a.max, index), a.unit, a.displayUnit, a.quantity, a.stateSelect)
-    push!(out, IR.Variable(cref, ty.elementType, v.kind, binding, attributes, v.direction, v.isProtected, v.connector,
-                           v.source, :expandRecordFieldArrays))
+    out[n] = IR.Variable(cref, ty.elementType, v.kind, binding, attributes, v.direction, v.isProtected, v.connector,
+                         v.source, :expandRecordFieldArrays)
+    nextIndex!(index, sizes)
   end
   return out
 end
@@ -772,16 +854,17 @@ attributeElement(a::IR.Expression, index::Vector{Int})::Union{Nothing, IR.Expres
   (a isa IR.ARRAY || IR.typeOf(a) isa IR.T_ARRAY) ? bindingElement(a, index) : a
 
 """
-The element `index` of an array binding: of an array value its element (`nothing` outside
-it), of another expression the subscripted expression.
+The element `index` (its indices from the position `from`) of an array binding: of an array value its element
+(`nothing` outside it), of another expression the subscripted expression.
 """
-function bindingElement(b::IR.Expression, index::Vector{Int})::Union{Nothing, IR.Expression}
-  isempty(index) && return b
+function bindingElement(b::IR.Expression, index::Vector{Int}, from::Int = 1)::Union{Nothing, IR.Expression}
+  from > length(index) && return b
   if b isa IR.ARRAY
-    1 <= index[1] <= length(b.elements) || return nothing
-    return bindingElement(b.elements[index[1]], index[2:end])
+    1 <= index[from] <= length(b.elements) || return nothing
+    return bindingElement(b.elements[index[from]], index, from + 1)
   end
-  return IR.SUBSCRIPTED(b, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index], IR.elementType(IR.typeOf(b)))
+  local subscripts = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in @view index[from:end]]
+  return IR.SUBSCRIPTED(b, subscripts, IR.elementType(IR.typeOf(b)))
 end
 
 #= Record and array equations =#
@@ -808,13 +891,16 @@ end
 
 function expandEquations(equations::Vector{IR.Equation}; arrays::Bool)::Vector{IR.Equation}
   local out = IR.Equation[]
+  sizehint!(out, length(equations))
   for eq in equations
     if eq isa IR.RECORD_EQUATION
       local fields = fieldEquations(eq)
       append!(out, fields !== nothing ? fields : elementEquations(eq, [[k] for k in 1:eq.size], eq.ty))
     elseif arrays && eq isa IR.ARRAY_EQUATION
       local sizes = Int[knownSize(d, eq) for d in eq.ty.dimensions]
-      foreach(element -> append!(out, recordElementEquations(element)), elementEquations(eq, rowMajor(sizes), eq.ty))
+      for element::IR.Equation in elementEquations(eq, rowMajor(sizes), eq.ty)
+        recordElementEquations!(out, element)
+      end
     else
       push!(out, eq)
     end
@@ -823,18 +909,23 @@ function expandEquations(equations::Vector{IR.Equation}; arrays::Bool)::Vector{I
 end
 
 """
-    recordElementEquations(eq) -> Vector{Equation}
+    recordElementEquations!(out, eq)
 
 An element equation of an array equation of records (`{setState_phX(...), setState_phX(...)} = states`, a Complex
 vector's `aw = {...}`: `states[1] = setState_phX(...)`) as the equations of its fields (`fieldEquations`:
-`states[1].p = call[1]`), a reference on one side; `eq` itself for another. Left whole it is one row for the unknowns
+`states[1].p = call[1]`), a reference on one side; `eq` itself for another; added to `out`. Left whole it is one row for the unknowns
 of all its fields (MSL Fluid's flow models, with arrays kept: fewer rows than unknowns).
 """
-function recordElementEquations(eq::IR.Equation)::Vector{IR.Equation}
-  (eq isa IR.SCALAR_EQUATION && eq.ty isa IR.T_RECORD) || return IR.Equation[eq]
-  local fields::Union{Nothing, Vector{IR.Equation}} =
-    fieldEquations(IR.RECORD_EQUATION(eq.lhs, eq.rhs, eq.ty, length(eq.ty.fields), eq.source, eq.attributes))
-  return fields === nothing ? IR.Equation[eq] : fields
+function recordElementEquations!(out::Vector{IR.Equation}, eq::IR.Equation)::Nothing
+  local fields::Union{Nothing, Vector{IR.Equation}} = nothing
+  if eq isa IR.SCALAR_EQUATION
+    local ty::IR.ModelicaType = eq.ty
+    if ty isa IR.T_RECORD
+      fields = fieldEquations(IR.RECORD_EQUATION(eq.lhs, eq.rhs, ty, length(ty.fields), eq.source, eq.attributes))
+    end
+  end
+  fields === nothing ? push!(out, eq) : append!(out, fields)
+  return nothing
 end
 
 "The size of an equation's dimension; an unknown one is not supported (its equations would be left out)."
@@ -854,19 +945,22 @@ function fieldEquations(eq::IR.RECORD_EQUATION)::Union{Nothing, Vector{IR.Equati
   local (r, e) = isRecordReference(eq.lhs) ? (eq.lhs, eq.rhs) : isRecordReference(eq.rhs) ? (eq.rhs, eq.lhs) : (nothing, nothing)
   r === nothing && return nothing
   local out = IR.Equation[]
-  for (k, field) in enumerate(r.ty.fields)
+  local record::IR.ComponentRef = (r::IR.CREF).cref
+  for (k, field) in enumerate((r.ty::IR.T_RECORD).fields)
     local value = fieldByIndex(e, k)
-    local fieldRef = IR.CrefPart[r.cref.parts..., IR.CrefPart(field.name, IR.Subscript[], field.ty)]
-    if field.ty isa IR.T_ARRAY
-      for i in CartesianIndices(Tuple(knownSize(d, eq) for d in field.ty.dimensions))
-        local subs = IR.Subscript[IR.INDEX(IR.INTEGER(j)) for j in Tuple(i)]
-        local elementRef = IR.ComponentRef(IR.CrefPart[fieldRef[1:end-1]..., IR.CrefPart(field.name, subs, field.ty)])
-        push!(out, IR.SCALAR_EQUATION(IR.CREF(elementRef, field.ty.elementType),
-                                      IR.SUBSCRIPTED(value, subs, field.ty.elementType), field.ty.elementType,
-                                      eq.source, eq.attributes))
+    local ty::IR.ModelicaType = field.ty
+    if ty isa IR.T_ARRAY
+      local sizes::Vector{Int} = Int[knownSize(d, eq) for d in ty.dimensions]
+      local index::Vector{Int} = ones(Int, length(sizes))
+      for _ in 1:prod(sizes)
+        local subs = IR.Subscript[IR.INDEX(IR.INTEGER(j)) for j in index]
+        local elementRef = IR.ComponentRef(IR.CrefPart[record.parts; IR.CrefPart(field.name, subs, ty)])
+        push!(out, IR.SCALAR_EQUATION(IR.CREF(elementRef, ty.elementType), IR.SUBSCRIPTED(value, subs, ty.elementType),
+                                      ty.elementType, eq.source, eq.attributes))
+        nextIndex!(index, sizes)
       end
     else
-      push!(out, IR.SCALAR_EQUATION(IR.CREF(IR.ComponentRef(fieldRef), field.ty), value, field.ty, eq.source, eq.attributes))
+      push!(out, IR.SCALAR_EQUATION(IR.CREF(IR.withField(record, field.name, ty), ty), value, ty, eq.source, eq.attributes))
     end
   end
   return out
@@ -883,13 +977,13 @@ type `ty` (an array's elements of its element type, a record's of its fields' ty
 function elementEquations(eq::Union{IR.ARRAY_EQUATION, IR.RECORD_EQUATION}, indices::Vector{Vector{Int}},
                           ty::IR.ModelicaType)::Vector{IR.Equation}
   local (lhsElements, rhsElements) = (arrayElements(eq.lhs), arrayElements(eq.rhs))
-  local out = IR.Equation[]
+  local out::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(indices))
   for (n, index) in enumerate(indices)
     local l = lhsElements !== nothing && n <= length(lhsElements) ? lhsElements[n] : elementOf(eq.lhs, index)
     local r = rhsElements !== nothing && n <= length(rhsElements) ? rhsElements[n] : elementOf(eq.rhs, index)
     local elementTy = ty isa IR.T_RECORD && index[1] <= length(ty.fields) ? ty.fields[index[1]].ty :
                       elementTypeOf(ty, length(index))
-    push!(out, IR.SCALAR_EQUATION(l, r, elementTy, eq.source, eq.attributes))
+    out[n] = IR.SCALAR_EQUATION(l, r, elementTy, eq.source, eq.attributes)
   end
   return out
 end
@@ -904,13 +998,14 @@ another expression.
 function arrayElements(e::IR.Expression)::Union{Nothing, Vector{IR.Expression}}
   if e isa IR.ARRAY
     local out = IR.Expression[]
+    sizehint!(out, length(e.elements))
     for x in e.elements
       local inner = arrayElements(x)
       inner === nothing ? push!(out, x) : append!(out, inner)
     end
     return out
   end
-  e isa IR.TUPLE && return copy(e.elements)
+  e isa IR.TUPLE && return e.elements
   e isa IR.CAST && return arrayElements(e.exp)
   e isa IR.ARRAY_CONSTRUCTOR && return reductionElements(e.body, e.iterators)
   return nothing
@@ -948,28 +1043,28 @@ Integer literals.
 """
 function sliceElement(cref::IR.ComponentRef, index::Vector{Int})::Union{Nothing, IR.ComponentRef}
   local next::Int = 1
-  local parts::Vector{IR.CrefPart} = IR.CrefPart[]
-  for p::IR.CrefPart in cref.parts
-    local subs::Vector{IR.Subscript} = IR.Subscript[]
-    for s::IR.Subscript in p.subscripts
+  local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(cref.parts))
+  for (i::Int, p::IR.CrefPart) in enumerate(cref.parts)
+    local subs::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, length(p.subscripts))
+    for (j::Int, s::IR.Subscript) in enumerate(p.subscripts)
       if s isa IR.INDEX
-        push!(subs, s)
+        subs[j] = s
         continue
       end
       next <= length(index) || return nothing
       local k::Int = index[next]
       next += 1
       if s isa IR.WHOLE
-        push!(subs, IR.INDEX(IR.INTEGER(k)))
+        subs[j] = IR.INDEX(IR.INTEGER(k))
         continue
       end
       local values::Union{Nothing, Vector{Int}} = sliceValues((s::IR.SLICE).exp)
       (values === nothing || !(1 <= k <= length(values))) && return nothing
-      push!(subs, IR.INDEX(IR.INTEGER(values[k])))
+      subs[j] = IR.INDEX(IR.INTEGER(values[k]))
     end
-    push!(parts, IR.CrefPart(p.name, subs, p.ty))
+    parts[i] = IR.CrefPart(p.name, subs, p.ty)
   end
-  local rest::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index[next:end]]
+  local rest::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in @view index[next:end]]
   return IR.appendSubscripts(IR.ComponentRef(parts), rest)
 end
 
@@ -1058,8 +1153,14 @@ function reductionElements(body::IR.Expression, iterators::Vector{IR.Iterator}):
     nothing
   end
   values === nothing && return nothing
-  local name = iterators[1].name
-  return IR.Expression[substituteIterators(body, Dict(name => k)) for k in values]
+  local name::Symbol = iterators[1].name
+  local at::Dict{Symbol, Int} = Dict{Symbol, Int}()
+  local out::Vector{IR.Expression} = Vector{IR.Expression}(undef, length(values))
+  for (n, k) in enumerate(values)
+    at[name] = k
+    out[n] = substituteIterators(body, at)
+  end
+  return out
 end
 
 """
@@ -1102,7 +1203,7 @@ function foldReduction(reducer::Symbol, elements::Vector{IR.Expression}, ty::IR.
     return nothing
   end
   local acc = elements[1]
-  for x in elements[2:end]
+  for x in @view elements[2:end]
     acc = reducer === :sum ? IR.BINARY(acc, IR.ADD, x, ty) :
           reducer === :product ? IR.BINARY(acc, IR.MUL, x, ty) :
           IR.CALL(reducer, IR.Expression[acc, x], ty, attributes)

@@ -246,6 +246,22 @@ function _jacobianPick(jac, rows::Vector{Int})::Vector{Int}
   end
   return pick
 end
+
+"`_jacobianPick` of a sparse Jacobian: each column's stored entries read once, not searched for every row."
+function _jacobianPick(jac::_SparseArrays.AbstractSparseMatrixCSC, rows::Vector{Int})::Vector{Int}
+  local n::Int = length(rows)
+  local pick::Vector{Int} = zeros(Int, n * n)
+  local place::Vector{Int} = zeros(Int, size(jac, 1))   # each row's place in `rows`; 0: not one of them
+  for (i, r) in enumerate(rows)
+    place[r] = i
+  end
+  local rv = _SparseArrays.rowvals(jac)
+  for (j, k) in enumerate(rows), idx in _SparseArrays.nzrange(jac, k)
+    local i::Int = place[rv[idx]]
+    i == 0 || (pick[(j - 1) * n + i] = idx)
+  end
+  return pick
+end
 _storedIndex(jac::AbstractMatrix, r::Int, k::Int) = LinearIndices(jac)[r, k]
 function _storedIndex(jac::_SparseArrays.AbstractSparseMatrixCSC, r::Int, k::Int)
   local rv = _SparseArrays.rowvals(jac)
@@ -656,7 +672,7 @@ function _nearSingular(w::AlgebraicWork, rows::Vector{Int}, integrator)::Bool
     end
   end
   for i in 1:n
-    scale[i] > 0 && (J[i, :] ./= scale[i])
+    scale[i] > 0 && (@views J[i, :] ./= scale[i])
   end
   all(isfinite, J) || return false
   return minimum(LinearAlgebra.svdvals(J)) <= _FOLD_SINGULAR

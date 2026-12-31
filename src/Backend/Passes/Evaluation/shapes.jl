@@ -55,14 +55,16 @@ mutable struct ShapeClass
   const lhs::IR.Expression
   const rhs::IR.Expression
   const names::Vector{Symbol}
+  const indexed::IR.ShapeNames   # the names with their table, where they are many
   foldsAlone::Union{Nothing, Bool}
   derivative::Union{Nothing, Bool}
   reads::Union{Nothing, Vector{Tuple{Int, String}}}
   readsKnown::Bool
 end
 
-ShapeClass(lhs::IR.Expression, rhs::IR.Expression, names::Vector{Symbol}) =
-  ShapeClass(lhs, rhs, names, nothing, nothing, nothing, false)
+ShapeClass(lhs::IR.Expression, rhs::IR.Expression, indexed::IR.ShapeNames) =
+  ShapeClass(lhs, rhs, indexed.list, indexed, nothing, nothing, nothing, false)
+ShapeClass(lhs::IR.Expression, rhs::IR.Expression, names::Vector{Symbol}) = ShapeClass(lhs, rhs, IR.ShapeNames(names))
 
 """
     EquationShape(class, names, lhs, rhs)
@@ -147,7 +149,7 @@ EquationShapes() = EquationShapes(IdDict{IR.Equation, EquationShape}(), Dict{UIn
                                   IdDict{Vector{IR.Equation}, KeptFold}())
 
 "The classes of `shapes`."
-classesOf(shapes::EquationShapes)::Vector{ShapeClass} = reduce(vcat, values(shapes.byHash); init = ShapeClass[])
+classesOf(shapes::EquationShapes)::Vector{ShapeClass} = ShapeClass[c for classes in values(shapes.byHash) for c in classes]
 
 """
     shapeOf!(shapes, eq) -> Union{Nothing, EquationShape}
@@ -167,14 +169,13 @@ function shapeOf!(shapes::EquationShapes, @nospecialize(eq::IR.Equation))::Union
   local classes::Vector{ShapeClass} = get!(() -> ShapeClass[], shapes.byHash, h)
   local class::Union{Nothing, ShapeClass} = nothing
   for c::ShapeClass in classes
-    local own::IR.ShapeNameList = IR.indexedNames(c.names)
-    if IR.sameShape(c.lhs, eq.lhs, own, indexed) && IR.sameShape(c.rhs, eq.rhs, own, indexed)
+    if IR.sameShape(c.lhs, eq.lhs, c.indexed, indexed) && IR.sameShape(c.rhs, eq.rhs, c.indexed, indexed)
       class = c
       break
     end
   end
   if class === nothing
-    class = ShapeClass(eq.lhs, eq.rhs, names)
+    class = ShapeClass(eq.lhs, eq.rhs, indexed)
     push!(classes, class)
   end
   local shape::EquationShape = EquationShape(class, names, eq.lhs, eq.rhs)
@@ -310,16 +311,28 @@ function writtenRow(shapes::EquationShapes, rows::DerivedRows, j::Int)::IR.SCALA
   local (ty::IR.ModelicaType, source::IR.Source, attributes::IR.EquationAttributes) = rowHead(rows.parent, j)
   #= a reference that is no variable (a record passed whole) has no reference of its own to name it by: the node of
      the equation these rows were made of =#
-  local nodes::Dict{Symbol, IR.CREF} = Dict{Symbol, IR.CREF}()
-  if any(k::Int -> shape.names[k] !== class.names[k] && !haskey(rows.variables, shape.names[k]) && !haskey(shapes.crefs, shape.names[k]),
-         eachindex(shape.names))
-    local made::IR.SCALAR_EQUATION = writtenRow(shapes, rows.parent, j)
-    local keep::Function = (@nospecialize(x::IR.Expression)) -> (x isa IR.CREF && !haskey(nodes, x.cref.name) && (nodes[x.cref.name] = x); nothing)
-    IR.foreachExp(keep, made.lhs)
-    IR.foreachExp(keep, made.rhs)
-  end
+  local nodes::Dict{Symbol, IR.CREF} =
+    renamesUnknown(shape, shapes, rows.variables) ? firstNodes(writtenRow(shapes, rows.parent, j)) : NO_NODES
   return IR.SCALAR_EQUATION(renamed(class.lhs, class.names, shape.names, shapes, rows.variables, nodes),
                             renamed(class.rhs, class.names, shape.names, shapes, rows.variables, nodes), ty, source, attributes)
+end
+
+"Whether a name `shape` gives its class's first equation has no reference (`referenceOf`): no variable, none made by a pass."
+function renamesUnknown(shape::EquationShape, shapes::EquationShapes, variables::IR.VariableSet)::Bool
+  local own::Vector{Symbol} = shape.class.names
+  for (k::Int, name::Symbol) in enumerate(shape.names)
+    (name === own[k] || haskey(variables, name) || haskey(shapes.crefs, name)) || return true
+  end
+  return false
+end
+
+"The first node of each name `eq` reads."
+function firstNodes(eq::IR.SCALAR_EQUATION)::Dict{Symbol, IR.CREF}
+  local nodes::Dict{Symbol, IR.CREF} = Dict{Symbol, IR.CREF}()
+  local keep = (@nospecialize(x::IR.Expression)) -> (x isa IR.CREF && get!(nodes, x.cref.name, x); nothing)
+  IR.foreachExp(keep, eq.lhs)
+  IR.foreachExp(keep, eq.rhs)
+  return nodes
 end
 
 "The reference of the variable `name`: the model's, or the one a pass made for a name no variable has (`EquationShapes.crefs`)."

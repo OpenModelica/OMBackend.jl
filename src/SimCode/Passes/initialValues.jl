@@ -221,7 +221,11 @@ function propagateInitialValues(simCode::SIM_CODE)::SIM_CODE
       s === nothing || (env[name] = s)
     end
   end
-  foreach(eq -> push!(residuals, eq.exp), simCode.residualEquations)
+  local nBindings::Int = length(residuals)
+  resize!(residuals, nBindings + length(simCode.residualEquations))
+  for (i::Int, eq::RESIDUAL_EQUATION) in enumerate(simCode.residualEquations)
+    residuals[nBindings + i] = eq.exp
+  end
   local resolved = OrderedDict{String, Float64}()
   local pending = PendingResiduals()
   local (changed, rounds) = (true, 0)
@@ -241,8 +245,9 @@ function propagateInitialValues(simCode::SIM_CODE)::SIM_CODE
   isempty(resolved) && return simCode
   local newHT = copy(ht)
   for (name, value) in resolved
-    haskey(ht, name) || continue
-    local (index, v) = ht[name]
+    local entry::Union{Nothing, Tuple{Int, SIMVAR}} = get(ht, name, nothing)
+    entry === nothing && continue
+    local (index, v) = entry
     (isScalarParameter(v) || v.attributes.start !== nothing) && continue
     local a = withAttributes(v.attributes; start = RCONST(value),
                              fixed = v.elementType isa TYPE_REAL ? v.attributes.fixed : BCONST(false))

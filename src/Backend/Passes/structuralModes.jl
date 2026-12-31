@@ -75,7 +75,8 @@ function modeModels(model::IR.Model)::Vector{IR.Model}
   end
   local out::Vector{IR.Model} = IR.Model[]
   for mode::IR.StructuralMode in model.modes
-    local variables::IR.VariableSet = IR.VariableSet(IR.Variable[deepcopy(collect(mode.variables)); deepcopy(collect(model.variables))])
+    local variables::IR.VariableSet =
+      IR.VariableSet(IR.Variable[deepcopy(mode.variables.variables); deepcopy(model.variables.variables)])
     local equations::Vector{IR.Equation} = IR.Equation[deepcopy(mode.system.equations); deepcopy(top.equations)]
     for t::IR.StructuralTransition in model.transitions
       t.from == mode.name && push!(equations, transitionWhen(t, variables))

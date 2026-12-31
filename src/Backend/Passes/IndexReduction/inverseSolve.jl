@@ -47,8 +47,8 @@ scalarFunctionVariables(vs::Vector{IR.FunctionVariable})::Bool =
 
 "How many times `e` reads the variable `name`."
 function readCount(@nospecialize(e::IR.Expression), name::Symbol)::Int
-  local n = Ref(0)
-  IR.anyExp((x::IR.Expression) -> (x isa IR.CREF && x.cref.name === name && (n[] += 1); false), e)
+  local n::Base.RefValue{Int} = Ref(0)
+  IR.foreachExp((@nospecialize(x::IR.Expression)) -> (x isa IR.CREF && x.cref.name === name && (n[] += 1); nothing), e)
   return n[]
 end
 
@@ -82,7 +82,8 @@ function inverseCandidate(eq::IR.SCALAR_EQUATION, functions::Dict{Symbol, IR.Mod
       local a::IR.Expression = actual.arguments[inverse.input]
       a isa IR.CREF || continue
       local u::Symbol = a.cref.name
-      (haskey(variables, u) && isContinuousVariable(variables[u], discretes)) || continue
+      local unknown::Union{Nothing, IR.Variable} = get(variables, u, nothing)
+      (unknown !== nothing && isContinuousVariable(unknown, discretes)) || continue
       (readCount(actual, u) == 1 && readCount(other, u) == 0) || continue
       local call = IR.CALL(inverse.inverse, IR.Expression[k == 0 ? other : actual.arguments[k] for k in inverse.arguments],
                            g.outputs[1].ty, IR.CallAttributes(false, g.impure, g.inline))

@@ -48,29 +48,26 @@ function decomposeVariables(stateVariables::Vector{Symbol}, algebraicVariables::
                             modelPrefix::String = "")
   local stateVectors = collect(Iterators.partition(stateVariables, CHUNK_SIZE[]))
   local algVectors = collect(Iterators.partition(algebraicVariables, CHUNK_SIZE[]))
-  local outerDefs = Expr[]
-  local constructorNames = Symbol[]
-  local i = 1::Int
-  for stateVector in stateVectors
-    local fName = Symbol(modelPrefix, "generateStateVariables", i)
-    push!(outerDefs, quote
+  local nState::Int = length(stateVectors)
+  local outerDefs::Vector{Expr} = Vector{Expr}(undef, nState + length(algVectors))
+  local constructorNames::Vector{Symbol} = Vector{Symbol}(undef, length(outerDefs))
+  for (i, stateVector) in enumerate(stateVectors)
+    local fName::Symbol = Symbol(modelPrefix, "generateStateVariables", i)
+    outerDefs[i] = quote
       function $(fName)()
         $(Tuple([stateVector...]))
       end
-    end)
-    push!(constructorNames, fName)
-    i += 1
+    end
+    constructorNames[i] = fName
   end
-  i = 1
-  for algVector in algVectors
-    local fName = Symbol(modelPrefix, "generateAlgebraicVariables", i)
-    push!(outerDefs, quote
+  for (i, algVector) in enumerate(algVectors)
+    local fName::Symbol = Symbol(modelPrefix, "generateAlgebraicVariables", i)
+    outerDefs[nState + i] = quote
       function $(fName)()
         $(Tuple([algVector...]))
       end
-    end)
-    push!(constructorNames, fName)
-    i += 1
+    end
+    constructorNames[nState + i] = fName
   end
   local outerExpr = quote
     $(outerDefs...)
@@ -92,13 +89,15 @@ closures in the model function, 10 s to lower it).
 """
 function decomposeEquationsInline(equations::Vector, parameterAssignments::Vector, components::Symbol;
                                   chunkSize::Int = CHUNK_SIZE[])::Expr
-  local exprs::Vector{Any} = Any[parameterAssignments...]
-  for equationVector in Iterators.partition(equations, chunkSize)
+  local n::Int = length(parameterAssignments)
+  local exprs::Vector{Any} = Vector{Any}(undef, n + cld(length(equations), chunkSize))
+  copyto!(exprs, parameterAssignments)
+  for (k, equationVector) in enumerate(Iterators.partition(equations, chunkSize))
     local (csEqs, csPreamble) = extractCommonHvcats(collect(equationVector))
-    push!(exprs, :(push!($(components), Base.invokelatest(() -> begin
+    exprs[n + k] = :(push!($(components), Base.invokelatest(() -> begin
       $(csPreamble...)
       Symbolics.Equation[$(csEqs...)]
-    end))))
+    end)))
   end
   return Expr(:block, exprs...)
 end
@@ -110,13 +109,13 @@ The model function's code that pushes the start equations (`x => value`) `equati
 `chunkSize` at a time, as `decomposeEquationsInline` does.
 """
 function decomposeStartEquationsInline(equations::Vector, components::Symbol; chunkSize::Int = CHUNK_SIZE[])::Expr
-  local exprs::Vector{Any} = Any[]
-  for equationVector in Iterators.partition(equations, chunkSize)
+  local exprs::Vector{Any} = Vector{Any}(undef, cld(length(equations), chunkSize))
+  for (k, equationVector) in enumerate(Iterators.partition(equations, chunkSize))
     local (csEqs, csPreamble) = extractCommonHvcats(collect(equationVector))
-    push!(exprs, :(push!($(components), Base.invokelatest(() -> begin
+    exprs[k] = :(push!($(components), Base.invokelatest(() -> begin
       $(csPreamble...)
       [$(csEqs...)]
-    end))))
+    end)))
   end
   return Expr(:block, exprs...)
 end
@@ -135,7 +134,8 @@ function generateDiscreteIfCondDeclaration(ifCondParamDecls::Vector{Expr}, ifCon
     return :()
   end
   local nameQuotes::Vector{QuoteNode} = [QuoteNode(s) for s in ifCondNames]
-  local marked::Vector{Bool} = Bool[s in conditions for s in ifCondNames]
+  local conditionNames::Set{Symbol} = Set{Symbol}(conditions)
+  local marked::Vector{Bool} = Bool[s in conditionNames for s in ifCondNames]
   quote
     local _ifCondParams = [m ? Symbolics.wrap(SymbolicUtils.setmetadata(Symbolics.unwrap(p), OMBackend.CodeGeneration.IfConditionParameter, true)) : p
                            for (m, p) in zip($(marked), ModelingToolkit.@parameters begin
@@ -180,7 +180,8 @@ end
   pars Dict closures and the array parameters' code can reference them by name,
   and bound as locals of the model function from the chunks' results.
 """
-function decomposeParametersDeclaration(parVariablesSym; unassigned::Set{Symbol}, chunkSize = CHUNK_SIZE[],
+function decomposeParametersDeclaration(parVariablesSym::Vector{Symbol}; unassigned::Set{Symbol},
+                                        chunkSize::Int = CHUNK_SIZE[],
                                         modelPrefix::String = "")::Tuple{Expr, Expr}
   if length(parVariablesSym) <= chunkSize
     return (Expr(:block), quote
@@ -190,20 +191,20 @@ function decomposeParametersDeclaration(parVariablesSym; unassigned::Set{Symbol}
     end)
   end
   local chunks = collect(Iterators.partition(parVariablesSym, chunkSize))
-  local exprs = Expr[]
-  local constructorNames = Symbol[]
+  local exprs::Vector{Expr} = Vector{Expr}(undef, length(chunks))
+  local constructorNames::Vector{Symbol} = Vector{Symbol}(undef, length(chunks))
   for (i, chunk) in enumerate(chunks)
-    local fName = Symbol(modelPrefix, "createParams_", i - 1)
+    local fName::Symbol = Symbol(modelPrefix, "createParams_", i - 1)
     local chunkSyms = collect(chunk)
-    push!(exprs, quote
+    exprs[i] = quote
       function $(fName)()
         local $(chunkSyms...)
         ModelingToolkit.@parameters begin
           ($(chunkSyms...))
         end
       end
-    end)
-    push!(constructorNames, fName)
+    end
+    constructorNames[i] = fName
   end
   local paramNameQuotes = [QuoteNode(s) for s in parVariablesSym]
   #= Each parameter bound as a local from `parameters`: the symbolic parameter until the parameter assignments give
@@ -239,9 +240,10 @@ function decomposeParameterEquationsInline(parameterEquations::Vector; chunkSize
   if length(parameterEquations) <= chunkSize
     return :(pars = Dict($(parameterEquations...)))
   end
-  local exprs::Vector{Any} = Any[:(pars = Dict{Any, Any}())]
-  for chunk in Iterators.partition(parameterEquations, chunkSize)
-    push!(exprs, :(merge!(pars, Base.invokelatest(() -> Dict($(chunk...))))))
+  local exprs::Vector{Any} = Vector{Any}(undef, 1 + cld(length(parameterEquations), chunkSize))
+  exprs[1] = :(pars = Dict{Any, Any}())
+  for (k, chunk) in enumerate(Iterators.partition(parameterEquations, chunkSize))
+    exprs[k + 1] = :(merge!(pars, Base.invokelatest(() -> Dict($(chunk...)))))
   end
   return Expr(:block, exprs...)
 end

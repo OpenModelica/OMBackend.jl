@@ -136,8 +136,10 @@ piecewise constant.
 """
 function _expHasTableLookup(@nospecialize(e::SC.Exp))::Bool
   e isa SC.ASUB && return true
-  e isa Union{SC.BINARY, SC.LBINARY, SC.RELATION, SC.UNARY, SC.LUNARY, SC.CAST, SC.IFEXP, SC.CALL} || return false
-  return any(_expHasTableLookup, SC.children(e))
+  e isa Union{SC.BINARY, SC.LBINARY, SC.RELATION} && return _expHasTableLookup(e.exp1) || _expHasTableLookup(e.exp2)
+  e isa Union{SC.UNARY, SC.LUNARY, SC.CAST} && return _expHasTableLookup(e.exp)
+  e isa SC.IFEXP && return _expHasTableLookup(e.cond) || _expHasTableLookup(e.thenExp) || _expHasTableLookup(e.elseExp)
+  return e isa SC.CALL && any(_expHasTableLookup, e.args)
 end
 
 """
@@ -162,9 +164,9 @@ expression.
 """
 function _unwrapBlockExpr(@nospecialize(e))
   while e isa Expr && e.head === :block
-    local args = [a for a in e.args if !(a isa LineNumberNode)]
-    isempty(args) && return e
-    e = last(args)
+    local k = findlast(a -> !(a isa LineNumberNode), e.args)
+    k === nothing && return e
+    e = e.args[k]
   end
   return e
 end
@@ -225,16 +227,19 @@ The unknowns of the dummy equations `der(v) ~ 0` the model is built with: the he
 discretes, which only an affect writes (withHeldDiscretes).
 """
 function heldDiscreteNames(dummyEquations::AbstractVector)::Vector{String}
-  local out::Vector{String} = String[]
+  local out::Vector{String} = Vector{String}(undef, length(dummyEquations))
+  local n::Int = 0
   for eq in dummyEquations
     local inner = _unwrapBlock(eq)
     (inner isa Expr && inner.head === :call && length(inner.args) == 3 && inner.args[1] === :~) || continue
     local lhs = _unwrapBlock(inner.args[2])
     (lhs isa Expr && lhs.head === :call && length(lhs.args) == 2 && (lhs.args[1] === :der || lhs.args[1] === :D)) || continue
     local sym::Union{Nothing, Symbol} = _simpleLeafSymbol(lhs.args[2])
-    sym === nothing || push!(out, string(sym))
+    sym === nothing && continue
+    n += 1
+    out[n] = string(sym)
   end
-  return out
+  return resize!(out, n)
 end
 
 """
@@ -242,13 +247,16 @@ The discrete unknowns of Integer, Boolean or enumeration type, whose values must
 integral (withHeldDiscretes).
 """
 function integralDiscreteNames(discreteSyms::AbstractVector, simCode::SC.SIM_CODE)::Vector{String}
-  local out = String[]
+  local out = Vector{String}(undef, length(discreteSyms))
+  local n::Int = 0
   for s in discreteSyms
-    local entry = get(simCode.stringToSimVarHT, string(s), nothing)
-    (entry !== nothing && last(entry).elementType isa SC.DiscreteSType) &&
-      push!(out, string(s))
+    local name::String = string(s)
+    local entry = get(simCode.stringToSimVarHT, name, nothing)
+    (entry !== nothing && last(entry).elementType isa SC.DiscreteSType) || continue
+    n += 1
+    out[n] = name
   end
-  return out
+  return resize!(out, n)
 end
 
 """
@@ -384,10 +392,11 @@ function _affectValue(@nospecialize(e::SC.Exp), obsAcc::Dict{Symbol, Symbol}, si
   if SC.isBuiltin(e, :pre) && first(e.args) isa SC.ARRAY_EXP
     #= pre() of an array of variables, element by element (Buildings Wang2005Occupancy: a random generator's
        state, `random(pre(state))` with its 33 Integers) =#
-    local elems = Any[]
-    for x in (first(e.args)::SC.ARRAY_EXP).elements
+    local variables = (first(e.args)::SC.ARRAY_EXP).elements
+    local elems = Vector{Any}(undef, length(variables))
+    for (i, x) in enumerate(variables)
       x isa SC.EXP_CREF || throw(_UnsupportedInAffect(e))
-      push!(elems, rec(SC.PRE(x.cref, x.ty)))
+      elems[i] = rec(SC.PRE(x.cref, x.ty))
     end
     return Expr(:vect, elems...)
   end
@@ -925,7 +934,8 @@ then '0' else '1'` sets.
 function _gatherClusterAssigns(weq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE)::Union{Nothing, Vector{Tuple{Symbol, SC.Exp, Bool}}}
   weq.whenEquation.elsewhenPart === nothing ||
     unsupported("an elsewhen of a when on a buffered relation (a discrete cluster)", weq.whenEquation.condition)
-  local assigns = Tuple{Symbol, SC.Exp, Bool}[]
+  local assigns = Vector{Tuple{Symbol, SC.Exp, Bool}}(undef, length(weq.whenEquation.body))
+  local n::Int = 0
   for st in weq.whenEquation.body
     st isa SC.ASSERT && (_uncheckedWhenAssert(st); continue)
     st isa SC.ASSIGN || unsupported("this statement in a when on a buffered relation (a discrete cluster)", st)
@@ -934,9 +944,10 @@ function _gatherClusterAssigns(weq::SC.WHEN_EQUATION, simCode::SC.SIM_CODE)::Uni
     entry === nothing && unsupported("an assignment to a non-variable in a when on a buffered relation (a discrete cluster)", st)
     local var = last(entry)
     local isInt = !(var.elementType isa SC.TYPE_BOOL) || _isIntegralValued(st.left) || _isIntegralValued(st.right)
-    push!(assigns, (Symbol(var.name), st.right, isInt))
+    n += 1
+    assigns[n] = (Symbol(var.name), st.right, isInt)
   end
-  return isempty(assigns) ? nothing : assigns
+  return n == 0 ? nothing : resize!(assigns, n)
 end
 
 #= Self-scheduling time whens =#
@@ -1163,7 +1174,8 @@ Names, not the symbolic variables, are observed: a variable the compiler elimina
 binding in the generated code, but may still be observed by name.
 """
 function assertEntries(simCode::SC.SIM_CODE)::Vector{AssertCode}
-  local entries = AssertCode[]
+  local entries = Vector{AssertCode}(undef, length(simCode.asserts))
+  local n::Int = 0
   for a in simCode.asserts
     local obsAcc = Dict{Symbol, Symbol}()
     local (cond, crossings) = try
@@ -1179,15 +1191,16 @@ function assertEntries(simCode::SC.SIM_CODE)::Vector{AssertCode}
       e === nothing || !(last(e).varKind isa SC.PARAMETER)
     end
     local obsNT = Expr(:tuple, Expr(:parameters, [Expr(:kw, k, QuoteNode(v)) for (k, v) in obsAcc]...))
-    push!(entries, AssertCode(:(OMBackend.CodeGeneration.ModelicaAssert($(obsNT),
+    n += 1
+    entries[n] = AssertCode(:(OMBackend.CodeGeneration.ModelicaAssert($(obsNT),
                                                              (observed, integrator) -> $(cond),
                                                              (observed, integrator) -> $(msg),
                                                              $(AlgorithmicCodeGeneration.isWarningAssertionLevel(a.level)), $(timeVarying),
                                                              $(string(a.condition)),
                                                              $(Expr(:ref, :Function, (:((observed, integrator) -> $(c)) for c in crossings)...)))),
-                              timeVarying, crossings))
+                              timeVarying, crossings)
   end
-  return entries
+  return resize!(entries, n)
 end
 
 """
@@ -1421,18 +1434,22 @@ struct _EquationGraph
 end
 
 function _equationGraph(simCode::SC.SIM_CODE)::_EquationGraph
-  local names = OrderedSet{String}[SC.identifierNames!(OrderedSet{String}(), eq.exp) for eq in simCode.residualEquations]
-  for ifEq in simCode.ifEquations
+  local residuals::Int = length(simCode.residualEquations)
+  local names = Vector{OrderedSet{String}}(undef, residuals + length(simCode.ifEquations))
+  for (i, eq) in enumerate(simCode.residualEquations)
+    names[i] = SC.identifierNames!(OrderedSet{String}(), eq.exp)
+  end
+  for (i, ifEq) in enumerate(simCode.ifEquations)
     local ns = OrderedSet{String}()
     for b in ifEq.branches
       SC.identifierNames!(ns, b.condition)
       foreach(eq -> SC.identifierNames!(ns, eq.exp), b.residualEquations)
     end
-    push!(names, ns)
+    names[residuals + i] = ns
   end
   local occurs = Dict{String, Vector{Int}}()
   for (k, ns) in enumerate(names), n in ns
-    push!(get!(occurs, n, Int[]), k)
+    push!(get!(Vector{Int}, occurs, n), k)
   end
   local fixed = Set{String}(["time"])
   for (n, (_, v)) in simCode.stringToSimVarHT
@@ -1454,8 +1471,9 @@ function _clusterCoupled(members::Vector{String}, reads::OrderedSet{String}, g::
   local reached = Set{String}(members)
   local frontier = copy(members)
   local visited = falses(length(g.names))
+  local none = Int[]
   while !isempty(frontier)
-    for k in get(g.occurs, pop!(frontier), Int[])
+    for k in get(g.occurs, pop!(frontier), none)
       visited[k] && continue
       visited[k] = true
       for n in g.names[k]
@@ -1512,13 +1530,13 @@ function _discreteClusterSpec(cond::SC.Exp, rels::Vector{SC.RELATION}, assigns::
   local preSubst = Dict{Symbol, Any}(Symbol(n) => :(_pre[$i]) for (i, n) in enumerate(preNames))
   local obsAcc = Dict{Symbol, Symbol}()
   local subst = Dict{Symbol, Any}()
-  local stmts = Expr[]
-  for (d, rhs, isInt) in assigns
+  local stmts = Vector{Expr}(undef, length(assigns))
+  for (i, (d, rhs, isInt)) in enumerate(assigns)
     local vsym = Symbol("_v_", d)
     local valExpr = isInt ?
       :(Float64($(_affectValue(rhs, obsAcc, simCode; initVal = :_init, subst, relPins, preSubst, relPre)))) :
       :($(_affectBool(rhs, obsAcc, simCode; initVal = :_init, subst, relPins, preSubst, relPre)) ? 1.0 : 0.0)
-    push!(stmts, :(local $(vsym) = $(valExpr)))
+    stmts[i] = :(local $(vsym) = $(valExpr))
     subst[d] = vsym
   end
   local fires = _isSynthesizedChangeCondition(cond) ? true :
@@ -1533,13 +1551,21 @@ function _discreteClusterSpec(cond::SC.Exp, rels::Vector{SC.RELATION}, assigns::
                  end)
   #= the probes (`_absProbes`) after the relations the body reads (`_rel[k]`) =#
   local relations::Vector{SC.RELATION} = vcat(buffered, _absProbes(buffered, simCode))
-  local reads = Any[operands..., Symbol.(preNames)...]
+  local reads = Vector{Any}(undef, length(operands) + length(preNames) + 2 * length(relations))
+  copyto!(reads, operands)
+  local filled::Int = length(operands)
+  for n in preNames
+    reads[filled += 1] = Symbol(n)
+  end
   for r in relations
-    push!(reads, transformToMTKContinuousCondition(r, simCode), _conditionScaleExpr(r, simCode))
+    reads[filled += 1] = transformToMTKContinuousCondition(r, simCode)
+    reads[filled += 1] = _conditionScaleExpr(r, simCode)
   end
   local strict = Bool[r.op in (SC.OP_LESS, SC.OP_GREATER) for r in relations]
-  local exact = Bool[_relationZeroSet(r) === nothing || _withoutContinuousOperand(r, simCode) for r in relations]
-  local eventOnly = Bool[_withoutContinuousOperand(r, simCode) && !_expMentionsTime(r) for r in relations]
+  local held = Bool[_withoutContinuousOperand(r, simCode) for r in relations]
+  #= not an ordering (`_relationZeroSet` nothing), or no continuous-time operand =#
+  local exact = Bool[h || !_isOrdering(r) for (r, h) in zip(relations, held)]
+  local eventOnly = Bool[h && !_expMentionsTime(r) for (r, h) in zip(relations, held)]
   local atStart = !_condHasInitial(cond) ? 0 : (table ? 2 : 1)
   local memberNames = String[string(d) for (d, _, _) in assigns]
   local preMember = Bool[_readsPreOf(r, memberNames) for r in relations]
@@ -1555,14 +1581,11 @@ end
 
 "Whether `e` reads pre() of one of `names`."
 function _readsPreOf(@nospecialize(e::SC.Exp), names::Vector{String})::Bool
-  local found::Base.RefValue{Bool} = Ref(false)
-  SC.foreachExp(e) do x
+  return SC.anyExp(e) do x
     local n::Union{Nothing, String} = x isa SC.PRE ? SC.crefName(x.cref) :
       (SC.isBuiltin(x, :pre) && length(x.args) == 1 && x.args[1] isa SC.EXP_CREF) ? SC.crefName(x.args[1].cref) : nothing
-    (n !== nothing && n in names) && (found[] = true)
-    nothing
+    n !== nothing && n in names
   end
-  return found[]
 end
 
 """
@@ -1818,20 +1841,20 @@ past 15 GB). A call reading a variable the body assigns or reinitializes is left
 assignment before one of its uses changes its value.
 """
 function _whenBodyCalls(statements::Vector{SC.Statement}, simCode::SC.SIM_CODE)::Tuple{Dict{SC.CALL, Symbol}, Vector{Expr}}
-  local counts::OrderedDict{SC.CALL, Int} = OrderedDict{SC.CALL, Int}()
+  local counts::OrderedDict{SC.CALL, Base.RefValue{Int}} = OrderedDict{SC.CALL, Base.RefValue{Int}}()
   for s in statements, e in _statementExps(s)
     _countModelCalls!(counts, e, simCode)
   end
   local calls::Dict{SC.CALL, Symbol} = Dict{SC.CALL, Symbol}()
   local definitions::Vector{Expr} = Expr[]
-  any(>(1), values(counts)) || return (calls, definitions)
+  any(c -> c[] > 1, values(counts)) || return (calls, definitions)
   local written::Vector{SC.IR.ComponentRef} = _writtenArrays(statements)
   #= The names carry the body's hash: several bodies share a scope (the terminal bodies, a when's
      elsewhen arms, a periodic when's refreshes), and a local function of the same name in one of
      them replaced the other's (two RealFFT blocks: the second's FFT in both). =#
   local tag::String = string(hash(statements); base = 36)
   for (call, n) in counts
-    (n > 1 && !_readsWritten(call, written)) || continue
+    (n[] > 1 && !_readsWritten(call, written)) || continue
     local k::Int = length(calls) + 1
     local value::Symbol = Symbol("#whenCall", k, "_", tag)
     local once::Symbol = Symbol("#whenCallOnce", k, "_", tag)
@@ -1887,13 +1910,20 @@ The calls of the model's pure functions in `e` whose outputs it reads (`f(x)[k]`
 one), counted into `counts`: the places MTK_CodeGenerationUtil reads from a body's local function
 (WHEN_BODY_CALLS). A call's arguments go with it: not counted apart.
 """
-function _countModelCalls!(counts::OrderedDict{SC.CALL, Int}, @nospecialize(e::SC.Exp), simCode::SC.SIM_CODE)::Nothing
+function _countModelCalls!(counts::OrderedDict{SC.CALL, Base.RefValue{Int}}, @nospecialize(e::SC.Exp),
+                           simCode::SC.SIM_CODE)::Nothing
   local call::Union{Nothing, SC.Exp} = (e isa SC.TSUB || e isa SC.ASUB) ? e.exp : nothing
   if call isa SC.CALL && call.kind === SC.CALL_FUNCTION && MTK_CodeGenerationUtil._isModelFunctionCall(call, simCode)
-    counts[call] = get(counts, call, 0) + 1
-    e isa SC.ASUB && foreach((@nospecialize(s::SC.Exp)) -> _countModelCalls!(counts, s, simCode), e.subs)
+    get!(() -> Ref(0), counts, call)[] += 1
+    if e isa SC.ASUB
+      for s in e.subs
+        _countModelCalls!(counts, s, simCode)
+      end
+    end
   else
-    foreach((@nospecialize(c::SC.Exp)) -> _countModelCalls!(counts, c, simCode), SC.children(e))
+    for c in SC.children(e)
+      _countModelCalls!(counts, c, simCode)
+    end
   end
   return nothing
 end

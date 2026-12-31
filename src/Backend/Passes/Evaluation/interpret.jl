@@ -49,7 +49,7 @@ const SCALAR_PATH = Path()
 scalarValue(x::Float64)::FlatValue = FlatValue(SCALAR_PATH => x)
 
 "The scalar of a flat value; `nothing` for an array or a record."
-scalarOf(v::FlatValue)::Union{Nothing, Float64} = (length(v) == 1 && haskey(v, SCALAR_PATH)) ? v[SCALAR_PATH] : nothing
+scalarOf(v::FlatValue)::Union{Nothing, Float64} = length(v) == 1 ? get(v, SCALAR_PATH, nothing) : nothing
 
 "`p` under the field `field`, or under the element `index` of an array (an array's element's indices after `index`: `[i, j]`)."
 underStep(field::Symbol, p::Path)::Path = vcat(Step[field], p)
@@ -69,6 +69,7 @@ end
 
 "The part of the flat value `v` at `path` (its scalars under it, by the rest of their paths), a new value."
 function selectPath(v::FlatValue, path::Path)::FlatValue
+  isempty(path) && return copy(v)
   local out::FlatValue = FlatValue()
   for (p::Path, y::Float64) in v
     startsWith(p, path) && (out[p[length(path) + 1:end]] = y)
@@ -114,7 +115,17 @@ function whose algorithm does not run into one expression (MSL Frames.to_Q), an 
 array or a record such a call returns; `nothing` where it does not evaluate.
 """
 function interpretScalar(e::IR.Expression, values::StartValues)::Union{Nothing, Float64}
-  local v = valueOf(e, Interpretation(values))
+  return scalarValueOf(e, Interpretation(values))
+end
+
+"""
+The scalar value of the expression `e` in `run`, a literal's without a flat value; `nothing` for an array, a record or
+what does not evaluate (`valueOf`).
+"""
+function scalarValueOf(@nospecialize(e::IR.Expression), run::Interpretation)::Union{Nothing, Float64}
+  e isa IR.REAL && return e.value
+  e isa IR.INTEGER && return Float64(e.value)
+  local v::Union{Nothing, FlatValue} = valueOf(e, run)
   return v === nothing ? nothing : scalarOf(v)
 end
 
@@ -198,9 +209,7 @@ function valueOf(@nospecialize(e::IR.Expression), run::Interpretation)::Union{No
     return binaryValue(e.op, a, b)
   end
   if e isa Union{IR.RELATION, IR.LBINARY}
-    local (a, b) = (valueOf(e.exp1, run), valueOf(e.exp2, run))
-    (a === nothing || b === nothing) && return nothing
-    local (x, y) = (scalarOf(a), scalarOf(b))
+    local (x, y) = (scalarValueOf(e.exp1, run), scalarValueOf(e.exp2, run))
     (x === nothing || y === nothing) && return nothing
     local holds = comparison(e.op, x, y)
     return holds === nothing ? nothing : scalarValue(holds ? 1.0 : 0.0)
@@ -211,8 +220,7 @@ function valueOf(@nospecialize(e::IR.Expression), run::Interpretation)::Union{No
     return (x === nothing || e.op !== IR.NOT) ? nothing : scalarValue(x == 0 ? 1.0 : 0.0)
   end
   if e isa IR.IF_EXPRESSION
-    local c = valueOf(e.condition, run)
-    local x = c === nothing ? nothing : scalarOf(c)
+    local x = scalarValueOf(e.condition, run)
     x === nothing && return nothing
     return valueOf(x != 0 ? e.thenExp : e.elseExp, run)
   end
@@ -301,10 +309,11 @@ The path of the reference `cref` in the value of its first part's variable, its 
 (`partIndices`): its first part's indices, then each other part's field and indices (`[[2], :x]` of `c[2].x`).
 """
 function variablePath(cref::IR.ComponentRef, indices::Vector{Vector{Int}})::Path
-  local out::Path = Path()
+  local out::Path = Path(undef, length(cref.parts) - 1 + count(!isempty, indices))
+  local n::Int = 0
   for (k::Int, p::IR.CrefPart) in enumerate(cref.parts)
-    k > 1 && push!(out, p.name)
-    isempty(indices[k]) || push!(out, indices[k])
+    k > 1 && (out[n += 1] = p.name)
+    isempty(indices[k]) || (out[n += 1] = indices[k])
   end
   return out
 end
@@ -319,13 +328,12 @@ end
 
 "The indices of subscripts that are single indices; `nothing` for a slice, a whole dimension or an index that does not evaluate."
 function subscriptIndices(subscripts::Vector{IR.Subscript}, run::Interpretation)::Union{Nothing, Vector{Int}}
-  local out = Int[]
-  for sub in subscripts
+  local out::Vector{Int} = Vector{Int}(undef, length(subscripts))
+  for (k::Int, sub::IR.Subscript) in enumerate(subscripts)
     sub isa IR.INDEX || return nothing
-    local v = valueOf(sub.exp, run)
-    local x = v === nothing ? nothing : scalarOf(v)
+    local x::Union{Nothing, Float64} = scalarValueOf(sub.exp, run)
     (x === nothing || !isinteger(x)) && return nothing
-    push!(out, Int(x))
+    out[k] = Int(x)
   end
   return out
 end
@@ -371,7 +379,13 @@ end
 
 "The items an iterator runs over (a range, an array's elements)."
 function iteratorItems(it::IR.Iterator, run::Interpretation)::Union{Nothing, Vector{Float64}}
-  local v = valueOf(it.range, run)
+  local range::IR.Expression = it.range
+  if range isa IR.RANGE
+    #= its values directly; `nothing` for an empty one, as `toArray` gives =#
+    local xs::Union{Nothing, Vector{Float64}} = rangeValues(range, run)
+    return (xs === nothing || isempty(xs)) ? nothing : xs
+  end
+  local v = valueOf(range, run)
   local A = v === nothing ? nothing : toArray(v)
   return (A === nothing || ndims(A) != 1) ? nothing : vec(A)
 end
@@ -469,7 +483,7 @@ function elementOf(v::FlatValue, index::Vector{Int})::Union{Nothing, FlatValue}
     local first::Vector{Int} = p[1]::Vector{Int}
     if first == index
       out[p[2:end]] = y
-    elseif length(first) > n && first[1:n] == index
+    elseif length(first) > n && (@view first[1:n]) == index
       out[vcat(Step[first[n + 1:end]], @view p[2:end])] = y
     end
   end
@@ -493,12 +507,13 @@ for a scalar, a record or an incomplete array.
 """
 function toArray(v::FlatValue)::Union{Nothing, Array{Float64}}
   isempty(v) && return nothing
-  local entries = Tuple{Vector{Int}, Float64}[]
+  local entries::Vector{Tuple{Vector{Int}, Float64}} = Vector{Tuple{Vector{Int}, Float64}}(undef, length(v))
+  local m::Int = 0
   for (p::Path, y::Float64) in v
     (length(p) == 1 && p[1] isa Vector{Int}) || return nothing
     local index::Vector{Int} = p[1]::Vector{Int}
     any(k::Int -> k < 1, index) && return nothing
-    push!(entries, (index, y))
+    entries[m += 1] = (index, y)
   end
   local n = length(first(first(entries)))
   all(e -> length(first(e)) == n, entries) || return nothing
@@ -597,9 +612,9 @@ end
 
 "The values of a range (`start:step:stop`)."
 function rangeValues(e::IR.RANGE, run::Interpretation)::Union{Nothing, Vector{Float64}}
-  local bound = x::IR.Expression -> (v = valueOf(x, run); v === nothing ? nothing : scalarOf(v))
-  local (a, b) = (bound(e.start), bound(e.stop))
-  local h = e.step === nothing ? 1.0 : bound(e.step)
+  local step::Union{Nothing, IR.Expression} = e.step
+  local (a, b) = (scalarValueOf(e.start, run), scalarValueOf(e.stop, run))
+  local h = step === nothing ? 1.0 : scalarValueOf(step, run)
   (a === nothing || b === nothing || h === nothing || h == 0) && return nothing
   return collect(a:h:b)
 end
@@ -647,6 +662,16 @@ function constructorValue(e::IR.ARRAY_CONSTRUCTOR, run::Interpretation)::Union{N
   return ok ? out : nothing
 end
 
+"The dimensions the scalars `xs` give (`zeros(2, 3)`); `nothing` where one is none."
+function dimensionSizes(xs::AbstractVector{Union{Nothing, Float64}})::Union{Nothing, Vector{Int}}
+  local out::Vector{Int} = Vector{Int}(undef, length(xs))
+  for (k::Int, x::Union{Nothing, Float64}) in enumerate(xs)
+    (x === nothing || !isinteger(x) || x < 0) && return nothing
+    out[k] = Int(x)
+  end
+  return out
+end
+
 """
     builtinValue(e, run) -> Union{Nothing, FlatValue}
 
@@ -658,11 +683,11 @@ function builtinValue(e::IR.CALL, run::Interpretation)::Union{Nothing, FlatValue
   local n = e.name
   n in (:noEvent, :homotopy) && return valueOf(e.arguments[1], run)
   n === :smooth && return valueOf(e.arguments[2], run)
-  local args = FlatValue[]
-  for a in e.arguments
+  local args::Vector{FlatValue} = Vector{FlatValue}(undef, length(e.arguments))
+  for (j::Int, a::IR.Expression) in enumerate(e.arguments)
     local v = valueOf(a, run)
     v === nothing && return nothing
-    push!(args, v)
+    args[j] = v
   end
   local scalars = Union{Nothing, Float64}[scalarOf(v) for v in args]
   if haskey(UNARY_MATH, n) && length(args) == 1
@@ -690,24 +715,13 @@ function builtinValue(e::IR.CALL, run::Interpretation)::Union{Nothing, FlatValue
     n === :mod && return scalarValue(x - floor(x / y) * y)
     return scalarValue(x - trunc(x / y) * y)
   end
-  local sizes = () -> begin
-    local out = Int[]
-    for x in scalars[2:end]
-      (x === nothing || !isinteger(x) || x < 0) && return nothing
-      push!(out, Int(x))
-    end
-    out
-  end
   if n in (:zeros, :ones)
-    local dims = Int[]
-    for x in scalars
-      (x === nothing || !isinteger(x) || x < 0) && return nothing
-      push!(dims, Int(x))
-    end
+    local dims = dimensionSizes(scalars)
+    dims === nothing && return nothing
     return fromArray(n === :zeros ? zeros(Tuple(dims)) : ones(Tuple(dims)))
   end
   if n === :fill && length(args) >= 2
-    local dims = sizes()
+    local dims = dimensionSizes(@view scalars[2:end])
     dims === nothing && return nothing
     scalars[1] !== nothing && return fromArray(fill(scalars[1], Tuple(dims)))
     #= of an array (MLS 10.3.3): the dimensions given, then the array's (`fill({1, 2, 3}, 2)` is 2 x 3) =#
@@ -720,7 +734,7 @@ function builtinValue(e::IR.CALL, run::Interpretation)::Union{Nothing, FlatValue
     local k = Int(scalars[1])
     return fromArray(Float64[i == j ? 1.0 : 0.0 for i in 1:k, j in 1:k])
   end
-  local arrays = [toArray(v) for v in args]
+  local arrays::Vector{Union{Nothing, Array{Float64}}} = Union{Nothing, Array{Float64}}[toArray(v) for v in args]
   if n in (:sum, :product) && length(args) == 1 && arrays[1] !== nothing
     return scalarValue(n === :sum ? sum(arrays[1]) : prod(arrays[1]))
   end
@@ -765,6 +779,13 @@ function builtinValue(e::IR.CALL, run::Interpretation)::Union{Nothing, FlatValue
     local S = arrays[1]
     return fromArray(Float64[i <= j ? S[i, j] : S[j, i] for i in axes(S, 1), j in axes(S, 2)])
   end
+  #= `[e]` of a vector e, the matrix of one column (MSL Frames.planarRotation) =#
+  if n === :promote && length(args) == 2 && scalars[2] !== nothing && isinteger(scalars[2])
+    local rank::Int = Int(scalars[2])
+    local P::Union{Nothing, Array{Float64}} = scalars[1] === nothing ? arrays[1] : fill(scalars[1])
+    (P === nothing || ndims(P) > rank) && return nothing
+    return fromArray(reshape(P, size(P)..., ntuple(_ -> 1, rank - ndims(P))...))
+  end
   if n === :matrix && length(args) == 1
     scalars[1] === nothing || return fromArray(fill(scalars[1], 1, 1))
     local M = arrays[1]
@@ -805,7 +826,8 @@ function callValue(call::IR.CALL, run::Interpretation)::Union{Nothing, Vector{Fl
   local given = Dict{Symbol, Union{FlatValue, PartialCall}}()
   partial === nothing || foreach(((n, v),) -> given[n] = v, partial.bound)
   #= the call's arguments fill the inputs the partial application leaves, in order =#
-  local open = IR.FunctionVariable[v for v in f.inputs if !haskey(given, v.name)]
+  local open::Vector{IR.FunctionVariable} = partial === nothing ? f.inputs :
+                                            IR.FunctionVariable[v for v in f.inputs if !haskey(given, v.name)]
   length(call.arguments) <= length(open) || return nothing
   local pure = partial === nothing && !f.impure
   for (v, a) in zip(open, call.arguments)
@@ -814,10 +836,13 @@ function callValue(call::IR.CALL, run::Interpretation)::Union{Nothing, Vector{Fl
     value isa PartialCall && (pure = false)
     given[v.name] = value
   end
-  local key = pure ? (f.name, FlatValue[given[v.name] for v in open[1:length(call.arguments)]]) : nothing
-  key !== nothing && haskey(run.values.calls, key) && return run.values.calls[key]
-  local outputs = runFunction(f, given, run)
-  key === nothing || (run.values.calls[key] = outputs)
+  pure || return runFunction(f, given, run)
+  local key::Tuple{Symbol, Vector{FlatValue}} = (f.name, FlatValue[given[open[k].name] for k in eachindex(call.arguments)])
+  #= `missing`: not run yet; `nothing`: run, and it did not evaluate =#
+  local known::Union{Missing, Nothing, Vector{FlatValue}} = get(run.values.calls, key, missing)
+  known === missing || return known
+  local outputs::Union{Nothing, Vector{FlatValue}} = runFunction(f, given, run)
+  run.values.calls[key] = outputs
   return outputs
 end
 
@@ -853,7 +878,7 @@ function runFunction(f::IR.ModelicaFunction, given::Dict{Symbol, Union{FlatValue
     value isa PartialCall ? (inner.functionArguments[v.name] = value) : bind!(inner, v.name, SCALAR_PATH, value)
   end
   #= a binding that does not evaluate leaves the variable to the algorithm; a record without one its fields' defaults =#
-  for v in vcat(f.outputs, f.locals)
+  for variables in (f.outputs, f.locals), v in variables
     if v.binding !== nothing
       local value = valueOf(v.binding, inner)
       value === nothing || bind!(inner, v.name, SCALAR_PATH, value)
@@ -865,11 +890,12 @@ function runFunction(f::IR.ModelicaFunction, given::Dict{Symbol, Union{FlatValue
     end
   end
   runStatements!(f.body, inner) === :fail && return nothing
-  local outputs = FlatValue[]
-  for v in f.outputs
+  #= `inner` ends here: its values are the outputs, not copies of them =#
+  local outputs::Vector{FlatValue} = Vector{FlatValue}(undef, length(f.outputs))
+  for (k::Int, v::IR.FunctionVariable) in enumerate(f.outputs)
     local value::Union{Nothing, FlatValue} = get(inner.variables, v.name, nothing)
     (value === nothing || isempty(value)) && return nothing
-    push!(outputs, copy(value))
+    outputs[k] = value
   end
   return outputs
 end
@@ -886,6 +912,12 @@ function bind!(run::Interpretation, name::Symbol, path::Path, v::FlatValue)::Not
     return nothing
   end
   local own::FlatValue = get!(FlatValue, run.variables, name)
+  local x::Union{Nothing, Float64} = scalarOf(v)
+  if x !== nothing
+    #= a scalar's place has no scalars under it: its entry set, the others not read =#
+    own[path] = x
+    return nothing
+  end
   filter!(kv -> !startsWith(kv.first, path), own)
   for (s::Path, y::Float64) in v
     own[vcat(path, s)] = y
@@ -968,8 +1000,7 @@ end
 
 function runStatement!(st::IR.IF_STATEMENT, run::Interpretation)::Symbol
   for branch in st.branches
-    local c = valueOf(branch.condition, run)
-    local x = c === nothing ? nothing : scalarOf(c)
+    local x = scalarValueOf(branch.condition, run)
     x === nothing && return :fail
     x != 0 && return runStatements!(branch.body, run)
   end
@@ -977,9 +1008,8 @@ function runStatement!(st::IR.IF_STATEMENT, run::Interpretation)::Symbol
 end
 
 function runStatement!(st::IR.FOR_STATEMENT, run::Interpretation)::Symbol
-  local range = valueOf(st.iterator.range, run)
-  local items = range === nothing ? nothing : toArray(range)
-  (items === nothing || ndims(items) != 1) && return :fail
+  local items::Union{Nothing, Vector{Float64}} = iteratorItems(st.iterator, run)
+  items === nothing && return :fail
   local name = st.iterator.name
   local previous::Union{Nothing, FlatValue} = get(run.variables, name, nothing)
   local status = :ok
@@ -995,8 +1025,7 @@ end
 
 function runStatement!(st::IR.WHILE_STATEMENT, run::Interpretation)::Symbol
   while true
-    local c = valueOf(st.condition, run)
-    local x = c === nothing ? nothing : scalarOf(c)
+    local x = scalarValueOf(st.condition, run)
     x === nothing && return :fail
     x == 0 && return :ok
     local status = runStatements!(st.body, run)

@@ -1052,17 +1052,10 @@ function getIndicesOfCommonVariables(syms1::Vector{Symbol} # New system
                                      ;destinationPrefix::String = ""
                                      ,srcPrefix::String = "")
   #= The common variables have the name without the prefix of the destination system =#
-  local newSyms = Symbol[]
-  for name in syms2
-    if name in topVariables
-      push!(newSyms, name)
-    else
-      push!(newSyms, Symbol(replace(string(name), srcPrefix => destinationPrefix)))
-    end
-  end
-  local indicesOfCommonVariables = Int[]
-  local idxDict1 = DataStructures.OrderedDict()
-  local idxDict2 = DataStructures.OrderedDict()
+  local newSyms::Vector{Symbol} =
+    Symbol[name in topVariables ? name : Symbol(replace(string(name), srcPrefix => destinationPrefix)) for name in syms2]
+  local idxDict1 = DataStructures.OrderedDict{Symbol, Int}()
+  local idxDict2 = DataStructures.OrderedDict{Symbol, Int}()
   for (i, sym) in enumerate(syms1)
     idxDict1[sym] = i
   end
@@ -1074,11 +1067,7 @@ function getIndicesOfCommonVariables(syms1::Vector{Symbol} # New system
   else
     keys(idxDict2), idxDict1
   end
-  for key in smallestKeyset
-    local val = get(dict, key, 0)
-    push!(indicesOfCommonVariables, val)
-  end
-  return indicesOfCommonVariables
+  return Int[get(dict, key, 0) for key in smallestKeyset]
 end
 
 end

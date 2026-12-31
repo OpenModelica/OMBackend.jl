@@ -284,12 +284,13 @@ end
 
 "The equation at `path` in the bodies of the nested for-equation `eq`, and the iterators on the way (outermost first)."
 function bodyAt(eq::IR.FOR_EQUATION, path::Vector{Int})::Tuple{IR.Equation, Vector{Symbol}}
-  local iterators = Symbol[eq.iterator.name]
   local current::IR.Equation = eq.body[path[1]]
-  for k in path[2:end]
+  local iterators::Vector{Symbol} = Vector{Symbol}(undef, length(path))
+  iterators[1] = eq.iterator.name
+  for d::Int in 2:length(path)
     current isa IR.FOR_EQUATION || throw(NotHandled("an equation path through a $(nameof(typeof(current)))"))
-    push!(iterators, current.iterator.name)
-    current = current.body[k]
+    iterators[d] = current.iterator.name
+    current = current.body[path[d]]
   end
   return (current, iterators)
 end
@@ -303,18 +304,20 @@ left out; `nothing` where no body equation is differentiated that often.
 """
 function differentiatedForEquation(eq::IR.FOR_EQUATION, chains::Dict{Vector{Int}, Vector{IR.Equation}}, level::Int,
                                    prefix::Vector{Int} = Int[])::Union{Nothing, IR.FOR_EQUATION}
-  local body = IR.Equation[]
-  for (k, e) in enumerate(eq.body)
-    local path = vcat(prefix, k)
+  local body::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(eq.body))
+  local n::Int = 0
+  for (k::Int, e::IR.Equation) in enumerate(eq.body)
+    local path::Vector{Int} = vcat(prefix, k)
     if e isa IR.FOR_EQUATION
-      local inner = differentiatedForEquation(e, chains, level, path)
-      inner === nothing || push!(body, inner)
+      local inner::Union{Nothing, IR.FOR_EQUATION} = differentiatedForEquation(e, chains, level, path)
+      inner === nothing || (body[n += 1] = inner)
     else
-      local chain = get(chains, path, nothing)
-      (chain !== nothing && length(chain) >= level) && push!(body, chain[level])
+      local chain::Union{Nothing, Vector{IR.Equation}} = get(chains, path, nothing)
+      (chain !== nothing && length(chain) >= level) && (body[n += 1] = chain[level])
     end
   end
-  isempty(body) && return nothing
+  n == 0 && return nothing
+  resize!(body, n)
   return IR.FOR_EQUATION(eq.iterator, body, eq.source, IR.EquationAttributes(eq.attributes.kind, true, nothing, false))
 end
 
@@ -399,15 +402,17 @@ end
 "Whether `e` is a reference to a Real parameter whose value is known as zero, or to such an element of one (`withoutKnownZeros`)."
 function readsKnownZero(@nospecialize(e::IR.Expression), variables::IR.VariableSet, values::StartValues, E::Elements)::Bool
   e isa IR.CREF && return isKnownZero(e.cref.name, variables, values)
-  (e isa IR.SUBSCRIPTED && e.exp isa IR.CREF && !IR.hasSubscripts(e.exp.cref)) || return false
-  local array::Symbol = e.exp.cref.name
+  e isa IR.SUBSCRIPTED || return false
+  local base::IR.Expression = e.exp
+  (base isa IR.CREF && !IR.hasSubscripts(base.cref)) || return false
+  local array::Symbol = base.cref.name
   local sizes::Union{Nothing, Vector{Int}} = get(E.sizes, array, nothing)
   (sizes === nothing || length(sizes) != length(e.subscripts) || !haskey(E.elements, array)) && return false
-  local index::Vector{Int} = Int[]
-  for sub::IR.Subscript in e.subscripts
+  local index::Vector{Int} = Vector{Int}(undef, length(e.subscripts))
+  for (d::Int, sub::IR.Subscript) in enumerate(e.subscripts)
     local k::Union{Nothing, Int} = IR.literalIndex(sub)
-    (k === nothing || !(1 <= k <= sizes[length(index) + 1])) && return false
-    push!(index, k)
+    (k === nothing || !(1 <= k <= sizes[d])) && return false
+    index[d] = k
   end
   return isKnownZero(elementName(array, index, E), variables, values)
 end
@@ -476,6 +481,10 @@ function variableReads(eq::IR.Equation, variables::IR.VariableSet)::Set{Symbol}
   return names
 end
 
+"Whether a rewrite left both sides of a scalar equation as they were; false for another equation."
+unchangedSides(a::IR.SCALAR_EQUATION, b::IR.SCALAR_EQUATION)::Bool = a.lhs === b.lhs && a.rhs === b.rhs
+unchangedSides(::IR.Equation, ::IR.Equation)::Bool = false
+
 """
     dropKnownZeroTerms!(model, view) -> Bool
 
@@ -506,6 +515,7 @@ function dropKnownZeroTerms!(model::IR.Model, view::Scalarized)::Bool
   for (k::Int, eq::IR.Equation) in enumerate(equations)
     eq isa IR.SCALAR_EQUATION || continue
     local folded::IR.SCALAR_EQUATION = withoutKnownZeros(eq, variables, values, view.elements)
+    unchangedSides(eq, folded) && continue
     local before::Set{Symbol} = variableReads(eq, model.variables)
     local after::Set{Symbol} = variableReads(folded, model.variables)
     (length(after) < length(before) && issubset(after, before)) || continue
@@ -536,6 +546,7 @@ function dropZeroVariableTerms!(equations::Vector{IR.Equation}, variables::IR.Va
   for (k::Int, eq::IR.Equation) in enumerate(equations)
     (eq isa Union{IR.SCALAR_EQUATION, IR.FOR_EQUATION} && !(k in defining)) || continue
     local folded::IR.Equation = withoutZeroVariables(eq, variables, givenZero, get(giving, k, nothing))
+    unchangedSides(eq, folded) && continue
     local out::Set{Symbol} = setdiff(variableReads(eq, variables), variableReads(folded, variables))
     issubset(out, givenZero) && continue
     equations[k] = folded
@@ -634,7 +645,9 @@ function zeroVariables(equations::Vector{IR.Equation}, variables::IR.VariableSet
     (eq isa IR.SCALAR_EQUATION && !(k in defining)) || continue
     push!(now, k)
     inNow[k] = true
-    foreach(name::Symbol -> push!(get!(Vector{Int}, readers, name), k), variableReads(eq, variables))
+    for name::Symbol in variableReads(eq, variables)
+      push!(get!(Vector{Int}, readers, name), k)
+    end
   end
   while !isempty(now)
     while !isempty(now)
@@ -681,11 +694,9 @@ end
 "A for-equation with its body's scalar equations (those of a for-equation in it too) so."
 function withoutZeroVariables(eq::IR.FOR_EQUATION, variables::IR.VariableSet, givenZero::Set{Symbol},
                               own::Union{Nothing, Symbol})::IR.FOR_EQUATION
-  local body::Vector{IR.Equation} = IR.Equation[]
-  for b::IR.Equation in eq.body
-    local inBody::Bool = b isa Union{IR.SCALAR_EQUATION, IR.FOR_EQUATION}
-    push!(body, inBody ? withoutZeroVariables(b, variables, givenZero, own) : b)
-  end
+  local body::Vector{IR.Equation} = IR.Equation[
+    b isa Union{IR.SCALAR_EQUATION, IR.FOR_EQUATION} ? withoutZeroVariables(b, variables, givenZero, own) : b
+    for b in eq.body]
   return IR.FOR_EQUATION(eq.iterator, body, eq.source, eq.attributes)
 end
 
@@ -746,6 +757,7 @@ end
 "The variables the parameters known as zero take out of the scalar equation `row` (`withoutKnownZeros`); none where they take none out or put one in."
 function zeroedReads(row::IR.SCALAR_EQUATION, variables::IR.VariableSet, values::StartValues, E::Elements)::Vector{Symbol}
   local folded::IR.SCALAR_EQUATION = withoutKnownZeros(row, variables, values, E)
+  unchangedSides(row, folded) && return Symbol[]
   local before::Set{Symbol} = variableReads(row, variables)
   local after::Set{Symbol} = variableReads(folded, variables)
   (length(after) < length(before) && issubset(after, before)) || return Symbol[]
@@ -758,7 +770,7 @@ parameter or constant, 0 another; and of an array of the view (a whole array an 
 picks), after its own code, which of its elements are known as zero.
 """
 function zeroKey(names::Vector{Symbol}, variables::IR.VariableSet, values::StartValues, E::Elements)::Vector{UInt8}
-  local key::Vector{UInt8} = UInt8[]
+  local key::Vector{UInt8} = sizehint!(UInt8[], length(names))
   for n::Symbol in names
     local v::Union{Nothing, IR.Variable} = get(variables, n, nothing)
     push!(key, isKnownZero(n, variables, values) ? 0x01 : (v !== nothing && !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT})) ? 0x02 : 0x00)
@@ -901,6 +913,12 @@ function preparedBranch(equations::Vector{IR.Equation}, E::Elements, variables::
   return IR.Equation[preparedBody(equations[1], E, variables, elementVariables, functions, known)]
 end
 
+"How often the plan `p` differentiates the element view's equation `r`."
+function differentiatedCount(p::Plan, r::Int)::Int
+  local derivatives::Union{Nothing, Vector{IR.Equation}} = get(p.differentiated, r, nothing)
+  return derivatives === nothing ? 0 : length(derivatives)
+end
+
 """
     forDerivatives(eq, rows, view, p, seeds, planSeeds, E, variables, functions, known)
       -> Dict{Vector{Int}, Vector{IR.Equation}}
@@ -920,20 +938,22 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
                         known::StartValues)::Dict{Vector{Int}, Vector{IR.Equation}}
   local elementVariables::IR.VariableSet = view.model.variables
   local byPath = Dict{Vector{Int}, Vector{Int}}()
-  foreach(r -> push!(get!(() -> Int[], byPath, view.origins[r].path), r), rows)
+  for r::Int in rows
+    push!(get!(Vector{Int}, byPath, view.origins[r].path), r)
+  end
   local chains = Dict{Vector{Int}, Vector{IR.Equation}}()
   for (path, pathRows) in byPath
-    local count = length(get(p.differentiated, pathRows[1], IR.Equation[]))
-    all(r -> length(get(p.differentiated, r, IR.Equation[])) == count, pathRows) ||
+    local count::Int = differentiatedCount(p, pathRows[1])
+    all(r::Int -> differentiatedCount(p, r) == count, pathRows) ||
       throw(NotHandled("a for-equation whose iterations are differentiated unequally (slicing)", Symbol[],
                        Int[view.origins[pathRows[1]].equation]))
     count == 0 && continue
     local (body, iterators) = bodyAt(eq, path)
     local current::IR.Equation = preparedBody(body, E, variables, elementVariables, functions, known)
-    local chain = IR.Equation[]
-    for _ in 1:count
+    local chain::Vector{IR.Equation} = Vector{IR.Equation}(undef, count)
+    for k::Int in 1:count
       current = differentiateEquation(current, seeds)
-      push!(chain, current)
+      chain[k] = current
     end
     #= by shape (`CheckTemplates`): an iteration whose row is another's renamed, its references' derivatives alike
        (`checkKey`), and whose element equations of the array form's derivatives name the same derivative variables
@@ -971,7 +991,9 @@ function forDerivatives(eq::IR.FOR_EQUATION, rows::Vector{Int}, view::Scalarized
         local alike::Union{Nothing, Vector{Vector{Tuple{Int, Int}}}} = byKey === nothing ? nothing : get(byKey, key, nothing)
         (alike !== nothing && derivativesAlike(alike, shape.names, bodies, at, E, p.structure)) && continue
       end
-      foreach(((it, k),) -> (values[it] = k), zip(iterators, view.origins[r].iteration))
+      for (it::Symbol, k::Int) in zip(iterators, view.origins[r].iteration)
+        values[it] = k
+      end
       local own::IR.Equation = inlineEquation(elementEquation!(view, r), functions)
       own = withoutKnownZeros(own, elementVariables, known, E)
       for derivative in chain
@@ -1058,12 +1080,12 @@ function keepCheck!(templates::CheckTemplates, shape::EquationShape, key::Vector
   local byKey = get!(() -> Dict{Vector{Int}, Union{Nothing, Vector{Vector{Tuple{Int, Int}}}}}(), templates, shape.class)
   haskey(byKey, key) && return nothing
   byKey[key] = nothing
-  local alike::Vector{Vector{Tuple{Int, Int}}} = Vector{Tuple{Int, Int}}[]
-  for lazy::Union{Nothing, LazyBody} in bodies
+  local alike::Vector{Vector{Tuple{Int, Int}}} = Vector{Vector{Tuple{Int, Int}}}(undef, length(bodies))
+  for (k::Int, lazy::Union{Nothing, LazyBody}) in enumerate(bodies)
     (lazy !== nothing && lazyResolves(lazy, at)) || return nothing
     local slots::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[derivedSlot(s, shape.names, n, order) for n in lazyNames(lazy, at, E)]
     all(slot::Tuple{Int, Int} -> slot[1] > 0, slots) || return nothing
-    push!(alike, slots)
+    alike[k] = slots
   end
   byKey[key] = alike
   return nothing
@@ -1203,7 +1225,8 @@ function cachedForDerivatives!(cache::ForChainCache, eq::IR.FOR_EQUATION, rows::
                                seeds::Seeds, planSeeds::Seeds, E::Elements, variables::IR.VariableSet,
                                functions::Dict{Symbol, IR.ModelicaFunction},
                                known::StartValues)::Dict{Vector{Int}, Vector{IR.Equation}}
-  (haskey(cache, eq) && sameRows(cache[eq], p, rows, view)) && return cache[eq].chains
+  local kept::Union{Nothing, ForChains} = get(cache, eq, nothing)
+  (kept !== nothing && sameRows(kept, p, rows, view)) && return kept.chains
   local chains::Dict{Vector{Int}, Vector{IR.Equation}} =
     forDerivatives(eq, rows, view, p, seeds, planSeeds, E, variables, functions, known)
   local equations::Vector{IR.Equation} = view.model.continuous[1].equations
@@ -1308,8 +1331,12 @@ function differentiatedArrayEquations(partition::IR.Partition, view::Scalarized,
         d === nothing || push!(out, d)
       end
     elseif !hasSplits(pending)
-      for r::Int in rowsOf[i], derivative::IR.Equation in get(p.differentiated, r, IR.Equation[])
-        push!(out, arrayEquation(derivative, E, variables))
+      for r::Int in rowsOf[i]
+        local own::Union{Nothing, Vector{IR.Equation}} = get(p.differentiated, r, nothing)
+        own === nothing && continue
+        for derivative::IR.Equation in own
+          push!(out, arrayEquation(derivative, E, variables))
+        end
       end
     end
   end

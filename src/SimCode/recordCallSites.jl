@@ -48,7 +48,7 @@ generation has no tuple residuals). Of the structural modes too.
 function flattenRecordCallSites(simCode::SIM_CODE)::SIM_CODE
   local ht = simCode.stringToSimVarHT
   local x = (@nospecialize(e::Exp)) -> expandRecordArguments(e, ht)
-  local residuals = RESIDUAL_EQUATION[]
+  local residuals::Vector{RESIDUAL_EQUATION} = sizehint!(RESIDUAL_EQUATION[], length(simCode.residualEquations))
   for eq in simCode.residualEquations
     local e = x(eq.exp)
     local split = splitTupleResidual(e)
@@ -159,9 +159,11 @@ of records whole.
 function expandRecordArguments(e::Exp, ht::HT)::Exp
   local x = (@nospecialize(a::Exp)) -> expandRecordArguments(a, ht)
   if e isa CALL
-    local args = Exp[]
-    for arg in (e.kind === CALL_BUILTIN ? e.args : Exp[literalArrayElement(a) for a in e.args])
-      local fieldArrays = e.kind === CALL_BUILTIN ? nothing : splitRecordArrayArgument(arg, ht)
+    local builtin::Bool = e.kind === CALL_BUILTIN
+    local args::Vector{Exp} = sizehint!(Exp[], length(e.args))
+    for a::Exp in e.args
+      local arg::Exp = builtin ? a : literalArrayElement(a)
+      local fieldArrays = builtin ? nothing : splitRecordArrayArgument(arg, ht)
       if fieldArrays !== nothing
         append!(args, fieldArrays)
       elseif arg isa IFEXP && isRecordShaped(arg) && (local f = recordIfFields(arg, ht); f !== nothing)

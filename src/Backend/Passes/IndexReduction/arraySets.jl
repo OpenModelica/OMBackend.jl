@@ -304,8 +304,11 @@ function familyParts(f::SetFamily, k::Int, s::Structure, E::Elements, variables:
     IR.Expression[IR.INTEGER(c == selects(start, j) ? 1 : 0) for j in 1:n-1 for c in 1:n]
   end
   local aType = IR.T_ARRAY(IR.T_INTEGER(), IR.Dimension[IR.DIM_SIZE(m) for m in vcat(sizes, n - 1, n)])
-  local leaves = IR.Expression[]
-  foreach(start -> append!(leaves, block(start)), starts)
+  local blockLength::Int = (n - 1) * n
+  local leaves = Vector{IR.Expression}(undef, length(starts) * blockLength)
+  for (i, start) in enumerate(starts)
+    copyto!(leaves, (i - 1) * blockLength + 1, block(start))
+  end
   local aStart = nestedArray(vcat(sizes, n - 1, n), IR.T_INTEGER(), leaves)
   local A::IR.Variable = IR.Variable(stateSetCref(k, :A, IR.Subscript[], aType), aType, IR.DISCRETE(), nothing,
                         IR.VariableAttributes(aStart, IR.BOOLEAN(true), nothing, nothing, nothing, nothing, nothing, nothing, nothing),
@@ -321,13 +324,13 @@ function familyParts(f::SetFamily, k::Int, s::Structure, E::Elements, variables:
     local cref::IR.ComponentRef = stateSetCref(k, Symbol("d"^(l - 1), "x"), IR.Subscript[], stateType)
     local name::Symbol = cref.name
     #= the start values' guess: the variable each element's state selects at the start =#
-    local guesses = IR.Expression[]
-    for (set, start) in zip(f.sets, starts), j in 1:n-1
+    local guesses = Vector{IR.Expression}(undef, length(f.sets) * (n - 1))
+    for (i, (set, start)) in enumerate(zip(f.sets, starts)), j in 1:n-1
       local candidates = l == 1 ? set.candidates : set.linked[l - 1]
       local selected::Symbol = s.variables[s.antiderivative[candidates[selects(start, j)]]]
       local v = get(viewVariables, selected, nothing)
-      push!(guesses, (v === nothing || v.attributes.start === nothing) ? IR.REAL(get(carried, selected, 0.0)) :
-                     arrayReferences(v.attributes.start, E, variables))
+      guesses[(i - 1) * (n - 1) + j] = (v === nothing || v.attributes.start === nothing) ?
+        IR.REAL(get(carried, selected, 0.0)) : arrayReferences(v.attributes.start, E, variables)
     end
     local derivativeRef::IR.ComponentRef = IR.derivativeCref(cref)
     local x::IR.Variable = IR.Variable(cref, stateType, IR.STATE(1, derivativeRef.name, true), nothing,

@@ -96,7 +96,7 @@ formatText(text::String; kwargs...)::String = FORMAT_TEXT[](text; kwargs...)
 """
 Toggle direct RHS generation, bypassing MTK's ODEProblem constructor.
 When enabled, the RHS function is built directly from symbolic equations
-using Symbolics.build_function with CSE, resulting in much faster
+with each call computed once, resulting in much faster
 compilation for large models.
 
 Toggle with: `OMBackend.DIRECT_RHS_GENERATION[] = false` to disable.
@@ -722,8 +722,9 @@ function _literalValues(sc::SimCode.SIM_CODE, model::OMJLIR.Model)::Dict{Symbol,
     local e = eq.exp
     (e isa SimCode.BINARY && e.op === SimCode.OP_SUB && e.exp1 isa SimCode.EXP_CREF && e.exp2 isa SimCode.RCONST) || continue
     local n::String = SimCode.crefName(e.exp1.cref)
-    haskey(byName, n) || continue
-    out[byName[n]] = OMJLIR.REAL(e.exp2.value)
+    local name::Union{Nothing, Symbol} = get(byName, n, nothing)
+    name === nothing && continue
+    out[name] = OMJLIR.REAL(e.exp2.value)
   end
   return out
 end
@@ -748,40 +749,60 @@ function reducedArrayModel(lower::Function, name::String)::Union{Nothing, OMJLIR
     decline("switched off (OMBACKEND_ARRAY_INDEX_REDUCTION, OMBACKEND_INDEX_REDUCTION)")
     return nothing
   end
-  local reduction::Module = Passes.IndexReduction
   return _arrayReductionStep(name, decline) do
-    local lowered::OMJLIR.Model = @BACKEND_PERFLOG "[backendAPI] lowered (arrays kept)" lower()
-    #= arrays to keep: for-equations or array equations over continuous arrays, or separately declared components
-       rolled into arrays (OMBACKEND_ROLL_COMPONENTS) =#
-    local roll::Bool = envSwitch("OMBACKEND_ROLL_COMPONENTS") && !isempty(reduction.componentGroups(lowered.variables))
-    local own::Bool = reduction.hasContinuousArrays(lowered) && reduction.hasArrayEquations(lowered)
-    #= the passes lower clocked partitions to when-equations on sample() (`lowerClockedPartitions!`): nothing of a
-       clock is left for the array code, which takes them as any when-equation (a tick at the start, a when body's
-       assignments in their order) =#
-    local model::OMJLIR.Model = @BACKEND_PERFLOG "[backendAPI] passes keeping arrays" Passes.runPassesKeepingArrays!(lowered)
-    local rolled::Bool = roll && (@BACKEND_PERFLOG "[backendAPI] rollComponents!" reduction.rollComponents!(model)) > 0
-    if rolled
-      #= the rolled instances' elements treated differently by the plan (a gear between rolled inertias, one of them
-         no state: slicing that splits most of the rolled arrays), or another form the rolled arrays do not take:
-         the components as declared (rolling only saves equations); the model is lowered again, the reduction's
-         splits changed it =#
+    #= the functions index reduction differentiates that have no derivative: once more with theirs from their
+       algorithms (`Passes.IndexReduction.withAlgorithmDerivatives!`), a derivative's own after it =#
+    local underived::Vector{Symbol} = Symbol[]
+    while true
       try
-        @BACKEND_PERFLOG "[backendAPI] reduceIndexArrays! (rolled)" reduction.reduceIndexArrays!(model)
+        return _reducedArrayModel(name) do
+          local model::OMJLIR.Model = lower()
+          isempty(underived) ? model :
+            Passes.splitTupleEquations!(Passes.IndexReduction.withAlgorithmDerivatives!(model, underived), underived)
+        end
       catch err
-        err isa reduction.NotHandled || rethrow()
-        @debug "[index reduction] $(name): rolled components not taken ($(sprint(showerror, err))), as declared"
-        model = Passes.runPassesKeepingArrays!(lower())
-        reduction.reduceIndexArrays!(model; arrays = own)
+        (err isa Passes.IndexReduction.NotHandled && err.underived !== nothing && !(err.underived in underived)) || rethrow()
+        @debug "[index reduction] $(name): the derivative of $(err.underived) from its algorithm"
+        push!(underived, err.underived)
       end
-    elseif own
-      @BACKEND_PERFLOG "[backendAPI] reduceIndexArrays!" reduction.reduceIndexArrays!(model)
-    else
-      #= none to keep: its index reduced, or its states committed, in the array form all the same (the array code
-         takes a model of scalars as arrays of no dimensions) =#
-      reduction.reduceIndexArrays!(model; arrays = false)
     end
-    model
   end
+end
+
+"`reducedArrayModel` of the model `lower()` gives, once: NotHandled where the array form does not take it."
+function _reducedArrayModel(lower::Function, name::String)::OMJLIR.Model
+  local reduction::Module = Passes.IndexReduction
+  local lowered::OMJLIR.Model = @BACKEND_PERFLOG "[backendAPI] lowered (arrays kept)" lower()
+  #= arrays to keep: for-equations or array equations over continuous arrays, or separately declared components
+     rolled into arrays (OMBACKEND_ROLL_COMPONENTS) =#
+  local roll::Bool = envSwitch("OMBACKEND_ROLL_COMPONENTS") && !isempty(reduction.componentGroups(lowered.variables))
+  local own::Bool = reduction.hasContinuousArrays(lowered) && reduction.hasArrayEquations(lowered)
+  #= the passes lower clocked partitions to when-equations on sample() (`lowerClockedPartitions!`): nothing of a
+     clock is left for the array code, which takes them as any when-equation (a tick at the start, a when body's
+     assignments in their order) =#
+  local model::OMJLIR.Model = @BACKEND_PERFLOG "[backendAPI] passes keeping arrays" Passes.runPassesKeepingArrays!(lowered)
+  local rolled::Bool = roll && (@BACKEND_PERFLOG "[backendAPI] rollComponents!" reduction.rollComponents!(model)) > 0
+  if rolled
+    #= the rolled instances' elements treated differently by the plan (a gear between rolled inertias, one of them
+       no state: slicing that splits most of the rolled arrays), or another form the rolled arrays do not take:
+       the components as declared (rolling only saves equations); the model is lowered again, the reduction's
+       splits changed it =#
+    try
+      @BACKEND_PERFLOG "[backendAPI] reduceIndexArrays! (rolled)" reduction.reduceIndexArrays!(model)
+    catch err
+      err isa reduction.NotHandled || rethrow()
+      @debug "[index reduction] $(name): rolled components not taken ($(sprint(showerror, err))), as declared"
+      model = Passes.runPassesKeepingArrays!(lower())
+      reduction.reduceIndexArrays!(model; arrays = own)
+    end
+  elseif own
+    @BACKEND_PERFLOG "[backendAPI] reduceIndexArrays!" reduction.reduceIndexArrays!(model)
+  else
+    #= none to keep: its index reduced, or its states committed, in the array form all the same (the array code
+       takes a model of scalars as arrays of no dimensions) =#
+    reduction.reduceIndexArrays!(model; arrays = false)
+  end
+  return model
 end
 
 """
@@ -1719,10 +1740,10 @@ function MTK_evaluateAllObserved(sol, obs_eqs, modelName::String)
   local sys_t = ModelingToolkit.get_iv(mod.LATEST_REDUCED_SYSTEM)
   local result = Dict{String, Vector{Float64}}()
   local warnedUnresolved = OrderedSet{String}()
+  local lhsNames::Vector{String} = String[string(eq.lhs) for eq in obs_eqs]
   for (i, ti) in enumerate(sol.t)
     local subst = Dict{Any,Any}(sys_t => ti)
-    for eq in obs_eqs
-      local lhsStr = string(eq.lhs)
+    for (eq, lhsStr) in zip(obs_eqs, lhsNames)
       local substituted = Symbolics.substitute(eq.rhs, subst)
       local raw = Symbolics.value(substituted)
       if !(raw isa Number)
@@ -1734,10 +1755,12 @@ function MTK_evaluateAllObserved(sol, obs_eqs, modelName::String)
       end
       local val = Float64(raw)
       subst[eq.lhs] = val
-      if !haskey(result, lhsStr)
-        result[lhsStr] = Vector{Float64}(undef, length(sol.t))
+      local values::Union{Nothing, Vector{Float64}} = get(result, lhsStr, nothing)
+      if values === nothing
+        values = Vector{Float64}(undef, length(sol.t))
+        result[lhsStr] = values
       end
-      result[lhsStr][i] = val
+      values[i] = val
     end
   end
   return result

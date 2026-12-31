@@ -49,13 +49,17 @@ flat annotation has the default IncludeDirectory before the declared one).
 """
 function _annotationStrings(ann::AbstractString, key::AbstractString)::Vector{String}
   local out = String[]
-  for m in eachmatch(Regex("\\b" * key * "\\s*=\\s*(\\{[^}]*\\}|\"(?:[^\"\\\\]|\\\\.)*\")"), ann)
+  for m in eachmatch(_ANNOTATION_VALUES[key], ann)
     for s in eachmatch(r"\"((?:[^\"\\]|\\.)*)\"", m.captures[1])
       push!(out, unescape_string(s.captures[1]))
     end
   end
   return out
 end
+
+"Per key of an annotation that is read (`_annotationStrings`): the pattern of its values, compiled once."
+const _ANNOTATION_VALUES = Dict{String, Regex}(
+  key => Regex("\\b" * key * "\\s*=\\s*(\\{[^}]*\\}|\"(?:[^\"\\\\]|\\\\.)*\")") for key in ("Library", "Include", "IncludeDirectory"))
 
 #= The declarations of ModelicaUtilities.h that the callbacks library defines. =#
 const _MODELICA_UTILITIES_H = """
@@ -148,10 +152,82 @@ function _shippedLibraryDefining(ann::AbstractString, cname::Symbol)::Union{Stri
   return Base.Libc.Libdl.dlsym(handle, cname; throw_error = false) === nothing ? nothing : lib
 end
 
-"""
-    ensureExternalC!(func)
+"The shared library of the Include code of an external function's annotation; `nothing` where it has none."
+function _includeLibrary(ann::AbstractString)::Union{Nothing, String}
+  local includes::Vector{String} = _annotationStrings(ann, "Include")
+  isempty(includes) && return nothing
+  #= the default IncludeDirectory (modelica://Lib/Resources/Include) of a library not loaded,
+     or one that does not exist, is no directory =#
+  local dirs::Vector{String} = String[]
+  for d::String in _annotationStrings(ann, "IncludeDirectory")
+    #= where the frontend loaded the library from (OMFrontend's extension); a model of another frontend has none =#
+    local resolve::Function = CodeGeneration.OMBackend.resolveModelicaURI
+    local path::Union{Nothing, String} = applicable(resolve, d) ?
+      CodeGeneration.OMBackend._tryOr(() -> resolve(d), nothing, :externalCIncludeDirectory; only = ErrorException) : nothing
+    path !== nothing && isdir(path) && push!(dirs, path)
+  end
+  return _compileIncludeLibrary(join(includes, "\n"), dirs)
+end
 
-For an external "C" function (SimCode.EXTERNAL_MODELICA_FUNCTION) whose C function
+"""
+    UsertabConstructor(constructor, library, kind)
+
+A constructor of MSL's tables (`ModelicaStandardTables_CombiTable1D_init3`) in a model whose C code defines `usertab`
+(`SimCode.USERTAB_MARK`), called in its place: a table given by a name and no file is the one `usertab` of `library`
+returns (Modelica.Blocks.Tables: "statically stored in function usertab"), given to the constructor as the model's. MSL's
+C code calls `usertab` itself, where the linker finds the user's; the library OMRuntimeExternalC ships has its own, an
+error. `kind`: the interpolation asked for, 0 a time table, 1 of one input, 2 of two.
+"""
+struct UsertabConstructor <: Function
+  constructor::Function
+  library::String
+  kind::Cint
+end
+
+"The table constructors by the interpolation `usertab` is asked for (`UsertabConstructor`)."
+const USERTAB_KINDS = Dict{String, Cint}("ModelicaStandardTables_CombiTimeTable" => 0, "ModelicaStandardTables_CombiTable1D" => 1,
+                                         "ModelicaStandardTables_CombiTable2D" => 2)
+
+function (c::UsertabConstructor)(fileName::AbstractString, tableName::AbstractString, table, nRow::Integer, nColumn::Integer, rest...)
+  (_isGivenName(tableName) && !_isGivenName(fileName)) || return c.constructor(fileName, tableName, table, nRow, nColumn, rest...)
+  local values::Matrix{Float64} = _usertab(c.library, String(tableName), c.kind)
+  return c.constructor("NoName", "NoName", values, size(values, 1), size(values, 2), rest...)
+end
+
+"Whether a table's or a file's name is given (ModelicaStandardTables.c's isValidName)."
+_isGivenName(name::AbstractString)::Bool = name != "NoName" && !all(isspace, name)
+
+"The table `name` of the function `usertab` in `library` (its interface: ModelicaStandardTables.c)."
+function _usertab(library::String, name::String, kind::Cint)::Matrix{Float64}
+  local f::Ptr{Cvoid} = Base.Libc.Libdl.dlsym(Base.Libc.Libdl.dlopen(library), :usertab)
+  local dims::Vector{Cint} = zeros(Cint, 2)
+  local columnWise::Base.RefValue{Cint} = Base.RefValue{Cint}(0)
+  local data::Base.RefValue{Ptr{Cdouble}} = Base.RefValue{Ptr{Cdouble}}(C_NULL)
+  local failed::Cint = ccall(f, Cint, (Cstring, Cint, Ptr{Cint}, Ptr{Cint}, Ptr{Ptr{Cdouble}}), name, kind, dims, columnWise, data)
+  (failed == 0 && data[] != C_NULL) || error("usertab: no table \"$(name)\"")
+  #= row by row, or column by column with the dimensions so too (`dim[0]` the columns) =#
+  local stored::Matrix{Float64} = copy(unsafe_wrap(Matrix{Float64}, data[], (Int(dims[2]), Int(dims[1]))))
+  return columnWise[] == 0 ? permutedims(stored) : stored
+end
+
+"The call `ex` of the external function `func`, by a `UsertabConstructor` where it constructs a table that `usertab` may give."
+function _usertabCall(func::SimCode.EXTERNAL_MODELICA_FUNCTION, ex::Expr)::Expr
+  local ann::String = func.external.annotation
+  local mark::Union{Nothing, UnitRange{Int}} = findfirst(SimCode.USERTAB_MARK, ann)
+  mark === nothing && return ex
+  local library::Union{Nothing, String} = _includeLibrary(ann[(last(mark) + 1):end])
+  library === nothing && return ex
+  local call::Expr = ex.head === :(=) ? ex.args[2] : ex
+  call.args[1] = UsertabConstructor(call.args[1], library, USERTAB_KINDS[first(split(func.external.name, "_init"))])
+  return ex
+end
+
+"""
+    ensureExternalC!(func) -> Symbol
+
+The name the Julia function of an external C function goes by: its own, or for one defined here its own and a hash of its
+library and its call (two models' functions of one name are each compiled from their Include: ModelicaTest's tables all
+have a `mydummyfunc`, one of an array and one of a number). For an external "C" function (SimCode.EXTERNAL_MODELICA_FUNCTION) whose C function
 OMRuntimeExternalC has no Julia function for: one that ccalls it in the library of its Library
 annotation that OMRuntimeExternalC ships, or else compiled from the code of its Include.
 
@@ -161,36 +237,27 @@ array is a `const char**`: an input as the strings' pointers, an output as point
 function sets (strings of ModelicaAllocateString), read back into the caller's array
 (ModelicaInternal_readFile's `stringVector`, ModelicaInternal_readDirectory's `names`).
 """
-function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)
+function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)::Symbol
   local call = _externalCallExpr(func.external)
   local (resultVar, callExpr) = call.head === :(=) ? (call.args[1], call.args[2]) : (nothing, call)
   local cname = callExpr.args[1]
-  (isdefined(OMRuntimeExternalC, cname) || isdefined(externalCModule(), cname)) && return nothing
+  isdefined(OMRuntimeExternalC, cname) && return cname
   local ann = func.external.annotation
   local lib = _shippedLibraryDefining(ann, cname)
   if lib === nothing
-    local includes = _annotationStrings(ann, "Include")
-    isempty(includes) && return nothing
-    #= the default IncludeDirectory (modelica://Lib/Resources/Include) of a library not loaded,
-       or one that does not exist, is no directory =#
-    local dirs = String[]
-    for d in _annotationStrings(ann, "IncludeDirectory")
-      #= where the frontend loaded the library from (OMFrontend's extension); a model of another frontend has none =#
-      local resolve::Function = CodeGeneration.OMBackend.resolveModelicaURI
-      local path::Union{Nothing, String} = applicable(resolve, d) ?
-        CodeGeneration.OMBackend._tryOr(() -> resolve(d), nothing, :externalCIncludeDirectory; only = ErrorException) : nothing
-      path !== nothing && isdir(path) && push!(dirs, path)
-    end
-    lib = _compileIncludeLibrary(join(includes, "\n"), dirs)
+    lib = _includeLibrary(ann)
+    lib === nothing && return cname
   end
   local vars = _externalVariables(func)
   local outputs = Set{Symbol}(_varSymbol(v) for v in func.outputs)
-  local params = Symbol[]; local types = Any[]; local args = Any[]; local prep = Expr[]; local back = Expr[]
-  for (k, a) in enumerate(callExpr.args[2:end])
+  local n::Int = length(callExpr.args) - 1
+  local params = Vector{Symbol}(undef, n); local types = Vector{Any}(undef, n); local args = Vector{Any}(undef, n)
+  local prep = Expr[]; local back = Expr[]
+  for (k, a) in enumerate(@view callExpr.args[2:end])
     local p = Symbol("a", k)
-    push!(params, p)
-    if a isa Symbol && haskey(vars, a)
-      local v = vars[a]
+    params[k] = p
+    local v = a isa Symbol ? get(vars, a, nothing) : nothing
+    if v !== nothing
       if _funcParamIsArray(v)
         local ct = _cScalarType(_funcParamElemType(v))
         (ct === nothing || ct == :(Ptr{Cvoid})) && CodeGeneration.unsupported("an external C function's array argument of this type", a)
@@ -201,7 +268,7 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)
           #= the strings' pointers (a Julia String ends in a NUL); an output's set by the C function =#
           push!(prep, a in outputs ? :(local $c = fill(Ptr{UInt8}(C_NULL), length($p))) :
                                      :(local $c = Ptr{UInt8}[pointer(s) for s in $rowMajor]))
-          push!(types, :(Ptr{Ptr{UInt8}})); push!(args, c)
+          types[k] = :(Ptr{Ptr{UInt8}}); args[k] = c
           if a in outputs
             local s = Symbol("s", k)
             push!(back, :(local $s = String[x == C_NULL ? "" : unsafe_string(x) for x in $c]))
@@ -210,7 +277,7 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)
         else
           local jt = ct === :Cdouble ? :Float64 : :Cint
           push!(prep, :(local $c = Array{$jt}($rowMajor)))
-          push!(types, :(Ptr{$jt})); push!(args, c)
+          types[k] = :(Ptr{$jt}); args[k] = c
           a in outputs && push!(back, :(ndims($p) > 1 ? ($p .= permutedims($c, ndims($c):-1:1)) : ($p .= $c)))
         end
       else
@@ -219,18 +286,18 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)
         if a in outputs
           #= the caller's Ref (generateExternalOutputAllocations) =#
           ct == :(Ptr{Cvoid}) && CodeGeneration.unsupported("an external C function's scalar output argument", a)
-          push!(types, :(Ref{$ct})); push!(args, p)
+          types[k] = :(Ref{$ct}); args[k] = p
         else
-          push!(types, ct); push!(args, ct === :Cdouble ? :(Float64($p)) : ct === :Cint ? :(Cint($p)) : p)
+          types[k] = ct; args[k] = ct === :Cdouble ? :(Float64($p)) : ct === :Cint ? :(Cint($p)) : p
         end
       end
     elseif a isa AbstractString
-      push!(types, :Cstring); push!(args, p)
+      types[k] = :Cstring; args[k] = p
     elseif a isa AbstractFloat
-      push!(types, :Cdouble); push!(args, :(Float64($p)))
+      types[k] = :Cdouble; args[k] = :(Float64($p))
     else
       #= an Integer literal or size(x, k) =#
-      push!(types, :Cint); push!(args, :(Cint($p)))
+      types[k] = :Cint; args[k] = :(Cint($p))
     end
   end
   local rt = resultVar === nothing ? :Cvoid :
@@ -245,8 +312,9 @@ function ensureExternalC!(func::SimCode.EXTERNAL_MODELICA_FUNCTION)
     $(back...)
     return $(rt === :Cstring ? :(unsafe_string(r)) : rt === :Cvoid ? :nothing : :r)
   end
-  Core.eval(externalCModule(), Expr(:function, Expr(:call, cname, params...), body))
-  return nothing
+  local name::Symbol = Symbol(cname, "_", string(hash((lib, string(prep), string(ccallExpr), string(back))); base = 16))
+  isdefined(externalCModule(), name) || Core.eval(externalCModule(), Expr(:function, Expr(:call, name, params...), body))
+  return name
 end
 
 #= The functions ensureExternalC! defines: a module made at run time (OMRuntimeExternalC is

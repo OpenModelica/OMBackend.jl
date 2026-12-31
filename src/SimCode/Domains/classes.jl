@@ -197,7 +197,7 @@ solves through; the others as they are. Their accesses in the same order (`acces
 """
 function _writtenOutReading(x::IR, key::String)::IR
   (x isa Op && _holdsReduction(x)) || return x
-  x.op === :reduce && return any((r::Ref) -> irKey(r) == key, accesses!(Ref[], x)) ? _writtenOut(x) : x
+  x.op === :reduce && return _readsKey(x, key) ? _writtenOut(x) : x
   local args::Vector{IR} = IR[_writtenOutReading(a, key) for a in x.args]
   return all(k::Int -> args[k] === x.args[k], eachindex(args)) ? x : Op(x.op, args)
 end
@@ -241,6 +241,40 @@ function accesses!(acc::Vector{Ref}, x::IR)
     accesses!(acc, x.arg)
   end
   return acc
+end
+
+"Whether `pred` holds for one of `x`'s accesses (`accesses!`, in that order), without a vector of them."
+function _anyAccess(pred::F, @nospecialize(x::IR))::Bool where {F}
+  x isa Ref && return pred(x)
+  if x isa Op
+    for a::IR in (x.op === :reduce ? _reductionTerms(x) : x.args)
+      _anyAccess(pred, a) && return true
+    end
+    return false
+  end
+  x isa Rel && return _anyAccess(pred, x.lhs) || _anyAccess(pred, x.rhs)
+  x isa EvFn && return _anyAccess(pred, x.arg)
+  return false
+end
+
+"Whether `r`'s key (`irKey`) is `key`: written only where `key` begins as the key of an element of `r`'s variable does."
+function _isKey(r::Ref, key::String)::Bool
+  if r.der
+    (startswith(key, "der(") && startswith(SubString(key, 5), r.name)) || return false
+  else
+    startswith(key, r.name) || return false
+  end
+  return irKey(r) == key
+end
+
+"Whether `x` reads the access of key `key`."
+_readsKey(@nospecialize(x::IR), key::String)::Bool = _anyAccess((r::Ref) -> _isKey(r, key), x)
+
+"Whether `x` and `y` have the same key (`irKey`), without the strings where they are one value or two slots."
+function _sameKey(@nospecialize(x::IR), @nospecialize(y::IR))::Bool
+  x === y && return true
+  (x isa Slot && y isa Slot) && return false
+  return irKey(x) == irKey(y)
 end
 
 """
@@ -574,7 +608,7 @@ function _crossDomain(d::Matrix{Int}, vals::Vector{Int})::Matrix{Int}
   local c = 0
   for j in 1:size(d, 2), v in vals
     c += 1
-    out[1:(end - 1), c] = d[:, j]
+    out[1:(end - 1), c] = @view d[:, j]
     out[end, c] = v
   end
   return out
@@ -651,18 +685,24 @@ function _staticValue(g::Gen, x::IR, d::Matrix{Int}, col::Int, structural::Bool)
   x.op === :vect && return a
   #= an array by its elements, column-major, its dimensions first (`_valueIRx`) =#
   x.op === :arrayval && return length(a[1]) == 1 ? a[2:end] : reshape(a[2:end], a[1]...)
+  #= the common operators without the lookup of their name in Base and the splat =#
+  if length(a) == 2
+    x.op === :+ && return a[1] + a[2]
+    x.op === :- && return a[1] - a[2]
+    x.op === :* && return a[1] * a[2]
+    x.op === :/ && return a[1] / a[2]
+  end
   _isBaseOp(x.op) || return NOT_STATIC
   return getfield(Base, x.op)(a...)
 end
 
 "The values of `xs` (`_staticValue`), up to the first that is `NOT_STATIC`."
 function _staticValues(g::Gen, xs::Vector{IR}, d::Matrix{Int}, col::Int, structural::Bool)::Vector{Any}
-  local values::Vector{Any} = Vector{Any}(undef, 0)
-  sizehint!(values, length(xs))
-  for y in xs
+  local values::Vector{Any} = Vector{Any}(undef, length(xs))
+  for (k::Int, y::IR) in enumerate(xs)
     local v = _staticValue(g, y, d, col, structural)
-    push!(values, v)
-    v === NOT_STATIC && break
+    values[k] = v
+    v === NOT_STATIC && return resize!(values, k)
   end
   return values
 end
@@ -778,13 +818,13 @@ Literal integer subscripts replaced by new slots (their values pushed to `vals`)
 """
 function _abstracted(x::IR, vals::Vector{Int})::IR
   if x isa Ref
-    local subs = IR[]
-    for s in x.subs
+    local subs::Vector{IR} = Vector{IR}(undef, length(x.subs))
+    for (k::Int, s::IR) in enumerate(x.subs)
       if s isa Lit && s.v isa Int
         push!(vals, s.v)
-        push!(subs, Slot(length(vals)))
+        subs[k] = Slot(length(vals))
       else
-        push!(subs, s)
+        subs[k] = s
       end
     end
     return Ref(x.name, subs, x.der)
@@ -871,7 +911,7 @@ _hasValue(v::IntValue)::Bool = isempty(v.reason)
 The value of the Integer subscript `x` at the column `col` of the domain `d` (`_evalInt`), or why it has none.
 Throws nothing itself.
 """
-function _intValue(g::Gen, x::IR, d::Matrix{Int}, col::Int)::IntValue
+function _intValue(g::Gen, @nospecialize(x::IR), d::Matrix{Int}, col::Int)::IntValue
   if x isa Lit
     x.v isa Integer || return _intFailed("non-integer subscript")
     return _intOk(Int(x.v))
@@ -890,17 +930,24 @@ function _intValue(g::Gen, x::IR, d::Matrix{Int}, col::Int)::IntValue
       (length(ks) == ndims(values) && checkbounds(Bool, values, ks...)) || return _intFailed("subscript out of range")
       return _intOk(Int(values[ks...]))
     end
-    local a::Vector{Int} = Vector{Int}(undef, length(x.args))
+    #= every operand evaluated (the first without a value gives its reason), the first two kept =#
+    local left::Int = 0
+    local right::Int = 0
     for k in eachindex(x.args)
       local v::IntValue = _intValue(g, x.args[k], d, col)
       _hasValue(v) || return v
-      a[k] = v.value
+      if k == 1
+        left = v.value
+      elseif k == 2
+        right = v.value
+      end
     end
-    x.op === :+ && return _intOk(a[1] + a[2])
-    x.op === :- && return _intOk(a[1] - a[2])
-    x.op === :* && return _intOk(a[1] * a[2])
-    x.op === :neg && return _intOk(-a[1])
-    return _intFailed("subscript operator $(x.op)")
+    x.op === :neg && return _intOk(-left)
+    x.op in (:+, :-, :*) || return _intFailed("subscript operator $(x.op)")
+    length(x.args) >= 2 || throw(BoundsError(x.args, 2))
+    x.op === :+ && return _intOk(left + right)
+    x.op === :- && return _intOk(left - right)
+    return _intOk(left * right)
   elseif x isa Ref
     local info = g.vars[x.name]
     (info.kind === :param && isempty(info.dims)) || return _intFailed("subscript depends on variable $(x.name)")
@@ -914,7 +961,7 @@ function _intValue(g::Gen, x::IR, d::Matrix{Int}, col::Int)::IntValue
 end
 
 "The value of the Integer subscript `x` at the column `col` of the domain `d`; NotSupported where it has none (`_intValue`)."
-function _evalInt(g::Gen, x::IR, d::Matrix{Int}, col::Int)::Int
+function _evalInt(g::Gen, @nospecialize(x::IR), d::Matrix{Int}, col::Int)::Int
   local v::IntValue = _intValue(g, x, d, col)
   _hasValue(v) || ns(v.reason)
   return v.value
@@ -950,11 +997,11 @@ The zero-based position of the element of `info` (the variable `name`) that the 
 """
 function _elementValue(g::Gen, info::VarInfo, name::String, subs::Vector{IR}, d::Matrix{Int}, col::Int,
                        idx::Vector{Int})::IntValue
-  empty!(idx)
-  for s in subs
+  resize!(idx, length(subs))
+  for (k::Int, s::IR) in enumerate(subs)
     local v::IntValue = _intValue(g, s, d, col)
     _hasValue(v) || return v
-    push!(idx, v.value)
+    idx[k] = v.value
   end
   return _offsetValue(info, idx, name)
 end
@@ -1344,10 +1391,9 @@ function _numberDelays!(g::Gen)::Int
     g.classes[k] = EqClass(lhs, rhs, c.nslots, c.domain, c.nrel, c.text, c.nsample)
   end
   for (k::Int, w::WhenClass) in enumerate(g.whens)
-    local body::Vector{Tuple{Symbol, Ref, IR}} = Tuple{Symbol, Ref, IR}[]
-    for (kind::Symbol, target::Ref, value::IR) in w.body
-      push!(body, (kind, target, _numberedDelays!(g, value, w.nslots, w.domain)))
-    end
+    local body::Vector{Tuple{Symbol, Ref, IR}} =
+      Tuple{Symbol, Ref, IR}[(kind, target, _numberedDelays!(g, value, w.nslots, w.domain))
+                             for (kind, target, value) in w.body]
     g.whens[k] = WhenClass(w.cond, body, w.starts, w.nslots, w.domain, w.nrel, w.nsample, w.text, w.everyEvent, w.everyChange)
   end
   return isempty(g.delays) ? 0 : g.delays[end].base + size(g.delays[end].domain, 2)
@@ -1453,13 +1499,13 @@ function _eliminateAliases!(g::Gen)::Int
     (x.name != y.name && eligible(x.name) && eligible(y.name) && !(known(x.name) && known(y.name))) || continue
     local ix::VarInfo = g.vars[x.name]
     (ix.dims == g.vars[y.name].dims && length(x.subs) == length(y.subs) &&
-     all(k::Int -> irKey(x.subs[k]) == irKey(y.subs[k]), eachindex(x.subs))) || continue
-    local covered::Vector{Int} = Int[]
+     all(k::Int -> _sameKey(x.subs[k], y.subs[k]), eachindex(x.subs))) || continue
+    local covered::Vector{Int} = Vector{Int}(undef, size(c.domain, 2))
     local complete::Bool = true
     for j in 1:size(c.domain, 2)
       local offset::IntValue = _elementValue(g, ix, x.name, x.subs, c.domain, j, idx)
       _hasValue(offset) || (complete = false; break)
-      push!(covered, offset.value + 1)
+      covered[j] = offset.value + 1
     end
     complete || continue
     local key::Tuple{String, String} = x.name < y.name ? (x.name, y.name) : (y.name, x.name)
@@ -1492,7 +1538,7 @@ function _eliminateAliases!(g::Gen)::Int
     key in conflicting && continue
     local (negated::Bool, classes::Vector{Int}, covered::Vector{Int}) = pairs[key]
     local n::Int = isempty(g.vars[key[1]].dims) ? 1 : prod(g.vars[key[1]].dims)
-    (length(covered) == n && sort(covered) == collect(1:n)) || continue
+    (length(covered) == n && sort(covered) == 1:n) || continue
     local (ra::String, fa::Bool) = find!(key[1]); local (rb::String, fb::Bool) = find!(key[2])
     (ra == rb || (hasKnown[ra] && hasKnown[rb])) && continue
     #= a = ±b: the root of b's set under a's, its sign so that b's members keep theirs =#
@@ -1650,7 +1696,7 @@ function _resultAliases(g::Gen, extra::Vector{IR})::Dict{Int, Tuple{String, Stri
        ri.kind in (:state, :alg, :param) && ri.vtype === :real && mi.dims == ri.dims &&
        get(count, m.name, 0) == 1 && !(m.name in elsewhere)) || continue
       (ri.kind !== :param || length(ri.dims) <= 1) || continue
-      (length(m.subs) == length(r.subs) && all(k::Int -> irKey(m.subs[k]) == irKey(r.subs[k]), eachindex(m.subs))) ||
+      (length(m.subs) == length(r.subs) && all(k::Int -> _sameKey(m.subs[k], r.subs[k]), eachindex(m.subs))) ||
         continue
       local n::Int = prod(mi.dims; init = 1)
       local seen::BitVector = falses(n)
@@ -1718,11 +1764,12 @@ function _semiLinearChain(eqs::Vector{SemiLinearInstance})::Union{Nothing, Vecto
   local sbs::Set{String} = Set{String}(e.sbKey for e in eqs)
   local starts::Vector{Int} = Int[k for (k, e) in enumerate(eqs) if !(e.saKey in sbs)]
   length(starts) == 1 || return nothing
-  local chain::Vector{SemiLinearInstance} = SemiLinearInstance[eqs[only(starts)]]
-  while length(chain) < length(eqs)
-    local next::Int = get(bySa, last(chain).sbKey, 0)
-    (next == 0 || last(chain).sb isa Lit) && return nothing
-    push!(chain, eqs[next])
+  local chain::Vector{SemiLinearInstance} = Vector{SemiLinearInstance}(undef, length(eqs))
+  chain[1] = eqs[only(starts)]
+  for k in 2:length(eqs)
+    local next::Int = get(bySa, chain[k - 1].sbKey, 0)
+    (next == 0 || chain[k - 1].sb isa Lit) && return nothing
+    chain[k] = eqs[next]
   end
   haskey(bySa, last(chain).sbKey) && return nothing
   return chain
@@ -2002,9 +2049,14 @@ function _elements(g::Gen)::InstanceTable
   local aliased::Set{Tuple{Int, Int}} = Set{Tuple{Int, Int}}()
   local vanishing::Set{Tuple{Int, Int}} = Set{Tuple{Int, Int}}()
   local keyOf::Dict{Int, String} = Dict{Int, String}()
+  #= an entry per instance in `class` and `col`, one more in `uptr` and `sptr` =#
+  local nRows::Int = sum((c::EqClass) -> size(c.domain, 2), g.classes; init = 0) +
+                     sum((a::AlgClass) -> size(a.domain, 2), g.algs; init = 0)
+  foreach((v::Vector{Int}) -> sizehint!(v, nRows + 1), (class, col, uptr, sptr))
   for (ci, c) in enumerate(g.classes)
     local acc = accesses!(accesses!(Ref[], c.lhs), c.rhs)
     local keys::Vector{String} = String[irKey(r) for r in acc]
+    local infos::Vector{VarInfo} = VarInfo[g.vars[r.name] for r in acc]
     #= the divisors of each access (`_accessDivisors`), at the first one needed =#
     local divisors::Union{Nothing, Vector{Union{Nothing, Vector{IR}}}} = nothing
     #= an equation of discrete time: it reads the continuous variables through relations only (`off = s < 0`) =#
@@ -2014,11 +2066,11 @@ function _elements(g::Gen)::InstanceTable
       empty!(keyOf)
       local firstAccess::Int = length(uid) + 1
       for (pos, r) in enumerate(acc)
-        local info = g.vars[r.name]
+        local info::VarInfo = infos[pos]
         info.kind === :param && continue
-        empty!(idx)
-        for s in r.subs
-          push!(idx, _evalInt(g, s, c.domain, j))
+        resize!(idx, length(r.subs))
+        for (k::Int, s::IR) in enumerate(r.subs)
+          idx[k] = _evalInt(g, s, c.domain, j)
         end
         local off = info.offset + _elementOffset(info, idx, r.name) + 1
         if info.kind === :discrete
@@ -2109,10 +2161,12 @@ function _match(el::InstanceTable, nU::Int, texts::Vector{String})::Vector{Int}
     visited[u] = -1   #= never part of an augmenting path =#
   end
   local stamp = 0
+  #= the search's path, emptied for each instance =#
+  local rows::Vector{Int} = Int[]; local iters::Vector{Int} = Int[]; local cols::Vector{Int} = Int[]
   for r0 in 1:N
     matchRow[r0] == 0 || continue
     stamp += 1
-    local rows = [r0]; local iters = [el.uptr[r0]]; local cols = Int[]
+    push!(empty!(rows), r0); push!(empty!(iters), el.uptr[r0]); empty!(cols)
     local found = false
     while !isempty(rows)
       local r = rows[end]; local i = iters[end]
@@ -2369,7 +2423,7 @@ searched.
 """
 function _dividesByUnknowns(x::IR, reads::F)::Bool where {F <: Function}
   x isa Op || return false
-  x.op === :/ && length(x.args) == 2 && any(reads, accesses!(Ref[], x.args[2])) && return true
+  x.op === :/ && length(x.args) == 2 && _anyAccess(reads, x.args[2]) && return true
   return any(a::IR -> _dividesByUnknowns(a, reads), x.args)
 end
 
@@ -2474,7 +2528,7 @@ InductionMachines.IMC_Transformer: the transformer's stray inductances `fill(L2s
 equations and the matching ended one unknown short ("98 equations share 97 unknowns").
 """
 _readsStartValue(g::Gen, d::IR)::Bool =
-  any((r::Ref) -> r.name in g.freeParams || haskey(g.startBindings, r.name) || r.name in g.startComputed, accesses!(Ref[], d))
+  _anyAccess((r::Ref) -> r.name in g.freeParams || haskey(g.startBindings, r.name) || r.name in g.startComputed, d)
 
 """
 Whether the divisors of an explicit solve (`_accessDivisors`) are all nonzero at the instance column `col` of the
@@ -2485,7 +2539,7 @@ else -k2`).
 """
 function _nonzeroDivisors(g::Gen, divisors::Vector{IR}, c::EqClass, col::Int)::Bool
   for d in divisors
-    any(r::Ref -> r.name in g.freeParams || haskey(g.startBindings, r.name), accesses!(Ref[], d)) && return false
+    _anyAccess((r::Ref) -> r.name in g.freeParams || haskey(g.startBindings, r.name), d) && return false
     local value = _staticValue(g, d, c.domain, col, false)
     (value isa Real && !iszero(value) && !_roundoffElement(g, d, value)) || return false
     #= a literal at round-off beside 1 (`ROUNDOFF_LITERAL`): the unknown an iteration variable instead =#
@@ -2598,6 +2652,17 @@ none for an algorithm (`outs`, the unknowns it assigns: it runs once its inputs 
 """
 _readyOpen(outs::Vector{Int})::Int = isempty(outs) ? 1 : 0
 
+"The scratch of `_tearCascade`: the changes it undoes (known, used, open), its queue and the unknowns it has yet to take."
+struct CascadeLogs
+  known::Vector{Int}
+  used::Vector{Int}
+  open::Vector{Int}
+  queue::Vector{Int}
+  pending::Vector{Int}
+end
+
+CascadeLogs() = CascadeLogs(Int[], Int[], Int[], Int[], Int[])
+
 """
     _tearCascade(v, known, used, open, reads, readers, outs, solves) -> Int
 
@@ -2607,10 +2672,12 @@ The state is changed in place and undone before it returns (a log of the changes
 block's.
 """
 function _tearCascade(v::Int, known::BitVector, used::BitVector, open::Vector{Int}, reads::Vector{Vector{Tuple{Int, Int}}},
-                      readers::Vector{Vector{Int}}, outs::Vector{Vector{Int}}, solves::Function)::Int
-  local knownLog::Vector{Int} = Int[]; local usedLog::Vector{Int} = Int[]; local openLog::Vector{Int} = Int[]
-  local queue::Vector{Int} = Int[]
-  local pending::Vector{Int} = Int[v]
+                      readers::Vector{Vector{Int}}, outs::Vector{Vector{Int}}, solves::Function,
+                      logs::CascadeLogs = CascadeLogs())::Int
+  local knownLog::Vector{Int} = empty!(logs.known); local usedLog::Vector{Int} = empty!(logs.used)
+  local openLog::Vector{Int} = empty!(logs.open)
+  local queue::Vector{Int} = empty!(logs.queue)
+  local pending::Vector{Int} = push!(empty!(logs.pending), v)
   local learned::Int = 0
   while !isempty(pending)
     local next::Int = pop!(pending)
@@ -2749,11 +2816,12 @@ function _tearOrder(reads::Vector{Vector{Tuple{Int, Int}}}, readers::Vector{Vect
     if lookahead > 1
       local bestCascade::Int = -1
       local seen::Int = 0
+      local logs::CascadeLogs = CascadeLogs()
       for (minusUnlocks, _, v) in ranked
         (seen += 1) > lookahead && break
         #= one that unlocks no instance solves none in turn: its cascade is itself =#
         minusUnlocks == 0 && break
-        local c::Int = _tearCascade(v, known, used, open, reads, readers, outs, solves)
+        local c::Int = _tearCascade(v, known, used, open, reads, readers, outs, solves, logs)
         c > bestCascade && ((best, bestCascade) = (v, c))
       end
     end
@@ -3258,7 +3326,7 @@ function _stateDeps(el::InstanceTable, matchRow, batches, producer, loops::LoopB
         local rs::Vector{Int} = loops.blocks[b]
         local s::Set{Int} = Set{Int}()
         for r in rs
-          union!(s, el.sid[el.sptr[r]:(el.sptr[r + 1] - 1)])
+          union!(s, @view(el.sid[el.sptr[r]:(el.sptr[r + 1] - 1)]))
           for i in el.uptr[r]:(el.uptr[r + 1] - 1)
             local q::Int = producer[el.uid[i]]
             #= not scheduled yet: a discrete unknown the loop was cut at (`_scheduleWithLoops`), constant between
@@ -3275,7 +3343,7 @@ function _stateDeps(el::InstanceTable, matchRow, batches, producer, loops::LoopB
       continue
     end
     for r in batch
-      local s = Set{Int}(el.sid[el.sptr[r]:(el.sptr[r + 1] - 1)])
+      local s = Set{Int}(@view el.sid[el.sptr[r]:(el.sptr[r + 1] - 1)])
       for i in el.uptr[r]:(el.uptr[r + 1] - 1)
         local u = el.uid[i]
         (u == matchRow[r] || !isassigned(deps, producer[u])) && continue
@@ -3295,13 +3363,20 @@ State dependencies of every state derivative (the Jacobian's rows).
 function _jacobianPattern(el::InstanceTable, matchRow, deps, nStates::Int)
   deps === nothing && return nothing
   local N = length(el.class)
-  local I = Int[]; local J = Int[]
+  local n::Int = 0
+  for r in 1:N
+    (1 <= matchRow[r] <= nStates) && (n += 1 + length(deps[r]))
+  end
+  local I::Vector{Int} = Vector{Int}(undef, n); local J::Vector{Int} = Vector{Int}(undef, n)
+  local k::Int = 0
   for r in 1:N
     local u = matchRow[r]
     (1 <= u <= nStates) || continue
-    push!(I, u); push!(J, u)
+    k += 1
+    I[k] = u; J[k] = u
     for c in deps[r]
-      push!(I, u); push!(J, c)
+      k += 1
+      I[k] = u; J[k] = c
     end
   end
   return (I, J)
@@ -3309,7 +3384,20 @@ end
 
 #= ---------------------------------------------------------------- solving =#
 
-_nAccesses(x::IR) = length(accesses!(Ref[], x))
+"The number of `x`'s accesses (`accesses!`), counted without a vector of them."
+function _nAccesses(x::IR)::Int
+  x isa Ref && return 1
+  if x isa Op
+    local n::Int = 0
+    for a::IR in (x.op === :reduce ? _reductionTerms(x) : x.args)
+      n += _nAccesses(a)
+    end
+    return n
+  end
+  x isa Rel && return _nAccesses(x.lhs) + _nAccesses(x.rhs)
+  x isa EvFn && return _nAccesses(x.arg)
+  return 0
+end
 
 """
 The equation lhs = rhs solved for its access number `pos` (accesses numbered over lhs,
@@ -3330,7 +3418,7 @@ function _solveFor(@nospecialize(lhs::IR), @nospecialize(rhs::IR), pos::Int, tex
     local (l::IR, r::IR) = (_writtenOutReading(lhs, key), _writtenOutReading(rhs, key))
     (l === lhs && r === rhs) || return _solveFor(l, r, pos, text, inverses)
   end
-  local reads::Int = count(r::Ref -> irKey(r) == key, acc)
+  local reads::Int = count(r::Ref -> _isKey(r, key), acc)
   #= read more than once: affine, or (below) twice under one homotopy() =#
   local twice::Bool = false
   if reads > 1
@@ -3445,32 +3533,32 @@ end
 in it (through +, -, negation, a product of one factor that reads it, a quotient of a numerator that does).
 """
 function _affine(x::IR, key::String)::Union{Nothing, Tuple{IR, IR}}
-  any(r::Ref -> irKey(r) == key, accesses!(Ref[], x)) || return (Lit(0.0), x)
+  _readsKey(x, key) || return (Lit(0.0), x)
   x isa Ref && return (Lit(1.0), Lit(0.0))
   x isa Op || return nothing
-  local parts::Vector{Tuple{IR, IR}} = Tuple{IR, IR}[]
   if x.op in (:+, :-, :neg)
-    for a in x.args
+    local parts::Vector{Tuple{IR, IR}} = Vector{Tuple{IR, IR}}(undef, length(x.args))
+    for (k::Int, a::IR) in enumerate(x.args)
       local ab::Union{Nothing, Tuple{IR, IR}} = _affine(a, key)
       ab === nothing && return nothing
-      push!(parts, ab)
+      parts[k] = ab
     end
     x.op === :neg && return (_neg(parts[1][1]), _neg(parts[1][2]))
     x.op === :- && length(parts) == 2 && return (_sub(parts[1][1], parts[2][1]), _sub(parts[1][2], parts[2][2]))
     x.op === :- && return nothing
-    return (foldl(_add, first.(parts)), foldl(_add, last.(parts)))
+    return (mapfoldl(first, _add, parts), mapfoldl(last, _add, parts))
   elseif x.op === :*
-    local reading::Vector{Int} = findall(a::IR -> any(r::Ref -> irKey(r) == key, accesses!(Ref[], a)), x.args)
+    local reading::Vector{Int} = findall(a::IR -> _readsKey(a, key), x.args)
     length(reading) == 1 || return nothing
     local abFactor::Union{Nothing, Tuple{IR, IR}} = _affine(x.args[reading[1]], key)
     abFactor === nothing && return nothing
     local factor::IR = foldl(_mul, IR[a for (i, a) in enumerate(x.args) if i != reading[1]])
     return (_mul(factor, abFactor[1]), _mul(factor, abFactor[2]))
-  elseif x.op === :/ && length(x.args) == 2 && !any(r::Ref -> irKey(r) == key, accesses!(Ref[], x.args[2]))
+  elseif x.op === :/ && length(x.args) == 2 && !_readsKey(x.args[2], key)
     local abNumerator::Union{Nothing, Tuple{IR, IR}} = _affine(x.args[1], key)
     abNumerator === nothing && return nothing
     return (Op(:/, IR[abNumerator[1], x.args[2]]), Op(:/, IR[abNumerator[2], x.args[2]]))
-  elseif x.op === :if && length(x.args) == 3 && !any(r::Ref -> irKey(r) == key, accesses!(Ref[], x.args[1]))
+  elseif x.op === :if && length(x.args) == 3 && !_readsKey(x.args[1], key)
     #= an if-expression on a condition that does not read it (an if-equation's residual, `_ifResidual`): affine in
        each branch; not where it is missing from one branch only (its coefficient zero there: no explicit solution) =#
     local abThen::Union{Nothing, Tuple{IR, IR}} = _affine(x.args[2], key)

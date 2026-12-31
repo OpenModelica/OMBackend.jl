@@ -85,13 +85,13 @@ import ..OMJLIR
 import ..builtinCall
 import ..substituteIterators, ..subscriptWithIterators, ..foldSubscripts, ..expressionLargerThan, ..nodesUpTo, ..foldInteger, ..mapRoots, ..rowMajor,
        ..unsubscriptedName, ..variableNameOf, ..allSubscripts, ..recordEquations, ..constantRecord,
-       ..bodyRecordEquations, ..EVENT_FUNCTIONS
+       ..bodyRecordEquations, ..literalRange, ..EVENT_FUNCTIONS
 import ...envSwitch
 import DataStructures
 import ...LowerUtil: assignedCrefs
 import ..Evaluation: asRecord, divide, elementOf, evaluate, foldScalar, genericOffset,
        genericValues, ifThenElse, inlineBody, isLiteral, isOne, isZero, isZeroExp, literalCondition,
-       literalValue, minus, negate, ONE, ownValues, plus, power, real, selectElement, StartValues,
+       literalSizes, literalValue, minus, negate, ONE, ownValues, plus, power, real, selectElement, StartValues,
        times, withKnownValues, withKnownValuesAndConstants, functionDefinedValues, ZERO, zeroOf,
        EquationShapes, EquationShape, ShapeClass, shapeOf!, classesOf, hasDerivative!,
        RowSource, DerivedRows, rowSource, rowsOf!, shapeAt!, equationAt!, writeRows!, allWritten, derivativeName!, renamed, referenceOf, InlinedShape
@@ -102,6 +102,7 @@ include("structure.jl")
 include("linearConstraints.jl")
 include("pantelides.jl")
 include("differentiate.jl")
+include("functionDerivatives.jl")
 include("aliases.jl")
 include("dummyDerivatives.jl")
 include("solveDerivatives.jl")

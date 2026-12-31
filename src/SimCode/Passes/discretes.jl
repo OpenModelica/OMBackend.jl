@@ -47,8 +47,10 @@ end
 
 "The variables the when-equations assign or reinit (their elsewhen arms too)."
 function whenAssignedNames(simCode::SIM_CODE)::OrderedSet{String}
-  local targets = OrderedSet{String}()
-  foreach(w -> whenTargets!(targets, w.whenEquation), simCode.whenEquations)
+  local targets::OrderedSet{String} = OrderedSet{String}()
+  for w::WHEN_EQUATION in simCode.whenEquations
+    whenTargets!(targets, w.whenEquation)
+  end
   return targets
 end
 

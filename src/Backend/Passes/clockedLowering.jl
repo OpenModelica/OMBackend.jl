@@ -175,7 +175,8 @@ function _augmentAssignment!(owner::Dict{Symbol, Int}, result::Vector{Union{Noth
   for v in candidates[i]
     v in seen && continue
     push!(seen, v)
-    if !haskey(owner, v) || _augmentAssignment!(owner, result, candidates, owner[v], seen)
+    local held::Int = get(owner, v, 0)
+    if held == 0 || _augmentAssignment!(owner, result, candidates, held, seen)
       owner[v] = i
       result[i] = v
       return true
@@ -212,8 +213,9 @@ The keys a clocked partition's assignments and reads of `name` are matched by: o
 equation assigns its element and a read of the whole array waits for all of them; of any other name, the name.
 """
 function elementKeys(name::Symbol, variables::IR.VariableSet)::Vector{Symbol}
-  haskey(variables, name) || return Symbol[name]
-  local ty::IR.ModelicaType = variables[name].ty
+  local v::Union{Nothing, IR.Variable} = get(variables, name, nothing)
+  v === nothing && return Symbol[name]
+  local ty::IR.ModelicaType = v.ty
   (ty isa IR.T_ARRAY && all(d::IR.Dimension -> d isa IR.DIM_SIZE, ty.dimensions)) || return Symbol[name]
   local sizes::Tuple = Tuple(Int[d.size for d in ty.dimensions])
   return Symbol[Symbol(name, "[", join(Tuple(i), ","), "]") for i in CartesianIndices(sizes)]
@@ -233,8 +235,7 @@ kept) is matched and checked by its elements (`elementKeys`): `x = u[2]` written
 """
 function partitionStatements(partition::IR.Partition, r::ClockOperators,
                              variables::IR.VariableSet)::Tuple{Vector{IR.Statement}, Vector{IR.Equation}}
-  local keysOf = (n::Symbol) -> elementKeys(n, variables)
-  local names = Set{Symbol}(k for v in partition.unknowns for k in keysOf(v))
+  local names = Set{Symbol}(k for v in partition.unknowns for k in elementKeys(v, variables))
   local statements = IR.Statement[]
   local initialWhens = IR.Equation[]
   local assigned = Set{Symbol}()
@@ -269,7 +270,7 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
          of them to an alias equation next to it (`(y, s) = f(...); y = w`). =#
       local (target, value) = eq.lhs isa IR.TUPLE ? (eq.lhs, eq.rhs) : (eq.rhs, eq.lhs)
       local ns = targetNames(target)
-      all(x -> x === nothing || all(in(names), keysOf(x)), ns) ||
+      all(x -> x === nothing || all(in(names), elementKeys(x, variables)), ns) ||
         unsupported("a clocked tuple equation that assigns other variables than its partition's", eq)
       push!(statements, IR.ASSIGNMENT(target, rewrite(r, value), eq.source))
       foreach(n -> n === nothing || push!(assigned, n), ns)
@@ -280,19 +281,8 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
     end
   end
   #= the equations: each written for one of the partition's variables =#
-  local assignedKeys = Set{Symbol}(k for n in assigned for k in keysOf(n))
-  local candidates = Vector{Symbol}[]
-  for eq in pending
-    local c = Symbol[]
-    for side in (eq.lhs, eq.rhs)
-      local n = nameOf(side)
-      (n === nothing || n in c) && continue
-      local ks::Vector{Symbol} = keysOf(n)
-      (all(in(names), ks) && !any(in(assignedKeys), ks)) && push!(c, n)
-    end
-    push!(candidates, c)
-  end
-  local matched = matchAssignments(candidates)
+  local assignedKeys = Set{Symbol}(k for n in assigned for k in elementKeys(n, variables))
+  local matched = matchAssignments(Vector{Symbol}[assignableSides(eq, names, assignedKeys, variables) for eq in pending])
   for (i, eq) in enumerate(pending)
     local v = matched[i]
     v === nothing && unsupported("a clocked equation that is not an assignment of one of its partition's variables", eq)
@@ -301,7 +291,7 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
   end
   #= each of the partition's variables assigned once at a tick =#
   local count = Dict{Symbol, Int}()
-  for s in statements, t in statementTargets(s), k in keysOf(t)
+  for s in statements, t in statementTargets(s), k in elementKeys(t, variables)
     count[k] = get(count, k, 0) + 1
   end
   local twice = sortedKeys((v for (v, k) in count if k > 1), variables)
@@ -309,6 +299,19 @@ function partitionStatements(partition::IR.Partition, r::ClockOperators,
   local unassigned = sortedKeys((v for v in names if !haskey(count, v)), variables)
   isempty(unassigned) || unsupported("a variable of a clocked partition no equation assigns", unassigned)
   return (statements, initialWhens)
+end
+
+"The variables on the sides of `eq` it can be written for: the partition's (`names`, by `elementKeys`), not assigned yet."
+function assignableSides(eq::Union{IR.SCALAR_EQUATION, IR.ARRAY_EQUATION}, names::Set{Symbol}, assignedKeys::Set{Symbol},
+                         variables::IR.VariableSet)::Vector{Symbol}
+  local out::Vector{Symbol} = Symbol[]
+  for side in (eq.lhs, eq.rhs)
+    local n::Union{Nothing, Symbol} = nameOf(side)
+    (n === nothing || n in out) && continue
+    local ks::Vector{Symbol} = elementKeys(n, variables)
+    (all(in(names), ks) && !any(in(assignedKeys), ks)) && push!(out, n)
+  end
+  return out
 end
 
 """
@@ -319,13 +322,13 @@ assignments, by element).
 """
 function unrolledLoops(equations::Vector{IR.Equation}, unrolls::F = Returns(true))::Vector{IR.Equation} where {F <: Function}
   any((eq::IR.Equation) -> eq isa IR.FOR_EQUATION, equations) || return equations
-  local out::Vector{IR.Equation} = IR.Equation[]
+  local out::Vector{IR.Equation} = sizehint!(IR.Equation[], length(equations))
   for eq::IR.Equation in equations
     local values::Union{Nothing, Vector{Int}} = (eq isa IR.FOR_EQUATION && unrolls(eq)) ? rangeValues(eq.iterator.range) : nothing
     values === nothing && (push!(out, eq); continue)
     for v::Int in values
-      append!(out, unrolledLoops(IR.Equation[withIterator(b, Dict{Symbol, Int}((eq::IR.FOR_EQUATION).iterator.name => v))
-                                             for b in (eq::IR.FOR_EQUATION).body], unrolls))
+      local at::Dict{Symbol, Int} = Dict{Symbol, Int}((eq::IR.FOR_EQUATION).iterator.name => v)
+      append!(out, unrolledLoops(IR.Equation[withIterator(b, at) for b in (eq::IR.FOR_EQUATION).body], unrolls))
     end
   end
   return out
@@ -386,9 +389,10 @@ previousTickTime(b::Int)::Tuple{IR.Variable, IR.CREF} = clockVariable(Symbol("om
 """
 The variable of the event clock `b` whose pre() is false at the initialization's solution and true from the event
 iteration after it, with its reference and its equation (`true`). An event clock's when-condition has it as a factor: a
-clock whose condition is true from the start ticks at the start, as in OpenModelica and MSL's reference result of
-LogicalSample (a rotational clock past its interval at t = 0). A when-equation of the same condition does not fire
-there (MLS 8.3.5).
+clock whose condition is true from the start ticks at the start, where `edge(pre(condition))` becomes true (MLS 3.7,
+16.3), as in OpenModelica and MSL's reference result of LogicalSample (a rotational clock past its interval at t = 0).
+Not with a pre(condition) that is true at the initialization (`preStartsAs`). A when-equation of the same condition does
+not fire there (MLS 8.3.5).
 """
 function startedVariable(b::Int)::Tuple{IR.Variable, IR.CREF, IR.Equation}
   local name = Symbol("omjl_clock", b, "_started")
@@ -400,6 +404,30 @@ function startedVariable(b::Int)::Tuple{IR.Variable, IR.CREF, IR.Equation}
   local ref = IR.CREF(IR.ComponentRef(name, IR.T_BOOLEAN()), IR.T_BOOLEAN())
   return (v, ref, IR.SCALAR_EQUATION(ref, IR.BOOLEAN(true), IR.T_BOOLEAN(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
 end
+
+"""
+    preStartsAs(e, value, variables) -> Bool
+
+Whether pre() of the event clock's condition `e` is `value` at the initialization by its variables' fixed start values:
+`Clock(b)` of `b(start = true, fixed = true)` has no edge at the start (modelica/ModelicaSpecification issue 2195).
+"""
+preStartsAs(::IR.Expression, ::Bool, ::IR.VariableSet)::Bool = false
+
+function preStartsAs(e::IR.CREF, value::Bool, variables::IR.VariableSet)::Bool
+  local v::Union{Nothing, IR.Variable} = get(variables, e.cref.name, nothing)
+  #= a parameter's or constant's pre() is its value, not its start =#
+  (v === nothing || v.kind isa IR.PARAMETER || v.kind isa IR.CONSTANT) && return false
+  local fixed::Union{Nothing, IR.Expression} = v.attributes.fixed
+  local start::Union{Nothing, IR.Expression} = v.attributes.start
+  return fixed isa IR.BOOLEAN && fixed.value && (start === nothing ? !value : start isa IR.BOOLEAN && start.value === value)
+end
+
+preStartsAs(e::IR.LUNARY, value::Bool, variables::IR.VariableSet)::Bool = preStartsAs(e.exp, !value, variables)
+
+"`a and b` is true, `a or b` false, where both are; the other value where one is."
+preStartsAs(e::IR.LBINARY, value::Bool, variables::IR.VariableSet)::Bool =
+  (e.op === IR.AND) === value ? preStartsAs(e.exp1, value, variables) && preStartsAs(e.exp2, value, variables) :
+                                preStartsAs(e.exp1, value, variables) || preStartsAs(e.exp2, value, variables)
 
 "A condition combining relations with and, or, not, without `sample()` or `terminal()`."
 isCompoundExpression(c::IR.Expression)::Bool = !callsAnyOf(c, (:sample, :terminal)) && (c isa IR.LBINARY || c isa IR.LUNARY)
@@ -454,7 +482,7 @@ function discretizedPartition(p::IR.Partition, method::String, interval::Union{N
       IR.CREF(IR.auxiliaryDerivativeCref(x.cref), IR.T_REAL())
     end
   end
-  local equations = IR.Equation[p.equations...]
+  local equations::Vector{IR.Equation} = copy(p.equations)
   foreach(eq -> IR.mapEquation!(derivativeOf, eq), equations)
   any(eq -> usesOperator(eq, :der), p.initialEquations) &&
     unsupported("der() in an initial equation of a clocked discretized partition", method)
@@ -512,10 +540,11 @@ function lowerBaseClock(b::Int, base::IR.ClockKind, parts::Vector{IR.Partition},
   end
   local extraEqs = IR.Equation[]
   local condition = if interval === nothing
-    local (c, cVars, cEqs) = eventClockCondition(b, withoutHold(base.condition), known)
+    local given::IR.Expression = withoutHold(base.condition)
+    local (c, cVars, cEqs) = eventClockCondition(b, given, known)
     append!(newVars, cVars)
     append!(extraEqs, cEqs)
-    if startTicks
+    if startTicks && !preStartsAs(given, true, variables)
       local (sv::IR.Variable, se::IR.CREF, sDefinition::IR.Equation) = startedVariable(b)
       push!(newVars, sv)
       push!(extraEqs, sDefinition)
@@ -614,12 +643,14 @@ function sortStatements(statements::Vector{IR.Statement}, variables::IR.Variable
   local deps = [Set{Int}(assignedBy[v] for v in readKeys[i] if haskey(assignedBy, v) && assignedBy[v] != i)
                 for i in eachindex(statements)]
   local done = falses(length(statements))
-  local order = Int[]
-  while length(order) < length(statements)
+  local order::Vector{Int} = Vector{Int}(undef, length(statements))
+  local placed::Int = 0
+  while placed < length(statements)
     local progressed = false
     for i in eachindex(statements)
       (done[i] || !all(d -> done[d], deps[i])) && continue
-      push!(order, i)
+      placed += 1
+      order[placed] = i
       done[i] = true
       progressed = true
     end
@@ -635,7 +666,7 @@ end
 The clocked partitions as when-equations of the continuous system (one per base clock), their
 variables discrete and, with the lowering's new variables, after the others (as the previous
 backend had them); `hold(y)` in the continuous system `y`. The model itself without them. `startTicks`: an event clock
-whose condition is true from the start ticks there (`startedVariable`), for the array code; the scalar code's
+whose condition is true from the start ticks there (`startedVariable`, `preStartsAs`), for the array code; the scalar code's
 callbacks do not fire at the start, and take a condition of one relation as it is.
 """
 lowerClockedPartitions!(model::IR.Model; startTicks::Bool = false)::IR.Model =

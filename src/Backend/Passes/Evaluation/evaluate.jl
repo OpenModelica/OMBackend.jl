@@ -204,7 +204,8 @@ function genericOffset(name::Symbol)::Float64
 end
 
 function (sv::StartValues)(name::Symbol)::Union{Nothing, Float64}
-  haskey(sv.cache, name) && return sv.cache[name]
+  local cached = get(sv.cache, name, missing)
+  cached === missing || return cached
   sv.cache[name] = nothing             # a cycle of bindings: unknown
   local v = get(sv.variables, name, nothing)
   local value = if v === nothing
@@ -362,7 +363,7 @@ function withKnownValuesAndConstants(model::IR.Model, partition::IR.Partition;
       setsConstant((folds::DerivedRows).shapes[i], model.variables, literalForms)
     (set === nothing || haskey(constants, first(set))) && continue
     constants[first(set)] = (last(set), i)
-    for j in get(readers, first(set), Int[])
+    for j in get(Vector{Int}, readers, first(set))
       j == i && continue
       IR.mapEquation!((@nospecialize(e::IR.Expression)) -> substitute(e, j), equationAt!(shapes, equations, j))
       push!(queue, j)
@@ -445,8 +446,12 @@ function functionDefinedValues(partition::IR.Partition, known::Dict{Symbol, IR.E
     end
     local eq::IR.Equation = equations[i]
     eq isa IR.SCALAR_EQUATION || continue
-    for target in (eq.lhs isa IR.TUPLE ? eq.lhs.elements : IR.Expression[eq.lhs])
-      (target isa IR.CREF && haskey(known, target.cref.name)) && push!(get!(Vector{Int}, lefts, target.cref.name), i)
+    if eq.lhs isa IR.TUPLE
+      for target::IR.Expression in (eq.lhs::IR.TUPLE).elements
+        noteLeft!(lefts, known, target, i)
+      end
+    else
+      noteLeft!(lefts, known, eq.lhs, i)
     end
   end
   for (name, is) in lefts
@@ -458,6 +463,13 @@ function functionDefinedValues(partition::IR.Partition, known::Dict{Symbol, IR.E
     out[name] = (known[name], i)
   end
   return out
+end
+
+"The equation `i` among those with `target` on their left (`lefts`), where `known` has a value of it."
+function noteLeft!(lefts::Dict{Symbol, Vector{Int}}, known::Dict{Symbol, IR.Expression},
+                   @nospecialize(target::IR.Expression), i::Int)::Nothing
+  (target isa IR.CREF && haskey(known, target.cref.name)) && push!(get!(Vector{Int}, lefts, target.cref.name), i)
+  return nothing
 end
 
 "Whether `e` calls a function that is no built-in."
@@ -515,16 +527,19 @@ on the other) is its class's, found once (`forms`: the position of the reference
 function setsConstant(shape::EquationShape, variables::IR.VariableSet,
                       forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, IR.Expression}}})::Union{Nothing, Tuple{Symbol, IR.Expression}}
   local class::ShapeClass = shape.class
-  if !haskey(forms, class)
-    local (x, c) = isLiteral(class.rhs) ? (class.lhs, class.rhs) : isLiteral(class.lhs) ? (class.rhs, class.lhs) : (nothing, nothing)
-    forms[class] = x isa IR.CREF ? (IR.shapePosition(class.names, x.cref.name), c::IR.Expression) : nothing
-  end
-  local form::Union{Nothing, Tuple{Int, IR.Expression}} = forms[class]
+  local found = get(forms, class, missing)
+  local form::Union{Nothing, Tuple{Int, IR.Expression}} = found === missing ? (forms[class] = literalForm(class)) : found
   form === nothing && return nothing
   local name::Symbol = shape.names[form[1]]
   local v = get(variables, name, nothing)
   (v !== nothing && v.kind isa Union{IR.ALGEBRAIC, IR.ALGEBRAIC_DER} && v.ty isa IR.T_REAL) || return nothing
   return (name, form[2])
+end
+
+"The position of the name `class` sets to a literal, and the literal (`setsConstant`); `nothing` where it sets none."
+function literalForm(class::ShapeClass)::Union{Nothing, Tuple{Int, IR.Expression}}
+  local (x, c) = isLiteral(class.rhs) ? (class.lhs, class.rhs) : isLiteral(class.lhs) ? (class.rhs, class.lhs) : (nothing, nothing)
+  return x isa IR.CREF ? (IR.shapePosition(class.names, x.cref.name), c::IR.Expression) : nothing
 end
 
 """
@@ -604,11 +619,12 @@ function evaluateCall(e::IR.CALL, values::StartValues)::Union{Nothing, Float64}
   end
   local n = e.name
   local args = e.arguments
-  if haskey(UNARY_MATH, n) && length(args) == 1
+  local math::Union{Nothing, Function} = length(args) == 1 ? get(UNARY_MATH, n, nothing) : nothing
+  if math !== nothing
     local a = evaluate(args[1], values)
     a === nothing && return nothing
     return try
-      UNARY_MATH[n](a)
+      math(a)
     catch err
       #= outside the function's domain at the start values (sqrt of a negative) =#
       err isa DomainError || rethrow()
@@ -619,11 +635,12 @@ function evaluateCall(e::IR.CALL, values::StartValues)::Union{Nothing, Float64}
   n === :smooth && return evaluate(args[2], values)
   #= a reduction of an array literal (`each start = sum(m)` on the element view: `sum({m[1], m[2], m[3]})`) =#
   if n in (:sum, :product, :min, :max) && length(args) == 1 && args[1] isa IR.ARRAY && !isempty(args[1].elements)
-    local terms::Vector{Float64} = Float64[]
-    for x in args[1].elements
+    local elements::Vector{IR.Expression} = (args[1]::IR.ARRAY).elements
+    local terms::Vector{Float64} = Vector{Float64}(undef, length(elements))
+    for (k::Int, x::IR.Expression) in enumerate(elements)
       local v::Union{Nothing, Float64} = evaluate(x, values)
       v === nothing && return nothing
-      push!(terms, v)
+      terms[k] = v
     end
     return n === :sum ? sum(terms) : n === :product ? prod(terms) : n === :min ? minimum(terms) : maximum(terms)
   end

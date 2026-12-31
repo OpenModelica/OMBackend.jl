@@ -221,9 +221,14 @@ function rollGroup!(model::IR.Model, g::ComponentGroup)::Bool
     (isempty(m.operators) && any(p::IR.CrefPart -> !isempty(p.subscripts), v.cref.parts[1:end - 1])) &&
       throw(NotHandled("the variable $(v.name), a component of its reference subscripted"))
     local key::Tuple{Symbol, Symbol} = (IR.flatName(m.operators), m.rest)
-    haskey(byKey, key) || (push!(keyOrder, key); byKey[key] = RolledVariable(1, m.operators, m.rest, Union{Nothing, IR.Variable}[nothing for _ in 1:n],
-                                                                               Dict{Vector{Int}, IR.Variable}[Dict{Vector{Int}, IR.Variable}() for _ in 1:n]))
-    local r::RolledVariable = byKey[key]
+    local known::Union{Nothing, RolledVariable} = get(byKey, key, nothing)
+    if known === nothing
+      known = RolledVariable(1, m.operators, m.rest, Union{Nothing, IR.Variable}[nothing for _ in 1:n],
+                             Dict{Vector{Int}, IR.Variable}[Dict{Vector{Int}, IR.Variable}() for _ in 1:n])
+      push!(keyOrder, key)
+      byKey[key] = known
+    end
+    local r::RolledVariable = known
     isempty(m.index) ? (r.whole[m.instance] = v) : (r.elements[m.instance][m.index] = v)
     push!(owned, v.name)
   end
@@ -232,7 +237,7 @@ function rollGroup!(model::IR.Model, g::ComponentGroup)::Bool
     local r::RolledVariable = byKey[key]
     local wholes::Int = count(x::Union{Nothing, IR.Variable} -> x !== nothing, r.whole)
     (wholes == 0 || wholes == n) || throw(NotHandled("the variable $(variableLabel(r)) of only some instances"))
-    all(d::Dict{Vector{Int}, IR.Variable} -> Set(keys(d)) == Set(keys(r.elements[1])), r.elements) ||
+    all(d::Dict{Vector{Int}, IR.Variable} -> keys(d) == keys(r.elements[1]), r.elements) ||
       throw(NotHandled("the elements of $(variableLabel(r)) differ between the instances"))
     #= a record's array field of a parameter, its elements variables too (expandRecordFieldArrays): the array rolled
        from its elements, each instance's array kept beside them for a call's whole argument (the code and the
@@ -254,17 +259,19 @@ function rollGroup!(model::IR.Model, g::ComponentGroup)::Bool
     push!(newVariables, rolledAuxiliary(auxs, j, model.variables, names))
   end
   #= the equations =#
-  local rewrite::Function = (e::IR.Expression, index::Function) -> rolledExpression(e, groups, memberOf, names, index)
+  local rewrite::Function = (@nospecialize(e::IR.Expression)) ->
+                              rolledExpression(e, groups, memberOf, names, instanceLiteral)
   local iterator::Symbol = Symbol("\$c")
   local equations::Vector{IR.Equation} = rolledEquations(partition.equations, groups, memberOf, names, n, iterator; aliases = true)
   local initial::Vector{IR.Equation} = rolledEquations(partition.initialEquations, groups, memberOf, names, n, iterator; aliases = false)
   local rolledCount::Int = count(eq::IR.Equation -> eq isa IR.FOR_EQUATION && eq.iterator.name === iterator, equations)
   #= little to gain: left as it is =#
-  rolledCount * n >= MIN_ROLLED_SHARE * count(eq::IR.Equation -> !isempty(instancesOf(eq, memberOf, names)), partition.equations) || return false
+  rolledCount * n >= MIN_ROLLED_SHARE * count(eq::IR.Equation -> readsInstance(eq, memberOf, names), partition.equations) || return false
   #= the variables: the instances' replaced by the rolled ones, in the place of the first instance's first =#
   local out::Vector{IR.Variable} = IR.Variable[]
   local placed::Bool = false
   local auxiliarySet::Set{Symbol} = Set{Symbol}(Iterators.flatten(auxiliaries))
+  sizehint!(out, length(model.variables) - length(owned) - length(auxiliarySet) + length(newVariables))
   for v in model.variables
     if v.name in owned || v.name in auxiliarySet
       placed || append!(out, newVariables)
@@ -272,7 +279,7 @@ function rollGroup!(model::IR.Model, g::ComponentGroup)::Bool
       continue
     end
     #= bindings and attributes of the other variables may read the instances' =#
-    push!(out, withRolledReferences(v, (e::IR.Expression) -> rewrite(e, instanceLiteral)))
+    push!(out, withRolledReferences(v, rewrite))
   end
   empty!(model.variables)
   foreach(v::IR.Variable -> push!(model.variables, v), out)
@@ -282,7 +289,8 @@ function rollGroup!(model::IR.Model, g::ComponentGroup)::Bool
   #= the names pushed, for the membership test (a test on the vector was quadratic in the unknowns) =#
   local seen::Set{Symbol} = Set{Symbol}()
   for u in partition.unknowns
-    local name::Symbol = ((haskey(crefOf, u) && memberReference(crefOf[u], memberOf) !== nothing) || haskey(names.auxiliary, u)) ?
+    local cref::Union{Nothing, IR.ComponentRef} = get(crefOf, u, nothing)
+    local name::Symbol = ((cref !== nothing && memberInstance(cref, memberOf) != 0) || haskey(names.auxiliary, u)) ?
       rolledName(u, crefOf, memberOf, names) : u
     name in seen || (push!(seen, name); push!(unknowns, name))
   end
@@ -345,7 +353,17 @@ function equationForm(eq::IR.Equation)::RolledForm
   local terms::Vector{Tuple{Bool, TermForm}} =
     sort!(signedTerms!(signedTerms!(Tuple{Bool, TermForm}[], eq.lhs, true), eq.rhs, false); by = hash)
   local flipped::Vector{Tuple{Bool, TermForm}} = sort!(Tuple{Bool, TermForm}[(!s, f) for (s, f) in terms]; by = hash)
-  return SumForm(UInt[hash(t) for t in terms] <= UInt[hash(t) for t in flipped] ? terms : flipped)
+  return SumForm(hashesInOrder(terms, flipped) ? terms : flipped)
+end
+
+"Whether the hashes of the terms `a` are the lesser or the same, from the first on (`equationForm`; of one length)."
+function hashesInOrder(a::Vector{Tuple{Bool, TermForm}}, b::Vector{Tuple{Bool, TermForm}})::Bool
+  for k in eachindex(a, b)
+    local x::UInt = hash(a[k])
+    local y::UInt = hash(b[k])
+    x == y || return x < y
+  end
+  return true
 end
 
 "Whether `e` is a sum or difference of scalars: `+`, `-`, and the element-wise `.+`, `.-` of a scalar type."
@@ -390,21 +408,16 @@ function auxiliaryVariables(model::IR.Model, partition::IR.Partition, g::Compone
   local firstReader::Dict{Symbol, IR.Equation} = Dict{Symbol, IR.Equation}()
   local readOrder::Vector{Symbol} = Symbol[]
   local antiderivative::Dict{Symbol, Symbol} = antiderivatives(model.variables)
-  local candidate::Function = (x::Symbol) -> begin
-    local v::Union{Nothing, IR.Variable} = get(model.variables, x, nothing)
-    v !== nothing && v.origin !== :model && length(v.cref.parts) == 1 && !haskey(antiderivative, x) && !(x in owned) &&
-      !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT})
-  end
   for eq in Iterators.flatten((partition.equations, partition.initialEquations))
     local instances::Set{Int} = Set{Int}()
     local free::Vector{Symbol} = Symbol[]
     IR.foreachExp(eq) do x::IR.Expression
       x isa IR.CREF || return nothing
       local whole::IR.ComponentRef = IR.hasSubscripts(x.cref) ? IR.withoutSubscripts(x.cref) : x.cref
-      local m::Union{Nothing, MemberReference} = memberReference(whole, memberOf)
-      m === nothing || push!(instances, m.instance)
+      local k::Int = memberInstance(whole, memberOf)
+      k == 0 || push!(instances, k)
       local name::Symbol = whole.name
-      candidate(name) && push!(free, name)
+      isAuxiliaryCandidate(name, model.variables, antiderivative, owned) && push!(free, name)
       nothing
     end
     for x in free
@@ -422,11 +435,22 @@ function auxiliaryVariables(model::IR.Model, partition::IR.Partition, g::Compone
     haskey(roles[k], role) && throw(NotHandled("two auxiliaries of one role in $(g.members[k])"))
     roles[k][role] = x
   end
-  all(r::Dict{RolledForm, Symbol} -> Set(keys(r)) == Set(keys(roles[1])), roles) ||
+  all(r::Dict{RolledForm, Symbol} -> keys(r) == keys(roles[1]), roles) ||
     throw(NotHandled("the instances' auxiliary variables differ"))
   local position::Dict{Symbol, Int} = Dict{Symbol, Int}(x => i for (i, x) in enumerate(readOrder))
   local ordered::Vector{RolledForm} = sort!(collect(keys(roles[1])); by = role::RolledForm -> position[roles[1][role]])
   return Vector{Symbol}[Symbol[roles[k][role] for k in 1:n] for role in ordered]
+end
+
+"""
+Whether the variable `x` can be an instance's auxiliary (`auxiliaryVariables`): made by the passes, of one part, no
+derivative, not an instance's variable (`owned`), no parameter or constant.
+"""
+function isAuxiliaryCandidate(x::Symbol, variables::IR.VariableSet, antiderivative::Dict{Symbol, Symbol},
+                              owned::Set{Symbol})::Bool
+  local v::Union{Nothing, IR.Variable} = get(variables, x, nothing)
+  return v !== nothing && v.origin !== :model && length(v.cref.parts) == 1 && !haskey(antiderivative, x) && !(x in owned) &&
+    !(v.kind isa Union{IR.PARAMETER, IR.CONSTANT})
 end
 
 "`e` for an auxiliary's role: the auxiliary `x` as `§` (`MEMBER_PLACEHOLDER`), an instance's references with their member as it (`memberRelative`)."
@@ -434,7 +458,7 @@ function roleExpression(e::IR.Expression, x::Symbol, memberOf::Dict{Symbol, Tupl
   return IR.mapExp(e) do @nospecialize(y::IR.Expression)
     y isa IR.CREF || return y
     unsubscriptedName(y.cref) === x && return IR.CREF(IR.ComponentRef(MEMBER_PLACEHOLDER), y.ty)
-    memberReference(y.cref, memberOf) === nothing && return y
+    memberInstance(y.cref, memberOf) == 0 && return y
     return IR.CREF(memberRelative(y.cref), y.ty)
   end
 end
@@ -588,15 +612,20 @@ function rolledReference(cref::IR.ComponentRef, groups::Vector{ComponentGroup}, 
   local at::Union{Nothing, Tuple{Int, Int}} = isempty(first.subscripts) ? get(memberOf, first.name, nothing) : nothing
   if at !== nothing && length(cref.parts) >= 2
     local g::ComponentGroup = groups[at[1]]
-    return IR.ComponentRef(IR.CrefPart[IR.CrefPart(g.part.name, IR.Subscript[IR.INDEX(index(at[1], at[2]))], g.part.ty); cref.parts[2:end]])
+    local parts::Vector{IR.CrefPart} = copy(cref.parts)
+    parts[1] = IR.CrefPart(g.part.name, IR.Subscript[IR.INDEX(index(at[1], at[2]))], g.part.ty)
+    return IR.ComponentRef(parts)
   end
   if IR.isDerivativeCref(cref)
     local m::Union{Nothing, MemberReference} = memberReference(IR.withoutLastSubscripts(cref), memberOf)
     m === nothing && return nothing
     local base::Union{Nothing, IR.ComponentRef} = get(names.base, (m.group, m.rest), nothing)
     base === nothing && return nothing
-    local subscripts::Vector{IR.Subscript} = IR.Subscript[IR.INDEX(index(m.group, m.instance)); IR.Subscript[IR.INDEX(IR.INTEGER(i)) for i in m.index];
-                                                          cref.parts[end].subscripts]
+    #= `m.index` is empty: `m` is of the reference without its last subscripts, which follow the instance's here =#
+    local own::Vector{IR.Subscript} = cref.parts[end].subscripts
+    local subscripts::Vector{IR.Subscript} = Vector{IR.Subscript}(undef, length(own) + 1)
+    subscripts[1] = IR.INDEX(index(m.group, m.instance))
+    copyto!(subscripts, 2, own, 1, length(own))
     return IR.withLastSubscripts(IR.withOperatorsOf(cref, base), subscripts)
   end
   length(cref.parts) == 1 || return nothing
@@ -680,20 +709,35 @@ function withRolledReferences(v::IR.Variable, rewrite::Function)::IR.Variable
 end
 
 """
-    instancesOf(eq, memberOf, names) -> Set{Int}
+    soleInstance(eq, memberOf, names) -> Int
 
-The instances whose variables (records, components, derivatives, auxiliaries) the equation reads (`instanceOf`).
+The one instance whose variables (records, components, derivatives, auxiliaries) the equation reads (`instanceOf`); 0
+where it reads none's, -1 where it reads those of several.
 """
-function instancesOf(@nospecialize(eq::IR.Equation), memberOf::Dict{Symbol, Tuple{Int, Int}},
-                     names::RolledNames)::Set{Int}
-  local out::Set{Int} = Set{Int}()
-  IR.foreachExp(eq) do x::IR.Expression
-    x isa IR.CREF || return nothing
+function soleInstance(@nospecialize(eq::IR.Equation), memberOf::Dict{Symbol, Tuple{Int, Int}}, names::RolledNames)::Int
+  local found::Base.RefValue{Int} = Ref(0)
+  #= the walk ends at the second instance =#
+  IR.anyExp(eq) do @nospecialize(x::IR.Expression)
+    x isa IR.CREF || return false
     local k::Int = instanceOf(x.cref, memberOf, names)
-    k == 0 || push!(out, k)
-    nothing
+    (k == 0 || k == found[]) && return false
+    found[] = found[] == 0 ? k : -1
+    return found[] == -1
   end
-  return out
+  return found[]
+end
+
+"Whether the equation reads a variable of an instance (`instanceOf`)."
+readsInstance(@nospecialize(eq::IR.Equation), memberOf::Dict{Symbol, Tuple{Int, Int}}, names::RolledNames)::Bool =
+  IR.anyExp((@nospecialize(x::IR.Expression)) -> x isa IR.CREF && instanceOf(x.cref, memberOf, names) != 0, eq)
+
+"The instance the reference `cref` goes into (`memberReference`'s, no names made); 0 for a reference into none."
+function memberInstance(cref::IR.ComponentRef, memberOf::Dict{Symbol, Tuple{Int, Int}})::Int
+  local k::Int = IR.operandStart(cref)
+  k < length(cref.parts) || return 0
+  local member::IR.CrefPart = cref.parts[k]
+  (isempty(member.subscripts) && !IR.isMember(member)) || return 0
+  return get(memberOf, member.name, (0, 0))[2]
 end
 
 """
@@ -708,8 +752,7 @@ function instanceOf(cref::IR.ComponentRef, memberOf::Dict{Symbol, Tuple{Int, Int
   local at::Union{Nothing, Tuple{Int, Int}} = (isempty(first.subscripts) && length(cref.parts) >= 2) ? get(memberOf, first.name, nothing) : nothing
   at === nothing || return at[2]
   if IR.isDerivativeCref(cref)
-    local m::Union{Nothing, MemberReference} = memberReference(IR.withoutLastSubscripts(cref), memberOf)
-    return m === nothing ? 0 : m.instance
+    return memberInstance(cref, memberOf)
   end
   length(cref.parts) == 1 || return 0
   local aux::Union{Nothing, Tuple{Int, Int, IR.CrefPart}} = get(names.auxiliary, first.name, nothing)
@@ -727,49 +770,55 @@ equations (the instance's literal subscript).
 """
 function rolledEquations(equations::Vector{IR.Equation}, groups::Vector{ComponentGroup}, memberOf::Dict{Symbol, Tuple{Int, Int}},
                          names::RolledNames, n::Int, iterator::Symbol; aliases::Bool)::Vector{IR.Equation}
-  local loop::Function = (::Int, ::Int) -> IR.CREF(IR.ComponentRef(iterator, IR.T_INTEGER()), IR.T_INTEGER())
-  local rewrite::Function = (@nospecialize(eq::IR.Equation), index::Function) ->
-    rolledReinits(IR.mapEquation!((@nospecialize(e::IR.Expression)) ->
-                                    rolledExpression(e, groups, memberOf, names, index), IR.copyEquation(eq)),
-                  groups, memberOf, names, index)
+  local iteration::IR.CREF = IR.CREF(IR.ComponentRef(iterator, IR.T_INTEGER()), IR.T_INTEGER())
+  local loop::Function = (::Int, ::Int) -> iteration
   local (kept::Vector{IR.Equation}, equalities::Vector{IR.Equation}) = aliases ? aliasClasses(equations, memberOf, names) : (equations, IR.Equation[])
-  #= each instance's equations by their rolled forms =#
-  local keyed::Vector{Dict{RolledForm, Vector{IR.Equation}}} = Dict{RolledForm, Vector{IR.Equation}}[Dict{RolledForm, Vector{IR.Equation}}() for _ in 1:n]
-  local keyOf::IdDict{IR.Equation, RolledForm} = IdDict{IR.Equation, RolledForm}()
   local ordered::Vector{IR.Equation} = IR.Equation[kept; equalities]
-  for eq in ordered
-    local instances::Set{Int} = instancesOf(eq, memberOf, names)
-    length(instances) == 1 || continue
-    local key::RolledForm = equationForm(rewrite(eq, loop))
-    keyOf[eq] = key
-    push!(get!(() -> IR.Equation[], keyed[only(instances)], key), eq)
+  #= how many equations of each rolled form an instance has =#
+  local counts::Vector{Dict{RolledForm, Int}} = Dict{RolledForm, Int}[Dict{RolledForm, Int}() for _ in 1:n]
+  #= of each equation the instance it reads (`soleInstance`); of one instance's its rolled form and which of its
+     instance's equations of that form it is; of the first instance's the rolled equation =#
+  local instances::Vector{Int} = Vector{Int}(undef, length(ordered))
+  local forms::Vector{RolledForm} = Vector{RolledForm}(undef, length(ordered))
+  local occurrences::Vector{Int} = Vector{Int}(undef, length(ordered))
+  local bodies::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(ordered))
+  for (i::Int, eq::IR.Equation) in enumerate(ordered)
+    local k::Int = soleInstance(eq, memberOf, names)
+    instances[i] = k
+    k > 0 || continue
+    local rolled::IR.Equation = rolledInstanceEquation(eq, groups, memberOf, names, loop)
+    k == 1 && (bodies[i] = rolled)
+    local form::RolledForm = equationForm(rolled)
+    local j::Int = get(counts[k], form, 0) + 1
+    counts[k][form] = j
+    forms[i] = form
+    occurrences[i] = j
   end
-  local rolls::Dict{RolledForm, Int} = Dict{RolledForm, Int}(key => minimum(get(keyed[k], key, IR.Equation[]) |> length for k in 1:n)
-                                                             for key in keys(keyed[1]))
+  local rolls::Dict{RolledForm, Int} = Dict{RolledForm, Int}(form => minimum(get(counts[k], form, 0) for k in 1:n)
+                                                             for form in keys(counts[1]))
   local out::Vector{IR.Equation} = IR.Equation[]
-  local used::Dict{Tuple{Int, RolledForm}, Int} = Dict{Tuple{Int, RolledForm}, Int}()
   local range::IR.Expression = IR.RANGE(IR.INTEGER(1), nothing, IR.INTEGER(n), IR.T_ARRAY(IR.T_INTEGER(), IR.Dimension[IR.DIM_SIZE(n)]))
-  for eq in ordered
-    local instances::Set{Int} = instancesOf(eq, memberOf, names)
-    if isempty(instances)
+  for (i::Int, eq::IR.Equation) in enumerate(ordered)
+    local k::Int = instances[i]
+    if k == 0
       push!(out, eq)
-      continue
+    elseif k > 0 && occurrences[i] <= get(rolls, forms[i], 0)
+      #= the first instance's occurrence is the body; the others' are its iterations =#
+      k == 1 && push!(out, IR.FOR_EQUATION(IR.Iterator(iterator, range), IR.Equation[bodies[i]], eq.source,
+                                           hasproperty(eq, :attributes) ? eq.attributes : IR.DEFAULT_ATTRIBUTES))
+    else
+      push!(out, rolledInstanceEquation(eq, groups, memberOf, names, instanceLiteral))
     end
-    if length(instances) == 1
-      local k::Int = only(instances)
-      local key::RolledForm = keyOf[eq]
-      local j::Int = get(used, (k, key), 0) + 1
-      used[(k, key)] = j
-      if j <= get(rolls, key, 0)
-        #= the first instance's occurrence is the body; the others' are its iterations =#
-        k == 1 && push!(out, IR.FOR_EQUATION(IR.Iterator(iterator, range), IR.Equation[rewrite(eq, loop)], eq.source,
-                                             hasproperty(eq, :attributes) ? eq.attributes : IR.DEFAULT_ATTRIBUTES))
-        continue
-      end
-    end
-    push!(out, rewrite(eq, instanceLiteral))
   end
   return out
+end
+
+"A copy of `eq` that reads the rolled arrays (`rolledExpression`), the states of its reinits too (`rolledReinits`)."
+function rolledInstanceEquation(@nospecialize(eq::IR.Equation), groups::Vector{ComponentGroup},
+                                memberOf::Dict{Symbol, Tuple{Int, Int}}, names::RolledNames, index::Function)::IR.Equation
+  local rolled::IR.Equation = IR.mapEquation!((@nospecialize(e::IR.Expression)) ->
+                                                rolledExpression(e, groups, memberOf, names, index), IR.copyEquation(eq))
+  return rolledReinits(rolled, groups, memberOf, names, index)
 end
 
 """
@@ -784,11 +833,13 @@ function aliasClasses(equations::Vector{IR.Equation}, memberOf::Dict{Symbol, Tup
   #= a reference of an equality by its shape (0: a scalar's; `n`: the whole arrays of a for-equation over 1:n) and name =#
   local parent::Dict{Tuple{Int, Symbol}, Tuple{Int, Symbol}} = Dict{Tuple{Int, Symbol}, Tuple{Int, Symbol}}()
   local reference::Dict{Tuple{Int, Symbol}, Tuple{IR.CREF, IR.Equation}} = Dict{Tuple{Int, Symbol}, Tuple{IR.CREF, IR.Equation}}()
-  local kept::Vector{IR.Equation} = IR.Equation[]
+  local kept::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(equations))
+  local n::Int = 0
   for eq in equations
     local pair::Union{Nothing, Tuple{IR.CREF, IR.CREF, Int}} = equalityPair(eq)
-    if pair === nothing || isempty(instancesOf(eq, memberOf, names))
-      push!(kept, eq)
+    if pair === nothing || !readsInstance(eq, memberOf, names)
+      n += 1
+      kept[n] = eq
       continue
     end
     local (a::IR.CREF, b::IR.CREF, shape::Int) = pair
@@ -799,11 +850,14 @@ function aliasClasses(equations::Vector{IR.Equation}, memberOf::Dict{Symbol, Tup
     local (ra::Tuple{Int, Symbol}, rb::Tuple{Int, Symbol}) = (findRoot!(parent, ka), findRoot!(parent, kb))
     ra == rb || (parent[ra] = rb)
   end
+  resize!(kept, n)
   local classes::Dict{Tuple{Int, Symbol}, Vector{Tuple{Int, Symbol}}} = Dict{Tuple{Int, Symbol}, Vector{Tuple{Int, Symbol}}}()
   for x in sortedByText(classOrder, collect(keys(reference)))
     push!(get!(() -> Tuple{Int, Symbol}[], classes, findRoot!(parent, x)), x)
   end
-  local equalities::Vector{IR.Equation} = IR.Equation[]
+  #= a class of m references gives m - 1 equalities =#
+  local equalities::Vector{IR.Equation} = Vector{IR.Equation}(undef, length(reference) - length(classes))
+  local e::Int = 0
   for root in sortedByText(classOrder, collect(keys(classes)))
     #= the class's references by instance (0: the other components'), each part in the order of its names past the member =#
     local byInstance::Dict{Int, Vector{Tuple{Int, Symbol}}} = Dict{Int, Vector{Tuple{Int, Symbol}}}()
@@ -811,21 +865,29 @@ function aliasClasses(equations::Vector{IR.Equation}, memberOf::Dict{Symbol, Tup
       local k::Int = instanceOf(reference[x][1].cref, memberOf, names)
       push!(get!(() -> Tuple{Int, Symbol}[], byInstance, k), x)
     end
-    local chain::Function = (a::Tuple{Int, Symbol}, b::Tuple{Int, Symbol}) -> equalityEquation(reference[a][1], reference[b][1], reference[a][2])
-    local representatives::Vector{Tuple{Int, Symbol}} = Tuple{Int, Symbol}[]
-    for k in sort!(collect(keys(byInstance)))
+    local representatives::Vector{Tuple{Int, Symbol}} = Vector{Tuple{Int, Symbol}}(undef, length(byInstance))
+    for (p::Int, k::Int) in enumerate(sort!(collect(keys(byInstance))))
       local members::Vector{Tuple{Int, Symbol}} =
         sortedByText((x::Tuple{Int, Symbol}) -> memberOrder(x[1], reference[x][1].cref, memberOf), byInstance[k])
       for j in 1:length(members) - 1
-        push!(equalities, chain(members[j], members[j + 1]))
+        e += 1
+        equalities[e] = linkedEquality(members[j], members[j + 1], reference)
       end
-      push!(representatives, members[1])
+      representatives[p] = members[1]
     end
     for j in 1:length(representatives) - 1
-      push!(equalities, chain(representatives[j], representatives[j + 1]))
+      e += 1
+      equalities[e] = linkedEquality(representatives[j], representatives[j + 1], reference)
     end
   end
   return (kept, equalities)
+end
+
+"The equality of the references `a` and `b` of a class (`aliasClasses`), like the equation `a` was first read in."
+function linkedEquality(a::Tuple{Int, Symbol}, b::Tuple{Int, Symbol},
+                        reference::Dict{Tuple{Int, Symbol}, Tuple{IR.CREF, IR.Equation}})::IR.Equation
+  local (x::IR.CREF, like::IR.Equation) = reference[a]
+  return equalityEquation(x, reference[b][1], like)
 end
 
 """
@@ -837,13 +899,16 @@ function sortedByText(by::F, v::Vector{T})::Vector{T} where {F, T}
   return v[sortperm(texts)]
 end
 
-"The root of `x`'s class in the union-find `parent` (the path compressed)."
+"The root of `x`'s class in the union-find `parent`, the path to it halved; one the table has no entry of is its own root."
 function findRoot!(parent::Dict{K, K}, x::K)::K where {K}
   local p::K = get(parent, x, x)
-  p == x && return x
-  local root::K = findRoot!(parent, p)
-  parent[x] = root
-  return root
+  while p != x
+    local above::K = get(parent, p, p)
+    parent[x] = above
+    x = above
+    p = get(parent, x, x)
+  end
+  return x
 end
 
 "The order of an equality's references (`aliasClasses`): by their flat names after their shape's (`[n]`), the order the equations were emitted in before the keys were (shape, name), kept as the output depends on it (an order by the keys would reorder the equalities)."

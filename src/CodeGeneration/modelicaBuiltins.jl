@@ -279,6 +279,7 @@ Modelica: diagonal(v) returns a square matrix with v on the diagonal.
 Julia: diagm(v) or diagm(0 => v).
 """
 modelica_diagonal(v) = LinearAlgebra.diagm(0 => collect(v))
+modelica_diagonal(v::Vector) = LinearAlgebra.diagm(0 => v)
 
 """
     modelica_zeros(dims...)
@@ -369,6 +370,7 @@ end
 Modelica: outerProduct(v1, v2) = v1 * transpose(v2), producing a matrix.
 """
 modelica_outerProduct(v1, v2) = collect(v1) * permutedims(collect(v2))
+modelica_outerProduct(v1::Vector, v2::Vector) = v1 * permutedims(v2)
 
 """
     modelica_cross(x, y)
@@ -377,6 +379,7 @@ Modelica: cross(x, y) computes the cross product of two 3-vectors.
 Julia: LinearAlgebra.cross(x, y).
 """
 modelica_cross(x, y) = LinearAlgebra.cross(collect(x), collect(y))
+modelica_cross(x::Vector, y::Vector) = LinearAlgebra.cross(x, y)
 
 """
 Euclidean norm mirroring MSL Modelica.Math.Vectors.length(v) = sqrt(v*v).
@@ -409,6 +412,7 @@ end
 Modelica: symmetric(A) returns (A + A') / 2, making a symmetric matrix.
 """
 modelica_symmetric(A) = (A .+ permutedims(A)) ./ 2
+modelica_symmetric(A::Matrix{<:Number}) = (A .+ transpose(A)) ./ 2
 
 """
     modelica_promote(A, n)

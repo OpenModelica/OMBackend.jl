@@ -46,12 +46,14 @@ state's derivative, a derivative's state, a dummy's counterpart, a clocked state
 (of a model's variables their IR names; `codeView` renames them with the rest).
 """
 function simKind(k::IR.VariableKind, variables::IR.VariableSet, names::Names)::IR.VariableKind
-  local sim::Function = (x::Symbol) -> begin
-    local v::Union{Nothing, IR.Variable} = get(variables, x, nothing)
-    v === nothing && return x
-    return Symbol(simName(names, v.cref))
-  end
-  return IR.mapKindNames(sim, k)
+  return IR.mapKindNames((x::Symbol) -> simKindName(x, variables, names), k)
+end
+
+"The key of the variable `x` as a Symbol (`simKind`); `x` itself where `variables` has none of that name."
+function simKindName(x::Symbol, variables::IR.VariableSet, names::Names)::Symbol
+  local v::Union{Nothing, IR.Variable} = get(variables, x, nothing)
+  v === nothing && return x
+  return simSymbol(names, v.cref)
 end
 
 """
@@ -70,33 +72,34 @@ An array variable's category is its elements' (`SIMVAR.dims` its shape).
 """
 function simVarKind(v::IR.Variable, names::Names)::SimVarType
   local (k, ty) = (v.kind, IR.elementType(v.ty))
-  local binding = () -> v.binding === nothing ? nothing : simExp(names, v.binding)
   local known = k isa Union{IR.PARAMETER, IR.CONSTANT}
-  (v.ty isa IR.T_ARRAY && known) && return PARAMETER(binding())
+  (v.ty isa IR.T_ARRAY && known) && return PARAMETER(optionalExp(names, v.binding))
   k isa IR.STATE && return STATE()
   (k isa Union{IR.ALGEBRAIC, IR.ALGEBRAIC_DER} && ty isa IR.T_REAL) && return ALG_VARIABLE(0)
   #= index reduction's dummy states and dummy derivatives (OMBACKEND_INDEX_REDUCTION) are algebraic =#
   (k isa Union{IR.DUMMY_STATE, IR.DUMMY_DER} && ty isa IR.T_REAL) && return ALG_VARIABLE(0)
-  (known && ty isa Union{IR.T_RECORD, IR.T_CLASS, IR.T_EXTERNAL_OBJECT}) && return DATA_STRUCTURE(binding())
-  ty isa IR.T_EXTERNAL_OBJECT && return DATA_STRUCTURE(binding())
+  (known && ty isa Union{IR.T_RECORD, IR.T_CLASS, IR.T_EXTERNAL_OBJECT}) &&
+    return DATA_STRUCTURE(optionalExp(names, v.binding))
+  ty isa IR.T_EXTERNAL_OBJECT && return DATA_STRUCTURE(optionalExp(names, v.binding))
   ty isa IR.ScalarType && known &&
-    return k isa IR.PARAMETER ? PARAMETER(binding()) : DATA_STRUCTURE(binding())
-  (known && ty isa IR.T_STRING) && return STRING(binding())
+    return k isa IR.PARAMETER ? PARAMETER(optionalExp(names, v.binding)) : DATA_STRUCTURE(optionalExp(names, v.binding))
+  (known && ty isa IR.T_STRING) && return STRING(optionalExp(names, v.binding))
   ty isa IR.T_INTEGER && return DISCRETE()
   k isa Union{IR.DISCRETE, IR.CLOCKED_STATE} && return DISCRETE()
-  (k isa IR.ALGEBRAIC && ty isa IR.T_STRING) && return STRING(binding())
+  (k isa IR.ALGEBRAIC && ty isa IR.T_STRING) && return STRING(optionalExp(names, v.binding))
   (k isa IR.ALGEBRAIC && ty isa Union{IR.T_BOOLEAN, IR.T_ENUMERATION}) && return DISCRETE()
   unsupported("a variable of this kind and type in the simulation code", "$(v.name): $(nameof(typeof(k))) $(IR.toString(ty))")
 end
 
 "The sizes of an array variable's dimensions (`SIMVAR.dims`); none for a scalar."
 function arrayDimensions(v::IR.Variable)::Vector{Int}
-  local sizes = Int[]
-  v.ty isa IR.T_ARRAY || return sizes
-  for d in (v.ty::IR.T_ARRAY).dimensions
-    local n = IR.dimensionSize(d)
+  local ty::IR.ModelicaType = v.ty
+  ty isa IR.T_ARRAY || return Int[]
+  local sizes::Vector{Int} = Vector{Int}(undef, length(ty.dimensions))
+  for (k, d) in enumerate(ty.dimensions)
+    local n::Union{Nothing, Int} = IR.dimensionSize(d)
     n === nothing && unsupported("an array variable of a dimension of unknown size", v.name)
-    push!(sizes, n)
+    sizes[k] = n
   end
   return sizes
 end
@@ -106,12 +109,16 @@ const STATE_SELECT_NAMES = Dict(IR.NEVER => :never, IR.AVOID => :avoid, IR.DEFAU
 
 "The attributes of the variable `v` in the simulation code."
 function simVarAttributes(v::IR.Variable, names::Names)::SimVarAttributes
-  local a = v.attributes
-  local e = (@nospecialize(x::Union{Nothing, IR.Expression})) -> x === nothing ? nothing : simExp(names, x)
-  return SimVarAttributes(e(a.start), e(a.fixed), e(a.nominal), e(a.min), e(a.max), e(a.unit), e(a.displayUnit),
-                          e(a.quantity), a.stateSelect === nothing ? nothing : STATE_SELECT_NAMES[a.stateSelect],
-                          v.isProtected)
+  local a::IR.VariableAttributes = v.attributes
+  return SimVarAttributes(optionalExp(names, a.start), optionalExp(names, a.fixed), optionalExp(names, a.nominal),
+                          optionalExp(names, a.min), optionalExp(names, a.max), optionalExp(names, a.unit),
+                          optionalExp(names, a.displayUnit), optionalExp(names, a.quantity),
+                          a.stateSelect === nothing ? nothing : STATE_SELECT_NAMES[a.stateSelect], v.isProtected)
 end
+
+"`simExp` of an expression that may not be given (an attribute, a binding): `nothing` for `nothing`."
+optionalExp(names::Names, @nospecialize(x::Union{Nothing, IR.Expression}))::Union{Nothing, Exp} =
+  x === nothing ? nothing : simExp(names, x)
 
 """
     createIndices(simVars, derivativeRefs = Dict())
@@ -127,8 +134,7 @@ states) for the structural analysis.
 function createIndices(simVars::Vector{SIMVAR}, derivativeRefs::Dict{String, IR.ComponentRef} = Dict{String, IR.ComponentRef}())::OrderedDict{String, Tuple{Int, SIMVAR}}
   local ht = OrderedDict{String, Tuple{Int, SIMVAR}}()
   local (stateCounter, parameterCounter) = (0, 0)
-  local discretes = SIMVAR[]
-  local arrayParameters = SIMVAR[]
+  sizehint!(ht, length(simVars))
   for v in simVars
     local k = v.varKind
     if k isa STATE
@@ -139,22 +145,20 @@ function createIndices(simVars::Vector{SIMVAR}, derivativeRefs::Dict{String, IR.
       #= keyed by the derivative's reference; without one (a test's variables) as `der(x)` =#
       ht[derivative === nothing ? "der($(v.name))" : refKey(derivative)] =
         (stateCounter, withCref(withIndex(v, stateCounter, STATE_DERIVATIVE(v.name)), derivative))
-    elseif isArrayParameter(v)
-      push!(arrayParameters, v)
-    elseif k isa Union{PARAMETER, DATA_STRUCTURE}
+    elseif k isa Union{PARAMETER, DATA_STRUCTURE} && !isArrayParameter(v)
       parameterCounter += 1
       ht[v.name] = (parameterCounter, v)
-    elseif k isa Union{DISCRETE, STRING}
-      push!(discretes, v)
     end
   end
   local counter = parameterCounter
-  for v in arrayParameters
+  for v in simVars
+    isArrayParameter(v) || continue
     counter += 1
     ht[v.name] = (counter, withIndex(v, counter))
   end
   local discreteCounter = stateCounter
-  for v in discretes
+  for v in simVars
+    v.varKind isa Union{DISCRETE, STRING} || continue
     discreteCounter += 1
     ht[v.name] = (discreteCounter, v)
   end

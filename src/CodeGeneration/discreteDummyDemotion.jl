@@ -97,10 +97,14 @@ Lives at module scope because the post-Phase-6 MTK equation dedup also
 needs it.
 """
 function stripLineNodes(@nospecialize(e))
-  if e isa Expr
-    return Expr(e.head, (stripLineNodes(a) for a in e.args if !(a isa LineNumberNode))...)
+  e isa Expr || return e
+  local args::Vector{Any} = Vector{Any}(undef, length(e.args))
+  local n::Int = 0
+  for a in e.args
+    a isa LineNumberNode && continue
+    args[n += 1] = stripLineNodes(a)
   end
-  return e
+  return _exprOfArgs(e.head, resize!(args, n))
 end
 
 #= ---- Module-private Expr-shape match helpers ---- =#
@@ -112,9 +116,16 @@ decoration added by codegen). Equations arrive as
 """
 function _unwrap(@nospecialize(e))
   while e isa Expr && e.head === :block
-    local nontrivial = filter(x -> !(x isa LineNumberNode), e.args)
-    length(nontrivial) == 1 || break
-    e = nontrivial[1]
+    local args::Vector{Any} = e.args
+    local at::Int = 0
+    for i in eachindex(args)
+      args[i] isa LineNumberNode && continue
+      #= a second value: not a wrapper =#
+      at == 0 || return e
+      at = i
+    end
+    at == 0 && return e
+    e = args[at]
   end
   return e
 end
@@ -709,15 +720,17 @@ function applyDemotionPlan!(plan::DemotionPlan,
                             discreteVariablesSym::Vector{Symbol},
                             algebraicVariablesSym::Vector{Symbol})
   isempty(plan.toDemote) && return (dummyEquations, discreteVariablesSym)
-  local newDummy = Expr[]
-  local newDiscreteSym = Symbol[]
+  local newDummy::Vector{Expr} = Vector{Expr}(undef, length(discreteVariables))
+  local newDiscreteSym::Vector{Symbol} = Vector{Symbol}(undef, length(discreteVariables))
+  local kept::Int = 0
   for (i, dv) in enumerate(discreteVariables)
     if dv in plan.toDemote
       push!(algebraicVariablesSym, Symbol(dv))
     else
-      push!(newDummy, dummyEquations[i])
-      push!(newDiscreteSym, Symbol(dv))
+      kept += 1
+      newDummy[kept] = dummyEquations[i]
+      newDiscreteSym[kept] = Symbol(dv)
     end
   end
-  return (newDummy, newDiscreteSym)
+  return (resize!(newDummy, kept), resize!(newDiscreteSym, kept))
 end

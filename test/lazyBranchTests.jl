@@ -1,4 +1,4 @@
-#= An if-expression's other branch is not evaluated: build_function's CSE assigns every subterm before the
+#= An if-expression's other branch is not evaluated: the code assigns every call before the
    `if` that selects one, so a function in the branch not taken was called anyway and failed for the values
    there (MSL PsychrometricData's saturationTemperature at a partial pressure of 0); the code generation
    moves the assignments only one branch reads into it (_sinkBranchAssignments!). Models/LazyBranches.mo. =#
@@ -7,46 +7,28 @@ import OMBackend
 import OMFrontend
 
 @testset "Lazy if-expression branches" begin
-  @testset "CSE assignments moved into their branch" begin
+  @testset "assignments moved into their branch" begin
     local ex = :(function (out, u, p)
-      var"##cse#1" = u[1] < 0.5
-      var"##cse#2" = f(u[1])
-      var"##cse#3" = g(var"##cse#2")
-      var"##cse#4" = h(u[1])
-      var"##cse#5" = if var"##cse#1"
-        var"##cse#4"
+      var"##call#1" = u[1] < 0.5
+      var"##call#2" = f(u[1])
+      var"##call#3" = g(var"##call#2")
+      var"##call#4" = h(u[1])
+      var"##call#5" = if var"##call#1"
+        var"##call#4"
       else
-        var"##cse#3"
+        var"##call#3"
       end
-      out[1] = var"##cse#5" + var"##cse#4"
+      out[1] = var"##call#5" + var"##call#4"
       out
     end)
     OMBackend.CodeGeneration._sinkBranchAssignments!(ex)
     local body = ex.args[2]
     local tops = [st.args[1] for st in body.args if st isa Expr && st.head === :(=) && st.args[1] isa Symbol]
-    #= ##cse#4 is read after the if as well: it stays; ##cse#2 and ##cse#3 only in the else branch =#
-    @test tops == [Symbol("##cse#1"), Symbol("##cse#4"), Symbol("##cse#5")]
-    local ifex = body.args[findfirst(st -> st isa Expr && st.head === :(=) && st.args[1] === Symbol("##cse#5"), body.args)].args[2]
+    #= ##call#4 is read after the if as well: it stays; ##call#2 and ##call#3 only in the else branch =#
+    @test tops == [Symbol("##call#1"), Symbol("##call#4"), Symbol("##call#5")]
+    local ifex = body.args[findfirst(st -> st isa Expr && st.head === :(=) && st.args[1] === Symbol("##call#5"), body.args)].args[2]
     local elseNames = [st.args[1] for st in ifex.args[3].args if st isa Expr && st.head === :(=)]
-    @test elseNames == [Symbol("##cse#2"), Symbol("##cse#3")]
-  end
-
-  @testset "CSE bindings of SymbolicUtils 4.57.3 (##cse_binding#k) moved into their branch" begin
-    local ex = :(function (out, u, p)
-      var"##cse_binding#1" = u[1] < 0.5
-      var"##cse_binding#2" = f(u[1])
-      var"##cse_binding#3" = if var"##cse_binding#1"
-        u[1]
-      else
-        var"##cse_binding#2"
-      end
-      out[1] = var"##cse_binding#3"
-      out
-    end)
-    OMBackend.CodeGeneration._sinkBranchAssignments!(ex)
-    local body = ex.args[2]
-    local tops = [st.args[1] for st in body.args if st isa Expr && st.head === :(=) && st.args[1] isa Symbol]
-    @test tops == [Symbol("##cse_binding#1"), Symbol("##cse_binding#3")]
+    @test elseNames == [Symbol("##call#2"), Symbol("##call#3")]
   end
 
   @testset "a failing call in the branch not taken" begin

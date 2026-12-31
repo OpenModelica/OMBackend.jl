@@ -36,6 +36,7 @@
 module AlgorithmicCodeGeneration
 import ..SimCode
 import ..CodeGeneration
+import ..CodeGeneration: _isInvokeLatest
 import LinearAlgebra
 import OMRuntimeExternalC
 include("modelicaBuiltins.jl")

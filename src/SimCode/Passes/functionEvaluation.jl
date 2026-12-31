@@ -128,11 +128,11 @@ arrayLength(t::SType)::Union{Nothing, Int} = (t isa TYPE_ARRAY && all(d -> d >= 
 
 "The values of subscripts as integers; `nothing` if one is not a constant."
 function subscriptValues(subs::Vector{Exp}, env::Env, ctx::Interpretation)::Union{Nothing, Vector{Int}}
-  local out = Int[]
-  for s in subs
+  local out::Vector{Int} = Vector{Int}(undef, length(subs))
+  for (k::Int, s::Exp) in enumerate(subs)
     local v = interpret(s, env, ctx)
     (v isa Integer && !(v isa Bool)) || return nothing
-    push!(out, Int(v))
+    out[k] = Int(v)
   end
   return out
 end
@@ -282,7 +282,9 @@ function callValue(e::CALL, env::Env, ctx::Interpretation)
   f === nothing && return UNKNOWN
   e.kind === CALL_IMPURE_FUNCTION && return Any[UNKNOWN for _ in f.outputs]
   local args = Any[]
-  foreach((@nospecialize(a::Exp)) -> argumentValues!(args, a, env, ctx), e.args)
+  for a::Exp in e.args
+    argumentValues!(args, a, env, ctx)
+  end
   return functionValues(f, args, ctx)
 end
 
@@ -301,7 +303,9 @@ function argumentValues!(out::Vector{Any}, @nospecialize(e::Exp), env::Env, ctx:
     n === nothing && throw(InterpretationBail())
     push!(out, Any[valueOf(env, elementOf(e.cref.ref, Int[i])) for i in 1:n])
   elseif e isa RECORD
-    foreach(x -> argumentValues!(out, x, env, ctx), e.exps)
+    for x::Exp in e.exps
+      argumentValues!(out, x, env, ctx)
+    end
   elseif e isa CALL && recordFields(e.ty) !== nothing
     if haskey(ctx.functions, String(e.name))
       local r = callValue(e, env, ctx)
@@ -309,7 +313,9 @@ function argumentValues!(out::Vector{Any}, @nospecialize(e::Exp), env::Env, ctx:
       append!(out, r)
     else
       #= a record constructor =#
-      foreach(x -> argumentValues!(out, x, env, ctx), e.args)
+      for x::Exp in e.args
+        argumentValues!(out, x, env, ctx)
+      end
     end
   elseif e isa ARRAY_EXP
     push!(out, Any[interpret(x, env, ctx) for x in e.elements])
@@ -342,11 +348,11 @@ The outputs of `f` for abstract arguments: a vector over its (flattened) outputs
 UNKNOWN when the body is not followed; an array output is UNKNOWN.
 """
 function functionValues(f::MODELICA_FUNCTION, args::Vector{Any}, ctx::Interpretation)::Vector{Any}
-  local unknown = Any[UNKNOWN for _ in f.outputs]
   local key::Tuple{String, Vector{Any}} = (f.name, memoKey(args))
   local hit::Union{Missing, Nothing, Vector{Any}} = get(ctx.memo, key, missing)
-  hit === missing || return hit === nothing ? unknown : hit
-  ctx.depth >= MAX_CALL_DEPTH && return unknown
+  hit isa Vector{Any} && return hit
+  local unknown::Vector{Any} = Any[UNKNOWN for _ in f.outputs]
+  (hit === nothing || ctx.depth >= MAX_CALL_DEPTH) && return unknown
   ctx.memo[key] = nothing
   local env = Env()
   local result::Vector{Any}
@@ -356,7 +362,9 @@ function functionValues(f::MODELICA_FUNCTION, args::Vector{Any}, ctx::Interpreta
     for (v, a) in zip(f.inputs, args)
       if isArrayVariable(v)
         a isa AbstractVector || throw(InterpretationBail())
-        foreach(((i, x),) -> env[IR.elementCref(v.cref, Int[i])] = x, enumerate(a))
+        for (i::Int, x) in enumerate(a)
+          env[IR.elementCref(v.cref, Int[i])] = x
+        end
       else
         a isa AbstractVector && throw(InterpretationBail())
         env[v.cref] = a
@@ -394,10 +402,7 @@ end
 
 "`env` without the scalars of the reference `ref`: its own, its elements', its record fields' (`IR.crefsOverlap`)."
 function forget!(env::Env, ref::IR.ComponentRef)::Env
-  for k::IR.ComponentRef in collect(keys(env))
-    IR.crefsOverlap(k, ref) && delete!(env, k)
-  end
-  return env
+  return filter!(kv::Pair{IR.ComponentRef, Any} -> !IR.crefsOverlap(kv.first, ref), env)
 end
 
 "Assign the abstract `value` to the target `lhs` (a variable, a record's fields, an array's elements, an element)."
@@ -412,10 +417,16 @@ function assignValue!(@nospecialize(lhs::Exp), value, env::Env, ctx::Interpretat
     if fields !== nothing
       #= a record: its fields from the value's (flattened, one level) =#
       if value isa AbstractVector && length(value) == length(fields) && !any(x -> x isa AbstractVector, value)
-        foreach(((f, x),) -> env[fieldCref(ref, f)] = x, zip(fields, value))
+        for (f, x) in zip(fields, value)
+          env[fieldCref(ref, f)] = x
+        end
       end
     elseif lhs.ty isa TYPE_ARRAY
-      value isa AbstractVector && foreach(((i, x),) -> env[IR.elementCref(ref, Int[i])] = x, enumerate(value))
+      if value isa AbstractVector
+        for (i::Int, x) in enumerate(value)
+          env[IR.elementCref(ref, Int[i])] = x
+        end
+      end
     elseif !(value isa AbstractVector)
       env[ref] = value
     end
@@ -451,13 +462,10 @@ function recordValue(rhs::Exp, fields::Vector{String}, env::Env, ctx::Interpreta
   return UNKNOWN
 end
 
-"`env` as the join of two branches' environments: a variable keeps a value both give identically."
-function joinBranches!(env::Env, a::Env, b::Env)::Env
-  empty!(env)
-  for (k, va) in a
-    sameValue(va, get(b, k, UNKNOWN)) && (env[k] = va)
-  end
-  return env
+"`env`, a branch's, as its join with the other branch's `a` (cut to it): a variable keeps a value both give identically."
+function joinBranches!(env::Env, a::Env)::Env
+  filter!(kv::Pair{IR.ComponentRef, Any} -> sameValue(kv.second, get(env, kv.first, UNKNOWN)), a)
+  return copy!(env, a)
 end
 
 "Interpret the branches of an if from the `k`th on, then its else-statements."
@@ -468,10 +476,10 @@ function interpretBranches!(s::IF, k::Int, env::Env, ctx::Interpretation)::Nothi
   c === true && return interpretStatements!(b.body, env, ctx)
   c === false && return interpretBranches!(s, k + 1, env, ctx)
   step!(ctx, 3 * length(env))
-  local (thenEnv, elseEnv) = (copy(env), copy(env))
+  local thenEnv::Env = copy(env)
   interpretStatements!(b.body, thenEnv, ctx)
-  interpretBranches!(s, k + 1, elseEnv, ctx)
-  joinBranches!(env, thenEnv, elseEnv)
+  interpretBranches!(s, k + 1, env, ctx)
+  joinBranches!(env, thenEnv)
   return nothing
 end
 
@@ -564,7 +572,9 @@ function callOutputs(call::CALL, f::MODELICA_FUNCTION, ctx::Interpretation)::Uni
     for a::Exp in call.args
       _flattenRecordArguments!(flat, a)
     end
-    foreach((@nospecialize(a::Exp)) -> argumentValues!(args, a, env, ctx), flat)
+    for a::Exp in flat
+      argumentValues!(args, a, env, ctx)
+    end
   catch err
     err isa InterpretationBail || _fallback(err, :interpretArguments; expect = MethodError)
     return nothing

@@ -198,7 +198,17 @@ end
 `e` with each relation `pins` has replaced by its pinned value.
 """
 _substRelations(e::SC.Exp, pins::Dict{SC.Exp, Bool})::SC.Exp =
-  SC.mapExp(x -> x isa SC.RELATION && haskey(pins, x) ? SC.BCONST(pins[x]) : x, e)
+  SC.mapExp((@nospecialize(x::SC.Exp)) -> _pinnedRelation(x, pins), e)
+
+"The relation `x` as its pinned value where `pins` has it; another expression as it is."
+function _pinnedRelation(@nospecialize(x::SC.Exp), pins::Dict{SC.Exp, Bool})::SC.Exp
+  x isa SC.RELATION || return x
+  local value::Union{Nothing, Bool} = get(pins, x, nothing)
+  return value === nothing ? x : SC.BCONST(value)
+end
+
+"Whether the relation is an ordering (`<`, `<=`, `>`, `>=`), not an equality."
+_isOrdering(r::SC.RELATION)::Bool = r.op in (SC.OP_GREATER, SC.OP_GREATEREQ, SC.OP_LESS, SC.OP_LESSEQ)
 
 """
 The zero set of an ordering relation: its two operands in a canonical order, and whether
@@ -207,7 +217,7 @@ the relation holds when the first canonical operand is the larger one. `a <= b`,
 orderings (==, <>).
 """
 function _relationZeroSet(rel::SC.Exp)::Union{Nothing, Tuple{String, String, Bool}}
-  (rel isa SC.RELATION && rel.op in (SC.OP_GREATER, SC.OP_GREATEREQ, SC.OP_LESS, SC.OP_LESSEQ)) || return nothing
+  (rel isa SC.RELATION && _isOrdering(rel)) || return nothing
   local greater = rel.op in (SC.OP_GREATER, SC.OP_GREATEREQ)
   local s1 = repr(rel.exp1)
   local s2 = repr(rel.exp2)
@@ -227,8 +237,9 @@ function _groupRelationsByZeroSet(rels::Vector{SC.RELATION})::Vector{Vector{SC.R
       continue
     end
     local key = (zs[1], zs[2])
-    if haskey(groupOf, key)
-      push!(groups[groupOf[key]], r)
+    local at::Int = get(groupOf, key, 0)
+    if at > 0
+      push!(groups[at], r)
     else
       push!(groups, SC.RELATION[r])
       groupOf[key] = length(groups)

@@ -154,13 +154,19 @@ end
 What a reference reads or writes (`whenEquationOrder`): its variable (`crefBase`) and, where it is one element (by
 literal subscripts) or a scalar, its name; `nothing` for a whole array or an element by a variable subscript (any of them).
 """
-const Touch = Tuple{Symbol, Union{Nothing, Symbol}}
+struct Touch
+  base::Symbol
+  element::Union{Nothing, Symbol}
+end
 
-touchOf(c::IR.CREF)::Touch =
-  (crefBase(c.cref), (c.ty isa IR.T_ARRAY || !all(IR.isLiteralSubscript, IR.subscripts(c.cref))) ? nothing : c.cref.name)
+function touchOf(c::IR.CREF)::Touch
+  local several::Bool = c.ty isa IR.T_ARRAY || !all(IR.isLiteralSubscript, IR.subscripts(c.cref))
+  return Touch(crefBase(c.cref), several ? nothing : c.cref.name)
+end
 
 "Whether two references may be the same element: of one variable, the same element or one of them all of it."
-overlaps(a::Touch, b::Touch)::Bool = a[1] === b[1] && (a[2] === nothing || b[2] === nothing || a[2] === b[2])
+overlaps(a::Touch, b::Touch)::Bool =
+  a.base === b.base && (a.element === nothing || b.element === nothing || a.element === b.element)
 
 """
     whenEquationOrder(stmts)
@@ -172,27 +178,44 @@ order (they read the solved values: `if n >= 3 then terminate() end if; n = pre(
 if-statement of both is split in two (its assignments, its others).
 """
 function whenEquationOrder(stmts::Vector{IR.Statement})::Vector{IR.Statement}
-  local assigning::Vector{IR.Statement} = IR.Statement[]
-  local effects::Vector{IR.Statement} = IR.Statement[]
-  for s in stmts
-    local (a::Union{Nothing, IR.Statement}, e::Union{Nothing, IR.Statement}) = splitWhenStatement(s)
-    a === nothing || push!(assigning, a)
-    e === nothing || push!(effects, e)
-  end
+  local (assigning::Vector{IR.Statement}, effects::Vector{IR.Statement}) = splitWhenBody(stmts)
+  local n::Int = length(assigning)
+  n < 2 && return append!(assigning, effects)
   local writes::Vector{Vector{Touch}} = Vector{Touch}[assignedTouches!(Touch[], s) for s in assigning]
   local reads::Vector{Vector{Touch}} = Vector{Touch}[readTouches!(Touch[], s) for s in assigning]
-  local readsFrom::Function = (i::Int, j::Int) -> any(r::Touch -> any(w::Touch -> overlaps(r, w), writes[j]), reads[i])
-  local ordered::Vector{IR.Statement} = IR.Statement[]
-  local done::BitVector = falses(length(assigning))
-  while !all(done)
+  local ordered::Vector{IR.Statement} = Vector{IR.Statement}(undef, n)
+  local done::BitVector = falses(n)
+  for position::Int in 1:n
     #= the first one in order whose reads no other one left writes; in a cycle the first left =#
-    local k::Union{Nothing, Int} = findfirst(i -> !done[i] &&
-      !any(j -> j != i && !done[j] && readsFrom(i, j), eachindex(assigning)), eachindex(assigning))
-    k === nothing && (k = findfirst(!, done))
-    push!(ordered, assigning[k])
+    local k::Int = firstReady(reads, writes, done)
+    k == 0 && (k = findfirst(!, done)::Int)
+    ordered[position] = assigning[k]
     done[k] = true
   end
-  return vcat(ordered, effects)
+  return append!(ordered, effects)
+end
+
+"The first assignment left (not `done`) whose `reads` no other one left `writes`; 0 for none (a cycle)."
+function firstReady(reads::Vector{Vector{Touch}}, writes::Vector{Vector{Touch}}, done::BitVector)::Int
+  for i::Int in eachindex(done)
+    done[i] && continue
+    local ready::Bool = true
+    for j::Int in eachindex(done)
+      (j == i || done[j] || !readsFrom(reads[i], writes[j])) && continue
+      ready = false
+      break
+    end
+    ready && return i
+  end
+  return 0
+end
+
+"Whether one of `reads` may be the same element as one of `writes` (`overlaps`)."
+function readsFrom(reads::Vector{Touch}, writes::Vector{Touch})::Bool
+  for r::Touch in reads, w::Touch in writes
+    overlaps(r, w) && return true
+  end
+  return false
 end
 
 """
@@ -202,52 +225,83 @@ A when-equation's statement as its assignments and its other statements (reinit,
 function splitWhenStatement(s::IR.Statement)::Tuple{Union{Nothing, IR.Statement}, Union{Nothing, IR.Statement}}
   s isa IR.ASSIGNMENT && return (s, nothing)
   s isa IR.IF_STATEMENT || return (nothing, s)
-  local parts::Function = (body::Vector{IR.Statement}) -> begin
-    local (a::Vector{IR.Statement}, e::Vector{IR.Statement}) = (IR.Statement[], IR.Statement[])
-    for x in body
-      local (xa::Union{Nothing, IR.Statement}, xe::Union{Nothing, IR.Statement}) = splitWhenStatement(x)
-      xa === nothing || push!(a, xa)
-      xe === nothing || push!(e, xe)
-    end
-    (a, e)
+  local branchParts::Vector{Tuple{Vector{IR.Statement}, Vector{IR.Statement}}} =
+    Tuple{Vector{IR.Statement}, Vector{IR.Statement}}[splitWhenBody(b.body) for b in s.branches]
+  local (elseA::Vector{IR.Statement}, elseE::Vector{IR.Statement}) = splitWhenBody(s.elseBody)
+  return (ifStatementPart(s, branchParts, 1, elseA), ifStatementPart(s, branchParts, 2, elseE))
+end
+
+"The assignments of `body` and its other statements (`splitWhenStatement`), each in their order."
+function splitWhenBody(body::Vector{IR.Statement})::Tuple{Vector{IR.Statement}, Vector{IR.Statement}}
+  local assignments::Vector{IR.Statement} = Vector{IR.Statement}(undef, length(body))
+  local others::Vector{IR.Statement} = IR.Statement[]
+  local n::Int = 0
+  for x in body
+    local (a::Union{Nothing, IR.Statement}, e::Union{Nothing, IR.Statement}) = splitWhenStatement(x)
+    a === nothing || (assignments[n += 1] = a)
+    e === nothing || push!(others, e)
   end
-  local branchParts::Vector{Tuple{Vector{IR.Statement}, Vector{IR.Statement}}} = [parts(b.body) for b in s.branches]
-  local (elseA::Vector{IR.Statement}, elseE::Vector{IR.Statement}) = parts(s.elseBody)
-  local half::Function = (k::Int, elseBody::Vector{IR.Statement}) -> begin
-    (all(bp -> isempty(bp[k]), branchParts) && isempty(elseBody)) && return nothing
-    IR.IF_STATEMENT(IR.StatementBranch[IR.StatementBranch(b.condition, bp[k]) for (b, bp) in zip(s.branches, branchParts)],
-                    elseBody, s.source)
-  end
-  return (half(1, elseA), half(2, elseE))
+  return (resize!(assignments, n), others)
+end
+
+"""
+The if-statement `s` with the part `k` (1: assignments, 2: others) of its branches' bodies (`branchParts`) and the
+else-statements `elseBody`; `nothing` where all of them are empty.
+"""
+function ifStatementPart(s::IR.IF_STATEMENT, branchParts::Vector{Tuple{Vector{IR.Statement}, Vector{IR.Statement}}},
+                         k::Int, elseBody::Vector{IR.Statement})::Union{Nothing, IR.IF_STATEMENT}
+  (all(bp -> isempty(bp[k]), branchParts) && isempty(elseBody)) && return nothing
+  local branches::Vector{IR.StatementBranch} =
+    IR.StatementBranch[IR.StatementBranch(b.condition, bp[k]) for (b, bp) in zip(s.branches, branchParts)]
+  return IR.IF_STATEMENT(branches, elseBody, s.source)
 end
 
 "What a statement assigns (`Touch`)."
 function assignedTouches!(out::Vector{Touch}, s::IR.Statement)::Vector{Touch}
   if s isa IR.ASSIGNMENT
-    for t in (s.lhs isa IR.TUPLE ? s.lhs.elements : s.lhs isa IR.ARRAY ? s.lhs.elements : IR.Expression[s.lhs])
-      t isa IR.CREF && push!(out, touchOf(t))
+    local lhs::IR.Expression = s.lhs
+    if lhs isa Union{IR.TUPLE, IR.ARRAY}
+      for t in lhs.elements
+        t isa IR.CREF && push!(out, touchOf(t))
+      end
+    elseif lhs isa IR.CREF
+      push!(out, touchOf(lhs))
     end
   elseif s isa IR.IF_STATEMENT
-    foreach(x -> assignedTouches!(out, x), Iterators.flatten((Iterators.flatten(b.body for b in s.branches), s.elseBody)))
+    for b in s.branches, x in b.body
+      assignedTouches!(out, x)
+    end
+    for x in s.elseBody
+      assignedTouches!(out, x)
+    end
+  end
+  return out
+end
+
+"What the expression `e` reads outside `pre()` onto `out` (`Touch`)."
+function readTouches!(out::Vector{Touch}, @nospecialize(e::IR.Expression))::Vector{Touch}
+  IR.mapExpTopDown(e) do @nospecialize(x::IR.Expression)
+    IR.isBuiltinCall(x, :pre) && return (x, false)
+    x isa IR.CREF && push!(out, touchOf(x))
+    return (x, true)
   end
   return out
 end
 
 "What a statement reads outside `pre()` (its values and conditions; `Touch`)."
 function readTouches!(out::Vector{Touch}, s::IR.Statement)::Vector{Touch}
-  local visit::Function = (@nospecialize(e::IR.Expression)) -> IR.mapExpTopDown(e) do @nospecialize(x::IR.Expression)
-    IR.isBuiltinCall(x, :pre) && return (x, false)
-    x isa IR.CREF && push!(out, touchOf(x))
-    return (x, true)
-  end
   if s isa IR.ASSIGNMENT
-    visit(s.rhs)
+    readTouches!(out, s.rhs)
   elseif s isa IR.IF_STATEMENT
     for b in s.branches
-      visit(b.condition)
-      foreach(x -> readTouches!(out, x), b.body)
+      readTouches!(out, b.condition)
+      for x in b.body
+        readTouches!(out, x)
+      end
     end
-    foreach(x -> readTouches!(out, x), s.elseBody)
+    for x in s.elseBody
+      readTouches!(out, x)
+    end
   end
   return out
 end
@@ -268,11 +322,24 @@ function assignedCrefs(statements::Vector{IR.Statement})::Vector{IR.ComponentRef
   return out
 end
 
+"The reference `c` onto `out` unless its name is there (`seen`)."
+function assignedCref!(out::Vector{IR.ComponentRef}, seen::Set{Symbol}, c::IR.ComponentRef)::Nothing
+  c.name in seen && return nothing
+  push!(seen, c.name)
+  push!(out, c)
+  return nothing
+end
+
 "`assignedCrefs` of the statement `s` (its nested statements too) onto `out`, each name once (`seen`)."
 function assignedCrefs!(out::Vector{IR.ComponentRef}, seen::Set{Symbol}, s::IR.Statement)::Nothing
   if s isa IR.ASSIGNMENT
-    for t in (s.lhs isa IR.TUPLE ? s.lhs.elements : IR.Expression[s.lhs])
-      (t isa IR.CREF && !(t.cref.name in seen)) && (push!(seen, t.cref.name); push!(out, t.cref))
+    local lhs::IR.Expression = s.lhs
+    if lhs isa IR.TUPLE
+      for t in lhs.elements
+        t isa IR.CREF && assignedCref!(out, seen, t.cref)
+      end
+    elseif lhs isa IR.CREF
+      assignedCref!(out, seen, lhs.cref)
     end
   elseif s isa Union{IR.IF_STATEMENT, IR.WHEN_STATEMENT}
     for b in s.branches, x::IR.Statement in b.body

@@ -201,12 +201,18 @@ The derivative of row `r` as a new row: it reads what r reads and each of their 
 """
 function addDerivativeRow!(s::Structure, r::Int)::Int
   s.differentiated[r] == 0 || return s.differentiated[r]
-  local reads = copy(s.incidence[r])
-  for v in s.incidence[r]
+  local read::Vector{Int} = s.incidence[r]
+  local n::Int = length(read)
+  local reads = Vector{Int}(undef, 2 * n)
+  copyto!(reads, read)
+  for v in read
     local d = s.derivative[v]
     d == 0 && throw(NotHandled("a derivative missing for $(s.variables[v]) (a structural error)"))
-    d in reads || push!(reads, d)
+    d in @view(reads[1:n]) && continue
+    n += 1
+    reads[n] = d
   end
+  resize!(reads, n)
   push!(s.rows, s.rows[r])
   push!(s.incidence, reads)
   push!(s.differentiated, 0)
@@ -259,8 +265,9 @@ function pantelides!(s::Structure; maxOrder::Int = 10)::PantelidesMatching
       #= a row reading no continuous variable is not helped by differentiating (0 = 0); one reading only states is: its derivative reads theirs =#
       isempty(s.incidence[r]) && throw(NotHandled(singularMessage(s, search.visitedRows)))
       rowOrder(s, r) >= maxOrder && throw(NotHandled(singularMessage(s, search.visitedRows)))
-      local rows = copy(search.visitedRows)
-      local variables = copy(search.visitedVariables)
+      #= the search's own arrays: the next search clears them =#
+      local rows::Vector{Int} = search.visitedRows
+      local variables::Vector{Int} = search.visitedVariables
       foreach(v -> addDerivative!(s, v), variables)
       foreach(row -> addDerivativeRow!(s, row), rows)
       growMatching!(m, length(s.rows), length(s.variables))
@@ -383,7 +390,7 @@ function differentiatedEquations(s::Structure, partition::IR.Partition, function
     local row = s.rows[r]
     local byPosition = get!(() -> Int[], orders, row.equation)
     length(byPosition) < row.position && append!(byPosition, zeros(Int, row.position - length(byPosition)))
-    byPosition[row.position] = rowOrder(s, last(derivativeChain(s, r)))
+    byPosition[row.position] = rowOrder(s, lastDerivative(s, r))
   end
   local seeds = derivativeSeeds(s, functions)
   local out = Dict{Int, Vector{IR.Equation}}()
@@ -395,13 +402,12 @@ function differentiatedEquations(s::Structure, partition::IR.Partition, function
       append!(byPosition, zeros(Int, length(e.elseEquations) - length(byPosition)))
     local n = maximum(byPosition; init = 0)
     n == 0 && continue
-    local chain = IR.Equation[]
+    local chain = Vector{IR.Equation}(undef, n)
     #= the inlined form, as the structure read it =#
     local current = inlinedEquation!(s, eq, partition, seeds.functions)
     for j in 1:n
-      local positions = Int[k for k in eachindex(byPosition) if byPosition[k] >= j]
-      current = differentiateEquation(positionsOf(current, positions, byPosition, j), seeds)
-      push!(chain, current)
+      current = differentiateEquation(positionsOf(current, byPosition, j), seeds)
+      chain[j] = current
     end
     out[eq] = chain
   end
@@ -444,12 +450,14 @@ renaming them saved nothing, EngineV6 85 MiB either way: the cost is the derivat
 iteration needs none of them, `forDerivatives`).
 """
 function chainKey(s::Structure, names::Vector{Symbol}, order::Int, constants::Set{Symbol})::Vector{Int}
-  local key::Vector{Int} = Int[]
+  local n::Int = length(names)
+  local key::Vector{Int} = Vector{Int}(undef, n)
   local read::Vector{Int} = Int[]
-  for name::Symbol in names
+  sizehint!(read, n)
+  for (k::Int, name::Symbol) in enumerate(names)
     local v::Int = get(s.index, name, 0)
     if v == 0
-      push!(key, name === :time ? -2 : -3)
+      key[k] = name === :time ? -2 : -3
       continue
     end
     local depth::Int = 0
@@ -459,33 +467,33 @@ function chainKey(s::Structure, names::Vector{Symbol}, order::Int, constants::Se
       depth += 1
       push!(read, v)
     end
-    push!(key, depth + ((depth < order && s.variables[v] in constants) ? 1000 : 0))
+    key[k] = depth + ((depth < order && s.variables[v] in constants) ? 1000 : 0)
   end
-  for x::Int in read
-    push!(key, findfirst(==(x), read)::Int)
+  resize!(key, n + length(read))
+  for (k::Int, x::Int) in enumerate(read)
+    key[n + k] = findfirst(==(x), read)::Int
   end
   return key
 end
 
 """
-    positionsOf(eq, positions, byPosition, j) -> Equation
+    positionsOf(eq, byPosition, j) -> Equation
 
 The equation of the positions differentiated at least `j` times: a scalar equation itself; of
 an if-equation (`eq` holding the positions differentiated at least `j - 1` times), the if-equation
 of those positions.
 """
-positionsOf(eq::IR.Equation, ::Vector{Int}, ::Vector{Int}, ::Int)::IR.Equation = eq
+positionsOf(eq::IR.Equation, ::Vector{Int}, ::Int)::IR.Equation = eq
 
-function positionsOf(eq::IR.IF_EQUATION, positions::Vector{Int}, byPosition::Vector{Int}, j::Int)::IR.Equation
-  #= `eq` holds the positions with order >= j - 1, in order: the indices of `positions` among them =#
+function positionsOf(eq::IR.IF_EQUATION, byPosition::Vector{Int}, j::Int)::IR.Equation
+  #= `eq` holds the positions with order >= j - 1, in order: the indices among them of those with order >= j =#
   local held = Int[k for k in eachindex(byPosition) if byPosition[k] >= j - 1]
-  local keep = Int[findfirst(==(k), held) for k in positions]
+  local keep = Int[i for (i, k) in enumerate(held) if byPosition[k] >= j]
   length(keep) == length(held) && return eq
-  local pick = es -> IR.Equation[es[i] for i in keep]
   #= the else-branch reversed (as the lowering keeps it): its equation of position i is its (n + 1 - i)-th =#
   local n = length(held)
   local elseEquations = IR.Equation[eq.elseEquations[n + 1 - i] for i in reverse(keep)]
-  return IR.IF_EQUATION(IR.EquationBranch[IR.EquationBranch(b.condition, pick(b.equations)) for b in eq.branches],
+  return IR.IF_EQUATION(IR.EquationBranch[IR.EquationBranch(b.condition, IR.Equation[b.equations[i] for i in keep]) for b in eq.branches],
                         elseEquations, eq.source, eq.attributes)
 end
 
@@ -496,4 +504,12 @@ function derivativeChain(s::Structure, r::Int)::Vector{Int}
     push!(out, s.differentiated[out[end]])
   end
   return out
+end
+
+"The last derivative of the row `r` (`derivativeChain`'s last), `r` itself where it has none."
+function lastDerivative(s::Structure, r::Int)::Int
+  while s.differentiated[r] != 0
+    r = s.differentiated[r]
+  end
+  return r
 end

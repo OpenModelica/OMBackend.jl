@@ -369,8 +369,7 @@ function parameterValues(table::ParameterTable, overrides::Dict{String, Any}, ti
     if !(sym in whole)
       local atStart::Bool = sym in table.startComputed
       local depChanged::Bool = any(in(changed), deps)
-      local opaqueOnly::Bool = all(d::Symbol -> !(d in changed) || d in table.startOpaque, deps)
-      if atStart || (depChanged && !(rule === nothing && opaqueOnly))
+      if atStart || (depChanged && !(rule === nothing && _opaqueOnly(deps, changed, table.startOpaque)))
         rule === nothing && error(string("array model: parameter ", sym, " depends on a changed parameter, but its binding cannot be computed here"))
         #= of the translated value's type (a Real array bound to Integers: {m, n}) =#
         vals[sym] = convert(typeof(table.values[sym]), rule(vals))
@@ -385,13 +384,26 @@ function parameterValues(table::ParameterTable, overrides::Dict{String, Any}, ti
       push!(changed, sym)
     end
     #= the external objects made at each start whose constructors read it last (`startObject!`) =#
-    haskey(table.startObjects, sym) && foreach(k::Int -> table.startObject!(k, vals), table.startObjects[sym])
+    local slots::Union{Nothing, Vector{Int}} = get(table.startObjects, sym, nothing)
+    if slots !== nothing
+      for k::Int in slots
+        table.startObject!(k, vals)
+      end
+    end
   end
   for sym::Symbol in table.fixed
     sym in changed && error(string("array model: parameter ", sym, " is structural (array sizes, subscripts, if-equation conditions, ",
                                    "values in differentiated equations) and changes with the overrides; translate again"))
   end
   return vals
+end
+
+"Whether each of `deps` that is in `changed` is in `opaque` (`parameterValues`)."
+function _opaqueOnly(deps::Vector{Symbol}, changed::Set{Symbol}, opaque::Set{Symbol})::Bool
+  for d::Symbol in deps
+    (d in changed && !(d in opaque)) && return false
+  end
+  return true
 end
 
 "The parameter values `vals` (`parameterValues`) as the flat vector of the table's layout."
@@ -401,7 +413,7 @@ function flatParameters(table::ParameterTable, vals::Dict{Symbol, Any})::Vector{
   for (sym::Symbol, off::Int, len::Int, _) in table.layout
     local v::Any = vals[sym]
     if v isa AbstractArray
-      out[(off + 1):(off + len)] .= Float64.(vec(v))
+      out[(off + 1):(off + len)] .= vec(v)
     else
       out[off + 1] = Float64(v)
     end
@@ -537,7 +549,7 @@ end
 "`_assertStart!` of a model whose asserts have crossings: none pending."
 function _assertCrossingsStart!(c::DiffEqBase.SciMLBase.DECallback, u::AbstractVector, t::Real,
                                 integrator::DiffEqBase.DEIntegrator)::Nothing
-  integrator.p.state.pending = (NaN, Float64[])
+  integrator.p.state.pending = (NaN, Float64[]); integrator.p.state.assertCrossed = (Float64[], Int8[])
   return _assertStart!(c, u, t, integrator)
 end
 
@@ -615,6 +627,9 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
   if entered
     _enterMode!(u0, p, starts)
   else
+    #= the start values and guesses, before any solve =#
+    local uOrigin::AbstractVector = copy(u0)
+    local origin::SolveGuesses = SolveGuesses(p)
     e.usesHomotopy && (u0 = homotopyStart!(u0, p, t0))
     local uStart::AbstractVector = clusters ? copy(u0) : u0
     local preStart::Vector{Float64} = p.dpre[cp]
@@ -649,8 +664,10 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
       local dpreAlg0::Vector{Float64} = p.dpre[cp]
       local (dAlg0::Vector{Float64}, vAlg0::Vector{Float64}, uAlg0::AbstractVector) = (copy(p.d), copy(p.values), copy(u0))
       code.initialAlgorithms!(u0, p, t0)
-      #= The initial algorithms changed a value the solve read: solve again with their values and run them again. If
-         that fails, keep the first solution. =#
+      #= The initial algorithms changed a value the solve read: solve again with their values and run them again, from
+         the start values: the solutions before are those of other values, and a loop of several solutions stayed at one
+         (Buildings' weather data, read at a time its initial equation had not set yet: a wet bulb temperature of 3740 K,
+         then 913 K, where its start value 293 K leads to 285 K). If that fails, keep the first solution. =#
       if length(code.initRows) > 0 && !(isequal(p.d, dAlg0) && isequal(p.values, vAlg0) && isequal(u0, uAlg0))
         local (uFirst::AbstractVector, dFirst::Vector{Float64}, vFirst::Vector{Float64}, preFirst::Vector{Float64}) =
           (copy(u0), copy(p.d), copy(p.values), p.dpre[cp])
@@ -658,6 +675,10 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
           (SolveGuesses(p), copy(p.rel), copy(p.evv))
         try
           p.dpre[cp] = dpreAlg0
+          _restoreGuesses!(p, origin)
+          u0 = copy(u0)
+          u0[code.initUnknowns] .= view(uOrigin, code.initUnknowns)
+          e.usesHomotopy && (u0 = homotopyStart!(u0, p, t0))
           u0 = initialize(u0, p, t0)
           isempty(code.initRedundant) || checkRedundantInitial(u0, p, t0)
           p.dpre[cp] = dpreAlg0
@@ -713,8 +734,8 @@ function entryProblemParts(e::ArrayEntry{C, F}, tspan::Tuple{Real, Real}, @nospe
       push!(cbs, SciMLBase.DiscreteCallback(NotAnEvent(_assertStep), _noAffect!; initialize = _assertCrossingsStart!,
                                             finalize = _assertEnd!, save_positions = (false, false)))
       #= the sign at the step ends only (no points within a step: an equations! each); the condition's type is the
-         field's, `NotAnEvent{Function}` in a translate's module: one callback type for every model =#
-      push!(cbs, SciMLBase.VectorContinuousCallback(NotAnEvent{fieldtype(F, :assertCrossings!)}(fs.assertCrossings!), affectAssertCrossing!,
+         field's, `AssertCrossings{Function}` in a translate's module: one callback type for every model =#
+      push!(cbs, SciMLBase.VectorContinuousCallback(NotAnEvent(AssertCrossings{fieldtype(F, :assertCrossings!)}(fs.assertCrossings!)), affectAssertCrossing!,
                                                     e.nAssertCrossings; rootfind = SciMLBase.RightRootFind,
                                                     interp_points = 0, save_positions = (false, false)))
     end

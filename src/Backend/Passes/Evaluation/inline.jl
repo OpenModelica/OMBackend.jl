@@ -113,7 +113,8 @@ function substituteBody(e::IR.Expression, inputs::Dict{Symbol, IR.Expression}, e
     x isa IR.CREF || return (x, true)
     local parts = x.cref.parts
     if parts[1].name in own
-      (length(parts) == 1 && isempty(parts[1].subscripts) && haskey(env, parts[1].name)) && return (env[parts[1].name], false)
+      local value = length(parts) == 1 && isempty(parts[1].subscripts) ? get(env, parts[1].name, nothing) : nothing
+      value === nothing || return (value, false)
       unknown[] = true
       return (x, false)
     end
@@ -165,28 +166,40 @@ function runBody!(env::Dict{Symbol, IR.Expression}, statements::Vector{IR.Statem
       env[s.lhs.cref.name] = substitute(s.rhs)
     elseif s isa IR.IF_STATEMENT
       local conditions = IR.Expression[substitute(b.condition) for b in s.branches]
-      local branches = Dict{Symbol, IR.Expression}[]
-      for b in s.branches
+      local branches = Vector{Dict{Symbol, IR.Expression}}(undef, length(s.branches))
+      for (i, b) in enumerate(s.branches)
         local branch = copy(env)
         runBody!(branch, b.body, assignable, substitute) || return false
-        push!(branches, branch)
+        branches[i] = branch
       end
       local otherwise = copy(env)
       runBody!(otherwise, s.elseBody, assignable, substitute) || return false
-      local assigned = union(Set{Symbol}(), (keys(b) for b in branches)..., keys(otherwise))
+      local assigned = Set{Symbol}()
+      for b in branches
+        union!(assigned, keys(b))
+      end
+      union!(assigned, keys(otherwise))
       for name in assigned
-        local values = Union{Nothing, IR.Expression}[get(b, name, nothing) for b in branches]
-        local last = get(otherwise, name, nothing)
-        if last === nothing || any(isnothing, values)
+        if haskey(otherwise, name) && all(b -> haskey(b, name), branches)
+          env[name] = branchesValue(name, conditions, branches, otherwise)
+        else
           delete!(env, name)
-          continue
         end
-        env[name] = foldr((k, rest) -> values[k] === rest ? rest : IR.IF_EXPRESSION(conditions[k], values[k], rest, IR.typeOf(rest)),
-                          eachindex(values); init = last)
       end
     elseif !(s isa IR.ASSERT)
       return false
     end
   end
   return true
+end
+
+"The value of `name` after an if-statement whose branches and else all give it one: their if-expression (`runBody!`)."
+function branchesValue(name::Symbol, conditions::Vector{IR.Expression}, branches::Vector{Dict{Symbol, IR.Expression}},
+                       otherwise::Dict{Symbol, IR.Expression})::IR.Expression
+  local rest::IR.Expression = otherwise[name]
+  for k in length(branches):-1:1
+    local value::IR.Expression = branches[k][name]
+    value === rest || (rest = IR.IF_EXPRESSION(conditions[k], value, rest, IR.typeOf(rest)))
+  end
+  return rest
 end

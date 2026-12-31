@@ -47,8 +47,8 @@ const SA = Symbolics.SparseArrays
 Residual vector of one init iterate: dynamics rows (du minus targets) plus
 the optional extra rows from signal-valued initialization equations.
 """
-function _initResidualVec(du, u, eq_idx, targets, extraRes)
-  local base = du[eq_idx] .- targets
+function _initResidualVec(du, u, eq_idx, targets, extraRes)::Vector{Float64}
+  local base::Vector{Float64} = @view(du[eq_idx]) .- targets
   extraRes === nothing && return base
   return vcat(base, extraRes(du, u))
 end
@@ -70,34 +70,65 @@ function _fdInitResidualJacobian(rhsFunc, p_vec, u0, eq_idx, targets, extraRes, 
   local du_pert::Vector{Float64} = similar(u0)
   #= Relative to the value: 1e-7 vanished in 8.1e9 (Buildings' PowerLinearized, T4 = T^4), a zero column, and Newton
      never moved. =#
-  local perturbed = (u::Vector{Float64}, j::Int) -> (u[j] += eps_fd * max(1.0, abs(u0[j])); u)
+  local u_pert::Vector{Float64} = similar(u0)
   if structure === nothing
     for (jcol, jstate) in enumerate(var_idx)
-      local u_pert::Vector{Float64} = perturbed(copy(u0), jstate)
+      copyto!(u_pert, u0)
+      _perturbUnknown!(u_pert, u0, jstate, eps_fd)
       rhsFunc(du_pert, u_pert, p_vec, 0.0)
-      J[:, jcol] = (_initResidualVec(du_pert, u_pert, eq_idx, targets, extraRes) .- res) ./ (u_pert[jstate] - u0[jstate])
+      _setDifferenceColumn!(J, jcol, jstate, du_pert, u_pert, u0, eq_idx, targets, extraRes, res)
     end
     return J
   end
   local du0::Vector{Float64} = similar(u0)
   rhsFunc(du0, u0, p_vec, 0.0)
   local du_col::Vector{Float64} = similar(u0)
+  local u_col::Vector{Float64} = similar(u0)
   local rows::Vector{Int} = SA.rowvals(structure)
   for group in _columnGroups(structure, var_idx)
-    local u_group::Vector{Float64} = copy(u0)
-    foreach(jcol -> perturbed(u_group, var_idx[jcol]), group)
-    rhsFunc(du_pert, u_group, p_vec, 0.0)
+    copyto!(u_pert, u0)
+    for jcol in group
+      _perturbUnknown!(u_pert, u0, var_idx[jcol], eps_fd)
+    end
+    rhsFunc(du_pert, u_pert, p_vec, 0.0)
     for jcol in group
       local jstate::Int = var_idx[jcol]
-      local u_col::Vector{Float64} = perturbed(copy(u0), jstate)
+      copyto!(u_col, u0)
+      _perturbUnknown!(u_col, u0, jstate, eps_fd)
       copyto!(du_col, du0)
       for k in SA.nzrange(structure, jstate)
         du_col[rows[k]] = du_pert[rows[k]]
       end
-      J[:, jcol] = (_initResidualVec(du_col, u_col, eq_idx, targets, extraRes) .- res) ./ (u_col[jstate] - u0[jstate])
+      _setDifferenceColumn!(J, jcol, jstate, du_col, u_col, u0, eq_idx, targets, extraRes, res)
     end
   end
   return J
+end
+
+"The unknown `j` of `u` moved by the finite differences' step: `eps_fd` times its value in `u0`, at least 1."
+function _perturbUnknown!(u::Vector{Float64}, u0::AbstractVector{Float64}, j::Int, eps_fd::Float64)::Nothing
+  u[j] += eps_fd * max(1.0, abs(u0[j]))
+  return nothing
+end
+
+"""
+Column `jcol` of `J`: the residuals (`_initResidualVec`) at `u`, whose right-hand side is `du`, less those at `u0`
+(`res`), divided by the step of the unknown `jstate`. Written in place, no vectors of the rows between.
+"""
+function _setDifferenceColumn!(J::Matrix{Float64}, jcol::Int, jstate::Int, du::Vector{Float64}, u::Vector{Float64},
+                               u0::AbstractVector{Float64}, eq_idx::AbstractVector{Int}, targets::AbstractVector{Float64},
+                               extraRes::Union{Nothing, Function}, res::AbstractVector{Float64})::Nothing
+  local nEq::Int = length(eq_idx)
+  local h::Float64 = u[jstate] - u0[jstate]
+  for k in 1:nEq
+    J[k, jcol] = (du[eq_idx[k]] - targets[k] - res[k]) / h
+  end
+  extraRes === nothing && return nothing
+  local extra::Vector{Float64} = extraRes(du, u)
+  for k in eachindex(extra)
+    J[nEq + k, jcol] = (extra[k] - res[nEq + k]) / h
+  end
+  return nothing
 end
 
 """
@@ -112,8 +143,8 @@ function _columnGroups(structure::SA.SparseMatrixCSC{Float64, Int}, var_idx::Abs
   local rows::Vector{Int} = SA.rowvals(structure)
   for (jcol, jstate) in enumerate(var_idx)
     local colRows = @view rows[SA.nzrange(structure, jstate)]
-    local g::Union{Nothing, Int} = findfirst(t -> !any(r -> t[r], colRows), taken)
-    if g === nothing
+    local g::Int = _firstFreeGroup(taken, colRows)
+    if g == 0
       push!(groups, Int[])
       push!(taken, falses(size(structure, 1)))
       g = length(groups)
@@ -124,6 +155,19 @@ function _columnGroups(structure::SA.SparseMatrixCSC{Float64, Int}, var_idx::Abs
     end
   end
   return groups
+end
+
+"The first of the groups (`taken`: the rows each one's columns read) that reads none of `colRows`, 0 for none."
+function _firstFreeGroup(taken::Vector{BitVector}, colRows::AbstractVector{Int})::Int
+  for g in eachindex(taken)
+    local rowsTaken::BitVector = taken[g]
+    local free::Bool = true
+    for r in colRows
+      rowsTaken[r] && (free = false; break)
+    end
+    free && return g
+  end
+  return 0
 end
 
 """
@@ -289,9 +333,8 @@ function _solveCausalRows!(u0::Vector{Float64}, rhsFunc::F, p_vec::Vector{Float6
       done[w] && continue
       local k = eq_idx[w]
       k <= size(rowsOf, 2) || continue
-      local reads = Int[c for c in SA.rowvals(rowsOf)[SA.nzrange(rowsOf, k)] if c in open]
-      length(reads) == 1 || continue
-      local j = only(reads)
+      local j::Int = _onlyOpenColumn(rowsOf, k, open)
+      j == 0 && continue
       local x0 = u0[j]
       local h = 0.5 * max(1.0, abs(x0))
       local accepted = try
@@ -317,6 +360,18 @@ function _solveCausalRows!(u0::Vector{Float64}, rhsFunc::F, p_vec::Vector{Float6
     end
   end
   return solved
+end
+
+"The unknown of `open` that row `k` (column `k` of `rowsOf`: the unknowns it reads) reads, 0 for none or several."
+function _onlyOpenColumn(rowsOf::SA.SparseMatrixCSC{Float64, Int}, k::Int, open::BitSet)::Int
+  local columns::Vector{Int} = SA.rowvals(rowsOf)
+  local found::Int = 0
+  for q in SA.nzrange(rowsOf, k)
+    columns[q] in open || continue
+    found == 0 || return 0
+    found = columns[q]
+  end
+  return found
 end
 
 """
@@ -384,7 +439,8 @@ function _solveCausalBlocks!(u0::Vector{Float64}, rhsFunc::F, p_vec::Vector{Floa
   local reads::Vector{Vector{Int}} = if extra_residuals === nothing
     local rowsOf::SA.SparseMatrixCSC{Float64, Int} = permutedims(sparsity)   # column k: the columns row k reads
     local position::Dict{Int, Int} = Dict{Int, Int}(j => k for (k, j) in enumerate(unknowns))
-    Vector{Int}[k <= size(rowsOf, 2) ? Int[position[c] for c in SA.rowvals(rowsOf)[SA.nzrange(rowsOf, k)] if haskey(position, c)] :
+    Vector{Int}[k <= size(rowsOf, 2) ?
+                Int[position[c] for c in @view(SA.rowvals(rowsOf)[SA.nzrange(rowsOf, k)]) if haskey(position, c)] :
                 Int[] for k in eq_idx]
   else
     _initIncidence(rhsFunc, p_vec, u0, eq_idx, eq_target, extra_residuals, unknowns, sparsity)
@@ -500,14 +556,18 @@ function _solveDAEInitializationErased!(u0, rhsAt0::ErasedRHS, p_vec, mm; maxite
   local nMM = size(mm, 1)
   local nSafe = min(n, nMM)
   local alg_idx = [i for i in 1:nSafe if mm[i,i] == 0]
-  local der_idx = Int[]
-  local der_target = Float64[]
+  local der_idx::Vector{Int} = Vector{Int}(undef, length(derivative_targets))
+  local der_target::Vector{Float64} = Vector{Float64}(undef, length(derivative_targets))
+  local nDer::Int = 0
   for (idx, target) in derivative_targets
     1 <= idx <= nSafe || continue
     mm[idx, idx] == 0 && continue
-    push!(der_idx, idx)
-    push!(der_target, mm[idx, idx] * target)
+    nDer += 1
+    der_idx[nDer] = idx
+    der_target[nDer] = mm[idx, idx] * target
   end
+  resize!(der_idx, nDer)
+  resize!(der_target, nDer)
   local eq_idx = vcat(alg_idx, der_idx)
   local eq_target = vcat(zeros(Float64, length(alg_idx)), der_target)
   if isempty(eq_idx) && extra_residuals === nothing
@@ -871,7 +931,7 @@ function _initIncidence(rhsFunc::F, p_vec::Vector{Float64}, u0::Vector{Float64},
   local incidence = Vector{Vector{Int}}(undef, length(res))
   for r in eachindex(res)
     if structure !== nothing && r <= length(eq_idx) && eq_idx[r] <= size(structure, 2)
-      incidence[r] = sort!(Int[position[j] for j in Symbolics.SparseArrays.rowvals(structure)[Symbolics.SparseArrays.nzrange(structure, eq_idx[r])]
+      incidence[r] = sort!(Int[position[j] for j in @view(SA.rowvals(structure)[SA.nzrange(structure, eq_idx[r])])
                               if haskey(position, j)])
     else
       incidence[r] = Int[k for k in eachindex(vars)
@@ -1017,9 +1077,29 @@ function _trialResidual(du, rhsFunc, u, p_vec, eq_idx, targets, extraRes, nRows:
   end
 end
 
+"""
+The equilibrated least-squares norm of the residual `resVec` of a phase (_solveDAEPhase!) at `u`: each row divided by
+its `rowNorm`; with `anchorVals` the anchor rows, the unknowns' weighted distances to them, too.
+"""
+function _phaseNorm(resVec::Vector{Float64}, rowNorm::Vector{Float64}, u::AbstractVector{Float64},
+                    var_idx::AbstractVector{Int}, anchorVals::Union{Nothing, AbstractVector{Float64}},
+                    anchorWeight::Float64)::Float64
+  local s::Float64 = 0.0
+  for i in eachindex(rowNorm)
+    s += (resVec[i] / rowNorm[i])^2
+  end
+  if anchorVals !== nothing
+    for jstate in var_idx
+      s += (anchorWeight * (u[jstate] - anchorVals[jstate]))^2
+    end
+  end
+  return sqrt(s)
+end
+
 function _solveDAEPhase!(u0, rhsFunc, p_vec, eq_idx, var_idx; targets=zeros(Float64, length(eq_idx)), maxiter=50, tol=1e-10, anchorVals=nothing, anchorWeight=1e-2, extraRes=nothing, phaseLabel::String="")
   local nVar = length(var_idx)
   local du = similar(u0)
+  local u_trial = similar(u0)
   local anchorRows = anchorVals === nothing ? nothing :
     Matrix(LinearAlgebra.Diagonal(fill(anchorWeight, nVar)))
   local traceInit = OMBackend.envSwitch("OMBACKEND_INIT_TRACE")
@@ -1071,8 +1151,9 @@ function _solveDAEPhase!(u0, rhsFunc, p_vec, eq_idx, var_idx; targets=zeros(Floa
       end
       rescaled && (phiEntry = Inf)
     end
-    local norm_res = maximum(abs, res ./ rowNorm)
-    traceInit && copy!(lastNres, res ./ rowNorm)
+    local ress = res ./ rowNorm
+    local norm_res = maximum(abs, ress)
+    traceInit && copy!(lastNres, ress)
     traceInit && println("[initphase ", phaseLabel, "] iter=", iter,
                          " norm=", round(norm_res, sigdigits = 4),
                          " rows=", nRows, " vars=", nVar)
@@ -1098,8 +1179,7 @@ function _solveDAEPhase!(u0, rhsFunc, p_vec, eq_idx, var_idx; targets=zeros(Floa
       stationary = true
       break
     end
-    local Js = J ./ rowNorm
-    local ress = res ./ rowNorm
+    local Js = (J ./= rowNorm)
     #= Guess anchoring: an underdetermined init manifold (e.g. a NoInit PI
        state) otherwise lets Newton converge to an arbitrary far root; weak
        anchor rows pull the null-space components toward the start values,
@@ -1131,35 +1211,22 @@ function _solveDAEPhase!(u0, rhsFunc, p_vec, eq_idx, var_idx; targets=zeros(Floa
        coefficient row dominates any movement), forcing the blind fallback
        to catapult. The FIXED rowNorm keeps the measure comparable across
        iterates. =#
-    local scaledNorm = function (resVec, uVec)
-      local s = 0.0
-      for i in 1:nRows
-        s += (resVec[i] / rowNorm[i])^2
-      end
-      if anchorRows !== nothing
-        for jstate in var_idx
-          s += (anchorWeight * (uVec[jstate] - anchorVals[jstate]))^2
-        end
-      end
-      return sqrt(s)
-    end
-    local phi0 = scaledNorm(res, u0)
+    local phi0 = _phaseNorm(res, rowNorm, u0, var_idx, anchorVals, anchorWeight)
     isinf(phiEntry) && (phiEntry = phi0)
     #= Backtracking line search: a fixed step-length clamp starves quasi-linear
        systems whose solution components are large (e.g. di/dt = V/L). Take the
        full Newton step when it reduces the objective; halve only when it does not. =#
     local alpha = 1.0
     local accepted = false
-    local u_trial = similar(u0)
-    local du_trial = similar(u0)
+    #= the trials' right-hand sides go into `du`, read no more in this iteration =#
     while alpha >= 1.0 / 1024
       copyto!(u_trial, u0)
       for (jcol, jstate) in enumerate(var_idx)
         u_trial[jstate] -= alpha * delta[jcol]
       end
-      local trial_res = _trialResidual(du_trial, rhsFunc, u_trial, p_vec, eq_idx, targets, extraRes, nRows)
+      local trial_res = _trialResidual(du, rhsFunc, u_trial, p_vec, eq_idx, targets, extraRes, nRows)
       local trial_raw = maximum(abs, trial_res)
-      local phi_t = scaledNorm(trial_res, u_trial)
+      local phi_t = _phaseNorm(trial_res, rowNorm, u_trial, var_idx, anchorVals, anchorWeight)
       if (isfinite(trial_raw) && trial_raw < tol) ||
          (isfinite(phi_t) && phi_t < phi0)
         copyto!(u0, u_trial)
@@ -1180,8 +1247,8 @@ function _solveDAEPhase!(u0, rhsFunc, p_vec, eq_idx, var_idx; targets=zeros(Floa
       for (jcol, jstate) in enumerate(var_idx)
         u_trial[jstate] -= alphaFB * delta[jcol]
       end
-      local fb_res = _trialResidual(du_trial, rhsFunc, u_trial, p_vec, eq_idx, targets, extraRes, nRows)
-      local phi_fb = scaledNorm(fb_res, u_trial)
+      local fb_res = _trialResidual(du, rhsFunc, u_trial, p_vec, eq_idx, targets, extraRes, nRows)
+      local phi_fb = _phaseNorm(fb_res, rowNorm, u_trial, var_idx, anchorVals, anchorWeight)
       if isfinite(phi_fb) && phi_fb <= 1.0e3 * phiEntry
         copyto!(u0, u_trial)
       else

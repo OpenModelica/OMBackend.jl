@@ -48,7 +48,7 @@ const CLOCK_INPUT_OPERATORS = (:sample, :previous, :interval, :firstTick, :hold,
 isClockInput(eq::IR.Equation)::Bool = any(o::Symbol -> usesOperator(eq, o), CLOCK_INPUT_OPERATORS)
 
 "The variable `x` of a side `der(x)`; `nothing` for another expression."
-derivedCref(e::IR.Expression)::Union{Nothing, IR.ComponentRef} =
+derivedCref(@nospecialize(e::IR.Expression))::Union{Nothing, IR.ComponentRef} =
   (IR.isBuiltinCall(e, :der) && e.arguments[1] isa IR.CREF) ? (e.arguments[1]::IR.CREF).cref : nothing
 
 """
@@ -134,7 +134,7 @@ end
 
 "The equations of `p` without its `given` variables' as a model of one continuous partition, on copies; those discrete."
 function continuousSystem(model::IR.Model, p::IR.Partition, given::Set{Symbol})::IR.Model
-  local variables::IR.VariableSet = IR.VariableSet()
+  local variables::IR.VariableSet = sizehint!(IR.VariableSet(), length(model.variables))
   for v in model.variables
     local own::IR.Variable = IR.Variable(v.cref, v.ty, v.kind, v.binding, v.attributes, v.direction, v.isProtected,
                                          v.connector, v.source, v.origin)

@@ -90,6 +90,22 @@ const _CONSISTENT_START_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
         end if;
       end for;
     end RectifierMiddleSecond;
+
+    model TwoRoots "x = 1 or 10 with the k of the initial algorithm, 20 with its start value; 1 from x's start. homotopy(): its continuation solves the loop first"
+      discrete Real k(start = 0);
+      Real x(start = 1.2);
+      Real y;
+    initial equation
+      y = 2;
+    initial algorithm
+      k := integer(y - 1.5) + 1;
+    equation
+      when time > 100 then
+        k = pre(k) + 1;
+      end when;
+      (1 - k) * (x - 20) + k * (x - 1) * (x - 10) = 0;
+      der(y) = -homotopy(x, 1);
+    end TwoRoots;
   end Starts;
 """
 
@@ -140,4 +156,23 @@ end
   local first::Vector{Float64} = [1.0, 2.0, 3.0]
   @test APD._consistentRelations!(p, first, (relations, copy(p.evv)), z -> (asin(2.0); (true, z, nothing)), relations!) ==
         (false, first)
+end
+
+#= The loop is solved with k = 0 before the initial algorithm has set it: 20, and from there the root 10. Buildings'
+   weather data, read with the time of its start values, gave a wet bulb temperature of 913 K for 285 K. =#
+@testset "A loop solved before the initial algorithms gave their values" begin
+  local model::String = _translateProgram(_CONSISTENT_START_MODELS, "Starts.TwoRoots"; scalarized = false)
+  @test _arrayPathTaken(model)
+  local sol = OMBackend.simulate(model; tspan = (0.0, 1.0))
+  @test OMBackend.variableValues(sol, "x")[end] ≈ 1.0 rtol = 1e-8
+  @test OMBackend.variableValues(sol, "y")[end] ≈ 1.0 rtol = 1e-6
+end
+
+#= The guess of a freed parameter, its binding, does not evaluate at the translation: the array code refused the model
+   ("the start of tab.t_min does not evaluate"), which left the array route for Buildings' BESTEST cases. =#
+@testset "A parameter bound to a free one through an external object" begin
+  local model::String = _arrayPathTranslate("ArrayPath.TableDriveFreeStart"; scalarized = false)
+  @test _arrayPathTaken(model)
+  local sol = OMBackend.simulate(model; tspan = (0.0, 1.0))
+  @test _values(sol, ["x[1]", "x[2]", "z"]) ≈ [1.0, 2.0, 1.0] rtol = 1e-5
 end

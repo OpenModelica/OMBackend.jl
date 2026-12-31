@@ -120,18 +120,20 @@ end
 
 """
 The value of the observed variable `os` at the solution's last saved point (`nothing` before any), read at that point
-only, not as its whole series. An array variable has no one value (its series' last entry is an array).
+only, not as its whole series. An array variable has no one value (its series' last entry is an array): `nothing`.
 """
 function _resolveObservedValue(integrator, os)
   isempty(integrator.sol.t) && return nothing
   local raw = integrator.sol[os, lastindex(integrator.sol.t)]
-  raw isa AbstractArray && throw(ArgumentError("$(os) is an array variable"))
+  raw isa AbstractArray && return nothing
   return Float64(raw)
 end
 
 function _resolvableObservedPairs(integrator)
-  local pairs = Tuple{String, Float64}[]
-  for oEq in ModelingToolkit.observed(integrator.f.sys)
+  local observed = ModelingToolkit.observed(integrator.f.sys)
+  local pairs::Vector{Tuple{String, Float64}} = Vector{Tuple{String, Float64}}(undef, length(observed))
+  local n::Int = 0
+  for oEq in observed
     local os = oEq.lhs
     local v = try
       _resolveObservedValue(integrator, os)
@@ -139,8 +141,9 @@ function _resolvableObservedPairs(integrator)
       e isa InterruptException && rethrow()
       nothing
     end
-    v === nothing || push!(pairs, (string(os.f.name), v))
+    v === nothing || (pairs[n += 1] = (string(os.f.name), v))
   end
+  resize!(pairs, n)
   return pairs
 end
 
@@ -163,9 +166,8 @@ end
 
 "The unknowns' values at the solution's last saved point, each read at that point only, not as its whole series."
 function getValuesForUnknowns(integrator)
-  local uSyms = [uEq for uEq in ModelingToolkit.unknowns(integrator.f.sys)]
   local last::Int = lastindex(integrator.sol.t)
-  local vals::Vector{Float64} = Float64[integrator.sol[u, last] for u in uSyms]
+  local vals::Vector{Float64} = Float64[integrator.sol[u, last] for u in ModelingToolkit.unknowns(integrator.f.sys)]
   return vals
 end
 
@@ -235,6 +237,9 @@ end
 """
 A flattened name without its first component (`pendulum_y` -> `y`; "" for `x`).
 """
-_withoutComponent(name::String)::String = join(split(name, "_")[2:end], "_")
+function _withoutComponent(name::String)::String
+  local at::Union{Nothing, Int} = findfirst('_', name)
+  return at === nothing ? "" : name[(at + 1):end]
+end
 
 end #= module =#

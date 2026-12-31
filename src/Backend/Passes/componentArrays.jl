@@ -125,21 +125,19 @@ function constructedFills!(model::IR.Model)::IR.Model
   for v::IR.Variable in model.variables
     v.binding === nothing || (v.binding = _constructedFill(v.binding))
     local a::IR.VariableAttributes = v.attributes
-    #= a vector, not a tuple, whose type is one per combination of the values' types =#
-    local values::Vector{Union{Nothing, IR.Expression}} = Union{Nothing, IR.Expression}[a.start, a.nominal, a.min, a.max]
-    local changed::Bool = false
-    for k::Int in eachindex(values)
-      local e::Union{Nothing, IR.Expression} = values[k]
-      e === nothing && continue
-      values[k] = _constructedFill(e)
-      changed |= values[k] !== e
-    end
-    changed || continue
-    v.attributes = IR.VariableAttributes(values[1], a.fixed, values[2], values[3], values[4], a.unit,
+    local start::Union{Nothing, IR.Expression} = _constructedFill(a.start)
+    local nominal::Union{Nothing, IR.Expression} = _constructedFill(a.nominal)
+    local low::Union{Nothing, IR.Expression} = _constructedFill(a.min)
+    local high::Union{Nothing, IR.Expression} = _constructedFill(a.max)
+    (start === a.start && nominal === a.nominal && low === a.min && high === a.max) && continue
+    v.attributes = IR.VariableAttributes(start, a.fixed, nominal, low, high, a.unit,
                                          a.displayUnit, a.quantity, a.stateSelect)
   end
   return model
 end
+
+"`constructedFills!` of a value not given."
+_constructedFill(::Nothing)::Nothing = nothing
 
 "`constructedFills!` of one value."
 function _constructedFill(@nospecialize(e::IR.Expression))::IR.Expression
@@ -206,7 +204,7 @@ function _subscriptsOfComponent(@nospecialize(x::IR.Expression), element::IR.SUB
   local of::Function = (@nospecialize(e::IR.Expression)) -> e isa IR.CREF ? _referenceOfComponent(e, element) : e
   local subscripts::Vector{IR.Subscript} =
     IR.Subscript[s isa IR.INDEX ? IR.INDEX(IR.mapExp(of, s.exp)) : s for s in x.subscripts]
-  return all((a, b)::Tuple -> a == b, zip(subscripts, x.subscripts)) ? x : IR.SUBSCRIPTED(x.exp, subscripts, x.ty)
+  return subscripts == x.subscripts ? x : IR.SUBSCRIPTED(x.exp, subscripts, x.ty)
 end
 
 """

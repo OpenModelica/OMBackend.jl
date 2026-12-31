@@ -55,19 +55,21 @@ function introduceDerivatives!(model::IR.Model)::IR.Model
 end
 
 function introduceDerivatives!(variables::IR.VariableSet, partition::IR.Partition)::Nothing
-  local states = Symbol[]
-  local seen = Set{Symbol}()
-  for eq in partition.equations
-    IR.foreachExp(eq) do e
-      (IR.isBuiltinCall(e, :der) && e.arguments[1] isa IR.CREF) || return
-      #= an element of an array variable (a for-equation's `der(x[i])`, arrays kept): the array is the state =#
-      local x = e.arguments[1].cref
-      local array = arrayOfElement(variables, x)
-      local name = array === nothing ? x.name : array.name
-      name in seen || (push!(seen, name); push!(states, name))
-    end
+  local states::Vector{Symbol} = Symbol[]
+  local seen::Set{Symbol} = Set{Symbol}()
+  local visit = (@nospecialize(e::IR.Expression)) -> begin
+    local x::Union{Nothing, IR.ComponentRef} = derivedCref(e)
+    x === nothing && return nothing
+    #= an element of an array variable (a for-equation's `der(x[i])`, arrays kept): the array is the state =#
+    local array::Union{Nothing, IR.Variable} = arrayOfElement(variables, x)
+    local name::Symbol = array === nothing ? x.name : array.name
+    name in seen || (push!(seen, name); push!(states, name))
+    return nothing
   end
-  local introduced = Set{Symbol}()
+  for eq::IR.Equation in partition.equations
+    IR.foreachExp(visit, eq)
+  end
+  local introduced::Set{Symbol} = Set{Symbol}()
   for name in states
     local v = get(variables, name, nothing)
     #= a reference that is no variable keeps its der() call =#
@@ -80,19 +82,28 @@ function introduceDerivatives!(variables::IR.VariableSet, partition::IR.Partitio
                                  false, IR.NOT_CONNECTOR, IR.NO_SOURCE, :introduceDerivatives))
   end
   local toDerivative = (@nospecialize(e::IR.Expression)) -> begin
-    (IR.isBuiltinCall(e, :der) && e.arguments[1] isa IR.CREF) || return e
-    local x = e.arguments[1].cref
-    x.name in introduced && return IR.CREF(variables[variables[x.name].kind.derivative].cref, e.ty)
+    local x::Union{Nothing, IR.ComponentRef} = derivedCref(e)
+    x === nothing && return e
+    local ty::IR.ModelicaType = (e::IR.CALL).ty
+    x.name in introduced && return IR.CREF(derivativeCrefOf(variables, x.name), ty)
     #= `der(x[i])` of an array state: the element `\$DER.x[i]` of its derivative array (`der(c[i].T)`, a field of
        a record array, `\$DER.c.T[i]`) =#
-    local array = arrayOfElement(variables, x)
+    local array::Union{Nothing, IR.Variable} = arrayOfElement(variables, x)
     (array !== nothing && array.name in introduced) || return e
-    return IR.CREF(IR.withLastSubscripts(variables[variables[array.name].kind.derivative].cref, allSubscripts(x)), e.ty)
+    return IR.CREF(IR.withLastSubscripts(derivativeCrefOf(variables, array.name), allSubscripts(x)), ty)
   end
-  foreach(eq -> IR.mapEquation!(toDerivative, eq), partition.equations)
-  foreach(eq -> IR.mapEquation!(toDerivative, eq), partition.initialEquations)
+  for eq::IR.Equation in partition.equations
+    IR.mapEquation!(toDerivative, eq)
+  end
+  for eq::IR.Equation in partition.initialEquations
+    IR.mapEquation!(toDerivative, eq)
+  end
   return nothing
 end
+
+"The reference of the derivative variable of the state `name` (its kind `IR.STATE` with one)."
+derivativeCrefOf(variables::IR.VariableSet, name::Symbol)::IR.ComponentRef =
+  variables[(variables[name].kind::IR.STATE).derivative::Symbol].cref
 
 """
     arrayOfElement(variables, cref) -> Union{Nothing, Variable}

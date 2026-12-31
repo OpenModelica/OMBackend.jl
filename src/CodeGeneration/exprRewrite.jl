@@ -63,11 +63,17 @@ function substituteDer(expr::Expr, var, val)
        (expr.args[1] === :der || expr.args[1] === :D) && expr.args[2] == var
         return val
     end
-    newargs = Any[substituteDer(a, var, val) for a in expr.args]
-    return Expr(expr.head, newargs...)
+    return _exprOfArgs(expr.head, Any[substituteDer(a, var, val) for a in expr.args])
 end
 
 substituteDer(x, _, _) = x
+
+"The expression of the head `head` and the arguments `args`, which it keeps (not splatted: a dynamic call per node)."
+function _exprOfArgs(head::Symbol, args::Vector{Any})::Expr
+    local ex::Expr = Expr(head)
+    ex.args = args
+    return ex
+end
 
 """
 Transform `:(0 ~ expr)` into `:(D(x) ~ -rest/coeff)` where the derivative
@@ -136,9 +142,12 @@ function qualifyModelicaFunctions!(expr::Expr, funcNames::OrderedSet{Symbol})
         e in visited && continue
         push!(visited, e)
         if e.head === :call && length(e.args) >= 1
-            if e.args[1] isa Symbol && e.args[1] in funcNames
-                e.args[1] = Expr(:., Expr(:., :OMBackend, QuoteNode(:CodeGeneration)), QuoteNode(e.args[1]))
-            elseif e.args[1] == :(Base.invokelatest) && length(e.args) >= 2 && e.args[2] isa Symbol && e.args[2] in funcNames
+            local callee = e.args[1]
+            if callee isa Symbol
+                callee in funcNames &&
+                    (e.args[1] = Expr(:., Expr(:., :OMBackend, QuoteNode(:CodeGeneration)), QuoteNode(callee)))
+            elseif _isInvokeLatest(callee) && length(e.args) >= 2 &&
+                   e.args[2] isa Symbol && e.args[2] in funcNames
                 e.args[2] = Expr(:., Expr(:., :OMBackend, QuoteNode(:CodeGeneration)), QuoteNode(e.args[2]))
             end
         end
@@ -150,6 +159,10 @@ function qualifyModelicaFunctions!(expr::Expr, funcNames::OrderedSet{Symbol})
 end
 
 qualifyModelicaFunctions!(x, ::OrderedSet{Symbol}) = x
+
+"Whether `x` is the code `Base.invokelatest` (compared with a quoted one, a new Expr is made each time)."
+_isInvokeLatest(@nospecialize(x))::Bool =
+  x isa Expr && x.head === :. && length(x.args) == 2 && x.args[1] === :Base && x.args[2] === QuoteNode(:invokelatest)
 
 """
 Return true when `x` is a zero numeric literal.
@@ -238,17 +251,12 @@ Returns 0 for an empty list.
 """
 function _buildSumExpr(terms::Vector{Tuple{Int,Any}})
     isempty(terms) && return 0
-    acc = Any[]
+    local acc = nothing
     for (i, (sign, term)) in enumerate(terms)
-        piece = sign == 1 ? term : Expr(:call, :-, term)
-        if i == 1
-            push!(acc, piece)
-        else
-            prev = pop!(acc)
-            push!(acc, Expr(:call, :+, prev, piece))
-        end
+        local piece = sign == 1 ? term : Expr(:call, :-, term)
+        acc = i == 1 ? piece : Expr(:call, :+, acc, piece)
     end
-    return only(acc)
+    return acc
 end
 
 """
@@ -273,7 +281,7 @@ function residualToExplicit(eq_expr::Expr)
     idx === nothing && return eq_expr
 
     cand_sign, cand = terms[idx]
-    rest = deleteat!(copy(terms), idx)
+    rest = deleteat!(terms, idx)
     rest_expr = _buildSumExpr(rest)
 
     if isempty(rest)
@@ -296,7 +304,7 @@ function _numericLiteralValue(@nospecialize(ex))
     ex = _unwrapBlock(ex)
     ex isa Real && return ex
     (ex isa Expr && ex.head === :call && length(ex.args) >= 2 && ex.args[1] in (:+, :-, :*, :/)) || return nothing
-    local args = Any[_numericLiteralValue(a) for a in ex.args[2:end]]
+    local args = Any[_numericLiteralValue(a) for a in @view(ex.args[2:end])]
     any(isnothing, args) && return nothing
     local op = ex.args[1] === :+ ? (+) : ex.args[1] === :- ? (-) : ex.args[1] === :* ? (*) : (/)
     return op(args...)
@@ -328,16 +336,15 @@ end
 Expr-level replacement for `rewriteEquations`. Returns Vector{Expr}.
 """
 function rewriteEquationsExprLevel(edeqs::Vector{Expr}; modelicaFuncNames::OrderedSet{Symbol} = OrderedSet{Symbol}())
-    result = Expr[]
-    for eq in edeqs
+    local result = Vector{Expr}(undef, length(edeqs))
+    for (i, eq) in enumerate(edeqs)
         rewritten = moveDerivativeToLHS(eq)
         rewritten = residualToExplicit(rewritten)
         renameDerToD!(rewritten)
         if !isempty(modelicaFuncNames)
             qualifyModelicaFunctions!(rewritten, modelicaFuncNames)
         end
-        rewritten = wrapWithInvokelatest(rewritten)
-        push!(result, rewritten)
+        result[i] = wrapWithInvokelatest(rewritten)
     end
     return result
 end
@@ -375,44 +382,37 @@ function eliminateIfEqRelays(equations::Vector{Expr};
        relays (`A~B`, `A~C`) means A≡B≡C; a `raw[k]=v` map overwrites and drops one
        side, disconnecting it from its definer. Union-find keeps the component intact. =#
     local parent = Dict{Symbol,Symbol}()
-    local getroot = function (x::Symbol)
-        haskey(parent, x) || (parent[x] = x)
-        while parent[x] != x
-            x = parent[x]
-        end
-        return x
-    end
-    local non_relay = Expr[]
+    local non_relay = Vector{Expr}(undef, length(equations))
+    local nKept::Int = 0
     for eq in equations
         if _isIfEqTmpRelay(eq)
             local (k, v) = _ifEqRelayPair(eq)
-            if k === nothing || v === nothing
-                push!(non_relay, eq)
-                continue
-            end
             #= A relay onto a parameter has no module-global binding for the
                canonical name; keep the equation so structural_simplify aliases
                the variable to the parameter itself. =#
-            if k in paramSyms || v in paramSyms
-                push!(non_relay, eq)
+            if !(k === nothing || v === nothing || k in paramSyms || v in paramSyms)
+                local rk = _aliasRoot!(parent, k)
+                local rv = _aliasRoot!(parent, v)
+                rk === rv || (parent[rk] = rv)
                 continue
             end
-            local rk = getroot(k)
-            local rv = getroot(v)
-            rk == rv || (parent[rk] = rv)
-        else
-            push!(non_relay, eq)
         end
+        nKept += 1
+        non_relay[nKept] = eq
     end
     isempty(parent) && return (equations, Dict{Symbol,Symbol}())
+    resize!(non_relay, nKept)
     #= Re-root any component that contains a preferKeep symbol onto that symbol,
        so the alias map substitutes the other members toward it. =#
     local rank = Dict{Symbol,Int}(s => i for (i, s) in enumerate(preferKeep))
     if !isempty(preferKeep)
         local rootOf = Dict{Symbol,Symbol}()
         for k in keys(parent)
-            local r = getroot(k)
-            if haskey(rank, k) && (!haskey(rootOf, r) || rank[k] < rank[rootOf[r]])
+            local at::Int = get(rank, k, 0)
+            at == 0 && continue
+            local r = _aliasRoot!(parent, k)
+            local best = get(rootOf, r, nothing)
+            if best === nothing || at < rank[best]
                 rootOf[r] = k
             end
         end
@@ -429,14 +429,14 @@ function eliminateIfEqRelays(equations::Vector{Expr};
        `sta[1]` over the demoted `sta[3]`, ExtraEquationsSystemException). =#
     local pinned = Set{Symbol}()
     if !isempty(avoid)
-        foreach(eq -> (s = _constantPinnedSymbol(eq); s === nothing || push!(pinned, s)), non_relay)
-        local members = Dict{Symbol,Vector{Symbol}}()
-        for k in keys(parent)
-            push!(get!(Vector{Symbol}, members, getroot(k)), k)
+        for eq in non_relay
+            local s = _constantPinnedSymbol(eq)
+            s === nothing || push!(pinned, s)
         end
-        for (r, ms) in members
+        for (r, ms) in _aliasMembers!(parent)
             (r in avoid || !any(in(pinned), ms)) && continue
-            local cands = sort(filter(in(avoid), ms); by = m -> (get(rank, m, typemax(Int)), string(m)))
+            #= by name: Symbols sort as their strings =#
+            local cands = sort!(filter(in(avoid), ms); by = m -> (get(rank, m, typemax(Int)), m))
             isempty(cands) && continue
             local keep = first(cands)
             parent[r] = keep
@@ -448,27 +448,44 @@ function eliminateIfEqRelays(equations::Vector{Expr};
        re-rooted onto its first other member (by name) that is not. =#
     if !isempty(avoid)
         local others = Set{Symbol}()
-        foreach(eq -> _collectSymbols!(others, eq), non_relay)
-        local members = Dict{Symbol,Vector{Symbol}}()
-        for k in keys(parent)
-            push!(get!(Vector{Symbol}, members, getroot(k)), k)
+        for eq in non_relay
+            _collectSymbols!(others, eq)
         end
-        for (r, ms) in members
+        for (r, ms) in _aliasMembers!(parent)
             (r in avoid && !(r in others) && !any(in(pinned), ms)) || continue
-            local i = findfirst(m -> !(m in avoid), sort(ms; by = string))
+            sort!(ms)
+            local i = findfirst(m -> !(m in avoid), ms)
             i === nothing && continue
-            local keep = sort(ms; by = string)[i]
+            local keep = ms[i]
             parent[r] = keep
             parent[keep] = keep
         end
     end
     local alias = Dict{Symbol,Symbol}()
     for k in keys(parent)
-        local r = getroot(k)
-        k == r || (alias[k] = r)
+        local r = _aliasRoot!(parent, k)
+        k === r || (alias[k] = r)
     end
-    resolved = [_substSyms(eq, alias) for eq in non_relay]
-    return (resolved, alias)
+    return (Expr[_substSyms(eq, alias) for eq in non_relay], alias)
+end
+
+"The representative of `x` in the union-find `parent` (`eliminateIfEqRelays`), which `x` is added to where it is new."
+function _aliasRoot!(parent::Dict{Symbol,Symbol}, x::Symbol)::Symbol
+    local up::Symbol = get!(parent, x, x)
+    while up !== x
+        x = up
+        up = parent[x]
+    end
+    return x
+end
+
+"The members of each component of the union-find `parent` (`eliminateIfEqRelays`), by representative."
+function _aliasMembers!(parent::Dict{Symbol,Symbol})::Dict{Symbol,Vector{Symbol}}
+    local members = Dict{Symbol,Vector{Symbol}}()
+    for k in keys(parent)
+        push!(get!(Vector{Symbol}, members, _aliasRoot!(parent, k)), k)
+    end
+    return members
 end
 
 """
@@ -494,7 +511,7 @@ function _isConstantExpr(@nospecialize(x))::Bool
     x = _unwrapBlock(x)
     x isa Union{Bool, Number} && return true
     (x isa Expr && x.head === :call && x.args[1] in (:+, :-, :*, :/, :!)) || return false
-    return all(_isConstantExpr, x.args[2:end])
+    return all(_isConstantExpr, @view(x.args[2:end]))
 end
 
 "The symbols an expression reads, added to `out`."
@@ -502,7 +519,9 @@ function _collectSymbols!(out::Set{Symbol}, @nospecialize(ex))::Set{Symbol}
     if ex isa Symbol
         push!(out, ex)
     elseif ex isa Expr
-        foreach(a -> _collectSymbols!(out, a), ex.args)
+        for a in ex.args
+            _collectSymbols!(out, a)
+        end
     end
     return out
 end
@@ -567,5 +586,5 @@ function _substSyms(ex::Expr, alias::Dict{Symbol,Symbol})
         local quoted = ex.args[2].value
         return Expr(:., ex.args[1], QuoteNode(get(alias, quoted, quoted)))
     end
-    Expr(ex.head, Any[_substSyms(a, alias) for a in ex.args]...)
+    return _exprOfArgs(ex.head, Any[_substSyms(a, alias) for a in ex.args])
 end

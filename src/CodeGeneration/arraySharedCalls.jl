@@ -403,7 +403,7 @@ function _replaceShared(@nospecialize(x::Any), shared::Dict{Expr, Tuple{Symbol, 
     local entry::Union{Nothing, Tuple{Symbol, Vector{StateRead}}} = get(shared, x, nothing)
     entry === nothing || return entry[1]
   end
-  return Expr(x.head, Any[_replaceShared(a, shared, pure, counters) for a::Any in x.args]...)
+  return _exprOfArgs(x.head, Any[_replaceShared(a, shared, pure, counters) for a::Any in x.args])
 end
 
 """
@@ -509,6 +509,7 @@ function _shareCallsRound(stmts::Vector{Any}, counts::Dict{Expr, Int}, pure::Set
     withLoops || return stmts
     any(_isSharingLoop, stmts) || return stmts
     local loops::Vector{Any} = Any[]
+    sizehint!(loops, length(stmts))
     local changed::Bool = false
     for st::Any in stmts
       if _isSharingLoop(st)
@@ -524,6 +525,7 @@ function _shareCallsRound(stmts::Vector{Any}, counts::Dict{Expr, Int}, pure::Set
   local sharing::SharedCalls = SharedCalls()
   local shared::Dict{Expr, Tuple{Symbol, Vector{StateRead}}} = sharing.calls
   local out::Vector{Any} = Any[]
+  sizehint!(out, length(stmts))
   local writes::Vector{StateRead} = StateRead[]
   local found::Vector{Expr} = Expr[]
   for st::Any in stmts
@@ -588,7 +590,8 @@ argument of a function or closure.
 function _bindings(@nospecialize(x::Any), name::Symbol)::Int
   x isa Expr || return 0
   local n::Int = 0
-  if !isempty(x.args)
+  #= the most frequent heads, which bind nothing, without a String of the head =#
+  if !isempty(x.args) && !(x.head in (:call, :ref, :block))
     local target::Any = x.args[1]
     if endswith(String(x.head), "=") || x.head === :-> || x.head === :function
       (target === name || (target isa Expr && target.head !== :ref && target.head !== :. && _names(target, name))) && (n += 1)
@@ -770,11 +773,22 @@ function _indexAt(@nospecialize(x::Any), own::Symbol, k::Int)::Int
   local e::Expr = x::Expr
   if e.head === :ref
     local table::Array{Int} = e.args[1]::Array{Int}
+    length(e.args) == 2 && return table[_indexAt(e.args[2], own, k)]
     return table[Int[_indexAt(i, own, k) for i in @view e.args[2:end]]...]
   end
-  local values::Vector{Int} = Int[_indexAt(a, own, k) for a in @view e.args[2:end]]
   local f::Symbol = e.args[1]::Symbol
-  f === :+ && return sum(values)
-  f === :* && return prod(values)
-  return length(values) == 1 ? -values[1] : values[1] - sum(@view values[2:end])
+  if f === :+ || f === :*
+    local value::Int = f === :+ ? 0 : 1
+    for a::Any in @view e.args[2:end]
+      local operand::Int = _indexAt(a, own, k)
+      value = f === :+ ? value + operand : value * operand
+    end
+    return value
+  end
+  local difference::Int = _indexAt(e.args[2], own, k)
+  length(e.args) == 2 && return -difference
+  for a::Any in @view e.args[3:end]
+    difference -= _indexAt(a, own, k)
+  end
+  return difference
 end

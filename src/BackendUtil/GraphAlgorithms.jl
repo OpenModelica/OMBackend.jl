@@ -55,25 +55,27 @@ the stack (the callers take that as no matching).
 """
 function matching(rows::OrderedDict{Int, Vector{Int}}, n::Int)::Tuple{Bool, Vector{Int}}
   local assign = zeros(Int, n)
-  local vMark = falses(n)
+  local vMark = zeros(Int, n)   #= the last equation whose search visited the variable =#
   local equations = collect(values(rows))
   local isSingular = false
   for i in 1:n
-    fill!(vMark, false)
-    augment!(i, equations, assign, vMark) || (isSingular = true)
+    augment!(i, equations, assign, vMark, i) || (isSingular = true)
   end
   return (isSingular, assign)
 end
 
-"Whether an augmenting path from equation `i` matches it, re-matching the equations on the path."
-function augment!(i::Int, equations::Vector{Vector{Int}}, assign::Vector{Int}, vMark::BitVector)::Bool
+"""
+Whether an augmenting path from equation `i` matches it, re-matching the equations on the path; `vMark[j]` is `search`
+where this search visited variable `j`.
+"""
+function augment!(i::Int, equations::Vector{Vector{Int}}, assign::Vector{Int}, vMark::Vector{Int}, search::Int)::Bool
   for j in equations[i]
     assign[j] == 0 && (assign[j] = i; return true)
   end
   for j in equations[i]
-    vMark[j] && continue
-    vMark[j] = true
-    if augment!(assign[j], equations, assign, vMark)
+    vMark[j] == search && continue
+    vMark[j] = search
+    if augment!(assign[j], equations, assign, vMark, search)
       assign[j] = i
       return true
     end

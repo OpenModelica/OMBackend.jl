@@ -121,14 +121,18 @@ a model with structural modes, if- or when-equations (they give residuals of the
 """
 function checkBalanced(simCode::SIM_CODE)::Vector{CheckViolation}
   (hasSubModels(simCode) || !isempty(simCode.ifEquations) || !isempty(simCode.whenEquations)) && return CheckViolation[]
-  local read = OrderedSet{String}()
-  foreach(eq -> foreachExp(e -> e isa CrefExp && push!(read, crefName(e.cref)), eq.exp), simCode.residualEquations)
+  local read::Set{Symbol} = Set{Symbol}()
+  local note = (@nospecialize(e::Exp)) -> (e isa CrefExp && push!(read, crefSymbol(e.cref)); nothing)
+  for eq in simCode.residualEquations
+    foreachExp(note, eq.exp)
+  end
   local eliminated = OrderedSet(simCode.eliminatedVariables)
   local nUnknown = 0
   local nDiscrete = 0
   for (_, (_, v)) in simCode.stringToSimVarHT
     #= a derivative's variable is named as its state =#
-    (v.name in eliminated || !isUnknownVarKind(v.varKind) || v.varKind isa STATE_DERIVATIVE || !(v.name in read)) && continue
+    (v.name in eliminated || !isUnknownVarKind(v.varKind) || v.varKind isa STATE_DERIVATIVE ||
+     !(Symbol(v.name) in read)) && continue
     nUnknown += 1
     v.varKind isa DISCRETE && (nDiscrete += 1)
   end
@@ -177,6 +181,12 @@ system is overdetermined.
 checkDeadStates(simCode::SIM_CODE)::Vector{CheckViolation} =
   CheckViolation[CheckViolation(:dead_state, :warn, name, "STATE variable has no der() reference") for name in deadStateNames(simCode)]
 
+"A reference's name (`crefName`) as a symbol: its own where it has no Integer subscripts."
+crefSymbol(c::SimCref)::Symbol = isempty(c.subs) ? c.sym : Symbol(crefName(c))
+
+"Whether `e` is a reference of a name that is not in `known`."
+isUnresolved(@nospecialize(e::Exp), known::Set{Symbol})::Bool = e isa CrefExp && !(crefSymbol(e.cref) in known)
+
 """
     checkReferenceResolution(simCode)
 
@@ -189,19 +199,28 @@ UndefVarError.
 function checkReferenceResolution(simCode::SIM_CODE)::Vector{CheckViolation}
   local out = CheckViolation[]
   local ht = simCode.stringToSimVarHT
-  local known = union(OrderedSet{String}(keys(ht)), OrderedSet{String}(simCode.eliminatedVariables), BUILTIN_NAMES)
+  local known::Set{Symbol} = Set{Symbol}()
+  sizehint!(known, length(ht) + length(simCode.eliminatedVariables) + length(BUILTIN_NAMES))
+  for names in (keys(ht), simCode.eliminatedVariables, BUILTIN_NAMES), name in names
+    push!(known, Symbol(name))
+  end
+  #= the equations with a name not known: none in most models =#
+  local unresolved = (@nospecialize(e::Exp)) -> isUnresolved(e, known)
+  local suspects::Vector{Int} = Int[i for (i, eq) in enumerate(simCode.residualEquations) if anyExp(unresolved, eq.exp)]
+  isempty(suspects) && return out
   #= every variable's array (`elementArray`), or its own name for one that is no element: a subscripted read's array is one of them =#
   local bases::Set{Symbol} = Set{Symbol}(something(elementArray(simCode, k), sv.ref.name) for (k, (_, sv)) in ht if sv.ref !== nothing)
-  for (i, eq) in enumerate(simCode.residualEquations)
+  for i in suspects
+    local eq = simCode.residualEquations[i]
     local bound = Set{String}()
     foreachExp(e -> e isa REDUCTION && foreach(it -> push!(bound, String(it.name)), e.iterators), eq.exp)
     local subscripted = Set{EXP_CREF}()
     foreachExp(e -> (e isa ASUB && e.exp isa EXP_CREF) && push!(subscripted, e.exp), eq.exp)
     local missing = OrderedSet{String}()
     foreachExp(eq.exp) do e
-      e isa CrefExp || return
+      isUnresolved(e, known) || return
       local nm = crefName(e.cref)
-      (nm in known || nm in bound) && return
+      nm in bound && return
       (e isa EXP_CREF && e in subscripted && e.cref.ref !== nothing && arrayBase(e.cref.ref) in bases) && return
       push!(missing, nm)
     end
@@ -231,14 +250,26 @@ function checkReferences(simCode::SIM_CODE)::Vector{CheckViolation}
   for (key, ref) in simCode.referenceIndex.references
     IR.structureInName(ref) && push!(out, CheckViolation(:references, :error, key, "IR reference $(ref.name) with structure in a part's name"))
   end
-  local missing::Function = (place::Tuple{Symbol, Int}, c::SimCref) -> c.ref === nothing &&
-    push!(out, CheckViolation(:references, :error, "$(place[1])[$(place[2])]", "reference `$(crefName(c))` without its IR reference"))
-  local statementRefs::Function = (place::Tuple{Symbol, Int}, s::Statement) ->
-    foreach(c::SimCref -> missing(place, c), statementTargets!(SimCref[], s))
-  foreachEquationExp(simCode; statement = statementRefs) do place::Tuple{Symbol, Int}, @nospecialize(e::Exp)
-    foreachExp((@nospecialize(x::Exp)) -> (x isa CrefExp && missing(place, x.cref); nothing), e)
+  local targets = (place::Tuple{Symbol, Int}, s::Statement) -> checkTargets!(out, place, s)
+  foreachEquationExp(simCode; statement = targets) do place::Tuple{Symbol, Int}, @nospecialize(e::Exp)
+    foreachExp((@nospecialize(x::Exp)) -> (x isa CrefExp && checkCref!(out, place, x.cref); nothing), e)
   end
   return out
+end
+
+"A violation added to `out` where the reference `c`, read at `place`, has no IR reference (`checkReferences`)."
+function checkCref!(out::Vector{CheckViolation}, place::Tuple{Symbol, Int}, c::SimCref)::Nothing
+  c.ref === nothing &&
+    push!(out, CheckViolation(:references, :error, "$(place[1])[$(place[2])]", "reference `$(crefName(c))` without its IR reference"))
+  return nothing
+end
+
+"`checkCref!` of the references the statement `s` holds outside its expressions (`statementTargets!`)."
+function checkTargets!(out::Vector{CheckViolation}, place::Tuple{Symbol, Int}, s::Statement)::Nothing
+  for c::SimCref in statementTargets!(SimCref[], s)
+    checkCref!(out, place, c)
+  end
+  return nothing
 end
 
 "The rules `check` runs, in order."

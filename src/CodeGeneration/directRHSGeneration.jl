@@ -37,8 +37,8 @@
   Direct RHS Generation for OMJL
 
   Bypasses MTK's ODEProblem constructor by extracting the RHS function
-  directly from the reduced system's symbolic equations. Uses
-  Symbolics.build_function with CSE to generate compact index-based code
+  directly from the reduced system's symbolic equations. Its code is
+  compact and index-based, each call computed once (`_statements`),
   wrapped in a RuntimeGeneratedFunction for world-age safety.
 
   This avoids the expensive LLVM compilation of deeply nested symbolic
@@ -137,7 +137,7 @@ const DAE_REINIT = IdDict{Any, Function}()
 Build an ODEProblem by extracting the RHS function directly from the reduced MTK
 system's symbolic equations, bypassing MTK's ODEProblem constructor.
 
-Uses `Symbolics.build_function` with CSE to generate compact index-based code,
+The code is compact and index-based, each call computed once (`_statements`),
 wrapped in a `RuntimeGeneratedFunction` for world-age safety.
 
 Returns an `ODEProblem` ready for `solve()`. `callbacks` is not specialized on: its type holds the generated
@@ -282,7 +282,9 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
      evaluated at every step otherwise (an assert in it stopped a run). =#
   local homotopyIdx::Union{Nothing, Int} = findfirst(p -> variableName(p) == String(HOMOTOPY_LAMBDA), params)
   local rhs_list = homotopyIdx === nothing ? rhs_init :
-    [Symbolics.substitute(r, Dict(params[homotopyIdx] => 1.0)) for r in rhs_init]
+    let actual = Dict(params[homotopyIdx] => 1.0)
+      [Symbolics.substitute(r, actual) for r in rhs_init]
+    end
   local f_ip_expr = _buildRHSExpression(rhs_list, states, params, iv)
 
   # Dump the actual generated RHS expression — see MTKDump.
@@ -502,13 +504,13 @@ function buildDirectRHSProblem(reducedSystem, finalInitialValues, pars, tspan, @
         (du, u) -> begin
           local zdot = needAlg ?
             _algebraicDerivatives!(J, rhsFunc, jacFunc, ftAlg, mm, algIdx, difIdx, u, du, pv, t0) : Float64[]
-          local rows = zdot[tPos] .- tVal
+          local rows = Float64[zdot[k] - v for (k, v) in zip(tPos, tVal)]
           obsDer === nothing && return rows
           local (nzF, I, Jc, n, tgts) = obsDer
           local udot = Float64[du[i] / (mm[i, i] == 0 ? 1.0 : mm[i, i]) for i in 1:n]
           needAlg && (udot[algIdx] = zdot)
           nzF(nz, u, pv, t0)
-          local obsRows = -copy(tgts)
+          local obsRows = -tgts
           for k in eachindex(I)
             obsRows[I[k]] += nz[k] * (Jc[k] <= n ? udot[Jc[k]] : 1.0)
           end
@@ -1142,8 +1144,7 @@ function _symbolicInitializationResiduals(reducedSystem, states, params, iv, mm;
      equations) expands to millions of terms as a tree; Julia never finishes
      lowering such a function. =#
   local gFunc = try
-    local fExpr = _buildFunctionCode(exprs, states, params, iv)
-    _exprToRTGFunction(_sinkBranchAssignments!(fExpr[1]))
+    _exprToRTGFunction(_vectorFunctionCode(exprs, states, params, iv))
   catch e
     OMBackend._fallback(e, :_symbolicInitializationResiduals_2, impact = :result)
     @debug "DirectRHS: could not build symbolic initialization residuals" exception = e
@@ -1172,7 +1173,8 @@ function _inlineObservedRows!(exprs, reducedSystem, states, params, iv)::Vector{
       for v in Symbolics.get_variables(exprs[i])
         local vs::Union{Nothing, String} = variableName(v)
         (vs === nothing || vs in allowed) && continue
-        haskey(obsByStr, vs) && (pending[v] = obsByStr[vs])
+        local definition = get(obsByStr, vs, nothing)
+        definition === nothing || (pending[v] = definition)
       end
       isempty(pending) && break
       exprs[i] = Symbolics.substitute(exprs[i], pending)
@@ -1216,8 +1218,7 @@ function _initialParameterAssignments(reducedSystem, states, params, iv; assigna
   end
   isempty(keep) && return nothing
   local pFunc = try
-    local fExpr = _buildFunctionCode(exprs[keep], states, params, iv)
-    _exprToRTGFunction(_sinkBranchAssignments!(fExpr[1]))
+    _exprToRTGFunction(_vectorFunctionCode(exprs[keep], states, params, iv))
   catch e
     OMBackend._fallback(e, :_initialParameterAssignments_2, impact = :result)
     @debug "DirectRHS: could not build the initial parameter assignments" exception = e
@@ -1369,8 +1370,7 @@ function _observedDerivativeTargets(reducedSystem, states, params, iv;
     local Jw = _dagSparseJacobian(exprs, vcat(collect(states), [iv]))
     local (I, J, _) = Symbolics.SparseArrays.findnz(Jw)
     local nzSym = collect(Symbolics.SparseArrays.nonzeros(Jw))
-    local fExpr = _buildFunctionCode(nzSym, states, params, iv)
-    return (_exprToRTGFunction(_sinkBranchAssignments!(_demoteWideNumericLiterals!(fExpr[2]))), I, J, length(states), tgts)
+    return (_exprToRTGFunction(_inPlaceFunctionCode(nzSym, states, params, iv)), I, J, length(states), tgts)
   catch e
     OMBackend._fallback(e, :_observedDerivativeTargets, impact = :result)
     @warn "DirectRHS: derivative initial equations on observed variables not differentiated; left out" exception = e
@@ -1437,8 +1437,7 @@ function _explicitTimeDerivative(exprs, states, params, iv)
     local Jt = _dagSparseJacobian(exprs, vcat(collect(states), [iv]); columns = BitSet((n + 1,)))
     Symbolics.SparseArrays.nnz(Jt) == 0 && return _zeroTimeDerivative
     local col = Any[Jt[i, n + 1] for i in 1:length(exprs)]
-    local fExpr = _buildFunctionCode(col, states, params, iv)
-    return _exprToRTGFunction(_sinkBranchAssignments!(_demoteWideNumericLiterals!(fExpr[2])))
+    return _exprToRTGFunction(_inPlaceFunctionCode(col, states, params, iv))
   catch e
     OMBackend._fallback(e, :_explicitTimeDerivative)
     @debug "DirectRHS: explicit time derivative not symbolic; a finite difference instead" exception = e
@@ -1474,7 +1473,9 @@ function _algebraicDerivatives!(J, rhs, jac, ft!, mm, algIdx, difIdx, u, du, p, 
       local d2 = similar(du)
       rhs(d1, u, p, t + h)
       rhs(d2, u, p, t + 2h)
-      Ft .= (-3 .* du[algIdx] .+ 4 .* d1[algIdx] .- d2[algIdx]) ./ (2h)
+      for (k, i) in enumerate(algIdx)
+        Ft[k] = (-3 * du[i] + 4 * d1[i] - d2[i]) / (2h)
+      end
     end
     local udot_d = Float64[du[i] / mm[i, i] for i in difIdx]
     local b = J[algIdx, difIdx] * udot_d .+ Ft
@@ -1754,7 +1755,7 @@ end
 """
     _buildRHSExpression(rhs_list, states, params, iv)
 
-Build the in-place RHS function expression using `Symbolics.build_function`.
+Build the in-place RHS function expression (`_inPlaceFunctionCode`).
 Applies CSE (Common Subexpression Elimination) when available to decompose
 deeply nested expressions into flat sequential assignments, which compile
 much faster through LLVM.
@@ -1762,9 +1763,7 @@ much faster through LLVM.
 function _buildRHSExpression(rhs_list, states, params, iv)
   # Try with CSE first for better compilation performance
   try
-    local result = _buildFunctionCode(rhs_list, states, params, iv)
-    @debug "DirectRHS: generated RHS function with CSE"
-    return _hoistExtractorCalls!(_sinkBranchAssignments!(_demoteWideNumericLiterals!(result[2])))  # in-place form
+    return _hoistExtractorCalls!(_inPlaceFunctionCode(rhs_list, states, params, iv))
   catch e
     OMBackend._fallback(e, :_buildRHSExpression)
     @warn "DirectRHS: CSE failed, using direct generation" exception=(e, catch_backtrace())
@@ -1876,14 +1875,13 @@ function _nonzeroFunctions(nz::AbstractVector, states::AbstractVector, params::A
 end
 
 """
-The in-place generated code of the values `nz` (build_function with CSE): the branches' assignments in their branches,
+The in-place generated code of the values `nz` (`_inPlaceFunctionCode`): the branches' assignments in their branches,
 the numeric partials of a call's element extractors grouped (`_hoistCallPartials!`), its extractor calls one call of
 its whole result (`_hoistExtractorCalls!`).
 """
 function _nonzeroExpression(nz::AbstractVector, states::AbstractVector, params::AbstractVector,
                             iv::SymbolicUtils.BasicSymbolic)::Expr
-  local result::Tuple{Expr, Expr} = _buildFunctionCode(nz, states, params, iv)
-  return _hoistExtractorCalls!(_hoistCallPartials!(_sinkBranchAssignments!(_demoteWideNumericLiterals!(result[2]))))
+  return _hoistExtractorCalls!(_hoistCallPartials!(_inPlaceFunctionCode(nz, states, params, iv)))
 end
 
 """
@@ -1947,17 +1945,22 @@ function _readStructure(rows::AbstractVector, states::AbstractVector)::Union{Not
   local arrParents::Set{Any} = Set{Any}(SymbolicUtils.arguments(u)[1] for u in keys(stateIdx)
                                         if SymbolicUtils.iscall(u) && SymbolicUtils.operation(u) === getindex)
   local memo::IdDict{Any, BitSet} = IdDict{Any, BitSet}()
-  local rowIdx::Vector{Int} = Int[]
-  local colIdx::Vector{Int} = Int[]
+  local readsOf::Vector{BitSet} = Vector{BitSet}(undef, length(rows))
   for (i, r) in enumerate(rows)
     local reads::Union{Nothing, BitSet} = _stateReads!(memo, Symbolics.unwrap(r), stateIdx, arrParents)
     reads === nothing && return nothing
-    for j in reads
-      push!(rowIdx, i)
-      push!(colIdx, j)
-    end
+    readsOf[i] = reads
   end
-  return SA.sparse(rowIdx, colIdx, ones(length(rowIdx)), length(rows), length(states))
+  local n::Int = sum(length, readsOf; init = 0)
+  local rowIdx::Vector{Int} = Vector{Int}(undef, n)
+  local colIdx::Vector{Int} = Vector{Int}(undef, n)
+  local k::Int = 0
+  for (i, reads) in enumerate(readsOf), j in reads
+    k += 1
+    rowIdx[k] = i
+    colIdx[k] = j
+  end
+  return SA.sparse(rowIdx, colIdx, ones(n), length(rows), length(states))
 end
 
 "The states `x` reads (_readStructure), `memo` by node; `nothing` for a scalarized state's whole array."
@@ -2004,11 +2007,13 @@ function _dagSparseJacobian(rhs_list, states; columns::Union{Nothing, AbstractSe
   local I = Int[]
   local J = Int[]
   local V = Symbolics.Num[]
-  local memos = [IdDict{Any, Any}() for _ in states]
+  #= made at a state's first use: `columns` may be one of thousands =#
+  local memos::Vector{IdDict{Any, Any}} = Vector{IdDict{Any, Any}}(undef, length(states))
   for (i, ex) in enumerate(rhs_list)
     local x = Symbolics.unwrap(ex)
     for j in _dagDeps(D, x)
       columns === nothing || j in columns || continue
+      isassigned(memos, j) || (memos[j] = IdDict{Any, Any}())
       push!(I, i)
       push!(J, j)
       push!(V, Symbolics.Num(_dagDerivative(D, x, j, memos[j])))
@@ -2101,15 +2106,15 @@ function _dagDerivative(D::_DagDeps, x, j::Int, memo::IdDict{Any, Any})
     elseif f isa SymbolicUtils.BasicSymbolic
       throw(_NoDagDerivative(string(f), false))
     else
-      local terms = Any[]
+      local total::Any = 0
       for (i, a) in enumerate(args)
         j in _dagDeps(D, a) || continue
         local rule = Symbolics.derivative_idx(x, i)
         rule === nothing && throw(_NoDagDerivative(string(f), false))
         _dagIsZero(rule) && continue
-        push!(terms, _dagTimes(rule, _dagDerivative(D, a, j, memo)))
+        total = _dagPlus(total, _dagTimes(rule, _dagDerivative(D, a, j, memo)))
       end
-      _dagSum(terms)
+      total
     end
   else
     throw(_NoDagDerivative(string(typeof(x)), true))
@@ -2129,32 +2134,92 @@ and exceed Float64's 2^53 integer range.
 _demoteWideNumericLiterals!(x) =
   x isa Union{Rational, BigFloat, Irrational} ? Float64(x) : x
 function _demoteWideNumericLiterals!(ex::Expr)
-  for (i, a) in pairs(ex.args)
-    ex.args[i] = _demoteWideNumericLiterals!(a)
+  local args::Vector{Any} = ex.args
+  for i in eachindex(args)
+    local a = args[i]
+    if a isa Expr
+      _demoteWideNumericLiterals!(a)
+    elseif a isa Union{Rational, BigFloat, Irrational}
+      args[i] = Float64(a)
+    end
   end
   return ex
 end
 
-"""
-`Symbolics.build_function`'s code of the vector `exprs` with CSE: out of place and in place. A `postprocess_fbody` of
-our own keeps Symbolics 7.56.4 and later from its fast emitter: that one assigns `local ##cse#k` and reads both
-branches' values in each branch of an `ifelse` (widen_float), so `_sinkBranchAssignments!`, `_hoistCallPartials!` and
-`_hoistExtractorCalls!` found nothing to move, and a function in the branch not taken was called.
-"""
-_buildFunctionCode(exprs::AbstractVector, states, params, iv)::Tuple{Expr, Expr} =
-  Symbolics.build_function(exprs, states, params, iv; expression = Val{true}, cse = true, postprocess_fbody = _unchangedBody)
+#= The names in the code `_statements` makes: the calls' temporaries (the prefix and a number), the arguments. =#
+const _TEMPORARY_PREFIX::String = "##call#"
+const _STATES_ARGUMENT::Symbol = Symbol("##u")
+const _PARAMETERS_ARGUMENT::Symbol = Symbol("##p")
+const _TIME_ARGUMENT::Symbol = Symbol("##t")
+const _OUT_ARGUMENT::Symbol = Symbol("##out")
 
-"The body of the generated function as it is (`_buildFunctionCode`; not `identity`, by which Symbolics takes its fast emitter)."
-_unchangedBody(body) = body
+"""
+The code of the vector `exprs` as statements of our own: a temporary assigned per call (equal calls share one), each
+after those it reads, and the values of `exprs`. SymbolicUtils numbers the calls (`Code.cse`) and writes the code of
+each (`Code.toexpr`, both exported); the statements and their names are made here, so what rewrites them
+(`_sinkBranchAssignments!`, `_hoistCallPartials!`, `_hoistExtractorCalls!`) does not depend on the form of
+`Symbolics.build_function`'s code (Symbolics 7.56.4 changed it: a function in the branch not taken was called).
+"""
+function _statements(exprs::AbstractVector, states::AbstractVector, params::AbstractVector, iv::SymbolicUtils.BasicSymbolic)::Tuple{Vector{Any}, Vector{Any}}
+  local bound = SymbolicUtils.Code.cse(Any[Symbolics.unwrap(e) for e in exprs])
+  local state = SymbolicUtils.Code.LazyState()
+  local rewrites::Dict{Any, Any} = state.rewrites
+  rewrites[:nanmath] = true
+  rewrites[iv] = _TIME_ARGUMENT
+  for (i, s) in enumerate(states)
+    rewrites[Symbolics.unwrap(s)] = Expr(:ref, _STATES_ARGUMENT, i)
+  end
+  for (i, p) in enumerate(params)
+    rewrites[Symbolics.unwrap(p)] = Expr(:ref, _PARAMETERS_ARGUMENT, i)
+  end
+  #= no call in them: cse returns the values alone =#
+  bound isa SymbolicUtils.Code.Let || return (Any[], Any[SymbolicUtils.Code.toexpr(v, state) for v in bound])
+  local statements::Vector{Any} = Vector{Any}(undef, length(bound.pairs))
+  for (k, assignment) in enumerate(bound.pairs)
+    local name::Symbol = Symbol(_TEMPORARY_PREFIX, k)
+    statements[k] = Expr(:(=), name, SymbolicUtils.Code.toexpr(assignment.rhs, state))
+    rewrites[assignment.lhs] = name
+  end
+  return (statements, Any[SymbolicUtils.Code.toexpr(v, state) for v in bound.body])
+end
+
+"The function of `arguments` whose body is `statements` (the vector itself, not a copy), without bounds checks."
+function _functionCode(arguments::Vector{Any}, statements::Vector{Any})::Expr
+  return Expr(:function, Expr(:tuple, arguments...),
+              Expr(:block, Expr(:macrocall, Symbol("@inbounds"), LineNumberNode(0), _exprOfArgs(:block, statements))))
+end
+
+"The code of `(u, p, t) -> values of exprs` (`_statements`), the branches' assignments in their branches."
+function _vectorFunctionCode(exprs::AbstractVector, states::AbstractVector, params::AbstractVector, iv::SymbolicUtils.BasicSymbolic)::Expr
+  local (statements::Vector{Any}, results::Vector{Any}) = _statements(exprs, states, params, iv)
+  push!(statements, Expr(:vect, results...))
+  return _sinkBranchAssignments!(_functionCode(Any[_STATES_ARGUMENT, _PARAMETERS_ARGUMENT, _TIME_ARGUMENT], statements))
+end
+
+"""
+The code of `(out, u, p, t)` that writes the values of `exprs` to `out` (`_statements`), the branches' assignments in
+their branches.
+"""
+function _inPlaceFunctionCode(exprs::AbstractVector, states::AbstractVector, params::AbstractVector, iv::SymbolicUtils.BasicSymbolic)::Expr
+  local (statements::Vector{Any}, results::Vector{Any}) = _statements(exprs, states, params, iv)
+  local n::Int = length(statements)
+  resize!(statements, n + length(results) + 1)
+  for (i, v) in enumerate(results)
+    statements[n + i] = Expr(:(=), Expr(:ref, _OUT_ARGUMENT, i), v)
+  end
+  statements[end] = _OUT_ARGUMENT
+  return _sinkBranchAssignments!(_demoteWideNumericLiterals!(
+    _functionCode(Any[_OUT_ARGUMENT, _STATES_ARGUMENT, _PARAMETERS_ARGUMENT, _TIME_ARGUMENT], statements)))
+end
 
 """
     _sinkBranchAssignments!(ex) -> ex
 
-`build_function`'s code with CSE assigns every subterm before the `if` that selects an `ifelse`'s
+The code (`_statements`) assigns every call before the `if` that selects an `ifelse`'s
 branch, so the branch not taken was evaluated too: a Modelica function there that fails for that
 branch's values failed the call (MSL PsychrometricData: `if x < 5e-6 then 200 else
 Medium.saturationTemperature(ps_phi[i])` at ps_phi = 0; MLS 3.6.5 evaluates the chosen branch only).
-In place, in each block: a CSE temporary that only one branch reads, directly or through the
+In place, in each block: a temporary that only one branch reads, directly or through the
 temporaries moved there, is assigned in the innermost branch that holds all its reads.
 """
 function _sinkBranchAssignments!(ex::Expr)::Expr
@@ -2168,42 +2233,46 @@ function _sinkBranchAssignments!(ex::Expr)::Expr
   return ex
 end
 
-"""
-The CSE temporary a statement assigns, or `nothing`: `##cse_binding#k` (SymbolicUtils 4.57.3 and later: CSE's
-bindings) or `##cse#k` (before; the fast emitter's numbered locals).
-"""
+"The temporary of a call (`_statements`) that a statement assigns, or `nothing`."
 function _assignedTemporary(@nospecialize(st))::Union{Nothing, Symbol}
   (st isa Expr && st.head === :(=) && length(st.args) == 2 && st.args[1] isa Symbol) || return nothing
   local name::String = String(st.args[1]::Symbol)
-  return (startswith(name, "##cse_binding#") || startswith(name, "##cse#")) ? st.args[1] : nothing
+  return startswith(name, _TEMPORARY_PREFIX) ? st.args[1] : nothing
 end
 
 "The two-branch `if` a temporary's statement assigns, or `nothing` (an `elseif` chain is not split)."
 function _assignedIf(@nospecialize(st))::Union{Nothing, Expr}
-  _assignedTemporary(st) === nothing && return nothing
+  (st isa Expr && st.head === :(=) && length(st.args) == 2) || return nothing
   local rhs = st.args[2]
-  return rhs isa Expr && rhs.head === :if && length(rhs.args) == 3 ? rhs : nothing
+  (rhs isa Expr && rhs.head === :if && length(rhs.args) == 3) || return nothing
+  return _assignedTemporary(st) === nothing ? nothing : rhs
 end
 
-"The temporaries of `defined` that `e` reads, added to `out`."
-function _readTemporaries!(out::Set{Symbol}, @nospecialize(e), defined::Dict{Symbol, Int})::Set{Symbol}
+"""
+The branch path `at` of the statement (or branch) `e` recorded in `readAt` for each temporary of `defined` that `e`
+reads: the common prefix of the paths of its reads.
+"""
+function _recordReads!(readAt::Dict{Symbol, Vector{Tuple{Int, Int}}}, @nospecialize(e), at::Vector{Tuple{Int, Int}},
+                       defined::Dict{Symbol, Int})::Nothing
   if e isa Symbol
-    haskey(defined, e) && push!(out, e)
+    haskey(defined, e) || return nothing
+    local before::Union{Nothing, Vector{Tuple{Int, Int}}} = get(readAt, e, nothing)
+    readAt[e] = before === nothing ? at : _commonBranchPrefix(before, at)
   elseif e isa Expr
     for a in e.args
-      _readTemporaries!(out, a, defined)
+      _recordReads!(readAt, a, at, defined)
     end
   end
-  return out
+  return nothing
 end
 
-"The longest common prefix of two branch paths."
+"The longest common prefix of two branch paths (`a` itself where it is the whole of it: the paths are not changed)."
 function _commonBranchPrefix(a::Vector{Tuple{Int, Int}}, b::Vector{Tuple{Int, Int}})::Vector{Tuple{Int, Int}}
   local n = 0
   while n < min(length(a), length(b)) && a[n + 1] == b[n + 1]
     n += 1
   end
-  return a[1:n]
+  return n == length(a) ? a : a[1:n]
 end
 
 """
@@ -2216,27 +2285,28 @@ branch, its own branches one level deeper.
 function _sinkBranchAssignmentsInBlock!(block::Expr)::Expr
   local stmts = block.args
   local defined = Dict{Symbol, Int}()
+  local temporaries::Vector{Union{Nothing, Symbol}} = Vector{Union{Nothing, Symbol}}(undef, length(stmts))
   for (i, st) in enumerate(stmts)
     local v = _assignedTemporary(st)
+    temporaries[i] = v
     v === nothing || (defined[v] = i)
   end
   any(i -> _assignedIf(stmts[i]) !== nothing, values(defined)) || return block
-  local place = [Tuple{Int, Int}[] for _ in stmts]
+  #= one empty path for every statement outside the branches: the paths are shared, never changed =#
+  local top::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[]
+  local place::Vector{Vector{Tuple{Int, Int}}} = fill(top, length(stmts))
   local readAt = Dict{Symbol, Vector{Tuple{Int, Int}}}()
-  local record! = (reads::Set{Symbol}, at::Vector{Tuple{Int, Int}}) -> for s in reads
-    readAt[s] = haskey(readAt, s) ? _commonBranchPrefix(readAt[s], at) : at
-  end
   for i in length(stmts):-1:1
     local st = stmts[i]
-    local v = _assignedTemporary(st)
-    v === nothing || (place[i] = get(readAt, v, Tuple{Int, Int}[]))
+    local v::Union{Nothing, Symbol} = temporaries[i]
+    v === nothing || (place[i] = get(readAt, v, top))
     local ifex = _assignedIf(st)
     if ifex === nothing
-      record!(_readTemporaries!(Set{Symbol}(), v === nothing ? st : st.args[2], defined), place[i])
+      _recordReads!(readAt, v === nothing ? st : st.args[2], place[i], defined)
     else
-      record!(_readTemporaries!(Set{Symbol}(), ifex.args[1], defined), place[i])
+      _recordReads!(readAt, ifex.args[1], place[i], defined)
       for k in (2, 3)
-        record!(_readTemporaries!(Set{Symbol}(), ifex.args[k], defined), vcat(place[i], [(i, k)]))
+        _recordReads!(readAt, ifex.args[k], vcat(place[i], [(i, k)]), defined)
       end
     end
   end
@@ -2270,7 +2340,7 @@ _branchStatements(@nospecialize(b))::Vector{Any} = b isa Expr && b.head === :blo
 """
     _exprToRTGFunction(f_expr)
 
-Convert a function expression (from `Symbolics.build_function`) to a
+Convert a function expression (`_inPlaceFunctionCode`, `Symbolics.build_function`) to a
 `RuntimeGeneratedFunction` for world-age safety. This allows the generated
 RHS function to be called from any world age, avoiding the world-age
 issues that would occur with a plain `eval`.
@@ -2327,8 +2397,9 @@ function _buildStateVector(states, finalInitialValues;
       val = 0.0
     end
     hardValueMap[pair.first] = val
-    if haskey(stateStrToIdx, name)
-      u0[stateStrToIdx[name]] = val
+    local i::Int = get(stateStrToIdx, name, 0)
+    if i > 0
+      u0[i] = val
       push!(matchedSet, name)
     end
   end
@@ -2336,8 +2407,9 @@ function _buildStateVector(states, finalInitialValues;
     for (key, val) in hardInitialValues
       hardValueMap[key] = val
       local name::Union{Nothing, String} = variableName(key)
-      if haskey(stateStrToIdx, name) && !(name in matchedSet)
-        u0[stateStrToIdx[name]] = val
+      local i::Int = get(stateStrToIdx, name, 0)
+      if i > 0 && !(name in matchedSet)
+        u0[i] = val
         push!(matchedSet, name)
       end
     end
@@ -2355,9 +2427,10 @@ function _buildStateVector(states, finalInitialValues;
   if systemGuesses !== nothing && !isempty(systemGuesses)
     for (gk, gv) in systemGuesses
       local name::Union{Nothing, String} = variableName(gk)
-      if haskey(stateStrToIdx, name) && !(name in matchedSet)
+      local i::Int = get(stateStrToIdx, name, 0)
+      if i > 0 && !(name in matchedSet)
         local val = _toFloat64(gv; resolvedParams=resolvedParams)
-        u0[stateStrToIdx[name]] = val
+        u0[i] = val
         push!(matchedSet, name)
         guessMatched += 1
       end
@@ -2435,7 +2508,8 @@ function _propagateObservedAliasInitialValues!(u0, states, matchedSet::OrderedSe
       known[st] = resolved
       push!(matchedSet, stStr)
       aliasMatched += 1
-      for e::Int in get(equationsByVariable, stStr, Int[]), nm::String in namesOf[e], j::Int in get(statesOf, nm, Int[])
+      local none::Vector{Int} = Int[]
+      for e::Int in get(equationsByVariable, stStr, none), nm::String in namesOf[e], j::Int in get(statesOf, nm, none)
         names[j] in matchedSet && continue
         if j > i
           inNow[j] || (push!(now, j); inNow[j] = true)
@@ -2519,8 +2593,9 @@ function _buildParamVector(params, pars; resolvedParams::Union{Dict{String,Float
   local matched = 0
   for (i, p) in enumerate(params)
     local pStr::Union{Nothing, String} = variableName(p)
-    if haskey(resolvedParams, pStr)
-      p_vec[i] = resolvedParams[pStr]
+    local value::Union{Nothing, Float64} = get(resolvedParams, pStr, nothing)
+    if value !== nothing
+      p_vec[i] = value
       matched += 1
     end
   end
@@ -2546,7 +2621,7 @@ function _setStartValueParameters!(p_vec::Vector{Float64}, params, finalInitialV
     local plain = Set{String}()
     for eq in observedEquations
       local (l, r) = (variableName(eq.lhs), variableName(eq.rhs))
-      (l !== nothing && r == string(l, "#0")) && push!(plain, l)
+      (l !== nothing && r !== nothing && endswith(r, "#0") && chop(r; tail = 2) == l) && push!(plain, l)
     end
     filter!(kv -> first(kv) in plain, idx)
   end
@@ -2618,11 +2693,12 @@ function _symbolicCallValue(expr, nameToNumeric::Dict{String, Float64})
       cv isa Real || return nothing
       return _symbolicCallValue(MTK_CodeGenerationUtil._noEventCondition(cv) ? t : f, nameToNumeric)
     end
-    local args = Any[]
-    for a in SymbolicUtils.arguments(expr)
+    local operands = SymbolicUtils.arguments(expr)
+    local args::Vector{Any} = Vector{Any}(undef, length(operands))
+    for (i, a) in enumerate(operands)
       local av = _symbolicCallValue(a, nameToNumeric)
       av === nothing && return nothing
-      push!(args, av)
+      args[i] = av
     end
     local result = try
       Base.invokelatest(SymbolicUtils.operation(expr), args...)
@@ -2688,12 +2764,6 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
     end
   end
 
-  # Build a name-based lookup for substitution fallback
-  local nameToNumeric = Dict{String, Float64}()
-  for (kStr, fval) in numericByStr
-    nameToNumeric[kStr] = fval
-  end
-
   #= Each pass resolves a parameter at least, or is the last: a chain of bindings in the reverse order takes one pass
      per parameter. =#
   for iteration in 1:length(symbolicByKey)
@@ -2712,7 +2782,6 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
       if cval !== nothing
         local fval = Float64(cval)
         numericByStr[kStr] = fval
-        nameToNumeric[kStr] = fval
         subDict[uk] = fval
         newlyResolved += 1
       else
@@ -2727,9 +2796,8 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
         end
         for fv in freeVars
           local fvName::Union{Nothing, String} = variableName(fv)
-          if haskey(nameToNumeric, fvName)
-            nameDict[fv] = nameToNumeric[fvName]
-          end
+          local fvValue::Union{Nothing, Float64} = get(numericByStr, fvName, nothing)
+          fvValue === nothing || (nameDict[fv] = fvValue)
         end
         if !isempty(nameDict)
           local resolved2 = try
@@ -2744,7 +2812,6 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
           if cval2 !== nothing
             local fval2 = Float64(cval2)
             numericByStr[kStr] = fval2
-            nameToNumeric[kStr] = fval2
             subDict[uk] = fval2
             newlyResolved += 1
             continue
@@ -2755,7 +2822,6 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
           local numVal::Union{Nothing, Float64} = value2 isa Real && !(value2 isa Symbolics.Num) ? Float64(value2) : nothing
           if numVal !== nothing && isfinite(numVal)
             numericByStr[kStr] = numVal
-            nameToNumeric[kStr] = numVal
             subDict[uk] = numVal
             newlyResolved += 1
             continue
@@ -2767,14 +2833,13 @@ function _resolveParamValues(pars; used::Union{Nothing, Set{String}} = nothing)
           # Module's namespace. `invokelatest` covers the case where the
           # function was registered after this call site was compiled.
           local fnVal = try
-            _evalSymbolicFunctionCall(unwrapped2, nameToNumeric)
+            _evalSymbolicFunctionCall(unwrapped2, numericByStr)
           catch _e
             OMBackend._fallback(_e, :_resolveParamValues_5)
             nothing
           end
           if fnVal !== nothing && isfinite(fnVal)
             numericByStr[kStr] = fnVal
-            nameToNumeric[kStr] = fnVal
             subDict[uk] = fnVal
             newlyResolved += 1
             continue
@@ -3213,9 +3278,11 @@ function _tryToFloat64(val; resolvedParams::Union{Dict{String,Float64},Nothing}=
     haskey(resolvedParams, key) && return resolvedParams[key]
     # Substitute known parameters into the expression
     if !isempty(freeVars)
-      local subDict::Dict{Any,Any} = Dict{Any,Any}(fv => resolvedParams[variableName(fv)]
-                                     for fv in freeVars
-                                     if haskey(resolvedParams, variableName(fv)))
+      local subDict::Dict{Any,Any} = Dict{Any,Any}()
+      for fv in freeVars
+        local fvValue::Union{Nothing, Float64} = get(resolvedParams, variableName(fv), nothing)
+        fvValue === nothing || (subDict[fv] = fvValue)
+      end
       if !isempty(subDict)
         local resolved = Symbolics.substitute(unwrapped, subDict)
         local cval = _constantNumber(resolved)

@@ -119,13 +119,19 @@ function signedName(e::IR.Expression)::Union{Nothing, Tuple{Symbol, Bool}}
 end
 
 """
-    aliasEquation(eq, isCandidate, isConstant) -> Union{Nothing, Tuple}
+What `aliasEquation` finds: `(a, b, negated)` of two variables, `(a, c)` of a variable and a constant, `nothing` for an
+equation that is no alias.
+"""
+const AliasForm = Union{Nothing, Tuple{Symbol, Symbol, Bool}, Tuple{Symbol, IR.Expression}}
+
+"""
+    aliasEquation(eq, isCandidate, isConstant) -> AliasForm
 
 An alias equation of continuous variables (`isCandidate`): `(a, b, negated)` for `±a = ±b`,
 `±a ± b = 0`; `(a, c)` for `±a = c` with `c` a constant (`isConstant`: a literal, a parameter, a
 negation of one). `nothing` for another equation.
 """
-function aliasEquation(eq::IR.Equation, isCandidate::F, isConstant::G)::Union{Nothing, Tuple} where {F, G}
+function aliasEquation(eq::IR.Equation, isCandidate::F, isConstant::G)::AliasForm where {F, G}
   (eq isa IR.SCALAR_EQUATION && eq.ty isa IR.T_REAL) || return nothing
   local (l, r) = (signedName(eq.lhs), signedName(eq.rhs))
   if l !== nothing && r !== nothing
@@ -306,13 +312,13 @@ function substituteAliases!(model::IR.Model, partition::IR.Partition)::AliasUndo
   end
   local antiderivative::Dict{Symbol, Symbol} = antiderivatives(variables)
   #= the variables that must keep their equations (inputs are no candidates) =#
-  local blocked::Set{Symbol} = aliasBlocked(variables, partition)
+  local blocked::Set{Symbol} = aliasBlocked(variables, partition; antiderivative)
   #= the sets =#
   local sets = AliasSets()
   for eq in partition.equations
-    local a = aliasEquation(eq, isCandidate, isConstant)
+    local a::AliasForm = aliasEquation(eq, isCandidate, isConstant)
     a === nothing && continue
-    length(a) == 3 ? joinAliases!(sets, a[1], a[2], a[3], eq) : constantAlias!(sets, a[1], a[2], eq)
+    a isa Tuple{Symbol, Symbol, Bool} ? joinAliases!(sets, a[1], a[2], a[3], eq) : constantAlias!(sets, a[1], a[2], eq)
   end
   local members = Dict{Symbol, Vector{AliasSign}}()
   for x in collect(keys(sets.parent))
@@ -323,7 +329,7 @@ function substituteAliases!(model::IR.Model, partition::IR.Partition)::AliasUndo
     local v = variables[name]
     v.kind isa IR.STATE && v.attributes.fixed isa IR.BOOLEAN && v.attributes.fixed.value
   end
-  local position = Dict{Symbol, Int}(v.name => i for (i, v) in enumerate(variables))
+  local position::Dict{Symbol, Int} = variables.index
   local priority = (name::Symbol) -> begin
     local v = variables[name]
     (name in blocked ? 10000 : 0) + (fixedState(name) ? 1000 : 0) + (v.kind isa IR.STATE ? 100 : 0) +
@@ -347,7 +353,8 @@ function substituteAliases!(model::IR.Model, partition::IR.Partition)::AliasUndo
     any(m -> fixedState(m.name) && (best === nothing || m.name != best.name), set) && continue
     local bestChain = best === nothing ? Symbol[] : derivativeChain(variables, best.name)
     local substituted = false
-    local merged::Vector{AliasSign} = AliasSign[]
+    local merged::Vector{AliasSign} = Vector{AliasSign}(undef, best === nothing ? 0 : length(set))
+    local nMerged::Int = 0
     for m in set
       (best !== nothing && m.name == best.name) && continue
       m.name in blocked && continue
@@ -361,11 +368,13 @@ function substituteAliases!(model::IR.Model, partition::IR.Partition)::AliasUndo
         local n = xor(m.negated, best.negated)
         replacements[m.name] = ref(best.name, n)
         foreach(((k, d),) -> replacements[d] = ref(bestChain[k], n), enumerate(chain))
-        push!(merged, AliasSign(m.name, n))
+        nMerged += 1
+        merged[nMerged] = AliasSign(m.name, n)
       end
       isempty(chain) || push!(states, m.name)
       substituted = true
     end
+    resize!(merged, nMerged)
     substituted && foreach(eq -> push!(definitions, eq), sets.equations[root])
     isempty(merged) ||
       mergeAliasStarts!(variables, best.name, sort!(merged; by = m::AliasSign -> (-priority(m.name), position[m.name])),
@@ -398,10 +407,11 @@ end
 The variables of the partition whose equations alias substitution leaves as written (`substituteAliases!`): written
 by a when-equation (`reinit`) or an algorithm, read as part of a whole record or array (`frame_a.R` passed to a
 function: a name of no variable, the variables under it), or read through a derivative by a when-equation.
+`antiderivative`: the variables' `antiderivatives`, where the caller has them.
 """
 function aliasBlocked(variables::IR.VariableSet, partition::IR.Partition;
-                      shapes::Union{Nothing, EquationShapes} = nothing)::Set{Symbol}
-  local antiderivative::Dict{Symbol, Symbol} = antiderivatives(variables)
+                      shapes::Union{Nothing, EquationShapes} = nothing,
+                      antiderivative::Dict{Symbol, Symbol} = antiderivatives(variables))::Set{Symbol}
   local blocked::Set{Symbol} = Set{Symbol}()
   local resolve::Resolver = Resolver(Symbol[v.name for v in variables])
   local scanWhole = (@nospecialize(e::IR.Expression)) -> begin

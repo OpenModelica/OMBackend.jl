@@ -88,7 +88,7 @@ AliasScan(tables::Dict{Symbol, Matrix{Int}} = Dict{Symbol, Matrix{Int}}()) =
 function _withTables(@nospecialize(x::Any), tables::Dict{Symbol, Matrix{Int}})::Any
   x isa Symbol && return get(tables, x, x)
   x isa Expr || return x
-  return Expr(x.head, Any[_withTables(y, tables) for y in x.args]...)
+  return _exprOfArgs(x.head, Any[_withTables(y, tables) for y in x.args])
 end
 
 "Whether `x` is a read of an element of `a` (`a[i]`)."
@@ -156,11 +156,8 @@ function _aliasScan!(s::AliasScan, @nospecialize(x::Any), env::Dict{Symbol, Int}
         local (knownFrom::Bool, source::Int) = _evalIndex(from, env)
         knownFrom || (s.unknown = true; return nothing)
         push!(s.copied, target)
-        if haskey(s.copies, target)
-          s.copies[target] == (source, negated) || push!(s.conflicting, target)
-        else
-          s.copies[target] = (source, negated)
-        end
+        local held::Tuple{Int, Bool} = get!(s.copies, target, (source, negated))
+        held == (source, negated) || push!(s.conflicting, target)
         s.collectSites && push!(get!(() -> Int[], s.copyStatements, x), target)
       else
         push!(s.plainWrites, target)
@@ -216,8 +213,10 @@ function _aliasScan!(s::AliasScan, @nospecialize(x::Any), env::Dict{Symbol, Int}
     s.iterations > COPY_ITERATIONS && (s.unknown = true; return nothing)
     local counter::Symbol = spec.args[1]::Symbol
     push!(loops, counter)
+    local iteration::Dict{Symbol, Int} = Dict{Symbol, Int}()
     for k::Int in lo:hi
-      local iteration::Dict{Symbol, Int} = copy(env)
+      #= the locals of the iteration before out of it =#
+      merge!(empty!(iteration), env)
       iteration[counter] = k
       _aliasScan!(s, x.args[2], iteration, loops)
     end
@@ -329,13 +328,13 @@ number of elements, 1 where negated. Sorted by the member's place.
 """
 function _aliasTable(g::Gen, aliases::Vector{Tuple{String, String, Bool}},
                      layoutOf::Dict{String, Tuple{Int, Int}})::Vector{NTuple{5, Int}}
-  local rows::Vector{NTuple{5, Int}} = NTuple{5, Int}[]
-  for (member::String, root::String, negated::Bool) in aliases
+  local rows::Vector{NTuple{5, Int}} = Vector{NTuple{5, Int}}(undef, length(aliases))
+  for (k::Int, (member::String, root::String, negated::Bool)) in enumerate(aliases)
     local mi::VarInfo = g.vars[member]
     local ri::VarInfo = g.vars[root]
     local (buffer::Int, base::Int) = ri.kind === :alg ? (1, ri.codeOffset) : ri.kind === :state ? (2, ri.codeOffset) :
                                                         (3, layoutOf[root][1])
-    push!(rows, (mi.codeOffset, buffer, base, prod(mi.dims; init = 1), Int(negated)))
+    rows[k] = (mi.codeOffset, buffer, base, prod(mi.dims; init = 1), Int(negated))
   end
   return sort!(rows)
 end
@@ -465,11 +464,10 @@ function _reachedBy(code::Expr, defs::Vector{Expr})::Dict{Symbol, Set{Symbol}}
   for d in defs
     local named::Set{Symbol} = Set{Symbol}()
     _namesIn!(named, d.args[2], known, true)
-    local callees::Set{Symbol} = Set{Symbol}()
+    local callees::Set{Symbol} = get!(() -> Set{Symbol}(), direct, _functionName(d))
     for n in named
       n in functions ? push!(callees, n) : union!(callees, constants[n])
     end
-    direct[_functionName(d)] = union(get(direct, _functionName(d), Set{Symbol}()), callees)
   end
   local reached::Dict{Symbol, Set{Symbol}} = Dict{Symbol, Set{Symbol}}()
   for f in keys(direct)
@@ -479,7 +477,8 @@ function _reachedBy(code::Expr, defs::Vector{Expr})::Dict{Symbol, Set{Symbol}}
       local g::Symbol = pop!(todo)
       g in seen && continue
       push!(seen, g)
-      append!(todo, get(direct, g, Set{Symbol}()))
+      local next::Union{Nothing, Set{Symbol}} = get(direct, g, nothing)
+      next === nothing || append!(todo, next)
     end
     reached[f] = seen
   end
@@ -532,7 +531,7 @@ function _siteIndex(loops::Vector{Symbol}, samples::SiteSamples)::Tuple{Bool, An
     coefficients[i] = q
   end
   local constant::Int = at0 - sum(coefficients .* base)
-  if affine && all(s -> constant + sum(coefficients .* s[1]) == s[2], samples)
+  if affine && _fitsAffine(samples, constant, coefficients)
     return (true, _formCode(AffineForm(constant, Pair{Symbol, Int}[loops[i] => coefficients[i] for i in eachindex(loops)])))
   end
   length(loops) == 1 || return (false, nothing)
@@ -546,6 +545,18 @@ function _siteIndex(loops::Vector{Symbol}, samples::SiteSamples)::Tuple{Bool, An
   return (true, Expr(:ref, table, _formCode(AffineForm(1 - lo, Pair{Symbol, Int}[loops[1] => 1]))))
 end
 
+"Whether each element of `samples` is `constant` plus its loop counters times `coefficients` (`_siteIndex`)."
+function _fitsAffine(samples::SiteSamples, constant::Int, coefficients::Vector{Int})::Bool
+  for (vals::Vector{Int}, at::Int) in samples
+    local value::Int = constant
+    for i::Int in eachindex(coefficients, vals)
+      value += coefficients[i] * vals[i]
+    end
+    value == at || return false
+  end
+  return true
+end
+
 """
     _sourceReads(s, copies, usable) -> replacements
 
@@ -557,18 +568,21 @@ function _sourceReads(s::AliasScan, copies::Dict{Int, Tuple{Int, Bool}}, usable:
   for (site::Expr, (loops::Vector{Symbol}, samples::SiteSamples)) in s.sites
     site in s.mixedSites && continue
     any(sample -> sample[2] in usable, samples) || continue
-    local mapped::SiteSamples = SiteSamples()
-    local signs::Set{Bool} = Set{Bool}()
-    for (vals::Vector{Int}, at::Int) in samples
+    local mapped::SiteSamples = SiteSamples(undef, length(samples))
+    local negative::Bool = false
+    local mixed::Bool = false
+    for (k::Int, (vals::Vector{Int}, at::Int)) in enumerate(samples)
       local (root::Int, negated::Bool) = _rootOf(copies, usable, at)
-      push!(signs, negated)
-      push!(mapped, (vals, root))
+      k == 1 && (negative = negated)
+      mixed = negated != negative
+      mixed && break
+      mapped[k] = (vals, root)
     end
-    length(signs) == 1 || continue
+    mixed && continue
     local (fits::Bool, index::Any) = _siteIndex(loops, mapped)
     fits || continue
     local read::Expr = Expr(:ref, :a, index)
-    out[site] = first(signs) ? Expr(:call, :-, read) : read
+    out[site] = negative ? Expr(:call, :-, read) : read
   end
   return out
 end
@@ -585,24 +599,25 @@ function _replacedIn(@nospecialize(x::Any), replacements::IdDict{Expr, Any}, dro
     local inFree::Bool = occursin(_COPY_FREE, String(_functionName(x)))
     return Expr(:function, x.args[1], _replacedIn(x.args[2], replacements, drop, inFree))
   end
-  free || return Expr(x.head, Any[_replacedIn(y, replacements, drop, false) for y in x.args]...)
-  haskey(replacements, x) && return replacements[x]
+  free || return _exprOfArgs(x.head, Any[_replacedIn(y, replacements, drop, false) for y in x.args])
+  local replacement::Any = get(replacements, x, nothing)
+  replacement === nothing || return replacement
   if x.head === :block || x.head === :let || x.head === :for
-    local args::Vector{Any} = Any[]
+    local args::Vector{Any} = Vector{Any}(undef, length(x.args))
+    local n::Int = 0
     for (k::Int, y) in enumerate(x.args)
-      if k > 1 || x.head === :block
-        (y isa Expr && y in drop) && continue
-        local z::Any = _replacedIn(y, replacements, drop, true)
-        _isDropped(z) && continue
-        push!(args, z)
-      else
-        push!(args, _replacedIn(y, replacements, drop, true))
-      end
+      local isStatement::Bool = k > 1 || x.head === :block
+      (isStatement && y isa Expr && y in drop) && continue
+      local z::Any = _replacedIn(y, replacements, drop, true)
+      (isStatement && _isDropped(z)) && continue
+      n += 1
+      args[n] = z
     end
+    resize!(args, n)
     x.head === :block || length(args) == 2 || push!(args, Expr(:block))
-    return Expr(x.head, args...)
+    return _exprOfArgs(x.head, args)
   end
-  return Expr(x.head, Any[_replacedIn(y, replacements, drop, true) for y in x.args]...)
+  return _exprOfArgs(x.head, Any[_replacedIn(y, replacements, drop, true) for y in x.args])
 end
 
 "Whether `x` is a `let` or a loop left with no statements but `local`s (their scope its own): left out."
@@ -657,8 +672,10 @@ function _withoutAliasCopies(code::Expr, skip::Set{Symbol})::Expr
     t.collectSites && union!(freeReads, t.reads)
     union!(get!(() -> Set{Int}(), readsBy, _baseName(name)), t.reads)
     union!(get!(() -> Set{Int}(), copiedBy, _baseName(name)), t.copied)
+    #= a scan adds copy statements only where it collects the sites =#
+    t.collectSites || continue
     for stmt in keys(t.copyStatements)
-      haskey(owner, stmt) || (owner[stmt] = name)
+      get!(owner, stmt, name)
     end
   end
   local blocked::Set{Int} = copy(freeReads)
@@ -672,15 +689,31 @@ function _withoutAliasCopies(code::Expr, skip::Set{Symbol})::Expr
   local callers::Dict{Symbol, Vector{String}} = Dict{Symbol, Vector{String}}()
   for (f::Symbol, callees::Set{Symbol}) in reached
     occursin(_COPY_FREE, String(f)) && continue
+    local base::String = _baseName(f)
     for g in callees
-      push!(get!(() -> String[], callers, g), _baseName(f))
+      push!(get!(() -> String[], callers, g), base)
     end
   end
   local drop::Base.IdSet{Expr} = Base.IdSet{Expr}()
+  local none::Vector{String} = String[]
   for (stmt::Expr, targets::Vector{Int}) in t.copyStatements
-    local results::Vector{String} = get(callers, owner[stmt], String[])
-    all(at -> at in usable && !(at in blocked) && all(k -> at in copiedBy[k], results), targets) && push!(drop, stmt)
+    _copiesUnread(targets, usable, blocked, copiedBy, get(callers, owner[stmt], none)) && push!(drop, stmt)
   end
   isempty(drop) && return rewritten
   return _replacedIn(rewritten, IdDict{Expr, Any}(), drop, false)
+end
+
+"""
+Whether the copies to the elements `targets` can go: each usable, read by no code without a copy of its own (`blocked`)
+and copied by each of the functions `results` too (`copiedBy`).
+"""
+function _copiesUnread(targets::Vector{Int}, usable::Set{Int}, blocked::Set{Int}, copiedBy::Dict{String, Set{Int}},
+                       results::Vector{String})::Bool
+  for at in targets
+    (at in usable && !(at in blocked)) || return false
+    for k in results
+      at in copiedBy[k] || return false
+    end
+  end
+  return true
 end

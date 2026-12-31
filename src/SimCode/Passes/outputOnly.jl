@@ -40,7 +40,7 @@ function elementsByBase(simCode::SIM_CODE)::Dict{Symbol, Vector{String}}
   local index::Dict{Symbol, Vector{String}} = Dict{Symbol, Vector{String}}()
   for name::String in keys(simCode.stringToSimVarHT)
     local array::Union{Nothing, Symbol} = elementArray(simCode, name)
-    array === nothing || push!(get!(index, array, String[]), name)
+    array === nothing || push!(get!(Vector{String}, index, array), name)
   end
   return index
 end
@@ -67,34 +67,54 @@ function equationVariableNames(e::Exp, ht::HT, elements::Dict{Symbol, Vector{Str
     end
     local base::String = String(c.sym)
     ((dynamic || !isempty(c.subs)) && haskey(ht, base)) && push!(names, base)
-    c.ref === nothing || union!(names, get(elements, arrayBase(c.ref), String[]))
+    c.ref === nothing && continue
+    local members::Union{Nothing, Vector{String}} = get(elements, arrayBase(c.ref), nothing)
+    members === nothing || union!(names, members)
   end
   return names
+end
+
+"The numbers (`numberOf`) of the unknowns among `names`, sorted."
+function unknownNumbers(names::OrderedSet{String}, numberOf::Dict{String, Int})::Vector{Int}
+  local numbers::Vector{Int} = Vector{Int}(undef, length(names))
+  local n::Int = 0
+  for name::String in names
+    local number::Int = get(numberOf, name, 0)
+    number == 0 && continue
+    n += 1
+    numbers[n] = number
+  end
+  return sort!(resize!(numbers, n))
 end
 
 """
     freshMatching(simCode)
 
 A matching of the current residuals to the unknowns (those of the causalization are stale
-after the passes): each unknown's residual (`0` for none), the unknowns by number and the
-numbers by name; empty if there are more residuals than unknowns or the matching fails.
+after the passes): each unknown's residual (`0` for none), the numbers by name, the unknowns by number
+and what each residual reads (`equationVariableNames`); empty if there are more residuals than unknowns, the
+matching alone empty if it fails.
 """
-function freshMatching(simCode::SIM_CODE)::Tuple{Vector{Int}, Dict{String, Int}, Dict{Int, String}}
+function freshMatching(simCode::SIM_CODE)::Tuple{Vector{Int}, Dict{String, Int}, Dict{Int, String},
+                                                 Vector{OrderedSet{String}}}
   local ht = simCode.stringToSimVarHT
   local residuals = simCode.residualEquations
   local numberOf = Dict{String, Int}()
   local nameOf = Dict{Int, String}()
   for (name, (_, v)) in ht
     isUnknownVarKind(v.varKind) || continue
-    numberOf[name] = length(numberOf) + 1
-    nameOf[numberOf[name]] = name
+    local number::Int = length(numberOf) + 1
+    numberOf[name] = number
+    nameOf[number] = name
   end
   local n = length(numberOf)
-  length(residuals) > n && return (Int[], numberOf, nameOf)
+  length(residuals) > n && return (Int[], numberOf, nameOf, OrderedSet{String}[])
   local elements::Dict{Symbol, Vector{String}} = elementsByBase(simCode)
+  local reads::Vector{OrderedSet{String}} =
+    OrderedSet{String}[equationVariableNames(eq.exp, ht, elements) for eq in residuals]
   local rows = OrderedDict{Int, Vector{Int}}()
-  for (i, eq) in enumerate(residuals)
-    rows[i] = sort(unique(Int[numberOf[r] for r in equationVariableNames(eq.exp, ht, elements) if haskey(numberOf, r)]))
+  for (i, names) in enumerate(reads)
+    rows[i] = unknownNumbers(names, numberOf)
   end
   #= the matching takes a square system: empty rows for the variables over the equations =#
   for i in (length(residuals) + 1):n
@@ -105,9 +125,9 @@ function freshMatching(simCode::SIM_CODE)::Tuple{Vector{Int}, Dict{String, Int},
   catch err
     #= a large system can overflow the recursive matching's stack: no elimination =#
     err isa StackOverflowError || _fallback(err, :outputOnlyMatching)
-    return (Int[], numberOf, nameOf)
+    return (Int[], numberOf, nameOf, reads)
   end
-  return (matchOrder, numberOf, nameOf)
+  return (matchOrder, numberOf, nameOf, reads)
 end
 
 """
@@ -129,21 +149,28 @@ function essentialEquations(simCode::SIM_CODE, matchOrder::Vector{Int}, nameOf::
     local name = nameOf[k]
     solvedBy[name] = i
     local array::Union{Nothing, Symbol} = elementArray(simCode, name)
-    array === nothing || push!(get!(solvedByBase, array, Int[]), i)
+    array === nothing || push!(get!(Vector{Int}, solvedByBase, array), i)
   end
   local seeds = OrderedSet{Int}()
-  local seed! = n -> haskey(solvedBy, n) && push!(seeds, solvedBy[n])
   for (name, (_, v)) in ht
-    v.varKind isa Union{STATE, STATE_DERIVATIVE, DISCRETE} && seed!(name)
+    v.varKind isa Union{STATE, STATE_DERIVATIVE, DISCRETE} && seedSolver!(seeds, solvedBy, name)
   end
-  foreach(seed!, simCode.irreducibleVariables)
-  foreach(e -> seed!(e.representativeName), simCode.aliasMap)
-  foreach(seed!, assertNames!(OrderedSet{String}(), simCode.asserts))
-  foreach(seed!, ifEquationNames!(OrderedSet{String}(), simCode.ifEquations))
+  for name::String in simCode.irreducibleVariables
+    seedSolver!(seeds, solvedBy, name)
+  end
+  for e::AliasEntry in simCode.aliasMap
+    seedSolver!(seeds, solvedBy, e.representativeName)
+  end
+  for name::String in assertNames!(OrderedSet{String}(), simCode.asserts)
+    seedSolver!(seeds, solvedBy, name)
+  end
+  for name::String in ifEquationNames!(OrderedSet{String}(), simCode.ifEquations)
+    seedSolver!(seeds, solvedBy, name)
+  end
   local matched = Set{Int}(i for i in matchOrder if i > 0)
   for i in eachindex(reads)
     i in matched && continue
-    any(n -> haskey(ht, n) && isUnknownVarKind(last(ht[n]).varKind), reads[i]) && push!(seeds, i)
+    readsAnyUnknown(reads[i], ht) && push!(seeds, i)
   end
   local essential = OrderedSet{Int}()
   local queue = collect(seeds)
@@ -153,7 +180,8 @@ function essentialEquations(simCode::SIM_CODE, matchOrder::Vector{Int}, nameOf::
     push!(essential, i)
     1 <= i <= length(reads) || continue
     for n in reads[i]
-      haskey(solvedBy, n) && !(solvedBy[n] in essential) && push!(queue, solvedBy[n])
+      local solver::Int = get(solvedBy, n, 0)
+      (solver > 0 && !(solver in essential)) && push!(queue, solver)
       local ref::Union{Nothing, IR.ComponentRef} = referenceOf(simCode, n)
       local solving::Union{Nothing, Vector{Int}} = ref === nothing ? nothing : get(solvedByBase, ref.name, nothing)
       solving === nothing && continue
@@ -163,6 +191,22 @@ function essentialEquations(simCode::SIM_CODE, matchOrder::Vector{Int}, nameOf::
     end
   end
   return essential
+end
+
+"The residual that solves `name` (`solvedBy`), where one does, added to `seeds`."
+function seedSolver!(seeds::OrderedSet{Int}, solvedBy::Dict{String, Int}, name::String)::Nothing
+  local solver::Int = get(solvedBy, name, 0)
+  solver > 0 && push!(seeds, solver)
+  return nothing
+end
+
+"Whether one of `names` is an unknown of the table (`isUnknownVarKind`)."
+function readsAnyUnknown(names::OrderedSet{String}, ht::HT)::Bool
+  for name::String in names
+    local entry::Union{Nothing, Tuple{Int, SIMVAR}} = get(ht, name, nothing)
+    (entry !== nothing && isUnknownVarKind(last(entry).varKind)) && return true
+  end
+  return false
 end
 
 #= Linearity in a variable =#
@@ -212,6 +256,26 @@ isLinearlySolvableFor(e::Exp, name::String)::Bool = occursLinearly(e, name) == (
 
 #= The pass =#
 
+"Whether a residual that is not in `removed` reads `name` (`readBy`: the residuals by the names they read)."
+function hasRemainingReader(readBy::Dict{String, OrderedSet{Int}}, removed::OrderedSet{Int}, name::String)::Bool
+  local readers::Union{Nothing, OrderedSet{Int}} = get(readBy, name, nothing)
+  readers === nothing && return false
+  for i::Int in readers
+    i in removed || return true
+  end
+  return false
+end
+
+"Whether a remaining residual reads the variable `name`, or its array's variable (`elementArray`, `keyOf`)."
+function isReadByRemaining(simCode::SIM_CODE, name::String, readBy::Dict{String, OrderedSet{Int}},
+                           removed::OrderedSet{Int})::Bool
+  hasRemainingReader(readBy, removed, name) && return true
+  local array::Union{Nothing, Symbol} = elementArray(simCode, name)
+  array === nothing && return false
+  local base::Union{Nothing, String} = keyOf(simCode, array)
+  return base !== nothing && hasRemainingReader(readBy, removed, base)
+end
+
 
 """
     eliminateOutputOnlyVariables(simCode, options)
@@ -227,12 +291,10 @@ equations need an order. Nothing for a model with modes or translated again at i
 """
 function eliminateOutputOnlyVariables(simCode::SIM_CODE, options::EliminationOptions)::SIM_CODE
   (hasSubModels(simCode) || hasFrontendModel(simCode)) && return simCode
-  local (matchOrder, numberOf, nameOf) = freshMatching(simCode)
+  local (matchOrder, numberOf, nameOf, reads) = freshMatching(simCode)
   isempty(matchOrder) && return simCode
   local ht = simCode.stringToSimVarHT
   local residuals = simCode.residualEquations
-  local elements::Dict{Symbol, Vector{String}} = elementsByBase(simCode)
-  local reads = OrderedSet{String}[equationVariableNames(eq.exp, ht, elements) for eq in residuals]
   local essential = essentialEquations(simCode, matchOrder, nameOf, reads)
   length(essential) == length(residuals) && return simCode
   local variableOf = Dict{Int, String}(i => nameOf[k] for (k, i) in enumerate(matchOrder) if i > 0 && haskey(nameOf, k))
@@ -253,7 +315,7 @@ function eliminateOutputOnlyVariables(simCode::SIM_CODE, options::EliminationOpt
   (isempty(removed) || length(removed) >= length(residuals)) && return simCode
   local readBy = Dict{String, OrderedSet{Int}}()
   for (i, names) in enumerate(reads), n in names
-    push!(get!(readBy, n, OrderedSet{Int}()), i)
+    push!(get!(OrderedSet{Int}, readBy, n), i)
   end
   local whenReads = OrderedSet{String}()
   foreach(w -> whenCrefNames!(whenReads, w.whenEquation), simCode.whenEquations)
@@ -269,13 +331,6 @@ function eliminateOutputOnlyVariables(simCode::SIM_CODE, options::EliminationOpt
     eq isa ARRAY_EQUATION && continue
     foreach((@nospecialize(e::Exp)) -> crefNames!(initialReads, e), equationExps(eq))
   end
-  #= a variable read, or the variable of its array (`elementArray`, `keyOf`) =#
-  local stillRead = name::String -> begin
-    local array::Union{Nothing, Symbol} = elementArray(simCode, name)
-    local base::Union{Nothing, String} = array === nothing ? nothing : keyOf(simCode, array)
-    any(n -> any(i -> !(i in removed), get(readBy, n, OrderedSet{Int}())), base === nothing ? (name,) : (name, base)) ||
-      name in whenReads || name in initialReads || name in complexParts
-  end
   local candidates = OrderedSet{String}(first(p) for p in pairs)
   local kept = cyclicNames(OrderedDict{String, OrderedSet{String}}(n => reads[i] for (n, i) in pairs))
   for (name, i) in pairs
@@ -286,7 +341,8 @@ function eliminateOutputOnlyVariables(simCode::SIM_CODE, options::EliminationOpt
     more = false
     for name in candidates
       name in kept && continue
-      (stillRead(name) || (haskey(ht, name) && hasFixedStart(last(ht[name])))) || continue
+      (isReadByRemaining(simCode, name, readBy, removed) || name in whenReads || name in initialReads ||
+       name in complexParts || (haskey(ht, name) && hasFixedStart(last(ht[name])))) || continue
       push!(kept, name)
       more = true
       if haskey(numberOf, name)

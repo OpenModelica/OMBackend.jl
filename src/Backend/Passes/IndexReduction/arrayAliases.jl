@@ -52,6 +52,49 @@ end
 "The model's equation an element equation of a view comes from: its position and its path in for-equations' bodies."
 const EquationLeaf = Tuple{Int, Vector{Int}}
 
+"No indices: a scalar's sizes and its place in its array, the path of an equation outside a for-equation; never changed."
+const NO_INDICES = Int[]
+
+"Any name is a candidate (`aliasEquation`)."
+anyName(::Symbol)::Bool = true
+
+"No expression is a constant (`aliasEquation`)."
+noConstant(::IR.Expression)::Bool = false
+
+"""
+The alias an equation of the shape `class` is where its variables are candidates (`aliasEquation`): the positions of
+the two among the shape's names, and the sign; `nothing` for another equation.
+"""
+function aliasForm(class::ShapeClass)::Union{Nothing, Tuple{Int, Int, Bool}}
+  local own::Union{Nothing, Tuple} =
+    aliasEquation(IR.SCALAR_EQUATION(class.lhs, class.rhs, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES),
+                  anyName, noConstant)
+  own isa Tuple{Symbol, Symbol, Bool} || return nothing
+  return (IR.shapePosition(class.names, own[1]), IR.shapePosition(class.names, own[2]), own[3])
+end
+
+"The array of the element `name` of `E` and its subscripts there; a variable that is no element itself, without."
+function arrayAndIndex(E::Elements, name::Symbol)::Tuple{Symbol, Vector{Int}}
+  local at::Union{Nothing, Tuple{Symbol, Int}} = get(E.array, name, nothing)
+  at === nothing && return (name, NO_INDICES)
+  return (at[1], E.arrays[at[1]].indices[at[2]])
+end
+
+"Whether the pair `p` of arrays of the dimensions `a` and `b` covers every element of both with one sign."
+coversArrays(p::ArrayPair, a::Vector{Int}, b::Vector{Int})::Bool =
+  !p.conflicting && a == b && length(p.indices) == prod(a)
+
+"""
+Whether the alias equations of `p` are whole equations of the model: each one's leaf (`leafOf`, by number) has as many
+equations in the pairs (`inPairs`) as in the view (`leafSize`).
+"""
+function ofWholeLeaves(p::ArrayPair, leafOf::Vector{Int}, inPairs::Vector{Int}, leafSize::Vector{Int})::Bool
+  for j in p.equations
+    inPairs[leafOf[j]] == leafSize[leafOf[j]] || return false
+  end
+  return true
+end
+
 """
     arrayAliasPairs(view, blocked) -> Dict{Tuple{Symbol, Symbol}, ArrayPair}
 
@@ -71,32 +114,23 @@ function arrayAliasPairs(view::Scalarized, blocked::Set{Symbol})::Dict{Tuple{Sym
     v !== nothing && v.ty isa IR.T_REAL && v.kind isa IR.StateOrAlgebraic &&
       !(name in discretes) && v.direction !== IR.INPUT
   end
-  local noConstant = (::IR.Expression) -> false
   local pairs::Dict{Tuple{Symbol, Symbol}, ArrayPair} = Dict{Tuple{Symbol, Symbol}, ArrayPair}()
   #= an equation not written (`Scalarized`): an alias where the first equation of its shape is one of any two
      variables (the positions of their names, the sign) and its own two are candidates =#
   local forms::IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int, Bool}}} = IdDict{ShapeClass, Union{Nothing, Tuple{Int, Int, Bool}}}()
-  local anyName = (::Symbol) -> true
   for j::Int in eachindex(partition.equations)
     local a::Union{Nothing, Tuple} = nothing
     if isassigned(partition.equations, j)
       a = aliasEquation(partition.equations[j], isCandidate, noConstant)
     else
       local shape::EquationShape = shapeAt!(E.rows::EquationShapes, partition.equations, j)::EquationShape
-      local class::ShapeClass = shape.class
-      if !haskey(forms, class)
-        local own::Union{Nothing, Tuple} = aliasEquation(IR.SCALAR_EQUATION(class.lhs, class.rhs, IR.T_REAL(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES),
-                                                         anyName, noConstant)
-        forms[class] = (own === nothing || length(own) != 3) ? nothing :
-                       (IR.shapePosition(class.names, own[1]), IR.shapePosition(class.names, own[2]), own[3])
-      end
-      local form::Union{Nothing, Tuple{Int, Int, Bool}} = forms[class]
+      local form::Union{Nothing, Tuple{Int, Int, Bool}} = get!(() -> aliasForm(shape.class), forms, shape.class)
       (form !== nothing && isCandidate(shape.names[form[1]]) && isCandidate(shape.names[form[2]])) &&
         (a = (shape.names[form[1]], shape.names[form[2]], form[3]))
     end
-    (a === nothing || length(a) != 3) && continue
-    local (A::Symbol, ia::Vector{Int}) = haskey(E.array, a[1]) ? (E.array[a[1]][1], elementIndexOf(E, a[1])) : (a[1], Int[])
-    local (B::Symbol, ib::Vector{Int}) = haskey(E.array, a[2]) ? (E.array[a[2]][1], elementIndexOf(E, a[2])) : (a[2], Int[])
+    a isa Tuple{Symbol, Symbol, Bool} || continue
+    local (A::Symbol, ia::Vector{Int}) = arrayAndIndex(E, a[1])
+    local (B::Symbol, ib::Vector{Int}) = arrayAndIndex(E, a[2])
     (ia == ib && A != B && !(A in blocked) && !(B in blocked)) || continue
     local negated::Bool = a[3]
     local pair::ArrayPair = get!(() -> ArrayPair(negated, false, Set{Vector{Int}}(), Int[]), pairs, A < B ? (A, B) : (B, A))
@@ -104,32 +138,37 @@ function arrayAliasPairs(view::Scalarized, blocked::Set{Symbol})::Dict{Tuple{Sym
     push!(pair.indices, ia)
     push!(pair.equations, j)
   end
-  local sizes = (A::Symbol) -> get(E.sizes, A, Int[])
-  filter!(((k, p),) -> !p.conflicting && sizes(k[1]) == sizes(k[2]) && length(p.indices) == prod(sizes(k[1])), pairs)
+  filter!(((k, p),) -> coversArrays(p, get(E.sizes, k[1], NO_INDICES), get(E.sizes, k[2], NO_INDICES)), pairs)
   #= the pairs whose alias equations are whole equations of the model: a pair that shares one with another equation
      (an array equation of more than the pair's elements, a for-equation's body of another equation too) is left,
      until all are whole =#
-  local leaf = (j::Int) -> (view.origins[j].equation, view.origins[j].path)
-  local leafSize::Dict{EquationLeaf, Int} = Dict{EquationLeaf, Int}()
-  foreach(o -> (leafSize[(o.equation, o.path)] = get(leafSize, (o.equation, o.path), 0) + 1), view.origins)
+  local numbers::Dict{EquationLeaf, Int} = Dict{EquationLeaf, Int}()
+  #= the leaves by number: that of each equation of the view, and how many equations each has =#
+  local leafOf::Vector{Int} = Vector{Int}(undef, length(view.origins))
+  local leafSize::Vector{Int} = Int[]
+  for (j::Int, o::EquationOrigin) in enumerate(view.origins)
+    local l::Int = get!(numbers, (o.equation, o.path), length(leafSize) + 1)
+    l > length(leafSize) ? push!(leafSize, 1) : (leafSize[l] += 1)
+    leafOf[j] = l
+  end
   #= in rounds, as a recount per round would: the pairs that fail at the round's counts leave together; the next round
      looks only at the pairs of the leaves whose counts they changed =#
-  local inPairs::Dict{EquationLeaf, Int} = Dict{EquationLeaf, Int}()
-  local pairsOf::Dict{EquationLeaf, Vector{Tuple{Symbol, Symbol}}} = Dict{EquationLeaf, Vector{Tuple{Symbol, Symbol}}}()
+  local inPairs::Vector{Int} = zeros(Int, length(leafSize))
+  local pairsOf::Dict{Int, Vector{Tuple{Symbol, Symbol}}} = Dict{Int, Vector{Tuple{Symbol, Symbol}}}()
   for (k, p) in pairs, j in p.equations
-    inPairs[leaf(j)] = get(inPairs, leaf(j), 0) + 1
-    push!(get!(Vector{Tuple{Symbol, Symbol}}, pairsOf, leaf(j)), k)
+    inPairs[leafOf[j]] += 1
+    push!(get!(Vector{Tuple{Symbol, Symbol}}, pairsOf, leafOf[j]), k)
   end
   local candidates::Set{Tuple{Symbol, Symbol}} = Set{Tuple{Symbol, Symbol}}(keys(pairs))
   while !isempty(candidates)
     local failing::Vector{Tuple{Symbol, Symbol}} =
-      [k for k in candidates if haskey(pairs, k) && !all(j -> inPairs[leaf(j)] == leafSize[leaf(j)], pairs[k].equations)]
+      Tuple{Symbol, Symbol}[k for k in candidates if !ofWholeLeaves(pairs[k], leafOf, inPairs, leafSize)]
     empty!(candidates)
-    local changed::Set{EquationLeaf} = Set{EquationLeaf}()
+    local changed::Set{Int} = Set{Int}()
     for k in failing
       for j in pairs[k].equations
-        inPairs[leaf(j)] -= 1
-        push!(changed, leaf(j))
+        inPairs[leafOf[j]] -= 1
+        push!(changed, leafOf[j])
       end
     end
     foreach(k -> delete!(pairs, k), failing)
@@ -148,7 +187,7 @@ an element `R.T[1,1]` of a component not rolled) whole; else its array by the re
 an element, a slice), or a name of no variable (a record) without.
 """
 function aliasReference(cref::IR.ComponentRef, variables::IR.VariableSet)::Tuple{Symbol, Vector{IR.Subscript}}
-  (haskey(variables, cref.name) || !IR.hasSubscripts(cref)) && return (cref.name, IR.Subscript[])
+  (haskey(variables, cref.name) || !IR.hasSubscripts(cref)) && return (cref.name, IR.NO_SUBSCRIPTS)
   return (unsubscriptedName(cref), allSubscripts(cref))
 end
 
@@ -183,14 +222,14 @@ derivative array.
 """
 function leadingCref(v::IR.Variable, subscripts::Vector{IR.Subscript})::Union{Nothing, IR.ComponentRef}
   IR.isDerivativeCref(v.cref) && return nothing
-  local parts::Vector{IR.CrefPart} = IR.CrefPart[]
+  local parts::Vector{IR.CrefPart} = Vector{IR.CrefPart}(undef, length(v.cref.parts))
   local k::Int = 0
-  for p in v.cref.parts
+  for (i, p) in enumerate(v.cref.parts)
     local n::Int = length(IR.dimensions(p.ty))
     if n == 0 || k == length(subscripts)
-      push!(parts, p)
+      parts[i] = p
     elseif k + n <= length(subscripts)
-      push!(parts, IR.CrefPart(p.name, subscripts[k + 1:k + n], p.ty))
+      parts[i] = IR.CrefPart(p.name, subscripts[k + 1:k + n], p.ty)
       k += n
     else
       return nothing
@@ -216,27 +255,25 @@ function arrayAliasBlocked(model::IR.Model, E::Elements)::Union{Nothing, Set{Sym
   local resolve::Resolver = Resolver(Symbol[v.name for v in variables])
   #= a Ref: a flag the closure sets is boxed =#
   local sliced::Base.RefValue{Bool} = Base.RefValue{Bool}(false)
-  local scan = (@nospecialize(e::IR.Expression)) -> begin
-    IR.foreachExp(e) do @nospecialize(x::IR.Expression)
-      x isa IR.CREF || return nothing
-      any(p -> p.ty isa IR.T_SLICE, x.cref.parts) && (sliced[] = true; return nothing)
-      local (name::Symbol, subscripts::Vector{IR.Subscript}) = aliasReference(x.cref, variables)
-      if haskey(variables, name)
-        local n::Int = length(subscripts)
-        local whole::Bool = n == 0 || n == length(get(E.sizes, name, Int[]))
-        (whole || (leadingSubscripts(x.cref) && !haskey(antiderivative, name))) ||
-          push!(blocked, baseVariable(antiderivative, name))
-      else
-        union!(blocked, resolve(name))
-      end
-      nothing
+  local scan = (@nospecialize(x::IR.Expression)) -> begin
+    x isa IR.CREF || return nothing
+    any(p -> p.ty isa IR.T_SLICE, x.cref.parts) && (sliced[] = true; return nothing)
+    local (name::Symbol, subscripts::Vector{IR.Subscript}) = aliasReference(x.cref, variables)
+    if haskey(variables, name)
+      local n::Int = length(subscripts)
+      local whole::Bool = n == 0 || n == length(get(E.sizes, name, NO_INDICES))
+      (whole || (leadingSubscripts(x.cref) && !haskey(antiderivative, name))) ||
+        push!(blocked, baseVariable(antiderivative, name))
+    else
+      union!(blocked, resolve(name))
     end
+    return nothing
   end
   for eq in partition.equations
-    IR.foreachRootExp(scan, eq)
+    IR.foreachExp(scan, eq)
   end
   for eq in partition.initialEquations
-    IR.foreachRootExp(scan, eq)
+    IR.foreachExp(scan, eq)
   end
   return sliced[] ? nothing : blocked
 end
@@ -255,6 +292,14 @@ function rewriteAliasLeaves(eq::IR.Equation, at::EquationLeaf, kept::Set{Equatio
                                                for (k, b) in enumerate(eq.body)]
   return IR.FOR_EQUATION(eq.iterator, body, eq.source, eq.attributes)
 end
+
+"""
+The priority of `v` as the representative of its set (`substituteArrayAliases!`): a state with a fixed start (an array's
+of any: all elements, or an expression), a state, StateSelect, a start.
+"""
+aliasPriority(v::IR.Variable)::Int =
+  (v.kind isa IR.STATE ? (fixedStart(v) ? 1100 : 100) : 0) +
+  10 * Int(something(v.attributes.stateSelect, IR.DEFAULT)) + (v.attributes.start === nothing ? 0 : 1)
 
 """
     substituteArrayAliases!(model, view) -> AliasUndo
@@ -296,18 +341,8 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
     local (root::Symbol, negated::Bool) = aliasRoot!(sets, x)
     push!(get!(() -> AliasSign[], members, root), AliasSign(x, negated))
   end
-  #= an array state of any fixed start (all elements, or an expression) counts as fixed =#
-  local fixedState = (name::Symbol) -> begin
-    local v::IR.Variable = variables[name]
-    local fixed = v.attributes.fixed
-    v.kind isa IR.STATE && fixed !== nothing && !(fixed isa IR.BOOLEAN && !fixed.value)
-  end
-  local position::Dict{Symbol, Int} = Dict{Symbol, Int}(v.name => i for (i, v) in enumerate(variables))
-  local priority = (name::Symbol) -> begin
-    local v::IR.Variable = variables[name]
-    (fixedState(name) ? 1000 : 0) + (v.kind isa IR.STATE ? 100 : 0) +
-      10 * Int(something(v.attributes.stateSelect, IR.DEFAULT)) + (v.attributes.start === nothing ? 0 : 1)
-  end
+  #= the variables' places in the declaration order; the set does not change before the last read =#
+  local position::Dict{Symbol, Int} = variables.index
   local replacements::Dict{Symbol, AliasSign} = Dict{Symbol, AliasSign}()
   local substituted::Vector{Symbol} = Symbol[]
   local states::Vector{Symbol} = Symbol[]
@@ -315,7 +350,7 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
   for (root, set) in members
     #= a set of two fixed starts (of states or not) is left as written =#
     (root in sets.conflicting || count(m -> fixedStart(variables[m.name]), set) > 1) && continue
-    local best::AliasSign = argmax(m -> (priority(m.name), -position[m.name]), set)
+    local best::AliasSign = argmax(m -> (aliasPriority(variables[m.name]), -position[m.name]), set)
     local bestChain::Vector{Symbol} = derivativeChain(variables, best.name)
     local merged::Vector{AliasSign} = AliasSign[]
     for m in set
@@ -331,7 +366,7 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
       isempty(chain) || push!(states, m.name)
     end
     isempty(merged) ||
-      mergeAliasStarts!(variables, best.name, sort!(merged; by = m::AliasSign -> (-priority(m.name), position[m.name])),
+      mergeAliasStarts!(variables, best.name, sort!(merged; by = m::AliasSign -> (-aliasPriority(variables[m.name]), position[m.name])),
                         changedAttributes)
   end
   isempty(substituted) && return none
@@ -343,9 +378,10 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
      dimensions, the whole array) =#
   local substitute = (@nospecialize(x::IR.Expression)) -> begin
     x isa IR.CREF || return x
-    local (name::Symbol, subscripts::Vector{IR.Subscript}) = aliasReference(x.cref, variables)
+    local name::Symbol = variableNameOf(x.cref, variables)
     local r::Union{Nothing, AliasSign} = get(replacements, name, nothing)
     r === nothing && return x
+    local subscripts::Vector{IR.Subscript} = last(aliasReference(x.cref, variables))
     local target::IR.Variable = variables[r.name]
     local cref::IR.ComponentRef =
       isempty(subscripts) ? target.cref :
@@ -357,13 +393,14 @@ function substituteArrayAliases!(model::IR.Model, view::Scalarized)::AliasUndo
   end
   local reads = (eq::IR.Equation) ->
     IR.anyExp((@nospecialize(x::IR.Expression)) ->
-                x isa IR.CREF && haskey(replacements, first(aliasReference(x.cref, variables))), eq)
+                x isa IR.CREF && haskey(replacements, variableNameOf(x.cref, variables)), eq)
   #= a reference `substitute` does not rewrite throws NotHandled: the starts merged above are put back first, so the
      caller keeps the model as written =#
   local noLeaves::Set{EquationLeaf} = Set{EquationLeaf}()
   local (equations::Vector{IR.Equation}, initialEquations::Vector{IR.Equation}) = try
-    (IR.Equation[rewriteAliasLeaves(eq, (i, Int[]), kept, substitute, reads) for (i, eq) in enumerate(partition.equations)],
-     IR.Equation[rewriteAliasLeaves(eq, (0, Int[]), noLeaves, substitute, reads) for eq in partition.initialEquations])
+    (IR.Equation[rewriteAliasLeaves(eq, (i, NO_INDICES), kept, substitute, reads)
+                 for (i, eq) in enumerate(partition.equations)],
+     IR.Equation[rewriteAliasLeaves(eq, (0, NO_INDICES), noLeaves, substitute, reads) for eq in partition.initialEquations])
   catch
     foreach(((n, a),) -> (variables[n].attributes = a), Iterators.reverse(changedAttributes))
     rethrow()
@@ -429,8 +466,8 @@ commit read the variables in the model's order.
 """
 function undoArrayAliases!(model::IR.Model, undo::AliasUndo, order::Vector{Symbol})::Nothing
   undoAliases!(model, model.continuous[1], undo)
-  local byName::Dict{Symbol, IR.Variable} = Dict{Symbol, IR.Variable}(v.name => v for v in model.variables)
+  local ordered::Vector{IR.Variable} = IR.Variable[model.variables[n] for n in order]
   empty!(model.variables)
-  foreach(n -> push!(model.variables, byName[n]), order)
+  foreach(v -> push!(model.variables, v), ordered)
   return nothing
 end

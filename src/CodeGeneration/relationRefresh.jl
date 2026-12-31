@@ -150,7 +150,7 @@ end
 """
 A copy: setting a buffer changes the parameters the getter reads.
 """
-_bufferValues(buffers, integrator) = Float64[v for v in buffers(integrator)]
+_bufferValues(buffers, integrator)::Vector{Float64} = Vector{Float64}(buffers(integrator))
 
 """
 The relations' crossing functions and scales at the integrator's state and parameters (the buffers): relation k's
@@ -192,11 +192,20 @@ function _bandEdgeRule(zc::Real, eps::Real, scale::Real, old::Bool)::Bool
   return atEdge ? !old : _hysteresisRule(zc, eps, old)
 end
 
-function _inconsistent(r::IfRelations, integrator)
-  local values = r.buffers(integrator)
+function _inconsistent(r::IfRelations, integrator)::Bool
+  local values::AbstractVector = r.buffers(integrator)
   local zs::Vector{Float64} = _ifValues!(r, integrator)
   local H::Float64 = r.hysteresis(integrator)
-  return any(k -> _ruled(r, zs, H, k, values[k] > 0.5) != (values[k] > 0.5), eachindex(values))
+  return _anyFlips(r, zs, H, values)
+end
+
+"Whether the rule (`_ruled`) gives a relation another value than its buffer in `values`: the loop typed by the buffers."
+function _anyFlips(r::IfRelations, zs::Vector{Float64}, H::Float64, values::AbstractVector)::Bool
+  for k in eachindex(values)
+    local old::Bool = values[k] > 0.5
+    _ruled(r, zs, H, k, old) == old || return true
+  end
+  return false
 end
 
 """
@@ -308,14 +317,7 @@ end
 
 The names (`variableName`) of the variables among `xs`, in order; anything else (a derivative, a number) has none.
 """
-function _variableNames(xs)::OrderedSet{String}
-  local out::OrderedSet{String} = OrderedSet{String}()
-  for x in xs
-    local name::Union{Nothing, String} = variableName(x)
-    name === nothing || push!(out, name)
-  end
-  return out
-end
+_variableNames(xs)::OrderedSet{String} = _addVariableNames!(OrderedSet{String}(), xs)
 
 """
     mtkDerivativeVariables(sys) -> Set{Any}
@@ -721,7 +723,7 @@ _changedThisStep(integrator) =
 Whether the when fires; where it does not, its change()/edge() memory
 takes the values.
 """
-_holds(d::DiscreteWhenAffect, integrator) = d.condition(integrator.u, integrator.t, integrator)
+_holds(d::DiscreteWhenAffect, integrator)::Bool = d.condition(integrator.u, integrator.t, integrator)
 
 """
 Within a sweep: the change()/edge() memory stays (the condition's
@@ -842,13 +844,15 @@ function _sweep!(e::EventIteration, integrator, firstSweep::Bool; pre0::Union{No
   local wrote::Vector{Bool} = fill(false, length(e.clusters))
   #= Per discrete when: the state after its body last ran in this sweep (nothing: it has not fired), and whether no
      other when assigns what it assigns. =#
-  local ranOn::Vector{Union{Nothing, AbstractVector}} = fill(nothing, length(e.discreteWhens))
+  local ranOn::Vector{Union{Nothing, AbstractVector}} =
+    Vector{Union{Nothing, AbstractVector}}(nothing, length(e.discreteWhens))
   local single::Union{Nothing, Vector{Bool}} = nothing
   for _ in 1:e.limit
     local stale::Bool = false       # the algebraic unknowns, for a coupled cluster or a discrete when next
     local whenStale::Bool = false   # the same after a discrete when, for a coupled cluster next
     local fired::Bool = false
-    local passStart::AbstractVector = copy(integrator.u)
+    #= read only after a when on a relation fired =#
+    local passStart::AbstractVector = isempty(e.relationWhens) ? integrator.u : copy(integrator.u)
     local relationFired::Bool = false
     for a in e.relationWhens
       _whenFire!(a, integrator, pre) && (changed = true; stale = true; relationFired = true; moves += 1)
@@ -1061,7 +1065,7 @@ function _restartStepSize!(integrator::OrdinaryDiffEq.OrdinaryDiffEqCore.ODEInte
   local prob = integrator.sol.prob
   prob isa ModelingToolkit.SciMLBase.AbstractODEProblem || return nothing
   local mm = integrator.f.mass_matrix
-  if mm isa LinearAlgebra.UniformScaling || all(!iszero, LinearAlgebra.diag(mm))
+  if mm isa LinearAlgebra.UniformScaling || _allDifferential(mm)
     _autoDtReset!(integrator)
     return nothing
   end
@@ -1144,7 +1148,7 @@ _solveInputs(e::EventIteration, integrator)::Tuple{AbstractVector, Vector{Float6
 
 "Whether the state and the if-relations' buffers are those of `solved` (`_solveInputs`)."
 _sameSolveInputs(solved::Tuple{AbstractVector, Vector{Float64}}, e::EventIteration, integrator)::Bool =
-  integrator.u == solved[1] && (e.ifRelations === nothing || _bufferValues(e.ifRelations.buffers, integrator) == solved[2])
+  integrator.u == solved[1] && (e.ifRelations === nothing || e.ifRelations.buffers(integrator) == solved[2])
 
 function _iterateInstant!(e::EventIteration, integrator, resolve::Bool, affected::Bool; retried::Bool = false,
                           from::Union{Nothing, Vector{Float64}} = nothing)
@@ -1416,7 +1420,8 @@ function _stateReads(d::_StateDependencies, exprs::Vector{Any})::Set{Int}
     local k::Union{Nothing, Int} = get(d.position, v, nothing)
     if k !== nothing
       push!(out, k)
-      union!(out, get(d.solvedFrom, k, Int[]))
+      local from::Union{Nothing, Vector{Int}} = get(d.solvedFrom, k, nothing)
+      from === nothing || union!(out, from)
     elseif haskey(d.observed, v)
       append!(pending, Symbolics.get_variables(d.observed[v]))
     end
@@ -1454,13 +1459,16 @@ function _sweepOrder(clusters::Vector{DiscreteCluster}, whens::Vector{DiscreteWh
   for (k, item) in enumerate(items)
     if item > 0
       local c::DiscreteCluster = clusters[item]
-      reads[k] = _stateReads(deps, Any[c.reads[1:c.nOperands]; c.reads[(c.nOperands + c.nPre + 1):end]])
+      reads[k] = _stateReads(deps, Any[@view(c.reads[1:c.nOperands]); @view(c.reads[(c.nOperands + c.nPre + 1):end])])
       writes[k] = Set{Int}(i for i in c.memberIndex if i != 0)
     else
       local w::DiscreteWhenAffect = whens[-item]
       local read::Vector{Int} = positions(w.reads)
       reads[k] = Set{Int}(read)
-      foreach(i -> union!(reads[k], get(deps.solvedFrom, i, Int[])), read)
+      for i in read
+        local from::Union{Nothing, Vector{Int}} = get(deps.solvedFrom, i, nothing)
+        from === nothing || union!(reads[k], from)
+      end
       writes[k] = Set{Int}(positions(w.writes))
     end
   end
@@ -1476,7 +1484,7 @@ function _sweepOrder(clusters::Vector{DiscreteCluster}, whens::Vector{DiscreteWh
   end
   local group::Vector{Int} = _cycleGroups(before)
   local placed::Vector{Bool} = fill(false, n)
-  local order::Vector{Int} = Int[]
+  local order::Vector{Int} = sizehint!(Int[], n)
   for k in 1:n
     _placeGroup!(order, placed, group, before, items, group[k])
   end

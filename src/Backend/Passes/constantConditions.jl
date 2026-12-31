@@ -87,15 +87,17 @@ one side is tried again only when a name it reads became a constant (a worklist:
 sweeps of the partition); the array and for-equations are swept again while they find more.
 """
 function _collectConstants!(constants::Dict{Symbol, IR.Expression}, equations::Vector{IR.Equation})::Bool
-  local scalars::Vector{Int} = Int[]
+  local scalars::Vector{Int} = Vector{Int}(undef, length(equations))
+  local n::Int = 0
   local others::Vector{Int} = Int[]
   for (i::Int, eq::IR.Equation) in enumerate(equations)
     if eq isa IR.SCALAR_EQUATION
-      (eq.lhs isa IR.CREF || eq.rhs isa IR.CREF) && !(eq.lhs isa IR.TUPLE || eq.rhs isa IR.TUPLE) && push!(scalars, i)
+      (eq.lhs isa IR.CREF || eq.rhs isa IR.CREF) && !(eq.lhs isa IR.TUPLE || eq.rhs isa IR.TUPLE) && (scalars[n += 1] = i)
     elseif eq isa Union{IR.ARRAY_EQUATION, IR.FOR_EQUATION}
       push!(others, i)
     end
   end
+  resize!(scalars, n)
   local readers::Dict{Symbol, Vector{Int}} = Dict{Symbol, Vector{Int}}()
   for i::Int in scalars
     local eq::IR.SCALAR_EQUATION = equations[i]::IR.SCALAR_EQUATION
@@ -156,8 +158,9 @@ function _constantsOf!(constants::Dict{Symbol, IR.Expression}, @nospecialize(eq:
     local values::Union{Nothing, Vector{Int}} = rangeValues(_withIterators(eq.iterator.range, iterators))
     values === nothing && return false
     local inBody::Bool = false
+    #= one table for all the values: the calls read it, none keeps or changes it =#
+    local inner::Dict{Symbol, Int} = copy(iterators)
     for v::Int in values
-      local inner::Dict{Symbol, Int} = copy(iterators)
       inner[eq.iterator.name] = v
       for b::IR.Equation in eq.body
         inBody |= _constantsOf!(constants, b, inner, added)
@@ -215,7 +218,7 @@ function _arrayConstants!(constants::Dict{Symbol, IR.Expression}, added::Vector{
   IR.hasSubscripts(cref) && return false
   local found::Bool = false
   for (k::Int, e::IR.Expression) in enumerate(array.elements)
-    local subs::Vector{IR.Subscript} = IR.Subscript[prefix..., IR.INDEX(IR.INTEGER(k))]
+    local subs::Vector{IR.Subscript} = IR.Subscript[prefix; IR.INDEX(IR.INTEGER(k))]
     found |= e isa IR.ARRAY ? _arrayConstants!(constants, added, cref, e, subs) :
              _setConstant!(constants, added, IR.appendSubscripts(cref, subs).name, e)
   end
@@ -279,7 +282,7 @@ of its iterators) replaced by the equations of the branch it takes; whether any 
 """
 function _resolveIfs(equations::Vector{IR.Equation}, constants::Dict{Symbol, IR.Expression},
                      iterators::Dict{Symbol, Int})::Tuple{Vector{IR.Equation}, Bool}
-  local out::Vector{IR.Equation} = IR.Equation[]
+  local out::Vector{IR.Equation} = sizehint!(IR.Equation[], length(equations))
   local changed::Bool = false
   for eq::IR.Equation in equations
     if eq isa IR.IF_EQUATION
@@ -292,8 +295,7 @@ function _resolveIfs(equations::Vector{IR.Equation}, constants::Dict{Symbol, IR.
     elseif eq isa IR.FOR_EQUATION && any(_hasIfEquation, eq.body)
       local values::Union{Nothing, Vector{Int}} = rangeValues(_withIterators(eq.iterator.range, iterators))
       if values !== nothing && !isempty(values)
-        local inner::Vector{Dict{Symbol, Int}} = Dict{Symbol, Int}[merge(iterators, Dict{Symbol, Int}(eq.iterator.name => v))
-                                                                   for v::Int in values]
+        local inner::Vector{Dict{Symbol, Int}} = Dict{Symbol, Int}[_withValue(iterators, eq.iterator.name, v) for v::Int in values]
         local (body::Vector{IR.Equation}, bodyChanged::Bool) = _resolveIfsForAll(eq.body, constants, inner)
         if bodyChanged
           push!(out, IR.FOR_EQUATION(eq.iterator, body, eq.source, eq.attributes))
@@ -316,7 +318,7 @@ its iterator too.
 """
 function _resolveIfsForAll(body::Vector{IR.Equation}, constants::Dict{Symbol, IR.Expression},
                            iterations::Vector{Dict{Symbol, Int}})::Tuple{Vector{IR.Equation}, Bool}
-  local out::Vector{IR.Equation} = IR.Equation[]
+  local out::Vector{IR.Equation} = sizehint!(IR.Equation[], length(body))
   local changed::Bool = false
   for eq::IR.Equation in body
     if eq isa IR.IF_EQUATION
@@ -348,8 +350,15 @@ function _innerIterations(iterator::IR.Iterator, iterations::Vector{Dict{Symbol,
   for it::Dict{Symbol, Int} in iterations
     local values::Union{Nothing, Vector{Int}} = rangeValues(_withIterators(iterator.range, it))
     values === nothing && return Dict{Symbol, Int}[]
-    append!(out, merge(it, Dict{Symbol, Int}(iterator.name => v)) for v::Int in values)
+    append!(out, _withValue(it, iterator.name, v) for v::Int in values)
   end
+  return out
+end
+
+"A copy of `iterators` with `name` at `v`."
+function _withValue(iterators::Dict{Symbol, Int}, name::Symbol, v::Int)::Dict{Symbol, Int}
+  local out::Dict{Symbol, Int} = copy(iterators)
+  out[name] = v
   return out
 end
 

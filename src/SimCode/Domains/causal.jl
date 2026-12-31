@@ -34,12 +34,13 @@
 */ =#
 
 """
-    InitialMatching(matchRow, nRows, freeColumns)
+    InitialMatching(matchRow, nRows, freeColumns, steady)
 
 The causal level of the initialization (`causalSchedule!`): each instance of the initial equations (by class in their
 order, then by column) matched to an unknown it reaches (a state element that is not fixed, directly or through the
 algebraic unknowns it depends on, or a free parameter's element: unknown `nStates + k` the `k`-th of `freeColumns`), the
-instances' number, the free parameter elements (name, column-major index). Free states no initial equation reaches
+instances' number, the free parameter elements (name, column-major index), the states whose derivative an instance reads
+(`der(x) = 0` is solved for `x` where it can be). Free states no initial equation reaches
 keep their start values (as omc). An instance no unknown is left for has 0: an initial equation beyond the free
 states (two inductors in series, each with `i = 0`: one current is a state), out of the square system and checked
 at the solution (as omc removes a redundant consistent initial equation).
@@ -48,6 +49,7 @@ struct InitialMatching
   matchRow::Vector{Int}
   nRows::Int
   freeColumns::Vector{Tuple{String, Int}}
+  steady::Set{Int}
 end
 
 """
@@ -133,13 +135,11 @@ function domainPasses!(g::Gen)::Gen
      when-equation and its initial arm): that element alone; the others stay computed by equations. A variable another
      when assigns (an algorithm's: its whole array is its output, MLS 11.1.2; when-equations are not told apart from
      them here) is taken whole, also where an initial algorithm assigns it. =#
-  local literal::Function = (t::Ref) -> !isempty(t.subs) && length(t.subs) == length(g.vars[t.name].dims) &&
-                                        all((s::IR) -> s isa Lit && s.v isa Integer, t.subs)
   local byElement::Set{String} = Set{String}()
   local byName::Set{String} = Set{String}()
   for w in g.whens, (kind, t, _) in w.body
     kind === :assign || continue
-    push!((w.everyEvent && haskey(g.vars, t.name) && literal(t)) ? byElement : byName, t.name)
+    push!((w.everyEvent && haskey(g.vars, t.name) && _literalElement(t, g.vars[t.name])) ? byElement : byName, t.name)
   end
   setdiff!(byElement, byName)
   local targets::Vector{Ref} = Ref[t for w in g.whens for (kind, t, _) in w.body if kind === :assign]
@@ -148,7 +148,7 @@ function domainPasses!(g::Gen)::Gen
   local assignedElements::Set{Tuple{String, Int}} = Set{Tuple{String, Int}}()
   for t in targets
     local info::Union{Nothing, VarInfo} = get(g.vars, t.name, nothing)
-    if info !== nothing && t.name in byElement && literal(t)
+    if info !== nothing && t.name in byElement && _literalElement(t, info)
       push!(assignedElements, (t.name, _elementOffset(info, Int[s.v for s in t.subs], t.name) + 1))
     else
       push!(assigned, t.name)
@@ -165,6 +165,10 @@ function domainPasses!(g::Gen)::Gen
   _numberDelays!(g)
   return g
 end
+
+"Whether `t` is one element of its variable `info` at literal subscripts (`domainPasses!`)."
+_literalElement(t::Ref, info::VarInfo)::Bool =
+  !isempty(t.subs) && length(t.subs) == length(info.dims) && all((s::IR) -> s isa Lit && s.v isa Integer, t.subs)
 
 """
     causalSchedule!(g; keepsArrays, full, fixedMask) -> Schedule
@@ -252,8 +256,16 @@ function causalSchedule!(g::Gen; keepsArrays::Bool, full::Bool, fixedMask::Vecto
       ns("sample() in an equation not solved explicitly: $(g.classes[ci].text)")
     end
   end
-  local initialSystem::InitialSystem =
-    _initialSystem(g, el, matchRow, batches, producer, loops, large, torn, solutions, initial)
+  local systemOf::Function = (m::InitialMatching, rows::BitVector, columns::Vector{Int}) ->
+    _initialSystem(g, el, matchRow, batches, producer, loops, large, torn, solutions, m, rows, columns)
+  local initialSystem::InitialSystem = systemOf(initial, initial.matchRow .!= 0, _matchedColumns(initial))
+  if !_structurallyRegular(initialSystem.reads)
+    local throughLoops::InitialMatching = _matchedThroughLoops(initial, fixedMask, systemOf)
+    if throughLoops !== initial
+      initial = throughLoops
+      initialSystem = systemOf(initial, initial.matchRow .!= 0, _matchedColumns(initial))
+    end
+  end
   return Schedule(el, nU, matchRow, batches, pos, producer, loops, hasArrays, large, deps, pattern, solutions, torn,
                   initial, initialSystem, needed, relNeeded, invariant)
 end
@@ -417,12 +429,16 @@ function _knownSubscript(x::IR, d::Matrix{Int}, col::Int)::Union{Nothing, Int}
   x isa Lit && return x.v isa Integer ? Int(x.v) : nothing
   x isa Slot && return 1 <= x.k <= size(d, 1) ? d[x.k, col] : nothing
   x isa Op || return nothing
-  local args::Vector{Union{Nothing, Int}} = Union{Nothing, Int}[_knownSubscript(y, d, col) for y in x.args]
-  any(isnothing, args) && return nothing
-  x.op === :+ && length(args) == 2 && return args[1] + args[2]
-  x.op === :- && length(args) == 2 && return args[1] - args[2]
-  x.op === :* && length(args) == 2 && return args[1] * args[2]
-  x.op === :neg && length(args) == 1 && return -args[1]
+  local n::Int = length(x.args)
+  (n == 1 || n == 2) || return nothing
+  local a::Union{Nothing, Int} = _knownSubscript(x.args[1], d, col)
+  a === nothing && return nothing
+  n == 1 && return x.op === :neg ? -a : nothing
+  local b::Union{Nothing, Int} = _knownSubscript(x.args[2], d, col)
+  b === nothing && return nothing
+  x.op === :+ && return a + b
+  x.op === :- && return a - b
+  x.op === :* && return a * b
   return nothing
 end
 
@@ -490,19 +506,18 @@ for a model whose dependencies were not computed (a large pattern).
 """
 function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, producer::Vector{Int},
                           fixedMask::Vector{Bool}, freeDeps::Vector{Set{Tuple{String, Int}}})::InitialMatching
-  isempty(g.initClasses) && return InitialMatching(Int[], 0, Tuple{String, Int}[])
+  isempty(g.initClasses) && return InitialMatching(Int[], 0, Tuple{String, Int}[], Set{Int}())
   #= a free parameter element (name, column-major index) is unknown g.nStates + k =#
   local freeCols::Vector{Tuple{String, Int}} = Tuple{String, Int}[]
   local freeCol::Dict{Tuple{String, Int}, Int} = Dict{Tuple{String, Int}, Int}()
-  local freeUnknown::Function = (key::Tuple{String, Int}) -> begin
-    haskey(freeCol, key) || (push!(freeCols, key); freeCol[key] = length(freeCols))
-    return g.nStates + freeCol[key]
-  end
   deps === nothing && ns("initialization of a model with a large dependency pattern")
   local free::Set{String} = _initialFreeParams(g)
   #= candidate free states per initial equation instance, and those whose derivatives it reads =#
-  local rows::Vector{Vector{Int}} = Vector{Int}[]
-  local derived::Vector{Set{Int}} = Set{Int}[]
+  local nInstances::Int = sum(c::EqClass -> size(c.domain, 2), g.initClasses)
+  local rows::Vector{Vector{Int}} = Vector{Vector{Int}}(undef, nInstances)
+  local derived::Vector{Set{Int}} = Vector{Set{Int}}(undef, nInstances)
+  local nRows::Int = 0
+  local idx::Vector{Int} = Int[]   #= scratch: an access's subscripts =#
   for c in g.initClasses
     local acc::Vector{Ref} = accesses!(accesses!(Ref[], c.lhs), c.rhs)
     for j in 1:size(c.domain, 2)
@@ -514,21 +529,27 @@ function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, pro
           r.name in free || continue
           local pidx::Vector{Int} = Int[_evalInt(g, s, c.domain, j) for s in r.subs]
           local lin::Int = isempty(info.dims) ? 1 : LinearIndices(Tuple(info.dims))[pidx...]
-          push!(cand, freeUnknown((r.name, lin)))
+          push!(cand, _freeUnknown!(freeCols, freeCol, g.nStates, (r.name, lin)))
           continue
         end
-        local idx::Vector{Int} = Int[_evalInt(g, s, c.domain, j) for s in r.subs]
-        local off::Int = info.offset + _elementOffset(info, idx, r.name) + 1
+        local at::IntValue = _elementValue(g, info, r.name, r.subs, c.domain, j, idx)
+        _hasValue(at) || ns(at.reason)
+        local off::Int = info.offset + at.value + 1
         if info.kind === :state && !r.der
           push!(cand, off)
         elseif info.kind === :discrete
           local du::Int = get(g.discUnknown, off, 0)
-          du > 0 && union!(cand, deps[producer[du]])
-          du > 0 && foreach(key -> push!(cand, freeUnknown(key)), freeDeps[producer[du]])
+          du > 0 || continue
+          union!(cand, deps[producer[du]])
+          for key::Tuple{String, Int} in freeDeps[producer[du]]
+            push!(cand, _freeUnknown!(freeCols, freeCol, g.nStates, key))
+          end
         else
           local u::Int = info.kind === :alg ? g.nStates + off : off
           union!(cand, deps[producer[u]])
-          foreach(key -> push!(cand, freeUnknown(key)), freeDeps[producer[u]])
+          for key::Tuple{String, Int} in freeDeps[producer[u]]
+            push!(cand, _freeUnknown!(freeCols, freeCol, g.nStates, key))
+          end
           r.der && (push!(cand, off); push!(own, off))
           #= the derivative as an algebraic variable, `\$DER.x` =#
           local state::Union{Nothing, VarInfo} = startswith(r.name, "\$DER.") ? get(g.vars, chopprefix(r.name, "\$DER."), nothing) : nothing
@@ -536,8 +557,9 @@ function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, pro
             push!(own, state.offset + _elementOffset(state, idx, r.name) + 1)
         end
       end
-      push!(rows, sort!([k for k in cand if k > g.nStates || !fixedMask[k]]))
-      push!(derived, own)
+      nRows += 1
+      rows[nRows] = sort!(Int[k for k in cand if k > g.nStates || !fixedMask[k]])
+      derived[nRows] = own
     end
   end
   local matchRow::Vector{Int} = _matchedRows(rows)
@@ -550,26 +572,80 @@ function _initialMatching(g::Gen, deps::Union{Nothing, Vector{Vector{Int}}}, pro
     end
     matchRow = _matchedRows(rows)
   end
-  return InitialMatching(matchRow, length(rows), freeCols)
+  local steady::Set{Int} = Set{Int}()
+  for own::Set{Int} in derived
+    union!(steady, own)
+  end
+  return InitialMatching(matchRow, length(rows), freeCols, steady)
+end
+
+"The unknown of the free parameter element `key` (`_initialMatching`): `nStates` + its place in `freeCols`, a new one last."
+function _freeUnknown!(freeCols::Vector{Tuple{String, Int}}, freeCol::Dict{Tuple{String, Int}, Int}, nStates::Int,
+                       key::Tuple{String, Int})::Int
+  local k::Int = get!(freeCol, key, length(freeCols) + 1)
+  k > length(freeCols) && push!(freeCols, key)
+  return nStates + k
+end
+
+"The free states and free parameters the initial equations of `m` are matched to, in their order."
+_matchedColumns(m::InitialMatching)::Vector{Int} = Int[k for k in m.matchRow if k != 0]
+
+"Whether each row of the initial system has an unknown of its own among those it reads (`true` where they are not known)."
+_structurallyRegular(::Nothing)::Bool = true
+_structurallyRegular(reads::Vector{Vector{Int}})::Bool = all(!=(0), _matchedRows(reads))
+
+"""
+    _matchedThroughLoops(initial, fixedMask, systemOf) -> InitialMatching
+
+The initial equations matched in the system with the unknowns and the residuals of the algebraic loops they reach
+(`systemOf(matching, rows, columns)`: that system of all instances and all free states and parameters): the loops' residuals
+all matched, then as many instances as have an unknown left, the states of `der(x) = 0` before others. `initial` itself where
+a residual has no unknown of its own. `_initialMatching`
+takes what a loop's unknown depends on for what an equation that reads it can be solved for, each of them anew: `der(p) = 0`
+of two volumes with one pressure are the same equation, `\$DER.p` of a loop, and both were in the square system, an equation
+for a temperature out of it (MSL Fluid IncompressibleFluidNetwork with water: 22 derivatives of 10 pressures; its initial
+system had the rank 73 of 85).
+"""
+function _matchedThroughLoops(initial::InitialMatching, fixedMask::Vector{Bool}, @nospecialize(systemOf::Function))::InitialMatching
+  local nStates::Int = length(fixedMask)
+  local columns::Vector{Int} = vcat(Int[k for k in 1:nStates if !fixedMask[k]], nStates .+ eachindex(initial.freeColumns))
+  local every::InitialSystem = systemOf(initial, trues(initial.nRows), columns)
+  every.reads === nothing && return initial
+  #= the loops' residuals first, each to a loop's unknown where it can be, then to a state of `der(x) = 0` =#
+  local nLoop::Int = every.nLoop
+  local order::Vector{Int} = vcat((initial.nRows + 1):length(every.reads), 1:initial.nRows)
+  local match::Vector{Int} = _matchedRows(Vector{Int}[sort(every.reads[i]; by = c::Int -> c > length(columns) ? (0, c) : (columns[c] in initial.steady ? 1 : 2, c)) for i in order])
+  any(==(0), @view match[1:nLoop]) && return initial
+  local ofRow::Vector{Int} = match[(nLoop + 1):end]
+  #= the instances matched to a loop's unknown get the free unknowns the loops' residuals are matched to =#
+  local left::Vector{Int} = Int[columns[c] for c in @view(match[1:nLoop]) if c <= length(columns)]
+  local matchRow::Vector{Int} = Int[c == 0 ? 0 : c <= length(columns) ? columns[c] : popfirst!(left) for c in ofRow]
+  return InitialMatching(matchRow, initial.nRows, initial.freeColumns, initial.steady)
 end
 
 "A maximum matching of the rows, each to one of its candidates, the first ones first (augmenting paths); 0 for none."
 function _matchedRows(rows::Vector{Vector{Int}})::Vector{Int}
-  local matchCol::Dict{Int, Int} = Dict{Int, Int}()
+  #= the candidates are numbered from 1; `visited`: the last row whose search came to the candidate =#
+  local n::Int = maximum(row::Vector{Int} -> maximum(row; init = 0), rows; init = 0)
+  local matchCol::Vector{Int} = zeros(Int, n)
   local matchRow::Vector{Int} = zeros(Int, length(rows))
-  for r0 in eachindex(rows)
-    _augment!(rows, matchCol, matchRow, Set{Int}(), r0)
+  local visited::Vector{Int} = zeros(Int, n)
+  for r0::Int in eachindex(rows)
+    _augment!(rows, matchCol, matchRow, visited, r0, r0)
   end
   return matchRow
 end
 
-"An augmenting path from the row `r` (`_initialMatching`): `r` matched, the rows on the path rematched."
-function _augment!(rows::Vector{Vector{Int}}, matchCol::Dict{Int, Int}, matchRow::Vector{Int}, visited::Set{Int},
-                   r::Int)::Bool
-  for c in rows[r]
-    c in visited && continue
-    push!(visited, c)
-    if !haskey(matchCol, c) || _augment!(rows, matchCol, matchRow, visited, matchCol[c])
+"""
+An augmenting path from the row `r` (`_matchedRows`) in the search of the row `root`: `r` matched, the rows on the path
+rematched.
+"""
+function _augment!(rows::Vector{Vector{Int}}, matchCol::Vector{Int}, matchRow::Vector{Int}, visited::Vector{Int},
+                   root::Int, r::Int)::Bool
+  for c::Int in rows[r]
+    visited[c] == root && continue
+    visited[c] = root
+    if matchCol[c] == 0 || _augment!(rows, matchCol, matchRow, visited, root, matchCol[c])
       matchCol[c] = r; matchRow[r] = c
       return true
     end
@@ -578,19 +654,19 @@ function _augment!(rows::Vector{Vector{Int}}, matchCol::Dict{Int, Int}, matchRow
 end
 
 """
-    _initialReads(g, c, j, free) -> Tuple{Vector{Int}, Vector{Int}, Vector{Tuple{String, Int}}}
+    _initialReads(g, c, acc, j, free) -> Tuple{Vector{Int}, Vector{Int}, Vector{Tuple{String, Int}}}
 
-What the instance `j` of the initial equation class `c` reads: the states it reads (not their derivatives), the
+What the instance `j` of the initial equation class `c` (its accesses `acc`) reads: the states it reads (not their derivatives), the
 unknowns (a state's derivative, an algebraic element; not a discrete one: the relations hold their values while the
 initial system is solved), the elements (name, column-major index) of the free parameters `free`; as
 `_initialMatching` reads them.
 """
-function _initialReads(g::Gen, c::EqClass, j::Int,
+function _initialReads(g::Gen, c::EqClass, acc::Vector{Ref}, j::Int,
                        free::Set{String})::Tuple{Vector{Int}, Vector{Int}, Vector{Tuple{String, Int}}}
   local states::Vector{Int} = Int[]
   local unknowns::Vector{Int} = Int[]
   local params::Vector{Tuple{String, Int}} = Tuple{String, Int}[]
-  for r::Ref in accesses!(accesses!(Ref[], c.lhs), c.rhs)
+  for r::Ref in acc
     local info::VarInfo = g.vars[r.name]
     info.kind === :discrete && continue
     local idx::Vector{Int} = Int[_evalInt(g, s, c.domain, j) for s in r.subs]
@@ -620,19 +696,20 @@ _blockIterates(block::Vector{Int}, ::Nothing, el::InstanceTable, matchRow::Vecto
 _blockIterates(::Vector{Int}, torn::TornBlock, ::InstanceTable, ::Vector{Int})::Vector{Int} = torn.tears
 
 """
-    _initialSystem(g, el, matchRow, batches, producer, loops, large, torn, solutions, initial) -> InitialSystem
+    _initialSystem(g, el, matchRow, batches, producer, loops, large, torn, solutions, initial, included, columns) -> InitialSystem
 
 The initial system with the algebraic loops the initial equations reach (`InitialSystem`): those loop blocks (a large
 block by its iteration variables and residuals, `TornBlock`; a family member by its equations, `_blockIterates`) and
 the instances solved alone, in schedule order; each row's reads in the solve's unknowns, an unknown solved explicitly
 read through what its row reads (a large block's non-iteration unknowns, a family member's algorithm's outputs,
-through all the block reads). Empty for a model without initial equations.
+through all the block reads). `included`: the initial equations' instances that are its rows, `columns` the free states and
+free parameters (numbered as `InitialMatching`'s) that are its unknowns. Empty for a model without initial equations.
 """
 function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
                         batches::Vector{Tuple{Tuple{Int, Int}, Vector{Int}}}, producer::Vector{Int}, loops::LoopBlocks,
                         large::BitVector, torn::Vector{Union{Nothing, TornBlock}},
                         solutions::Dict{Tuple{Int, Int}, Union{Nothing, Tuple{Ref, IR}}},
-                        initial::InitialMatching)::InitialSystem
+                        initial::InitialMatching, included::BitVector, columns::Vector{Int})::InitialSystem
   local N::Int = length(el.class)
   local nSA::Int = g.nStates + g.nAlg
   local blockBase::Vector{Int} = fill(-1, length(loops.blocks))
@@ -641,11 +718,14 @@ function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
   local free::Set{String} = _initialFreeParams(g)
   #= the initial equations' instances of the square system and what each reads =#
   local initReads::Vector{Tuple{Vector{Int}, Vector{Int}, Vector{Tuple{String, Int}}}} =
-    Tuple{Vector{Int}, Vector{Int}, Vector{Tuple{String, Int}}}[]
-  local i::Int = 0
-  for c::EqClass in g.initClasses, j::Int in 1:size(c.domain, 2)
-    i += 1
-    initial.matchRow[i] == 0 || push!(initReads, _initialReads(g, c, j, free))
+    Vector{Tuple{Vector{Int}, Vector{Int}, Vector{Tuple{String, Int}}}}(undef, count(included))
+  local (i::Int, nIncluded::Int) = (0, 0)
+  for c::EqClass in g.initClasses
+    local acc::Vector{Ref} = accesses!(accesses!(Ref[], c.lhs), c.rhs)
+    for j::Int in 1:size(c.domain, 2)
+      i += 1
+      included[i] && (initReads[nIncluded += 1] = _initialReads(g, c, acc, j, free))
+    end
   end
   #= the instances solved implicitly alone: nonlinear in their unknown, or reading it through two references =#
   local implicit::BitVector = falses(N)
@@ -657,13 +737,9 @@ function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
   #= the instances the initial equations reach, backwards through the unknowns read (a block whole) =#
   local reached::BitVector = falses(N)
   local stack::Vector{Int} = Int[]
-  local reach!::Function = (u::Int) -> begin
-    (0 < u <= nSA && producer[u] > 0 && !reached[producer[u]]) || return nothing
-    reached[producer[u]] = true
-    push!(stack, producer[u])
-    return nothing
+  for (_, us::Vector{Int}, _) in initReads, u::Int in us
+    _reach!(reached, stack, producer, nSA, u)
   end
-  foreach(((_, us, _),) -> foreach(reach!, us), initReads)
   while !isempty(stack)
     local q::Int = pop!(stack)
     if loops.blockOf[q] > 0
@@ -673,16 +749,18 @@ function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
         push!(stack, r)
       end
     end
-    foreach(k::Int -> reach!(el.uid[k]), el.uptr[q]:(el.uptr[q + 1] - 1))
+    for k::Int in el.uptr[q]:(el.uptr[q + 1] - 1)
+      _reach!(reached, stack, producer, nSA, el.uid[k])
+    end
   end
   #= the solve's unknowns: the free states, the free parameters (as the square system orders them), the loops' =#
   local stateCol::Dict{Int, Int} = Dict{Int, Int}()
   local paramCol::Dict{Tuple{String, Int}, Int} = Dict{Tuple{String, Int}, Int}()
   local nz::Int = 0
-  for k::Int in initial.matchRow
-    0 < k <= g.nStates && (stateCol[k] = (nz += 1))
+  for k::Int in columns
+    k <= g.nStates && (stateCol[k] = (nz += 1))
   end
-  for k::Int in initial.matchRow
+  for k::Int in columns
     k > g.nStates && (paramCol[initial.freeColumns[k - g.nStates]] = (nz += 1))
   end
   local loopCol::Dict{Int, Int} = Dict{Int, Int}()
@@ -712,29 +790,6 @@ function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
   #= each reached instance's reads, in schedule order (what it reads is read before) =#
   local reads::Vector{Vector{Int}} = Vector{Vector{Int}}(undef, N)
   local total::Int = 0
-  local readsOf!::Function = (s::Set{Int}, us::Vector{Int}, skip::Function) -> begin
-    for u::Int in us
-      u > nSA && continue
-      haskey(loopCol, u) && (push!(s, loopCol[u]); continue)
-      local q::Int = producer[u]
-      (q == 0 || skip(q) || !isassigned(reads, q)) && continue
-      union!(s, reads[q])
-    end
-    return s
-  end
-  local own!::Function = (s::Set{Int}, r::Int) -> begin
-    foreach(k::Int -> (haskey(stateCol, k) && push!(s, stateCol[k])), el.sid[el.sptr[r]:(el.sptr[r + 1] - 1)])
-    el.class[r] > 0 || return s
-    local c::EqClass = g.classes[el.class[r]]
-    for a::Ref in accesses!(accesses!(Ref[], c.lhs), c.rhs)
-      a.name in free || continue
-      local info::VarInfo = g.vars[a.name]
-      local idx::Vector{Int} = Int[_evalInt(g, x, c.domain, el.col[r]) for x in a.subs]
-      local key::Tuple{String, Int} = (a.name, isempty(info.dims) ? 1 : LinearIndices(Tuple(info.dims))[idx...])
-      haskey(paramCol, key) && push!(s, paramCol[key])
-    end
-    return s
-  end
   for ((ci::Int, _), batch::Vector{Int}) in batches
     if ci == 0
       for b::Int in batch
@@ -745,16 +800,18 @@ function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
              the iterates) =#
           local s::Set{Int} = Set{Int}(loopCol[u] for u in _blockIterates(rs, torn[b], el, matchRow))
           for r::Int in rs
-            own!(s, r)
-            readsOf!(s, el.uid[el.uptr[r]:(el.uptr[r + 1] - 1)], (q::Int) -> loops.blockOf[q] == b)
+            _ownReads!(s, r, g, el, stateCol, paramCol, free)
+            _readsThrough!(s, @view(el.uid[el.uptr[r]:(el.uptr[r + 1] - 1)]), reads, loopCol, producer, loops.blockOf,
+                           nSA, 0, b)
           end
           local d::Vector{Int} = sort!(collect(s))
           foreach(r::Int -> (reads[r] = d), rs)
           total += length(d) * length(rs)
         else
           for r::Int in rs
-            reads[r] = sort!(collect(readsOf!(own!(Set{Int}(), r), el.uid[el.uptr[r]:(el.uptr[r + 1] - 1)],
-                                              (q::Int) -> loops.blockOf[q] == b)))
+            local own::Set{Int} = _ownReads!(Set{Int}(), r, g, el, stateCol, paramCol, free)
+            reads[r] = sort!(collect(_readsThrough!(own, @view(el.uid[el.uptr[r]:(el.uptr[r + 1] - 1)]), reads, loopCol,
+                                                    producer, loops.blockOf, nSA, 0, b)))
             total += length(reads[r])
           end
         end
@@ -764,18 +821,80 @@ function _initialSystem(g::Gen, el::InstanceTable, matchRow::Vector{Int},
     end
     for r::Int in batch
       reached[r] || continue
-      reads[r] = sort!(collect(readsOf!(own!(Set{Int}(), r), el.uid[el.uptr[r]:(el.uptr[r + 1] - 1)],
-                                        (q::Int) -> q == r)))
+      local own::Set{Int} = _ownReads!(Set{Int}(), r, g, el, stateCol, paramCol, free)
+      reads[r] = sort!(collect(_readsThrough!(own, @view(el.uid[el.uptr[r]:(el.uptr[r + 1] - 1)]), reads, loopCol,
+                                              producer, loops.blockOf, nSA, r, 0)))
       total += length(reads[r])
       total > 20_000_000 && return InitialSystem(blockBase, rowBase, nLoop, nothing)
     end
   end
-  local rows::Vector{Vector{Int}} = Vector{Int}[]
-  for (states::Vector{Int}, us::Vector{Int}, params::Vector{Tuple{String, Int}}) in initReads
-    local s::Set{Int} = Set{Int}(stateCol[k] for k in states if haskey(stateCol, k))
-    foreach(key -> (haskey(paramCol, key) && push!(s, paramCol[key])), params)
-    push!(rows, sort!(collect(readsOf!(s, us, (_::Int) -> false))))
+  local nInit::Int = length(initReads)
+  local rows::Vector{Vector{Int}} = Vector{Vector{Int}}(undef, nInit + length(residualRows))
+  for (row::Int, (states::Vector{Int}, us::Vector{Int}, params::Vector{Tuple{String, Int}})) in enumerate(initReads)
+    local s::Set{Int} = Set{Int}()
+    for k::Int in states
+      local ofState::Int = get(stateCol, k, 0)
+      ofState > 0 && push!(s, ofState)
+    end
+    for key::Tuple{String, Int} in params
+      local ofParam::Int = get(paramCol, key, 0)
+      ofParam > 0 && push!(s, ofParam)
+    end
+    rows[row] = sort!(collect(_readsThrough!(s, us, reads, loopCol, producer, loops.blockOf, nSA, 0, 0)))
   end
-  append!(rows, Vector{Int}[reads[r] for r in residualRows])
+  for (k::Int, r::Int) in enumerate(residualRows)
+    rows[nInit + k] = reads[r]
+  end
   return InitialSystem(blockBase, rowBase, nLoop, rows)
+end
+
+"The instance that gives the unknown `u` onto `stack` and into `reached`, where it is not there yet (`_initialSystem`)."
+function _reach!(reached::BitVector, stack::Vector{Int}, producer::Vector{Int}, nSA::Int, u::Int)::Nothing
+  (0 < u <= nSA && producer[u] > 0 && !reached[producer[u]]) || return nothing
+  reached[producer[u]] = true
+  push!(stack, producer[u])
+  return nothing
+end
+
+"""
+What the instance `r` reads itself of the unknowns of `_initialSystem`'s solve, into `s`: the free states (`stateCol`)
+and the elements of the free parameters `free` (`paramCol`).
+"""
+function _ownReads!(s::Set{Int}, r::Int, g::Gen, el::InstanceTable, stateCol::Dict{Int, Int},
+                    paramCol::Dict{Tuple{String, Int}, Int}, free::Set{String})::Set{Int}
+  for i::Int in el.sptr[r]:(el.sptr[r + 1] - 1)
+    local k::Int = get(stateCol, el.sid[i], 0)
+    k > 0 && push!(s, k)
+  end
+  (el.class[r] > 0 && !isempty(free)) || return s
+  local c::EqClass = g.classes[el.class[r]]
+  for a::Ref in accesses!(accesses!(Ref[], c.lhs), c.rhs)
+    a.name in free || continue
+    local info::VarInfo = g.vars[a.name]
+    local idx::Vector{Int} = Int[_evalInt(g, x, c.domain, el.col[r]) for x in a.subs]
+    local p::Int = get(paramCol, (a.name, isempty(info.dims) ? 1 : LinearIndices(Tuple(info.dims))[idx...]), 0)
+    p > 0 && push!(s, p)
+  end
+  return s
+end
+
+"""
+What the unknowns `us` read of the unknowns of `_initialSystem`'s solve, into `s`: a loop's unknown (`loopCol`) itself,
+another through the `reads` of the instance that gives it, where they are known; not through the instance `row` and those
+of the loop block `block` (0: none).
+"""
+function _readsThrough!(s::Set{Int}, us::AbstractVector{Int}, reads::Vector{Vector{Int}}, loopCol::Dict{Int, Int},
+                        producer::Vector{Int}, blockOf::Vector{Int}, nSA::Int, row::Int, block::Int)::Set{Int}
+  for u::Int in us
+    u > nSA && continue
+    local k::Int = get(loopCol, u, 0)
+    if k > 0
+      push!(s, k)
+      continue
+    end
+    local q::Int = producer[u]
+    (q == 0 || q == row || (block > 0 && blockOf[q] == block) || !isassigned(reads, q)) && continue
+    union!(s, reads[q])
+  end
+  return s
 end

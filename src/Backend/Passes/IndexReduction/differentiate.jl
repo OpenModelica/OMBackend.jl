@@ -62,7 +62,9 @@ derivative 0), `time` the derivative of `time` (1 for d/dt, 0 for a partial deri
 functions whose bodies are being differentiated (a recursive call is not inlined again);
 `derivativeCalls`: a call of a derivative function differentiated by its linearity in its
 derivative inputs (`derivativeFunctionCall`; solving for derivative unknowns only, not the choice
-of states, whose Jacobian it would give entries it cannot tell from 0).
+of states, whose Jacobian it would give entries it cannot tell from 0); `inFunction`: the statements of a function's
+algorithm, whose variables have a derivative that can be 0 at run time only (`algorithmDerivative`): the rules of powers
+and square roots keep to their domain then (`powerDerivative`).
 """
 struct Seeds{V <: Union{Function, ArrayVariables}}
   variable::V
@@ -70,14 +72,15 @@ struct Seeds{V <: Union{Function, ArrayVariables}}
   functions::Dict{Symbol, IR.ModelicaFunction}
   active::Vector{Symbol}
   derivativeCalls::Bool
+  inFunction::Bool
   #= two types of seeds, not one per closure: the differentiation's methods compile once for all callers' functions
      (`Seeds{Function}`) and once for an arrays-kept model's (`Seeds{ArrayVariables}`), into the package image. Typed
      by the closure, EngineV6 compiled `derivativeOf` again for two closures no workload had (0.2 s). =#
   Seeds(variable::Function, time::Float64, functions::Dict{Symbol, IR.ModelicaFunction}, active::Vector{Symbol} = Symbol[],
-        derivativeCalls::Bool = false) = new{Function}(variable, time, functions, active, derivativeCalls)
+        derivativeCalls::Bool = false) = new{Function}(variable, time, functions, active, derivativeCalls, false)
   Seeds(variable::ArrayVariables, time::Float64, functions::Dict{Symbol, IR.ModelicaFunction},
-        active::Vector{Symbol} = Symbol[], derivativeCalls::Bool = false) =
-    new{ArrayVariables}(variable, time, functions, active, derivativeCalls)
+        active::Vector{Symbol} = Symbol[], derivativeCalls::Bool = false, inFunction::Bool = false) =
+    new{ArrayVariables}(variable, time, functions, active, derivativeCalls, inFunction)
 end
 
 "The derivative `seeds` give the variable `name` (`nothing`: none, its derivative 0 or found otherwise)."
@@ -113,7 +116,8 @@ function sumOf(@nospecialize(a::IR.Expression), op::IR.Op, @nospecialize(b::IR.E
 end
 
 "`a op b` for a bilinear operator (products), of result type `ty`; a zero factor makes the zero of `ty`."
-function productOf(a::IR.Expression, op::IR.Op, b::IR.Expression, ty::IR.ModelicaType)::IR.Expression
+function productOf(@nospecialize(a::IR.Expression), op::IR.Op, @nospecialize(b::IR.Expression),
+                   @nospecialize(ty::IR.ModelicaType))::IR.Expression
   local z = (isZeroExp(a) || isZeroExp(b)) ? zeroOf(IR.BINARY(a, op, b, ty)) : nothing
   return z === nothing ? IR.BINARY(a, op, b, ty) : z
 end
@@ -153,11 +157,13 @@ function wholeDerivative(e::IR.CREF, seeds::Seeds{<:ArrayVariables})::IR.Express
        parameter's), NotHandled where they do =#
     local array = seedOf(seeds, unsubscriptedName(e.cref))
     if array === nothing
-      local sizes::Vector{Int} = knownSizes(e.ty, "a part of the array $(unsubscriptedName(e.cref))")
+      local sizes::Vector{Int} = knownSizes(e.ty, "a part of the array", e.cref)
       local subscripts::Vector{IR.Subscript} = allSubscripts(e.cref)
       local given::Union{Nothing, Vector{Int}} = IR.literalIndices(subscripts)
       if given !== nothing
-        return elementsDerivative(IR.withoutSubscripts(e.cref), [given; sizes], given, IR.elementType(e.ty), seeds)
+        local whole::Vector{Int} = [given; sizes]
+        return elementsDerivative(IR.withoutSubscripts(e.cref), whole, copy(whole), length(given), IR.elementType(e.ty),
+                                  seeds)
       end
       local probe::IR.ComponentRef = withIteratorsAsOne(e.cref)
       local probeElement::Symbol = IR.appendSubscripts(probe, IR.Subscript[IR.INDEX(IR.INTEGER(1)) for _ in sizes]).name
@@ -205,11 +211,11 @@ function arrayElementDerivative(e::IR.CREF, seeds::Seeds{<:ArrayVariables})::IR.
     local last::IR.CrefPart = e.cref.parts[end]
     if last.ty isa IR.T_ARRAY && length(IR.dimensions(last.ty)) == length(last.subscripts) &&
        !any(IR.isSubscripted, @view e.cref.parts[1:end - 1]) && all(x::IR.Subscript -> x isa IR.INDEX, last.subscripts)
-      local sizes::Vector{Int} = knownSizes(last.ty, "the array $(unsubscriptedName(e.cref))")
+      local sizes::Vector{Int} = knownSizes(last.ty, "the array", e.cref)
       local fixed::Vector{Int} = Int[something(IR.literalIndex(x), 0) for x in last.subscripts]
       local free::Vector{IR.Subscript} = IR.Subscript[x for (x, k) in zip(last.subscripts, fixed) if k == 0]
       local reached::IR.Expression =
-        reachedElementsDerivative(IR.withoutSubscripts(e.cref), sizes, fixed, Int[], IR.elementType(last.ty), seeds)
+        reachedElementsDerivative(IR.withoutSubscripts(e.cref), sizes, fixed, copy(fixed), 0, IR.elementType(last.ty), seeds)
       return foldTree(selectElement(reached, free, e.ty))
     end
     return ZERO
@@ -231,49 +237,70 @@ function wholeDerivative(cref::IR.ComponentRef, ty::IR.ModelicaType, seeds::Seed
     return IR.RECORD(IR.Expression[wholeDerivative(IR.withField(cref, f.name, f.ty), f.ty, seeds)
                                    for f in ty.fields], ty)
   elseif ty isa IR.T_ARRAY
-    local sizes = Int[]
-    for d in IR.dimensions(ty)
-      local n = IR.dimensionSize(d)
-      n === nothing && throw(NotHandled("the derivative of the array $(cref.name) of unknown size"))
-      push!(sizes, n)
-    end
-    return elementsDerivative(cref, sizes, Int[], IR.elementType(ty), seeds)
+    local sizes::Union{Nothing, Vector{Int}} = literalSizes(IR.dimensions(ty))
+    sizes === nothing && throw(NotHandled("the derivative of the array $(cref.name) of unknown size"))
+    return elementsDerivative(cref, sizes, copy(sizes), 0, IR.elementType(ty), seeds)
   end
   ty isa IR.T_REAL || return ZERO
   local d::Union{Nothing, IR.Expression} = seedOf(seeds, cref.name)
   return d === nothing ? ZERO : d
 end
 
-"The derivative of the elements of the array `cref` (of `sizes`) under the subscripts `index` so far, on its last part: an array literal of them, nested by dimension."
-function elementsDerivative(cref::IR.ComponentRef, sizes::Vector{Int}, index::Vector{Int}, element::IR.ModelicaType, seeds::Seeds)::IR.Expression
-  if length(index) == length(sizes)
-    return wholeDerivative(IR.appendSubscripts(cref, IR.Subscript[IR.INDEX(IR.INTEGER(k)) for k in index]),
-                           element, seeds)
-  end
-  local rest = sizes[length(index) + 1:end]
-  local ty = IR.T_ARRAY(element, IR.Dimension[IR.DIM_SIZE(n) for n in rest])
-  return IR.ARRAY(IR.Expression[elementsDerivative(cref, sizes, vcat(index, k), element, seeds) for k in 1:rest[1]], ty)
+"""
+The dimensions of the array type `ty`; NotHandled for one of a size not known: `what` and the name of `cref` without its
+subscripts name the array in the message, built only there.
+"""
+function knownSizes(@nospecialize(ty::IR.ModelicaType), what::String, cref::IR.ComponentRef)::Vector{Int}
+  local sizes::Union{Nothing, Vector{Int}} = literalSizes(IR.dimensions(ty))
+  sizes === nothing && throw(NotHandled("$(what) $(unsubscriptedName(cref)) of a dimension whose size is not known"))
+  return sizes
 end
 
 """
-    reachedElementsDerivative(cref, sizes, fixed, index, element, seeds) -> Expression
+    elementsDerivative(cref, sizes, index, depth, element, seeds) -> Expression
 
-The derivatives of the elements of the array `cref` (of `sizes`) that subscripts reach, under the subscripts `index`
-so far: a dimension of a literal subscript (`fixed`, its index; 0 for another) at that index only, another whole; an
+The derivative of the elements of the array `cref` (of `sizes`) under the first `depth` subscripts of `index`, on its
+last part: an array literal of them, nested by dimension. `index` is a buffer of the length of `sizes`: its entries
+after `depth` are set here.
+"""
+function elementsDerivative(cref::IR.ComponentRef, sizes::Vector{Int}, index::Vector{Int}, depth::Int,
+                            element::IR.ModelicaType, seeds::Seeds)::IR.Expression
+  local k::Int = depth + 1
+  k > length(sizes) &&
+    return wholeDerivative(IR.appendSubscripts(cref, IR.Subscript[IR.INDEX(IR.INTEGER(i)) for i in index]), element, seeds)
+  local ty::IR.T_ARRAY = IR.T_ARRAY(element, IR.Dimension[IR.DIM_SIZE(sizes[j]) for j in k:length(sizes)])
+  local elements::Vector{IR.Expression} = Vector{IR.Expression}(undef, sizes[k])
+  for i::Int in eachindex(elements)
+    index[k] = i
+    elements[i] = elementsDerivative(cref, sizes, index, k, element, seeds)
+  end
+  return IR.ARRAY(elements, ty)
+end
+
+"""
+    reachedElementsDerivative(cref, sizes, fixed, index, depth, element, seeds) -> Expression
+
+The derivatives of the elements of the array `cref` (of `sizes`) that subscripts reach, under the first `depth` subscripts
+of `index` (a buffer, first a copy of `fixed`: its zeros after `depth` are set here):
+a dimension of a literal subscript (`fixed`, its index; 0 for another) at that index only, another whole; an
 array literal over the whole ones, nested by dimension. `x[3, \$i1]` reads the derivatives of `x[3, 1:n]`, not of
 the elements no differentiated equation reads, which Pantelides' algorithm gives none (MSL Engine1a: a connection's
 rows 2 and 3 of `frame_a.R.T`, not its `R.T[1, 1]`).
 """
 function reachedElementsDerivative(cref::IR.ComponentRef, sizes::Vector{Int}, fixed::Vector{Int}, index::Vector{Int},
-                                   element::IR.ModelicaType, seeds::Seeds)::IR.Expression
-  local k::Int = length(index) + 1
+                                   depth::Int, element::IR.ModelicaType, seeds::Seeds)::IR.Expression
+  local k::Int = depth + 1
   k > length(sizes) &&
     return wholeDerivative(IR.appendSubscripts(cref, IR.Subscript[IR.INDEX(IR.INTEGER(i)) for i in index]), element, seeds)
-  fixed[k] == 0 || return reachedElementsDerivative(cref, sizes, fixed, Int[index; fixed[k]], element, seeds)
-  local rest::Vector{Int} = Int[sizes[j] for j in k:length(sizes) if fixed[j] == 0]
-  local ty::IR.T_ARRAY = IR.T_ARRAY(element, IR.Dimension[IR.DIM_SIZE(n) for n in rest])
-  return IR.ARRAY(IR.Expression[reachedElementsDerivative(cref, sizes, fixed, Int[index; i], element, seeds)
-                                for i in 1:sizes[k]], ty)
+  fixed[k] == 0 || return reachedElementsDerivative(cref, sizes, fixed, index, k, element, seeds)
+  local ty::IR.T_ARRAY =
+    IR.T_ARRAY(element, IR.Dimension[IR.DIM_SIZE(sizes[j]) for j in k:length(sizes) if fixed[j] == 0])
+  local elements::Vector{IR.Expression} = Vector{IR.Expression}(undef, sizes[k])
+  for i::Int in eachindex(elements)
+    index[k] = i
+    elements[i] = reachedElementsDerivative(cref, sizes, fixed, index, k, element, seeds)
+  end
+  return IR.ARRAY(elements, ty)
 end
 
 function derivativeOf(e::IR.BINARY, seeds::Seeds)::IR.Expression
@@ -300,11 +327,39 @@ function derivativeOf(e::IR.BINARY, seeds::Seeds)::IR.Expression
   end
   if op === IR.POW && !(e.ty isa IR.T_ARRAY)
     #= a^b: b * a^(b - 1) * da where b is constant, else a^b * (db * log(a) + b * da / a) =#
+    seeds.inFunction && return powerDerivative(e, da, db)
     isZero(db) && return times(times(b, power(a, minus(b, ONE))), da)
     return times(e, plus(times(db, builtin(:log, a)), divide(times(b, da), a)))
   end
   throw(NotHandled("the derivative of the operator $(op)"))
 end
+
+"""
+    powerDerivative(e, da, db) -> Expression
+
+The derivative of the power `e` (`a^b`) in a function's algorithm, `b * a^(b - 1) * da + a^b * log(a) * db`, each term 0
+outside its domain where its factor is 0: an exponent that is an input of the function, 2 in the call, has the derivative
+0 at run time only, and `log(a)` is not defined at a < 0; the power b - 1 is infinite at a = 0 for b < 1 (`c * u^(k - 1)`
+of a polynomial's term k = 1).
+"""
+function powerDerivative(e::IR.BINARY, da::IR.Expression, db::IR.Expression)::IR.Expression
+  local (a::IR.Expression, b::IR.Expression) = (e.exp1, e.exp2)
+  local byBase::IR.Expression = times(times(b, power(a, minus(b, ONE))), da)
+  if !isZero(da) && !(b isa Union{IR.REAL, IR.INTEGER} && b.value >= 1)
+    local outside::IR.Expression = both(compared(b, IR.LESS, ONE), both(compared(a, IR.EQUAL, ZERO), compared(da, IR.EQUAL, ZERO)))
+    byBase = ifThenElse(IR.LBINARY(compared(b, IR.EQUAL, ZERO), IR.OR, outside), ZERO, byBase, IR.T_REAL())
+  end
+  isZero(db) && return byBase
+  local byExponent::IR.Expression =
+    ifThenElse(both(compared(a, IR.LESSEQ, ZERO), compared(db, IR.EQUAL, ZERO)), ZERO, times(e, times(db, builtin(:log, a))), IR.T_REAL())
+  return plus(byBase, byExponent)
+end
+
+"The relation `x op y`, without an event."
+compared(x::IR.Expression, op::IR.Op, y::IR.Expression)::IR.RELATION = IR.RELATION(x, op, y, 0)
+
+"`p and q`."
+both(p::IR.Expression, q::IR.Expression)::IR.LBINARY = IR.LBINARY(p, IR.AND, q)
 
 "Additive operators: the derivative of `a op b` is `da op db`."
 const ADDITIVE = (IR.ADD, IR.SUB, IR.ADD_EW, IR.SUB_EW, IR.ADD_SCALAR_ARRAY, IR.ADD_ARRAY_SCALAR,
@@ -364,7 +419,7 @@ withIterator(e::IR.Expression, name::Symbol, k::Int)::IR.Expression = withIterat
 `e` with each iterator of `values` (name => value) replaced by its value, in one pass (`withIterator`);
 inside a nested constructor or reduction, the iterators it binds again are not.
 """
-function withIterators(e::IR.Expression, values::Dict{Symbol, Int})::IR.Expression
+function withIterators(@nospecialize(e::IR.Expression), values::Dict{Symbol, Int})::IR.Expression
   isempty(values) && return e
   return IR.mapExpTopDown(e) do x
     if x isa Union{IR.ARRAY_CONSTRUCTOR, IR.REDUCTION} && any(it -> haskey(values, it.name), x.iterators)
@@ -372,9 +427,10 @@ function withIterators(e::IR.Expression, values::Dict{Symbol, Int})::IR.Expressi
       return (IR.mapChildren(c -> withIterators(c, inner), x), false)
     end
     x isa IR.CREF || return (x, true)
-    (length(x.cref.parts) == 1 && !IR.hasSubscripts(x.cref) && haskey(values, x.cref.name)) &&
-      return (IR.INTEGER(values[x.cref.name]), false)
-    IR.hasSubscripts(x.cref) || return (x, false)
+    if !IR.hasSubscripts(x.cref)
+      local value::Union{Nothing, Int} = length(x.cref.parts) == 1 ? get(values, x.cref.name, nothing) : nothing
+      return value === nothing ? (x, false) : (IR.INTEGER(value), false)
+    end
     local parts = IR.CrefPart[IR.CrefPart(p.name, IR.Subscript[subscriptWithIterators(s, values) for s in p.subscripts], p.ty)
                               for p in x.cref.parts]
     return (IR.CREF(foldSubscripts(IR.ComponentRef(parts)), x.ty), false)
@@ -438,7 +494,13 @@ function derivativeOf(e::IR.CALL, seeds::Seeds)::IR.Expression
   n === :exp && return times(e, da())
   n === :log && return divide(da(), a)
   n === :log10 && return divide(da(), times(a, real(log(10.0))))
-  n === :sqrt && return divide(da(), times(real(2.0), e))
+  if n === :sqrt
+    local dx::IR.Expression = da()
+    local slope::IR.Expression = divide(dx, times(real(2.0), e))
+    (seeds.inFunction && !isZero(dx)) || return slope
+    return ifThenElse(both(compared(a, IR.EQUAL, ZERO), compared(dx, IR.EQUAL, ZERO)),
+                      ZERO, slope, IR.T_REAL())
+  end
   n === :abs && return times(builtin(:noEvent, builtin(:sign, a)), da())
   n in (:sign, :integer, :floor, :ceil, :div, :pre, :previous, :edge, :change, :initial, :terminal, :sample) && return ZERO
   n === :noEvent && return builtin(:noEvent, da())
@@ -472,7 +534,9 @@ function derivativeOf(e::IR.CALL, seeds::Seeds)::IR.Expression
   if n in LINEAR_BUILTINS
     #= linear in its first argument (the others are sizes or dimensions) =#
     local d = da()
-    local call = IR.CALL(n, IR.Expression[d; args[2:end]...], e.ty, e.attributes)
+    local arguments::Vector{IR.Expression} = copy(args)
+    arguments[1] = d
+    local call = IR.CALL(n, arguments, e.ty, e.attributes)
     local z = isZeroExp(d) ? zeroOf(call) : nothing
     return z === nothing ? call : z
   end
@@ -488,7 +552,8 @@ function derivativeOf(e::IR.CALL, seeds::Seeds)::IR.Expression
     return sumOf(first, e.ty isa IR.T_ARRAY ? IR.ADD_EW : IR.ADD, second, e.ty)
   end
   if n === :cat
-    return IR.CALL(n, IR.Expression[args[1]; IR.Expression[differentiate(x, seeds) for x in args[2:end]]...], e.ty, e.attributes)
+    return IR.CALL(n, IR.Expression[k == 1 ? args[k] : differentiate(args[k], seeds) for k in eachindex(args)], e.ty,
+                   e.attributes)
   end
   if n === :der
     #= der(der-free expression) of a call: d/dt of its argument's derivative =#
@@ -521,20 +586,76 @@ does not inline, and the equation `der(d) = rho_ph_der(...)` determined no deriv
 call, or where the seeds read a leading input.
 """
 function derivativeFunctionCall(call::IR.CALL, seeds::Seeds)::Union{Nothing, IR.Expression}
-  local n = nothing
-  for g in values(seeds.functions)
-    any(d -> d.order == 1 && d.derivative === call.name, g.derivatives) || continue
+  local n::Int = -1
+  for g::IR.ModelicaFunction in values(seeds.functions)
+    annotationNaming(g, call.name) == 0 && continue
     n = length(g.inputs)
     break
   end
-  (n === nothing || n >= length(call.arguments)) && return nothing
-  local leading = call.arguments[1:n]
-  any((@nospecialize(a::IR.Expression)) -> readsSeeded(a, seeds), leading) && return nothing
-  local arguments::Vector{IR.Expression} = copy(leading)
-  for a::IR.Expression in @view call.arguments[(n + 1):end]
-    push!(arguments, differentiate(a, seeds))
+  (n < 0 || n >= length(call.arguments)) && return nothing
+  anyReadsSeeded(call.arguments, n, seeds) && return nothing
+  local arguments::Vector{IR.Expression} = Vector{IR.Expression}(undef, length(call.arguments))
+  copyto!(arguments, 1, call.arguments, 1, n)
+  for k::Int in (n + 1):length(call.arguments)
+    arguments[k] = differentiate(call.arguments[k], seeds)
   end
   return IR.CALL(call.name, arguments, call.ty, call.attributes)
+end
+
+"Whether one of the first `n` of `args` reads a variable the seeds differentiate (`readsSeeded`)."
+function anyReadsSeeded(args::Vector{IR.Expression}, n::Int, seeds::Seeds)::Bool
+  for k::Int in 1:n
+    readsSeeded(args[k], seeds) && return true
+  end
+  return false
+end
+
+"The position of `f`'s derivative annotation of order 1 that names the function `derivative`, 0 where it has none."
+function annotationNaming(f::IR.ModelicaFunction, derivative::Symbol)::Int
+  for (k::Int, d::IR.FunctionDerivative) in enumerate(f.derivatives)
+    d.order == 1 && d.derivative === derivative && return k
+  end
+  return 0
+end
+
+"The position of `f`'s derivative annotation of order `order`, 0 where it has none."
+function annotationOfOrder(f::IR.ModelicaFunction, order::Int)::Int
+  for (k::Int, d::IR.FunctionDerivative) in enumerate(f.derivatives)
+    d.order == order && return k
+  end
+  return 0
+end
+
+"""
+    secondDerivativeCall(call, f, seeds) -> Union{Nothing, Expression}
+
+The derivative of a call of the derivative function `f` by its annotation of order 2 (MLS 12.7.1): the function it
+names, of `f`'s arguments and the derivatives of its derivative inputs. It holds where these are the derivatives of
+the inputs (`getDerTable1DValue(id, col, u, der(u))`, the derivative of `getTable1DValue` by time); where the seeds
+read none of the leading inputs, `f` is linear in the others (`derivativeFunctionCall`). `nothing` elsewhere. MSL's
+tables differentiated twice: 64 models of ModelicaTest's tables left the array route.
+"""
+function secondDerivativeCall(call::IR.CALL, f::IR.ModelicaFunction, seeds::Seeds)::Union{Nothing, IR.Expression}
+  local annotation::IR.FunctionDerivative = f.derivatives[annotationOfOrder(f, 2)]
+  for g::IR.ModelicaFunction in values(seeds.functions)
+    local k::Int = annotationNaming(g, call.name)
+    k == 0 && continue
+    local n::Int = length(g.inputs)
+    local differentiated::Vector{Int} =
+      Int[i for i in 1:n if !(i in g.derivatives[k].excludedInputs) && containsReal(g.inputs[i].ty)]
+    length(call.arguments) == n + length(differentiated) || return nothing
+    anyReadsSeeded(call.arguments, n, seeds) || return derivativeFunctionCall(call, seeds)
+    local given::Int = length(call.arguments)
+    local arguments::Vector{IR.Expression} = Vector{IR.Expression}(undef, given + length(differentiated))
+    copyto!(arguments, call.arguments)
+    for (j::Int, i::Int) in enumerate(differentiated)
+      local derivative::IR.Expression = call.arguments[n + j]
+      foldTree(differentiate(call.arguments[i], seeds)) == foldTree(derivative) || return nothing
+      arguments[given + j] = differentiate(derivative, seeds)
+    end
+    return IR.CALL(annotation.derivative, arguments, call.ty, call.attributes)
+  end
+  return nothing
 end
 
 """
@@ -544,7 +665,7 @@ Whether `e` reads a variable the seeds differentiate: a reference they give a de
 array's name too), `time` with a time derivative, an array or record reference whose derivative is not 0 (or does
 not evaluate).
 """
-function readsSeeded(e::IR.Expression, seeds::Seeds)::Bool
+function readsSeeded(@nospecialize(e::IR.Expression), seeds::Seeds)::Bool
   return IR.anyExp(e) do x
     x isa IR.CREF || return false
     x.cref.name === :time && return seeds.time != 0
@@ -566,30 +687,41 @@ end
 
 The derivative of a call of a user function: by its derivative annotation of order 1 (MLS
 12.7.1: the inputs, then the derivatives of those that contain a Real, `containsReal`, and the
-annotation does not exclude), else by
-its body where that runs symbolically into one expression (`inlineBody`: assignments and
+annotation does not exclude), of a derivative function by its annotation of order 2
+(`secondDerivativeCall`), else by its body where that runs symbolically into one expression (`inlineBody`: assignments and
 if-statements, the inputs substituted), else NotHandled (so is a recursive call within its own
 body, `seeds.active`).
 """
 function functionDerivative(call::IR.CALL, seeds::Seeds)::IR.Expression
   local f = get(seeds.functions, call.name, nothing)
   f === nothing && throw(NotHandled("the derivative of $(call.name) (a function not in the model)"))
-  local annotation = findfirst(d -> d.order == 1, f.derivatives)
-  if annotation !== nothing
-    local d = f.derivatives[annotation]
-    local args = copy(call.arguments)
-    for (i, a) in enumerate(call.arguments)
+  local annotation::Int = annotationOfOrder(f, 1)
+  if annotation > 0
+    local d::IR.FunctionDerivative = f.derivatives[annotation]
+    #= the arguments, then the derivatives of at most as many =#
+    local n::Int = length(call.arguments)
+    local args::Vector{IR.Expression} = Vector{IR.Expression}(undef, 2n)
+    copyto!(args, call.arguments)
+    local k::Int = n
+    for i::Int in 1:n
       (i in d.excludedInputs || !containsReal(f.inputs[i].ty)) && continue
-      push!(args, differentiate(a, seeds))
+      k += 1
+      args[k] = differentiate(call.arguments[i], seeds)
     end
+    resize!(args, k)
     local dty = length(f.outputs) == 1 ? f.outputs[1].ty : call.ty
     return IR.CALL(d.derivative, args, dty, call.attributes)
   end
   local linear = seeds.derivativeCalls ? derivativeFunctionCall(call, seeds) : nothing
   linear === nothing || return linear
+  #= not in the choice of states (partial derivatives), as `derivativeCalls` =#
+  if (seeds.time != 0 || seeds.derivativeCalls || seeds.inFunction) && annotationOfOrder(f, 2) > 0
+    local second::Union{Nothing, IR.Expression} = secondDerivativeCall(call, f, seeds)
+    second === nothing || return second
+  end
   call.name in seeds.active && throw(NotHandled("the derivative of $(call.name): a recursive function without derivative annotation"))
   local body = inlineBody(f, call)
-  body === nothing && throw(NotHandled("the derivative of $(call.name): no derivative annotation, and a body that does not run into one expression"))
+  body === nothing && throw(NotHandled("the derivative of $(call.name): no derivative annotation, and a body that does not run into one expression", call.name))
   push!(seeds.active, call.name)
   try
     return differentiate(body, seeds)
@@ -606,6 +738,9 @@ The derivative of a continuous equation as a new equation (its source; attribute
 conditions kept). Throws NotHandled for an algorithm and the other kinds.
 """
 function differentiateEquation(eq::IR.SCALAR_EQUATION, seeds::Seeds)::IR.Equation
+  #= the outputs of a function of several: its derivative by output (`withAlgorithmDerivatives!`) =#
+  eq.lhs isa IR.TUPLE && eq.rhs isa IR.CALL && !eq.rhs.attributes.builtin &&
+    throw(NotHandled("the derivative of a TUPLE", eq.rhs.name))
   return IR.SCALAR_EQUATION(differentiate(eq.lhs, seeds), differentiate(eq.rhs, seeds), eq.ty, eq.source,
                             IR.EquationAttributes(eq.attributes.kind, true, nothing, false))
 end

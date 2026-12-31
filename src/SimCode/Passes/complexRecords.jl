@@ -63,7 +63,11 @@ end
 The operation of a call to an operator record's function: the last `_`-separated part of its
 canonical name (`Complex_'*'_multiply` as `multiply`).
 """
-operatorName(name::Symbol)::String = String(last(split(String(name), '_')))
+function operatorName(name::Symbol)::String
+  local s::String = String(name)
+  local k::Union{Nothing, Int} = findlast('_', s)
+  return k === nothing ? s : s[k + 1:end]
+end
 
 """
     isComplexFunction(name)
@@ -78,7 +82,8 @@ isComplexFunction(name::Symbol)::Bool =
 isOperatorRecordFunction(name::Symbol)::Bool = occursin(r"_'(\*|\+|-|/|constructor)'(_|$)", String(name))
 
 "A record of the fields `re` and `im`: Complex, or a type that extends it (Modelica.SIunits.ComplexVoltage)."
-isComplexRecordType(t::SType)::Bool = t isa TYPE_COMPLEX && t.isRecord && t.fieldNames == ["re", "im"]
+isComplexRecordType(t::SType)::Bool =
+  t isa TYPE_COMPLEX && t.isRecord && length(t.fieldNames) == 2 && t.fieldNames[1] == "re" && t.fieldNames[2] == "im"
 
 """
     isComplexOperation(e)
@@ -89,7 +94,7 @@ Modelica.ComplexMath (`isComplexFunction`), or an operator of a type extending C
 Real function named like an operation (a `Pkg.add` of four inputs) is none.
 """
 isComplexOperation(e::CALL)::Bool =
-  isComplexFunction(e.name) || (isOperatorRecordFunction(e.name) && isComplexRecordType(e.ty))
+  isComplexFunction(e.name) || (isComplexRecordType(e.ty) && isOperatorRecordFunction(e.name))
 
 "The variables of the real and imaginary parts of the Complex variable `base`."
 partVariables(record::IR.ComponentRef)::Tuple{Exp, Exp} =
@@ -194,19 +199,19 @@ function complexProjection(e::Exp)::Union{Nothing, Exp}
     isComplexFunction(e.name) || return nothing
     local op = operatorName(e.name)
     op in ("'abs'", "abs", "arg") || return nothing
-    local args = e.args
-    local (parts, rest) = if length(args) >= 2 && complexParts(args[1]) === nothing
-      ((lowerComplex(args[1]), lowerComplex(args[2])), args[3:end])
-    elseif length(args) >= 1
-      (complexParts(args[1]), args[2:end])
-    else
-      (nothing, Exp[])
+    local args::Vector{Exp} = e.args
+    isempty(args) && return nothing
+    local parts::Union{Nothing, Tuple{Exp, Exp}} = complexParts(args[1])
+    local next::Int = 2   #= the argument after the value =#
+    if parts === nothing && length(args) >= 2
+      parts = (lowerComplex(args[1]), lowerComplex(args[2]))
+      next = 3
     end
     parts === nothing && return nothing
     local (r, i) = parts
     op == "arg" || return BINARY(add(BINARY(r, OP_POW, RCONST(2.0)), BINARY(i, OP_POW, RCONST(2.0))), OP_POW, RCONST(0.5))
     local w = realCall(:atan2, i, r)
-    local phi0 = isempty(rest) ? nothing : lowerComplex(rest[1])
+    local phi0::Union{Nothing, Exp} = length(args) < next ? nothing : lowerComplex(args[next])
     (phi0 === nothing || (phi0 isa Union{RCONST, ICONST} && iszero(phi0.value))) && return w
     #= MSL Math.atan3: w + 2pi*integer((pi + phi0 - w)/(2pi)) =#
     local twoPi = RCONST(2pi)

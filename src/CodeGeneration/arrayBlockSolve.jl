@@ -78,14 +78,15 @@ function columnColors(S::_SPARSE.SparseMatrixCSC{Float64, Int})::Vector{Int}
   local colors::Vector{Int} = zeros(Int, size(S, 2))
   local used::Vector{BitVector} = BitVector[]
   for j in 1:size(S, 2)
-    local rows::Vector{Int} = S.rowval[S.colptr[j]:(S.colptr[j + 1] - 1)]
-    local c::Union{Nothing, Int} = findfirst(u::BitVector -> !any(r::Int -> u[r], rows), used)
-    if c === nothing
+    local rows::AbstractVector{Int} = @view S.rowval[S.colptr[j]:(S.colptr[j + 1] - 1)]
+    local c::Int = _firstFreeGroup(used, rows)
+    if c == 0
       push!(used, falses(size(S, 1)))
       c = length(used)
     end
+    local taken::BitVector = used[c]
     for r::Int in rows
-      used[c][r] = true
+      taken[r] = true
     end
     colors[j] = c
   end
@@ -176,12 +177,31 @@ function Base.deepcopy_internal(s::BlockSolver, dict::IdDict)::BlockSolver
   return c
 end
 
+"""
+    _columnsByColor(colors, n) -> Vector{Vector{Int}}
+
+The columns `1:n` of each color of `colors` (`columnColors`), in order.
+"""
+function _columnsByColor(colors::Vector{Int}, n::Int)::Vector{Vector{Int}}
+  local filled::Vector{Int} = zeros(Int, maximum(colors; init = 0))
+  for j::Int in 1:n
+    filled[colors[j]] += 1
+  end
+  local groups::Vector{Vector{Int}} = Vector{Int}[Vector{Int}(undef, k) for k::Int in filled]
+  fill!(filled, 0)
+  for j::Int in 1:n
+    local c::Int = colors[j]
+    filled[c] += 1
+    groups[c][filled[c]] = j
+  end
+  return groups
+end
+
 function BlockSolver(pattern::_SPARSE.SparseMatrixCSC{Float64, Int}, colors::Vector{Int}, guess::Vector{Float64},
                      linear::Bool = false; nominal::Vector{Float64} = ones(length(guess)))::BlockSolver
   local n::Int = length(guess)
   length(nominal) == n || throw(DimensionMismatch("$(length(nominal)) nominal values for $(n) unknowns"))
-  local groups::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:maximum(colors; init = 0)]
-  foreach(j::Int -> push!(groups[colors[j]], j), 1:n)
+  local groups::Vector{Vector{Int}} = _columnsByColor(colors, n)
   local dense::Bool = n <= DENSE_BLOCK_SIZE
   return BlockSolver(groups, copy(pattern), dense, linear, zeros(dense ? n : 0, dense ? n : 0), zeros(_LINALG.BlasInt, dense ? n : 0),
                      nothing, false, false, copy(guess), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n), zeros(n),
@@ -219,7 +239,7 @@ mode, fire)` places the iteration variables `y` where the equations read them (d
 unknowns from them and evaluates its residuals. Newton from the last solution with the kept factorization, else with
 a Jacobian in every step (also from the start values), then with differences over sqrt(eps) of each unknown's own
 size, over a step of the unknowns' size, with shortened steps, and for a loop never solved from its start values
-varied; the relations keep their values during the solve, then the residuals are evaluated once more at the solution
+varied (all, then those at which the residuals are not finite, `_finiteStart!`); the relations keep their values during the solve, then the residuals are evaluated once more at the solution
 with the caller's `z` and `mode` (crossing functions, relation values). Last, the solution kept on another branch
 (`past`). Where no solve converges, the unknowns are
 NaN (the solver rejects the step; an initialization fails). An iterate whose last Jacobian was singular is no
@@ -297,6 +317,11 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
     s.x .= s.y .+ 0.1 .* max.(s.nominal, abs.(s.y))
     ok = _blockAttempt!(s, residual!, args, :damped)
   end
+  if !(ok && !s.rankDeficient) && !s.solved
+    #= start values at which the residuals are not finite: only the unknowns that make them so varied =#
+    s.x .= s.y
+    ok = _finiteStart!(s, residual!, args) && _blockAttempt!(s, residual!, args, :damped)
+  end
   if !(ok && !s.rankDeficient) && !isempty(s.past)
     #= just past the end of a solution branch: the solution found further on (`_keepPastRoots!`) =#
     s.x .= s.past
@@ -346,6 +371,30 @@ function blockSolve!(s::BlockSolver, residual!::R, du::AbstractVector, a::Abstra
   end
   (s.solving, s.hasFixed) = (false, false)
   return nothing
+end
+
+"""
+    _finiteStart!(s, residual!, args) -> Bool
+
+The unknowns `s.x` at which residuals are not finite, those of them varied by 0.1 of their nominal values that leave more
+residuals finite, the others as they are; whether all residuals are finite there, and were not before. A divisor that
+starts at zero: MSL FluxTubes' `R_m = 1/G_m`, the permeance an unknown of the loop beside the flux density B; varied
+with it, the reluctance far off at B = 0.1 T, the shortened steps crept (100 of them, a hundredth of the way each).
+"""
+function _finiteStart!(s::BlockSolver, residual!::R, args::Tuple)::Bool where {R <: Function}
+  all(isfinite, s.x) || return false
+  _trialResiduals!(s, residual!, args)
+  local finite::Int = count(isfinite, s.r)
+  finite == length(s.r) && return false
+  for j::Int in eachindex(s.x)
+    local xj::Float64 = s.x[j]
+    s.x[j] = xj + 0.1 * max(s.nominal[j], abs(xj))
+    _trialResiduals!(s, residual!, args)
+    local now::Int = count(isfinite, s.r)
+    now > finite ? (finite = now) : (s.x[j] = xj)
+    finite == length(s.r) && return true
+  end
+  return false
 end
 
 """
