@@ -386,6 +386,30 @@ const _ARRAY_ROUTE_MODELS = OMFrontend.OpenModelicaParser.Modelica"""
       end when;
     end EventClocks;
 
+    model FixedStartClocks "pre() of the condition is true at the initialization: no tick at the start (nb, nc, ne)"
+      parameter Boolean off(fixed = true) = true;
+      Boolean b(start = true, fixed = true) = time < 0.5 or time > 1;
+      Boolean c(start = false, fixed = true) = time > 0.5 and time < 1.5;
+      Boolean d(start = false, fixed = true) = time < 0.5;
+      Integer nb(start = 0), nc(start = 0), nd(start = 0), ne(start = 0), nf(start = 0);
+    equation
+      when Clock(b) then
+        nb = previous(nb) + 1;
+      end when;
+      when Clock(not c) then
+        nc = previous(nc) + 1;
+      end when;
+      when Clock(d) then
+        nd = previous(nd) + 1;
+      end when;
+      when Clock(b and not c) then
+        ne = previous(ne) + 1;
+      end when;
+      when Clock(not off or d) then
+        nf = previous(nf) + 1;
+      end when;
+    end FixedStartClocks;
+
     block FlipFlop "a memory: q set by S, until R; pre(u) fixed by a parameter, under an alias of the definition's v"
       parameter Boolean u0 = true;
       Boolean S, R, q, u, v, y;
@@ -603,6 +627,8 @@ _endValues(model::String, names::Vector{String}, t::Float64)::Vector{Float64} =
   #= model => the variables, their values at the times =#
   local cases::Vector{Tuple{String, Vector{String}, Vector{Pair{Float64, Vector{Float64}}}}} =
     [("EventClocks", ["na", "a", "nb", "b"], [0.2 => [1, 1, 0, 0], 1.5 => [1, 1, 1, 1.5], 2.5 => [2, 3, 1, 1.5]]),
+     ("FixedStartClocks", ["nb", "nc", "nd", "ne", "nf"],
+      [0.2 => [0, 0, 1, 0, 1], 1.2 => [1, 0, 1, 0, 1], 1.7 => [1, 1, 1, 1, 1]]),
      ("BothTicked", ["count"], [0.2 => [0], 0.5 => [1]]),
      #= x1 = 1 - e^-t, x2 = (1 - e^-t)^2 =#
      ("Filter", ["v", "w"], [0.5 => [2e(0.5) - 2e(1), -2e(0.5) + 4e(1)]]),

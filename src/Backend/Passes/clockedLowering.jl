@@ -389,9 +389,10 @@ previousTickTime(b::Int)::Tuple{IR.Variable, IR.CREF} = clockVariable(Symbol("om
 """
 The variable of the event clock `b` whose pre() is false at the initialization's solution and true from the event
 iteration after it, with its reference and its equation (`true`). An event clock's when-condition has it as a factor: a
-clock whose condition is true from the start ticks at the start, as in OpenModelica and MSL's reference result of
-LogicalSample (a rotational clock past its interval at t = 0). A when-equation of the same condition does not fire
-there (MLS 8.3.5).
+clock whose condition is true from the start ticks at the start, where `edge(pre(condition))` becomes true (MLS 3.7,
+16.3), as in OpenModelica and MSL's reference result of LogicalSample (a rotational clock past its interval at t = 0).
+Not with a pre(condition) that is true at the initialization (`preStartsAs`). A when-equation of the same condition does
+not fire there (MLS 8.3.5).
 """
 function startedVariable(b::Int)::Tuple{IR.Variable, IR.CREF, IR.Equation}
   local name = Symbol("omjl_clock", b, "_started")
@@ -403,6 +404,30 @@ function startedVariable(b::Int)::Tuple{IR.Variable, IR.CREF, IR.Equation}
   local ref = IR.CREF(IR.ComponentRef(name, IR.T_BOOLEAN()), IR.T_BOOLEAN())
   return (v, ref, IR.SCALAR_EQUATION(ref, IR.BOOLEAN(true), IR.T_BOOLEAN(), IR.NO_SOURCE, IR.DEFAULT_ATTRIBUTES))
 end
+
+"""
+    preStartsAs(e, value, variables) -> Bool
+
+Whether pre() of the event clock's condition `e` is `value` at the initialization by its variables' fixed start values:
+`Clock(b)` of `b(start = true, fixed = true)` has no edge at the start (modelica/ModelicaSpecification issue 2195).
+"""
+preStartsAs(::IR.Expression, ::Bool, ::IR.VariableSet)::Bool = false
+
+function preStartsAs(e::IR.CREF, value::Bool, variables::IR.VariableSet)::Bool
+  local v::Union{Nothing, IR.Variable} = get(variables, e.cref.name, nothing)
+  #= a parameter's or constant's pre() is its value, not its start =#
+  (v === nothing || v.kind isa IR.PARAMETER || v.kind isa IR.CONSTANT) && return false
+  local fixed::Union{Nothing, IR.Expression} = v.attributes.fixed
+  local start::Union{Nothing, IR.Expression} = v.attributes.start
+  return fixed isa IR.BOOLEAN && fixed.value && (start === nothing ? !value : start isa IR.BOOLEAN && start.value === value)
+end
+
+preStartsAs(e::IR.LUNARY, value::Bool, variables::IR.VariableSet)::Bool = preStartsAs(e.exp, !value, variables)
+
+"`a and b` is true, `a or b` false, where both are; the other value where one is."
+preStartsAs(e::IR.LBINARY, value::Bool, variables::IR.VariableSet)::Bool =
+  (e.op === IR.AND) === value ? preStartsAs(e.exp1, value, variables) && preStartsAs(e.exp2, value, variables) :
+                                preStartsAs(e.exp1, value, variables) || preStartsAs(e.exp2, value, variables)
 
 "A condition combining relations with and, or, not, without `sample()` or `terminal()`."
 isCompoundExpression(c::IR.Expression)::Bool = !callsAnyOf(c, (:sample, :terminal)) && (c isa IR.LBINARY || c isa IR.LUNARY)
@@ -515,10 +540,11 @@ function lowerBaseClock(b::Int, base::IR.ClockKind, parts::Vector{IR.Partition},
   end
   local extraEqs = IR.Equation[]
   local condition = if interval === nothing
-    local (c, cVars, cEqs) = eventClockCondition(b, withoutHold(base.condition), known)
+    local given::IR.Expression = withoutHold(base.condition)
+    local (c, cVars, cEqs) = eventClockCondition(b, given, known)
     append!(newVars, cVars)
     append!(extraEqs, cEqs)
-    if startTicks
+    if startTicks && !preStartsAs(given, true, variables)
       local (sv::IR.Variable, se::IR.CREF, sDefinition::IR.Equation) = startedVariable(b)
       push!(newVars, sv)
       push!(extraEqs, sDefinition)
@@ -640,7 +666,7 @@ end
 The clocked partitions as when-equations of the continuous system (one per base clock), their
 variables discrete and, with the lowering's new variables, after the others (as the previous
 backend had them); `hold(y)` in the continuous system `y`. The model itself without them. `startTicks`: an event clock
-whose condition is true from the start ticks there (`startedVariable`), for the array code; the scalar code's
+whose condition is true from the start ticks there (`startedVariable`, `preStartsAs`), for the array code; the scalar code's
 callbacks do not fire at the start, and take a condition of one relation as it is.
 """
 lowerClockedPartitions!(model::IR.Model; startTicks::Bool = false)::IR.Model =
