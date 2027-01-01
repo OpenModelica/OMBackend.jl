@@ -1,7 +1,7 @@
 #= /*
 * This file is part of OpenModelica.
 *
-* Copyright (c) 1998-2026, Open Source Modelica Consortium (OSMC),
+* Copyright (c) 1998-2027, Open Source Modelica Consortium (OSMC),
 * c/o Linköpings universitet, Department of Computer and Information Science,
 * SE-58183 Linköping, Sweden.
 *
@@ -162,7 +162,7 @@ const OSMC_COPYRIGHT_HEADER = """
 #=
 * This file is part of OpenModelica.
 *
-* Copyright (c) 1998-2026, Open Source Modelica Consortium (OSMC),
+* Copyright (c) 1998-2027, Open Source Modelica Consortium (OSMC),
 * c/o Linköpings universitet, Department of Computer and Information Science,
 * SE-58183 Linköping, Sweden.
 *
